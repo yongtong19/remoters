@@ -1066,7 +1066,7 @@ impl WindowsWindowInner {
 
     fn handle_cursor_changed(&self, lparam: LPARAM) -> Option<isize> {
         let mut state = self.state.borrow_mut();
-        let had_cursor = state.current_cursor.is_some();
+        let prev_cursor = state.current_cursor;
 
         state.current_cursor = if lparam.0 == 0 {
             None
@@ -1074,7 +1074,7 @@ impl WindowsWindowInner {
             Some(HCURSOR(lparam.0 as _))
         };
 
-        if had_cursor != state.current_cursor.is_some() {
+        if prev_cursor.map(|c| c.0) != state.current_cursor.map(|c| c.0) {
             unsafe { SetCursor(state.current_cursor) };
         }
 

@@ -9,7 +9,15 @@ use windows::{
     },
     Wdk::System::SystemServices::RtlGetVersion,
     Win32::{
-        Foundation::*, Graphics::Dwm::*, System::LibraryLoader::LoadLibraryA,
+        Foundation::*,
+        Graphics::{
+            Dwm::*,
+            Gdi::{
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateDIBSection,
+                DIB_RGB_COLORS, DeleteObject, HGDIOBJ,
+            },
+        },
+        System::LibraryLoader::LoadLibraryA,
         UI::WindowsAndMessaging::*,
     },
     core::{BOOL, HSTRING, PCSTR},
@@ -145,6 +153,87 @@ pub(crate) fn load_cursor(style: CursorStyle) -> Option<HCURSOR> {
             .into()
         })),
     )
+}
+
+pub(crate) fn create_custom_cursor(cursor: &CustomCursorImage) -> Option<HCURSOR> {
+    let expected_len = usize::try_from(cursor.width)
+        .ok()
+        .and_then(|w| usize::try_from(cursor.height).ok().map(|h| w * h * 4))?;
+    if !(1..=256).contains(&cursor.width)
+        || !(1..=256).contains(&cursor.height)
+        || cursor.rgba.len() != expected_len
+    {
+        return None;
+    }
+
+    let width = i32::try_from(cursor.width).ok()?;
+    let height = i32::try_from(cursor.height).ok()?;
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    unsafe {
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let Ok(hbm_color) =
+            CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+        else {
+            return None;
+        };
+        if hbm_color.is_invalid() || bits.is_null() {
+            if !hbm_color.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+            }
+            return None;
+        }
+
+        let dst = std::slice::from_raw_parts_mut(bits.cast::<u8>(), expected_len);
+        for (src_px, dst_px) in cursor.rgba.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+            dst_px[0] = src_px[2];
+            dst_px[1] = src_px[1];
+            dst_px[2] = src_px[0];
+            dst_px[3] = src_px[3];
+        }
+
+        let mask_stride = ((cursor.width as usize + 15) / 16) * 2;
+        let mask = vec![0u8; mask_stride * cursor.height as usize];
+        let hbm_mask = CreateBitmap(width, height, 1, 1, Some(mask.as_ptr().cast()));
+        if hbm_mask.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+            return None;
+        }
+
+        let hx = if cursor.hotspot_x.is_finite() {
+            (cursor.hotspot_x.round() as i64).clamp(0, i64::from(cursor.width - 1)) as u32
+        } else {
+            0
+        };
+        let hy = if cursor.hotspot_y.is_finite() {
+            (cursor.hotspot_y.round() as i64).clamp(0, i64::from(cursor.height - 1)) as u32
+        } else {
+            0
+        };
+
+        let icon_info = ICONINFO {
+            fIcon: BOOL(0),
+            xHotspot: hx,
+            yHotspot: hy,
+            hbmMask: hbm_mask,
+            hbmColor: hbm_color,
+        };
+        let hicon = CreateIconIndirect(&icon_info).ok();
+        let _ = DeleteObject(HGDIOBJ(hbm_mask.0));
+        let _ = DeleteObject(HGDIOBJ(hbm_color.0));
+        hicon.map(|icon| HCURSOR(icon.0))
+    }
 }
 
 /// This function is used to configure the dark mode for the window built-in title bar.

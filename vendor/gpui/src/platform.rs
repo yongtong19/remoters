@@ -257,6 +257,10 @@ pub(crate) trait Platform: 'static {
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
 
     fn set_cursor_style(&self, style: CursorStyle);
+    fn register_custom_cursor(&self, _cursor: CustomCursorImage) -> Option<u64> {
+        None
+    }
+    fn unregister_custom_cursor(&self, _id: u64) {}
     fn should_auto_hide_scrollbars(&self) -> bool;
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1408,6 +1412,25 @@ impl From<&str> for PromptButton {
     }
 }
 
+/// Straight-alpha RGBA8 bitmap data for a platform-native custom cursor.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CustomCursorImage {
+    /// Pixel width of the source RGBA bitmap.
+    pub width: u32,
+    /// Pixel height of the source RGBA bitmap.
+    pub height: u32,
+    /// Horizontal hotspot coordinate in source pixel space.
+    pub hotspot_x: f32,
+    /// Vertical hotspot coordinate in source pixel space.
+    pub hotspot_y: f32,
+    /// Target logical width for display scaling.
+    pub display_width: f32,
+    /// Target logical height for display scaling.
+    pub display_height: f32,
+    /// Straight-alpha RGBA8 pixel bytes (`width * height * 4`).
+    pub rgba: Vec<u8>,
+}
+
 /// The style of the cursor (pointer)
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 pub enum CursorStyle {
@@ -1496,6 +1519,9 @@ pub enum CursorStyle {
 
     /// Hide the cursor
     None,
+
+    /// Platform-registered custom cursor bitmap
+    Custom(u64),
 }
 
 impl Default for CursorStyle {

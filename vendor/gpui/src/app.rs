@@ -35,7 +35,8 @@ use util::{ResultExt, debug_panic};
 use crate::InspectorElementRegistry;
 use crate::{
     Action, ActionBuildError, ActionRegistry, Any, AnyView, AnyWindowHandle, AppContext, Asset,
-    AssetSource, BackgroundExecutor, Bounds, ClipboardItem, CursorStyle, DispatchPhase, DisplayId,
+    AssetSource, BackgroundExecutor, Bounds, ClipboardItem, CursorStyle, CustomCursorImage,
+    DispatchPhase, DisplayId,
     EventEmitter, FocusHandle, FocusMap, ForegroundExecutor, Global, KeyBinding, KeyContext,
     Keymap, Keystroke, LayoutId, Menu, MenuItem, OwnedMenu, PathPromptOptions, Pixels, Platform,
     PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, Point, PromptBuilder,
@@ -1077,6 +1078,16 @@ impl App {
     /// Directs the platform's default browser to open the given URL.
     pub fn open_url(&self, url: &str) {
         self.platform.open_url(url);
+    }
+
+    /// Registers a custom platform-native cursor bitmap, returning an identifier for `CursorStyle::Custom`.
+    pub fn register_custom_cursor(&self, cursor: CustomCursorImage) -> Option<u64> {
+        self.platform.register_custom_cursor(cursor)
+    }
+
+    /// Unregisters a previously registered custom cursor.
+    pub fn unregister_custom_cursor(&self, id: u64) {
+        self.platform.unregister_custom_cursor(id);
     }
 
     /// Registers the given URL scheme (e.g. `zed` for `zed://` urls) to be

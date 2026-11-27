@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    collections::HashMap,
     ffi::OsStr,
     mem::ManuallyDrop,
     path::{Path, PathBuf},
@@ -54,8 +55,10 @@ pub(crate) struct WindowsPlatformState {
     callbacks: PlatformCallbacks,
     menus: Vec<OwnedMenu>,
     jump_list: JumpList,
-    // NOTE: standard cursor handles don't need to close.
+    // NOTE: standard cursor handles don't need to close; custom handles are owned by `custom_cursors`.
     pub(crate) current_cursor: Option<HCURSOR>,
+    next_custom_cursor_id: u64,
+    custom_cursors: HashMap<u64, HCURSOR>,
     directx_devices: ManuallyDrop<DirectXDevices>,
 }
 
@@ -81,6 +84,8 @@ impl WindowsPlatformState {
             callbacks,
             jump_list,
             current_cursor,
+            next_custom_cursor_id: 1,
+            custom_cursors: HashMap::new(),
             directx_devices,
             menus: Vec::new(),
         }
@@ -551,8 +556,15 @@ impl Platform for WindowsPlatform {
     }
 
     fn set_cursor_style(&self, style: CursorStyle) {
-        let hcursor = load_cursor(style);
         let mut lock = self.inner.state.borrow_mut();
+        let hcursor = match style {
+            CursorStyle::Custom(id) => lock
+                .custom_cursors
+                .get(&id)
+                .copied()
+                .or_else(|| load_cursor(CursorStyle::Arrow)),
+            _ => load_cursor(style),
+        };
         if lock.current_cursor.map(|c| c.0) != hcursor.map(|c| c.0) {
             self.post_message(
                 WM_GPUI_CURSOR_STYLE_CHANGED,
@@ -560,6 +572,51 @@ impl Platform for WindowsPlatform {
                 LPARAM(hcursor.map_or(0, |c| c.0 as isize)),
             );
             lock.current_cursor = hcursor;
+        }
+    }
+
+    fn register_custom_cursor(&self, cursor: CustomCursorImage) -> Option<u64> {
+        let hcursor = create_custom_cursor(&cursor)?;
+        let mut lock = self.inner.state.borrow_mut();
+        let mut id = lock.next_custom_cursor_id;
+        while id == 0 || lock.custom_cursors.contains_key(&id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        lock.next_custom_cursor_id = id.wrapping_add(1).max(1);
+        lock.custom_cursors.insert(id, hcursor);
+        Some(id)
+    }
+
+    fn unregister_custom_cursor(&self, id: u64) {
+        let removed = {
+            let mut lock = self.inner.state.borrow_mut();
+            let removed = lock.custom_cursors.remove(&id);
+            if let Some(hcursor) = removed
+                && lock.current_cursor.map(|c| c.0) == Some(hcursor.0)
+            {
+                let fallback = load_cursor(CursorStyle::Arrow);
+                lock.current_cursor = fallback;
+                Some((hcursor, true, fallback))
+            } else {
+                removed.map(|hcursor| (hcursor, false, None))
+            }
+        };
+        if let Some((hcursor, reset_active, fallback)) = removed {
+            if reset_active {
+                self.post_message(
+                    WM_GPUI_CURSOR_STYLE_CHANGED,
+                    WPARAM(0),
+                    LPARAM(fallback.map_or(0, |c| c.0 as isize)),
+                );
+            }
+            let raw = hcursor.0 as usize;
+            self.foreground_executor
+                .spawn(async move {
+                    unsafe {
+                        let _ = DestroyIcon(HICON(raw as _));
+                    }
+                })
+                .detach();
         }
     }
 
@@ -809,6 +866,11 @@ impl Drop for WindowsPlatform {
 
 impl Drop for WindowsPlatformState {
     fn drop(&mut self) {
+        for (_, hcursor) in self.custom_cursors.drain() {
+            unsafe {
+                let _ = DestroyIcon(HICON(hcursor.0));
+            }
+        }
         unsafe {
             ManuallyDrop::drop(&mut self.directx_devices);
         }

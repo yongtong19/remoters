@@ -6,9 +6,9 @@ use super::{
 };
 use crate::{
     Action, AnyWindowHandle, BackgroundExecutor, ClipboardEntry, ClipboardItem, ClipboardString,
-    CursorStyle, ForegroundExecutor, Image, ImageFormat, KeyContext, Keymap, MacDispatcher,
-    MacDisplay, MacWindow, Menu, MenuItem, OsMenu, OwnedMenu, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
+    CursorStyle, CustomCursorImage, ForegroundExecutor, Image, ImageFormat, KeyContext, Keymap,
+    MacDispatcher, MacDisplay, MacWindow, Menu, MenuItem, OsMenu, OwnedMenu, PathPromptOptions,
+    Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
     PlatformWindow, Result, SemanticVersion, SystemMenuType, Task, WindowAppearance, WindowParams,
     hash,
 };
@@ -23,8 +23,8 @@ use cocoa::{
     },
     base::{BOOL, NO, YES, id, nil, selector},
     foundation::{
-        NSArray, NSAutoreleasePool, NSBundle, NSData, NSInteger, NSProcessInfo, NSRange, NSString,
-        NSUInteger, NSURL,
+        NSArray, NSAutoreleasePool, NSBundle, NSData, NSInteger, NSPoint, NSProcessInfo, NSRange,
+        NSSize, NSString, NSUInteger, NSURL,
     },
 };
 use core_foundation::{
@@ -49,6 +49,7 @@ use parking_lot::Mutex;
 use ptr::null_mut;
 use std::{
     cell::Cell,
+    collections::HashMap,
     convert::TryInto,
     ffi::{CStr, OsStr, c_void},
     os::{raw::c_char, unix::ffi::OsStrExt},
@@ -177,6 +178,20 @@ pub(crate) struct MacPlatformState {
     dock_menu: Option<id>,
     menus: Option<Vec<OwnedMenu>>,
     keyboard_mapper: Rc<MacKeyboardMapper>,
+    next_custom_cursor_id: u64,
+    custom_cursors: HashMap<u64, id>,
+}
+
+impl Drop for MacPlatformState {
+    fn drop(&mut self) {
+        for (_, cursor) in self.custom_cursors.drain() {
+            if cursor != nil {
+                unsafe {
+                    let _: () = msg_send![cursor, release];
+                }
+            }
+        }
+    }
 }
 
 impl Default for MacPlatform {
@@ -219,6 +234,8 @@ impl MacPlatform {
             on_keyboard_layout_change: None,
             menus: None,
             keyboard_mapper,
+            next_custom_cursor_id: 1,
+            custom_cursors: HashMap::new(),
         }))
     }
 
@@ -964,11 +981,41 @@ impl Platform for MacPlatform {
     /// Match cursor style to one of the styles available
     /// in macOS's [NSCursor](https://developer.apple.com/documentation/appkit/nscursor).
     fn set_cursor_style(&self, style: CursorStyle) {
+        if let CursorStyle::Custom(id) = style {
+            let retained_custom: Option<id> = {
+                let state = self.0.lock();
+                state
+                    .custom_cursors
+                    .get(&id)
+                    .copied()
+                    .filter(|cursor| *cursor != nil)
+                    .map(|cursor| unsafe {
+                        let _: id = msg_send![cursor, retain];
+                        cursor
+                    })
+            };
+            unsafe {
+                let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves:NO];
+                let new_cursor: id = retained_custom
+                    .unwrap_or_else(|| msg_send![class!(NSCursor), arrowCursor]);
+                let old_cursor: id = msg_send![class!(NSCursor), currentCursor];
+                if new_cursor != old_cursor {
+                    let _: () = msg_send![new_cursor, set];
+                }
+                if let Some(custom) = retained_custom {
+                    let _: () = msg_send![custom, release];
+                }
+            }
+            return;
+        }
+
         unsafe {
             if style == CursorStyle::None {
                 let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves:YES];
                 return;
             }
+
+            let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves:NO];
 
             let new_cursor: id = match style {
                 CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
@@ -1004,12 +1051,137 @@ impl Platform for MacPlatform {
                 CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
                 CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
                 CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
-                CursorStyle::None => unreachable!(),
+                CursorStyle::None | CursorStyle::Custom(_) => unreachable!(),
             };
 
             let old_cursor: id = msg_send![class!(NSCursor), currentCursor];
             if new_cursor != old_cursor {
                 let _: () = msg_send![new_cursor, set];
+            }
+        }
+    }
+
+    fn register_custom_cursor(&self, cursor: CustomCursorImage) -> Option<u64> {
+        let expected_len = usize::try_from(cursor.width)
+            .ok()
+            .and_then(|w| usize::try_from(cursor.height).ok().map(|h| w * h * 4))?;
+        if !(1..=256).contains(&cursor.width)
+            || !(1..=256).contains(&cursor.height)
+            || cursor.rgba.len() != expected_len
+            || !cursor.display_width.is_finite()
+            || !cursor.display_height.is_finite()
+            || cursor.display_width <= 0.0
+            || cursor.display_height <= 0.0
+        {
+            return None;
+        }
+
+        let ns_cursor: id = unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let rep: id = msg_send![class!(NSBitmapImageRep), alloc];
+            let rep: id = msg_send![
+                rep,
+                initWithBitmapDataPlanes: ptr::null_mut::<*mut u8>()
+                pixelsWide: cursor.width as NSInteger
+                pixelsHigh: cursor.height as NSInteger
+                bitsPerSample: 8 as NSInteger
+                samplesPerPixel: 4 as NSInteger
+                hasAlpha: YES
+                isPlanar: NO
+                colorSpaceName: ns_string("NSDeviceRGBColorSpace")
+                bytesPerRow: (cursor.width * 4) as NSInteger
+                bitsPerPixel: 32 as NSInteger
+            ];
+            if rep == nil {
+                pool.drain();
+                return None;
+            }
+
+            let dst: *mut u8 = msg_send![rep, bitmapData];
+            if dst.is_null() {
+                let _: () = msg_send![rep, release];
+                pool.drain();
+                return None;
+            }
+            let dst_slice = slice::from_raw_parts_mut(dst, expected_len);
+            for (src_px, dst_px) in cursor.rgba.chunks_exact(4).zip(dst_slice.chunks_exact_mut(4)) {
+                let a = u16::from(src_px[3]);
+                dst_px[0] = ((u16::from(src_px[0]) * a + 127) / 255) as u8;
+                dst_px[1] = ((u16::from(src_px[1]) * a + 127) / 255) as u8;
+                dst_px[2] = ((u16::from(src_px[2]) * a + 127) / 255) as u8;
+                dst_px[3] = src_px[3];
+            }
+
+            let point_size = NSSize::new(
+                f64::from(cursor.display_width),
+                f64::from(cursor.display_height),
+            );
+            let _: () = msg_send![rep, setSize: point_size];
+            let image: id = msg_send![class!(NSImage), alloc];
+            let image: id = msg_send![image, initWithSize: point_size];
+            if image == nil {
+                let _: () = msg_send![rep, release];
+                pool.drain();
+                return None;
+            }
+            let _: () = msg_send![image, addRepresentation: rep];
+            let _: () = msg_send![rep, release];
+
+            let raw_hx = if cursor.hotspot_x.is_finite() {
+                cursor.hotspot_x
+            } else {
+                0.0
+            };
+            let raw_hy = if cursor.hotspot_y.is_finite() {
+                cursor.hotspot_y
+            } else {
+                0.0
+            };
+            let hx = (raw_hx * (cursor.display_width / cursor.width as f32))
+                .clamp(0.0, (cursor.display_width - 1.0).max(0.0));
+            let hy = (raw_hy * (cursor.display_height / cursor.height as f32))
+                .clamp(0.0, (cursor.display_height - 1.0).max(0.0));
+
+            let ns_cursor: id = msg_send![class!(NSCursor), alloc];
+            let ns_cursor: id = msg_send![
+                ns_cursor,
+                initWithImage: image
+                hotSpot: NSPoint::new(f64::from(hx), f64::from(hy))
+            ];
+            let _: () = msg_send![image, release];
+            pool.drain();
+            ns_cursor
+        };
+
+        if ns_cursor == nil {
+            return None;
+        }
+
+        let mut state = self.0.lock();
+        let mut id = state.next_custom_cursor_id;
+        while id == 0 || state.custom_cursors.contains_key(&id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        state.next_custom_cursor_id = id.wrapping_add(1).max(1);
+        state.custom_cursors.insert(id, ns_cursor);
+        Some(id)
+    }
+
+    fn unregister_custom_cursor(&self, id: u64) {
+        let removed = {
+            let mut state = self.0.lock();
+            state.custom_cursors.remove(&id)
+        };
+        if let Some(cursor) = removed
+            && cursor != nil
+        {
+            unsafe {
+                let current: id = msg_send![class!(NSCursor), currentCursor];
+                if current == cursor {
+                    let arrow: id = msg_send![class!(NSCursor), arrowCursor];
+                    let _: () = msg_send![arrow, set];
+                }
+                let _: () = msg_send![cursor, release];
             }
         }
     }
@@ -1705,5 +1877,57 @@ mod tests {
         let platform = MacPlatform::new(false);
         platform.0.lock().pasteboard = unsafe { NSPasteboard::pasteboardWithUniqueName(nil) };
         platform
+    }
+
+    #[test]
+    fn test_custom_cursor_registration_and_cleanup() {
+        let platform = MacPlatform::new(true);
+
+        assert_eq!(
+            platform.register_custom_cursor(CustomCursorImage {
+                width: 0,
+                height: 16,
+                hotspot_x: 0.0,
+                hotspot_y: 0.0,
+                display_width: 16.0,
+                display_height: 16.0,
+                rgba: Vec::new(),
+            }),
+            None
+        );
+        assert_eq!(
+            platform.register_custom_cursor(CustomCursorImage {
+                width: 4,
+                height: 4,
+                hotspot_x: 0.0,
+                hotspot_y: 0.0,
+                display_width: 4.0,
+                display_height: 4.0,
+                rgba: vec![255; 4],
+            }),
+            None
+        );
+
+        let rgba = vec![128, 200, 255, 180].repeat(16 * 16);
+        let id = platform
+            .register_custom_cursor(CustomCursorImage {
+                width: 16,
+                height: 16,
+                hotspot_x: 4.0,
+                hotspot_y: 4.0,
+                display_width: 8.0,
+                display_height: 8.0,
+                rgba,
+            })
+            .expect("valid custom cursor should register");
+        assert!(platform.0.lock().custom_cursors.contains_key(&id));
+
+        platform.set_cursor_style(CursorStyle::Custom(id));
+        platform.unregister_custom_cursor(id);
+        assert!(!platform.0.lock().custom_cursors.contains_key(&id));
+
+        // Setting or unregistering a stale ID must fall back gracefully.
+        platform.set_cursor_style(CursorStyle::Custom(id));
+        platform.unregister_custom_cursor(id);
     }
 }
