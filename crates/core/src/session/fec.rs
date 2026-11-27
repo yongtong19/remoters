@@ -630,6 +630,7 @@ impl<'a> FecFrameEncoder<'a> {
         }))
     }
 
+    #[cfg(test)]
     pub fn block_count(&self) -> usize {
         self.blocks.len()
     }
@@ -851,9 +852,19 @@ impl FecReassembler {
     }
 
     /// Advances the delivered watermark `previous`, discarding any stale incomplete or
-    /// completed tracking state for sequences `<= previous`.
+    /// completed tracking state for sequences `<= previous` and counting abandoned
+    /// incomplete frames as unrecoverable FEC erasures.
     pub fn advance_delivered(&mut self, previous: u64) {
-        self.incomplete.retain(|&seq, _| seq > previous);
+        let mut abandoned = 0u64;
+        self.incomplete.retain(|&seq, _| {
+            if seq <= previous {
+                abandoned += 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.stats.erased_frames = self.stats.erased_frames.saturating_add(abandoned);
         self.completed.retain(|&seq| seq > previous);
     }
 
@@ -1368,6 +1379,13 @@ mod tests {
         assert_eq!(reassembler.expire(t0 + Duration::from_millis(60)), 1);
         assert_eq!(reassembler.stats().erased_frames, 1);
         assert!(reassembler.next_expiry().is_none());
+
+        // Advancing past an incomplete frame at reorder timeout also records an erasure.
+        let mut advance_reassembler = FecReassembler::new(Duration::from_millis(50));
+        let (outcome, _) = advance_reassembler.push_datagram(&packets[0], t0, None).unwrap();
+        assert_eq!(outcome, PushOutcome::Buffered);
+        advance_reassembler.advance_delivered(5);
+        assert_eq!(advance_reassembler.stats().erased_frames, 1);
     }
 
     #[test]

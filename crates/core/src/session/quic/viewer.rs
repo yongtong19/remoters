@@ -506,7 +506,7 @@ async fn read_video(
                 telemetry
                     .kf_req_output_full
                     .fetch_add(1, Ordering::Relaxed);
-            } else {
+            } else if synchronized {
                 telemetry
                     .kf_req_reorder_timeout
                     .fetch_add(1, Ordering::Relaxed);

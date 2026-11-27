@@ -23,7 +23,7 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 pub(super) const VIDEO_WRITE_TIMEOUT: Duration = Duration::from_millis(120);
 pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
-pub(super) const REORDER_TIMEOUT: Duration = Duration::from_millis(45);
+pub(super) const REORDER_TIMEOUT: Duration = Duration::from_millis(22);
 pub(super) const MAX_VIDEO_STREAMS: u32 = 8;
 pub(super) const MAX_BIDI_STREAMS: u32 = 8;
 /// Datagram send buffer sized for a 4K keyframe + FEC (512 KiB, < 60 ms at 72 Mbps)
@@ -42,22 +42,22 @@ pub(super) const CLOSE_NORMAL: VarInt = VarInt::from_u32(0);
 pub(super) const CLOSE_REJECTED: VarInt = VarInt::from_u32(1);
 pub(super) const FRAME_EXPIRED: VarInt = VarInt::from_u32(2);
 
-/// Pacing burst granularity (~8 ms) for oversized multi-block keyframes so large IDRs
-/// clear cleanly without stalling normal 4K 120 Hz frames or flooding Wi-Fi airtime.
-const PACING_BURST_DURATION: Duration = Duration::from_millis(8);
-/// Maximum elapsed sleep duration credited after a deliberate pacing wait oversleeps
-/// (e.g., Windows' default 15.6 ms timer tick or OS timer coalescing). Bounds catch-up
-/// after long scheduler stalls while letting a 15.6 ms wake transmit its full quantum.
-const PACING_OVERSLEEP_CAP_DURATION: Duration = Duration::from_millis(25);
-/// Pacing gain: 2.5x target bitrate so oversized multi-block keyframes drain promptly
-/// without blasting the NIC at line rate or starving the 120 Hz queue during ABR dips.
+/// Micro-burst pacing granularity (~0.6 ms) so every frame ships in 5–10 packet flights
+/// rather than dumping 48–195 back-to-back UDP packets into consumer Wi-Fi AP/NIC queues.
+const PACING_BURST_DURATION: Duration = Duration::from_micros(600);
+/// Maximum elapsed sleep duration credited after a deliberate pacing wait oversleeps,
+/// keeping wakeups bounded to 2x micro-burst (24 KiB) so OS timer jitter never reintroduces
+/// large multi-packet bursts over Wi-Fi.
+const PACING_OVERSLEEP_CAP_DURATION: Duration = Duration::from_millis(4);
+/// Pacing gain: 2.5x target bitrate so frames drain cleanly with headroom while preventing
+/// unpaced line-rate blasts into Wi-Fi airtime.
 const PACING_GAIN_NUM: u64 = 5;
 const PACING_GAIN_DEN: u64 = 2;
 pub(super) const MIN_PACING_TARGET_BPS: u64 = 5_000_000;
 pub(super) const MAX_PACING_TARGET_BPS: u64 = 200_000_000;
-const MIN_PACING_BURST_BYTES: usize = 160 * 1024;
-const MAX_PACING_BURST_BYTES: usize = 256 * 1024;
-const MAX_PACING_OVERSLEEP_BYTES: usize = DATAGRAM_SEND_BUFFER_SIZE;
+const MIN_PACING_BURST_BYTES: usize = 6 * 1024;
+const MAX_PACING_BURST_BYTES: usize = 12 * 1024;
+const MAX_PACING_OVERSLEEP_BYTES: usize = MAX_PACING_BURST_BYTES * 2;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TransportStats {
@@ -124,9 +124,9 @@ pub(super) fn datagram_backlog_limit_bytes(target_bitrate_bps: u64, fps: u16) ->
         .clamp(MIN_DATAGRAM_BACKLOG_LIMIT, MAX_DATAGRAM_BACKLOG_LIMIT)
 }
 
-/// Application-layer token-bucket packet pacer emitting ~8 ms (160–256 KiB) bursts at 2.5x
-/// the active target bitrate so oversized multi-block keyframes pace cleanly without
-/// flooding Wi-Fi airtime or stalling normal 4K 120 Hz frames.
+/// Application-layer token-bucket packet pacer emitting ~0.6 ms (6–12 KiB) micro-bursts
+/// at 2.5x the active target bitrate so both P-frames and keyframes drain smoothly without
+/// saturating Wi-Fi TX/AP queues or tail-dropping FEC blocks.
 #[derive(Clone, Debug)]
 pub(super) struct PacketPacer {
     target_bitrate_bps: u64,
@@ -193,8 +193,8 @@ impl PacketPacer {
         let elapsed = now.saturating_duration_since(self.last_refill);
         if !elapsed.is_zero() {
             // Preserve earned post-sleep catch-up credit while actively draining packets,
-            // but clamp back to the ~8 ms burst after an idle gap (>= 8 ms) so waking
-            // from an idle desktop never dumps a large burst.
+            // but clamp back to the 6–12 KiB micro-burst after an idle gap (>= 0.6 ms)
+            // so waking from an idle desktop never dumps a large burst.
             let cap = if elapsed >= PACING_BURST_DURATION {
                 self.burst_bytes
             } else {
@@ -208,8 +208,8 @@ impl PacketPacer {
     /// Attempts to consume `bytes` tokens immediately.
     ///
     /// Returns `Duration::ZERO` if the packet can be sent immediately inside the current
-    /// burst, or the sleep duration required to accumulate a fresh ~8 ms burst before
-    /// sending.
+    /// micro-burst, or the sleep duration required to accumulate a fresh ~0.6 ms burst
+    /// before sending.
     pub(super) fn take_or_delay(&mut self, bytes: usize, now: Instant) -> Duration {
         self.refill(now);
         let needed = bytes as f64;
@@ -225,9 +225,8 @@ impl PacketPacer {
     /// Consumes `bytes` tokens immediately after waking from the delay returned by
     /// [`Self::take_or_delay`].
     ///
-    /// Credits the actual elapsed sleep duration up to a bounded catch-up cap so OS timer
-    /// coalescing (such as Windows' default 15.6 ms timer tick) does not discard elapsed
-    /// pacing budget and throttle throughput.
+    /// Credits the actual elapsed sleep duration up to the 24 KiB catch-up cap so normal
+    /// timer jitter keeps throughput steady without unleashing multi-frame bursts.
     pub(super) fn consume_after_sleep(&mut self, bytes: usize, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last_refill);
         if !elapsed.is_zero() {

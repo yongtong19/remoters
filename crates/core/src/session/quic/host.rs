@@ -581,10 +581,10 @@ impl HostVideoSender {
                 .max(expected_pacing.saturating_add(Duration::from_millis(80)))
                 .min(MAX_FRAME_PACING_TIMEOUT);
             let frame_deadline = TokioInstant::now() + frame_budget;
-            // Only apply application-layer burst pacing on oversized multi-block frames
-            // (e.g. 250+ KiB 4K keyframes). Normal single-block frames flush in <1 ms via
-            // Quinn's built-in QUIC pacing without risking mid-frame OS timer sleeps.
-            let pace_frame = encoder.block_count() > 1;
+            // Pace every frame in 6–12 KiB (~5–10 packet) micro-bursts so neither large
+            // P-frames nor single-block IDRs blast 40–195 packets back-to-back into Wi-Fi.
+            // Small frames (<= 6 KiB) still ship immediately with zero pacing delay.
+            let pace_frame = true;
             let mut fallback_to_stream = false;
             for pkt in encoder.data_shards().chain(encoder.parity_shards()) {
                 match self
