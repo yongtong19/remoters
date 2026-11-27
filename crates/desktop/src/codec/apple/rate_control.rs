@@ -5,9 +5,9 @@ use super::ffi::RTP_CLOCK;
 /// Burst headroom multiplier (`1.2x`) for `kVTCompressionPropertyKey_DataRateLimits`.
 const DATA_RATE_LIMIT_BURST_NUM: u64 = 12;
 const DATA_RATE_LIMIT_BURST_DEN: u64 = 10;
-/// Tight averaging window (`0.25s`) for `kVTCompressionPropertyKey_DataRateLimits` so
+/// Tight averaging window (`0.125s`) for `kVTCompressionPropertyKey_DataRateLimits` so
 /// VideoToolbox cannot emit a multi-megabyte burst frame after static silence.
-pub(super) const DATA_RATE_LIMIT_WINDOW_SECS: f64 = 0.25;
+pub(super) const DATA_RATE_LIMIT_WINDOW_SECS: f64 = 0.125;
 
 /// Computes `(bytes_per_window, window_seconds)` for `kVTCompressionPropertyKey_DataRateLimits`.
 pub(super) fn data_rate_limits(bitrate_bps: u32) -> (i64, f64) {

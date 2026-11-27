@@ -101,6 +101,9 @@ const KEEPALIVE_INTERVAL: Duration = Duration::from_millis(200);
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum condvar wait slice while waiting for the first frame so shutdown stays responsive.
 const INITIAL_WAIT_SLICE: Duration = Duration::from_millis(250);
+/// ScreenCaptureKit IOSurface pool depth (4–6) so retaining the latest frame
+/// for static-screen keepalives and on-demand keyframes never starves capture.
+const SC_STREAM_QUEUE_DEPTH: u32 = 5;
 
 /// RAII guard owning a retained (`CVPixelBufferRetain` / `CFRetain`) pixel buffer.
 ///
@@ -400,8 +403,9 @@ fn attach_screen_handler(stream: &mut SCStream, feed: Arc<Feed>) -> Result<()> {
             {
                 return;
             }
+            let captured_at = Instant::now();
             if let Some(surface) = sample.pixel_buffer() {
-                let superseded = feed.push(RetainedPixelBuffer::new(surface), Instant::now());
+                let superseded = feed.push(RetainedPixelBuffer::new(surface), captured_at);
                 // Release any superseded CVPixelBuffer outside the mailbox lock.
                 drop(superseded);
             }
@@ -444,6 +448,7 @@ fn build_stream_config(
         .with_width(u32::from(format.width))
         .with_height(u32::from(format.height))
         .with_shows_cursor(shows_cursor)
+        .with_queue_depth(SC_STREAM_QUEUE_DEPTH)
         .with_pixel_format(if format.hdr {
             PixelFormat::l10r
         } else {
@@ -690,10 +695,8 @@ fn send_frames(
             continue;
         };
 
-        let target_bitrate = super::effective_bitrate(
-            format,
-            super::decode_bitrate_override(bitrate_override.load(Ordering::Acquire)),
-        );
+        let target_bitrate =
+            super::effective_bitrate_from_raw(format, bitrate_override.load(Ordering::Acquire));
         if target_bitrate != active_bitrate {
             if let Err(err) = encoder.set_bitrate(target_bitrate) {
                 eprintln!("macOS hardware encoder bitrate update failed: {err:#}");
@@ -712,7 +715,11 @@ fn send_frames(
             continue;
         };
         let encode_us = encode_start.elapsed().as_micros() as u64;
-        let host_latency_us = submitted_at.elapsed().as_micros().min(u128::from(u32::MAX)) as u32;
+        let host_latency_us = submitted_at
+            .elapsed()
+            .as_micros()
+            .max(u128::from(encode_us))
+            .min(u128::from(u32::MAX)) as u32;
         previous_time = Some(timestamp);
         let unit = AccessUnit::from_annex_b(format.codec, sequence, bytes.into())?
             .with_rtp_timestamp(timestamp)
@@ -872,5 +879,19 @@ mod tests {
             }
             _ => panic!("expected retained CVPixelBuffer"),
         }
+    }
+
+    #[test]
+    fn stream_config_sets_queue_depth_for_keepalive_headroom() {
+        let format = remoters_core::video::Format {
+            codec: remoters_core::video::Codec::Hevc,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let config = super::build_stream_config(format, false, false);
+        assert_eq!(config.queue_depth(), super::SC_STREAM_QUEUE_DEPTH);
+        assert!((4..=6).contains(&config.queue_depth()));
     }
 }

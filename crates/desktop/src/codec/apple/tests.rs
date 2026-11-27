@@ -14,28 +14,28 @@ use super::{
 fn data_rate_limits_uses_tight_burst_window_and_scales_with_bitrate() {
     assert_eq!(
         data_rate_limits(5_000_000),
-        (187_500, DATA_RATE_LIMIT_WINDOW_SECS)
+        (93_750, DATA_RATE_LIMIT_WINDOW_SECS)
     );
     assert_eq!(
         data_rate_limits(20_000_000),
-        (750_000, DATA_RATE_LIMIT_WINDOW_SECS)
+        (375_000, DATA_RATE_LIMIT_WINDOW_SECS)
     );
     assert_eq!(
         data_rate_limits(35_000_000),
-        (1_312_500, DATA_RATE_LIMIT_WINDOW_SECS)
+        (656_250, DATA_RATE_LIMIT_WINDOW_SECS)
     );
     assert_eq!(
         data_rate_limits(50_000_000),
-        (1_875_000, DATA_RATE_LIMIT_WINDOW_SECS)
+        (937_500, DATA_RATE_LIMIT_WINDOW_SECS)
     );
     assert_eq!(
         data_rate_limits(150_000_000),
-        (5_625_000, DATA_RATE_LIMIT_WINDOW_SECS)
+        (2_812_500, DATA_RATE_LIMIT_WINDOW_SECS)
     );
 
     let (min_bytes, window) = data_rate_limits(0);
     assert_eq!(min_bytes, 1);
-    assert!((0.25..=0.5).contains(&window));
+    assert!((0.1..=0.25).contains(&window));
 }
 
 #[test]
@@ -91,6 +91,18 @@ fn hardware_encoder_applies_data_rate_limits_and_encodes_with_clamped_pts() {
             .expect("encode initial keyframe")
             .expect("initial keyframe output");
         assert!(!frame0.is_empty());
+        if codec == Codec::H264 {
+            // Verify SPS profile_idc == 100 (High profile, upgraded from Baseline 66).
+            let sps = remoters_core::video::nal_units(&frame0)
+                .find(|nal| (nal[0] & 0x1f) == 7)
+                .expect("H.264 keyframe should include SPS NAL");
+            assert!(
+                sps.len() >= 2 && sps[1] == 100,
+                "expected H.264 High profile (profile_idc=100), got {:?}",
+                sps.get(1)
+            );
+        }
+        let _ = encoder.low_latency_rate_control();
 
         // Simulate a 5-second static screen jump in raw 90 kHz ticks.
         let frame1 = encoder

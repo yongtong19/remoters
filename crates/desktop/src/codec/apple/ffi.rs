@@ -181,10 +181,11 @@ unsafe extern "C" {
     pub(super) static kVTDecompressionPropertyKey_RealTime: CFStringRef;
     pub(super) static kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:
         CFStringRef;
+    pub(super) static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: CFStringRef;
     pub(super) static kVTCompressionPropertyKey_RealTime: CFStringRef;
     pub(super) static kVTCompressionPropertyKey_AllowFrameReordering: CFStringRef;
     pub(super) static kVTCompressionPropertyKey_ProfileLevel: CFStringRef;
-    pub(super) static kVTProfileLevel_H264_Baseline_AutoLevel: CFStringRef;
+    pub(super) static kVTProfileLevel_H264_High_AutoLevel: CFStringRef;
     pub(super) static kVTProfileLevel_HEVC_Main_AutoLevel: CFStringRef;
     pub(super) static kVTProfileLevel_HEVC_Main10_AutoLevel: CFStringRef;
     pub(super) static kVTCompressionPropertyKey_AverageBitRate: CFStringRef;
@@ -192,6 +193,8 @@ unsafe extern "C" {
     pub(super) static kVTCompressionPropertyKey_MaxKeyFrameInterval: CFStringRef;
     pub(super) static kVTCompressionPropertyKey_ExpectedFrameRate: CFStringRef;
     pub(super) static kVTCompressionPropertyKey_MaxFrameDelayCount: CFStringRef;
+    pub(super) static kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality: CFStringRef;
+    pub(super) static kVTCompressionPropertyKey_MaximizePowerEfficiency: CFStringRef;
     pub(super) static kVTCompressionPropertyKey_ColorPrimaries: CFStringRef;
     pub(super) static kVTCompressionPropertyKey_TransferFunction: CFStringRef;
     pub(super) static kVTCompressionPropertyKey_YCbCrMatrix: CFStringRef;

@@ -34,11 +34,14 @@ use super::{
         kVTCompressionPropertyKey_AllowFrameReordering, kVTCompressionPropertyKey_AverageBitRate,
         kVTCompressionPropertyKey_ColorPrimaries, kVTCompressionPropertyKey_DataRateLimits,
         kVTCompressionPropertyKey_ExpectedFrameRate, kVTCompressionPropertyKey_MaxFrameDelayCount,
-        kVTCompressionPropertyKey_MaxKeyFrameInterval, kVTCompressionPropertyKey_ProfileLevel,
-        kVTCompressionPropertyKey_RealTime, kVTCompressionPropertyKey_TransferFunction,
-        kVTCompressionPropertyKey_YCbCrMatrix, kVTEncodeFrameOptionKey_ForceKeyFrame,
-        kVTProfileLevel_H264_Baseline_AutoLevel, kVTProfileLevel_HEVC_Main_AutoLevel,
-        kVTProfileLevel_HEVC_Main10_AutoLevel,
+        kVTCompressionPropertyKey_MaxKeyFrameInterval,
+        kVTCompressionPropertyKey_MaximizePowerEfficiency,
+        kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+        kVTCompressionPropertyKey_ProfileLevel, kVTCompressionPropertyKey_RealTime,
+        kVTCompressionPropertyKey_TransferFunction, kVTCompressionPropertyKey_YCbCrMatrix,
+        kVTEncodeFrameOptionKey_ForceKeyFrame, kVTProfileLevel_H264_High_AutoLevel,
+        kVTProfileLevel_HEVC_Main_AutoLevel, kVTProfileLevel_HEVC_Main10_AutoLevel,
+        kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
         kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
     },
     rate_control::{PtsClamper, data_rate_limits},
@@ -52,6 +55,7 @@ pub struct HardwareEncoder {
     force_keyframe: CFDictionary<CFString, CFType>,
     frame_duration: Time,
     pts: PtsClamper,
+    low_latency_rate_control: bool,
     data_rate_limits_warned: AtomicBool,
 }
 
@@ -59,7 +63,25 @@ impl HardwareEncoder {
     pub fn new(format: Format, bitrate_bps: u32) -> Result<Self> {
         let mut output = Box::new(Encoded::new(None));
         // SAFETY: These are process-lifetime framework constants.
-        let hardware = CFDictionary::from_CFType_pairs(&[(
+        let low_latency_spec = CFDictionary::from_CFType_pairs(&[
+            (
+                unsafe {
+                    CFString::wrap_under_get_rule(
+                        kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
+                    )
+                },
+                CFBoolean::true_value().as_CFType(),
+            ),
+            (
+                unsafe {
+                    CFString::wrap_under_get_rule(
+                        kVTVideoEncoderSpecification_EnableLowLatencyRateControl,
+                    )
+                },
+                CFBoolean::true_value().as_CFType(),
+            ),
+        ]);
+        let hardware_spec = CFDictionary::from_CFType_pairs(&[(
             unsafe {
                 CFString::wrap_under_get_rule(
                     kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder,
@@ -76,7 +98,7 @@ impl HardwareEncoder {
             match format.codec {
                 Codec::H264 => (
                     u32::from_be_bytes(*b"avc1"),
-                    kVTProfileLevel_H264_Baseline_AutoLevel,
+                    kVTProfileLevel_H264_High_AutoLevel,
                 ),
                 Codec::Hevc => (
                     u32::from_be_bytes(*b"hvc1"),
@@ -89,23 +111,30 @@ impl HardwareEncoder {
                 Codec::Av1 => bail!("macOS hardware encoding does not support AV1."),
             }
         };
-        let session = Owned::create("Opening the macOS hardware encoder", |created| {
-            // SAFETY: The output state is boxed and retained through session invalidation.
-            unsafe {
-                VTCompressionSessionCreate(
-                    null(),
-                    i32::from(format.width),
-                    i32::from(format.height),
-                    codec_type,
-                    hardware.as_CFTypeRef().cast(),
-                    null(),
-                    null(),
-                    encoded,
-                    std::ptr::from_mut(output.as_mut()).cast(),
-                    created,
-                )
-            }
-        })?;
+        let create_session = |spec: &CFDictionary<CFString, CFType>, out_ptr: *mut c_void| {
+            Owned::create("Opening the macOS hardware encoder", |created| {
+                // SAFETY: The output state is boxed and retained through session invalidation.
+                unsafe {
+                    VTCompressionSessionCreate(
+                        null(),
+                        i32::from(format.width),
+                        i32::from(format.height),
+                        codec_type,
+                        spec.as_CFTypeRef().cast(),
+                        null(),
+                        null(),
+                        encoded,
+                        out_ptr,
+                        created,
+                    )
+                }
+            })
+        };
+        let out_ptr = std::ptr::from_mut(output.as_mut()).cast();
+        let (session, low_latency_rate_control) = match create_session(&low_latency_spec, out_ptr) {
+            Ok(session) => (session, true),
+            Err(_) => (create_session(&hardware_spec, out_ptr)?, false),
+        };
         let fps = format.frames_per_second.max(1);
         let fps_i32 = i32::from(fps);
         let encoder = Self {
@@ -114,6 +143,7 @@ impl HardwareEncoder {
             force_keyframe,
             frame_duration: Time::new(1, fps_i32),
             pts: PtsClamper::new(fps),
+            low_latency_rate_control,
             data_rate_limits_warned: AtomicBool::new(false),
         };
         let bitrate = i32::try_from(bitrate_bps.max(1))?;
@@ -137,13 +167,22 @@ impl HardwareEncoder {
                 kVTCompressionPropertyKey_ExpectedFrameRate,
                 &CFNumber::from(fps_i32),
             )?;
-            encoder.property(
+            let _ = encoder.property(
                 kVTCompressionPropertyKey_MaxKeyFrameInterval,
                 &CFNumber::from(fps_i32 * 300),
-            )?;
+            );
             let _ = encoder.property(
                 kVTCompressionPropertyKey_MaxFrameDelayCount,
                 &CFNumber::from(0),
+            );
+            // Best-effort low-latency hints; older macOS/encoders may not support them.
+            let _ = encoder.property(
+                kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
+                &CFBoolean::true_value(),
+            );
+            let _ = encoder.property(
+                kVTCompressionPropertyKey_MaximizePowerEfficiency,
+                &CFBoolean::false_value(),
             );
             if format.hdr && format.codec == Codec::Hevc {
                 encoder.property(
@@ -183,6 +222,11 @@ impl HardwareEncoder {
     #[cfg(test)]
     pub(super) fn data_rate_limits_warned(&self) -> bool {
         self.data_rate_limits_warned.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(super) fn low_latency_rate_control(&self) -> bool {
+        self.low_latency_rate_control
     }
 
     fn apply_data_rate_limits(&self, bitrate_bps: u32) {
