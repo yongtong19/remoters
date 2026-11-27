@@ -87,6 +87,7 @@ use key_dispatch::*;
 pub use keymap::*;
 pub use path_builder::*;
 pub use platform::*;
+pub use raw_window_handle;
 pub use refineable::*;
 pub use scene::*;
 #[cfg(target_os = "windows")]

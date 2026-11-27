@@ -218,8 +218,16 @@ pub(crate) struct Desktop {
     pub(crate) vsync_frame_scheduled: bool,
     #[cfg(target_os = "macos")]
     pub(crate) native_video_layer: Option<platform::macos_video_layer::MacosVideoLayer>,
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "windows")]
+    pub(crate) native_video_layer: Option<platform::windows_video_layer::WindowsVideoLayer>,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     pub(crate) native_video_backdrop_transparent: bool,
+    #[cfg(target_os = "windows")]
+    pub(crate) native_video_visible: bool,
+    #[cfg(target_os = "windows")]
+    pub(crate) native_video_presented_key: Option<(u64, u64)>,
+    #[cfg(target_os = "windows")]
+    pub(crate) native_video_viewport_px: Option<(i32, i32, u32, u32)>,
 }
 
 impl Desktop {
@@ -421,7 +429,40 @@ impl Desktop {
             );
             None
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(target_os = "windows")]
+        let native_video_layer = if platform::windows_video_layer::env_enabled() {
+            let attach_result =
+                (|| -> anyhow::Result<platform::windows_video_layer::WindowsVideoLayer> {
+                    let hwnd = extract_win32_hwnd(window)?;
+                    let device = window.d3d11_device().ok_or_else(|| {
+                        anyhow::anyhow!("GPUI window did not expose an ID3D11Device")
+                    })?;
+                    platform::windows_video_layer::WindowsVideoLayer::attach(hwnd, &device)
+                })();
+            match attach_result {
+                Ok(layer) => {
+                    crate::debug::record_event(
+                        "native_video_layer",
+                        "attached Windows DirectComposition Flip-Model layer behind GPUI",
+                    );
+                    Some(layer)
+                }
+                Err(err) => {
+                    crate::debug::record_event(
+                        "native_video_layer",
+                        format!("unavailable, falling back to gpui::surface: {err:#}"),
+                    );
+                    None
+                }
+            }
+        } else {
+            crate::debug::record_event(
+                "native_video_layer",
+                "disabled via REMOTERS_NATIVE_VIDEO_LAYER=0; using gpui::surface",
+            );
+            None
+        };
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         cx.observe_window_bounds(window, |desktop, window, cx| {
             desktop.sync_native_video_layer(window, cx);
         })
@@ -469,10 +510,16 @@ impl Desktop {
             account,
             wake,
             vsync_frame_scheduled: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             native_video_layer,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             native_video_backdrop_transparent: false,
+            #[cfg(target_os = "windows")]
+            native_video_visible: false,
+            #[cfg(target_os = "windows")]
+            native_video_presented_key: None,
+            #[cfg(target_os = "windows")]
+            native_video_viewport_px: None,
         };
         if let Some(pacing) = startup.pacing {
             desktop.frame_pacing = pacing;
@@ -566,14 +613,14 @@ impl Desktop {
     }
 
     pub(crate) fn is_native_video_visible(&self) -> bool {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             self.native_video_layer.is_some()
                 && self
                     .active_session()
                     .is_some_and(|tab| tab.closed_notice.is_none() && tab.viewer.frame.is_some())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             false
         }
@@ -656,6 +703,19 @@ impl Desktop {
             }
         }
         cx.notify();
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn extract_win32_hwnd(window: &Window) -> anyhow::Result<isize> {
+    use gpui::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+    let handle = HasWindowHandle::window_handle(window)
+        .map_err(|err| anyhow::anyhow!("Could not query Win32 window handle: {err}"))?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Ok(win32.hwnd.get()),
+        other => anyhow::bail!("Expected Win32 window handle, got {other:?}"),
     }
 }
 

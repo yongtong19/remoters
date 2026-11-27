@@ -29,6 +29,9 @@ mod macos_mouse;
 pub use macos_mouse::install_drag_handlers;
 #[cfg(any(target_os = "macos", test))]
 pub mod macos_video_layer;
+#[cfg(any(target_os = "windows", test))]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub mod windows_video_layer;
 
 pub fn request_host_permissions(view_only: bool) -> Result<()> {
     #[cfg(target_os = "macos")]

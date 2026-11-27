@@ -16,7 +16,7 @@ pub(crate) use session::cursor_style_for;
 #[allow(unused_imports)]
 pub(crate) use theme::{Palette, palette};
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) const TITLEBAR_HEIGHT: f32 = theme::TITLEBAR_H;
 #[allow(unused_imports)]
 pub use theme::{

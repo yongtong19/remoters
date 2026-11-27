@@ -819,7 +819,28 @@ impl Desktop {
         )
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(target_os = "windows")]
+    fn effective_video_viewport_px(&self, window: &Window) -> Option<(i32, i32, u32, u32)> {
+        let viewport = window.viewport_size();
+        let captured = self.screen_bounds.get().map(|bounds| {
+            (
+                f64::from(f32::from(bounds.origin.x)),
+                f64::from(f32::from(bounds.origin.y)),
+                f64::from(f32::from(bounds.size.width)),
+                f64::from(f32::from(bounds.size.height)),
+            )
+        });
+        resolve_windows_video_viewport_px(
+            captured,
+            f64::from(f32::from(viewport.width)),
+            f64::from(f32::from(viewport.height)),
+            window.is_fullscreen(),
+            f64::from(crate::ui::TITLEBAR_HEIGHT),
+            f64::from(window.scale_factor()),
+        )
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     fn set_native_video_backdrop_transparent(
         &mut self,
         transparent: bool,
@@ -859,6 +880,49 @@ impl Desktop {
             layer.hide_and_flush();
         }
         self.set_native_video_backdrop_transparent(false, window, cx);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn disable_native_video_layer_fallback(
+        &mut self,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::debug::record_event("native_video_layer", reason);
+        if let Some(mut layer) = self.native_video_layer.take() {
+            let _ = layer.set_visible(false);
+            let _ = layer.clear();
+        }
+        self.native_video_visible = false;
+        self.native_video_presented_key = None;
+        self.native_video_viewport_px = None;
+        self.set_native_video_backdrop_transparent(false, window, cx);
+    }
+
+    #[cfg(target_os = "windows")]
+    fn hide_and_clear_native_video_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.native_video_visible
+            && self.native_video_presented_key.is_none()
+            && self.native_video_viewport_px.is_none()
+        {
+            return;
+        }
+        let result = if let Some(layer) = self.native_video_layer.as_mut() {
+            layer.set_visible(false).and_then(|()| layer.clear())
+        } else {
+            Ok(())
+        };
+        self.native_video_visible = false;
+        self.native_video_presented_key = None;
+        self.native_video_viewport_px = None;
+        if let Err(err) = result {
+            self.disable_native_video_layer_fallback(
+                format!("hide/clear failed, falling back to gpui::surface: {err:#}"),
+                window,
+                cx,
+            );
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -923,10 +987,98 @@ impl Desktop {
         true
     }
 
-    /// Keeps the native video layer visibility, Cocoa geometry, and GPUI backdrop transparency
+    #[cfg(target_os = "windows")]
+    fn present_active_native_video_frame(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(viewport_px) = self.effective_video_viewport_px(window) else {
+            if let Some(layer) = self.native_video_layer.as_mut() {
+                let _ = layer.set_bounds(0, 0, 0, 0);
+            }
+            self.native_video_visible = false;
+            self.native_video_viewport_px = None;
+            return false;
+        };
+        let active_idx = match self.active_tab {
+            ActiveTab::Session(id) => self.sessions.iter().position(|tab| tab.id == id),
+            ActiveTab::Home => None,
+        };
+        let Some(tab_idx) = active_idx else {
+            return false;
+        };
+        let present_result: std::result::Result<bool, String> = {
+            let tab = &self.sessions[tab_idx];
+            if tab.closed_notice.is_some() {
+                Ok(false)
+            } else if let Some(frame) = tab.viewer.frame.as_ref() {
+                let tab_id = tab.id;
+                let key = (tab_id, tab.viewer.frame_seq);
+                if let Some(layer) = self.native_video_layer.as_mut() {
+                    let switching_tab = self
+                        .native_video_presented_key
+                        .is_some_and(|(prev_tab, _)| prev_tab != tab_id);
+                    let mut op: Result<()> = Ok(());
+                    if switching_tab {
+                        op = layer.clear();
+                        self.native_video_presented_key = None;
+                        self.native_video_viewport_px = None;
+                        self.native_video_visible = false;
+                    }
+                    if op.is_ok() && !self.native_video_visible {
+                        op = layer.set_visible(true);
+                    }
+                    let size_changed = self
+                        .native_video_viewport_px
+                        .is_none_or(|(_, _, w, h)| (w, h) != (viewport_px.2, viewport_px.3));
+                    if op.is_ok() {
+                        if self.native_video_presented_key != Some(key) || size_changed {
+                            op = layer.present(frame, viewport_px);
+                        } else if self.native_video_viewport_px != Some(viewport_px) {
+                            op = layer.set_bounds(
+                                viewport_px.0,
+                                viewport_px.1,
+                                viewport_px.2,
+                                viewport_px.3,
+                            );
+                        }
+                    }
+                    match op {
+                        Ok(()) => {
+                            self.native_video_presented_key = Some(key);
+                            self.native_video_viewport_px = Some(viewport_px);
+                            self.native_video_visible = true;
+                            Ok(true)
+                        }
+                        Err(err) => Err(format!(
+                            "present failed, falling back to gpui::surface: {err:#}"
+                        )),
+                    }
+                } else {
+                    Ok(false)
+                }
+            } else {
+                Ok(false)
+            }
+        };
+        match present_result {
+            Ok(true) => {
+                self.set_native_video_backdrop_transparent(true, window, cx);
+                true
+            }
+            Ok(false) => false,
+            Err(reason) => {
+                self.disable_native_video_layer_fallback(reason, window, cx);
+                false
+            }
+        }
+    }
+
+    /// Keeps the native video layer visibility, geometry, and GPUI backdrop transparency
     /// synchronized with active tab, window resize, DPI change, fullscreen, and theme toggles.
     pub(crate) fn sync_native_video_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             if self.is_native_video_visible() {
                 let backdrop_was_opaque = !self.native_video_backdrop_transparent
@@ -939,15 +1091,18 @@ impl Desktop {
                     window.refresh();
                 }
             } else {
+                #[cfg(target_os = "macos")]
                 if let Some(layer) = self.native_video_layer.as_mut() {
                     layer.hide_and_flush();
                 }
+                #[cfg(target_os = "windows")]
+                self.hide_and_clear_native_video_layer(window, cx);
                 if self.set_native_video_backdrop_transparent(false, window, cx) {
                     window.refresh();
                 }
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             let _ = (window, cx);
         }
@@ -963,7 +1118,13 @@ impl Desktop {
                     .as_ref()
                     .is_some_and(|layer| layer.is_visible())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "windows")]
+        {
+            self.is_native_video_visible()
+                && self.native_video_backdrop_transparent
+                && self.native_video_visible
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
             false
         }
@@ -980,9 +1141,10 @@ impl Desktop {
                 desktop.present_vsync_frame(window, cx);
             });
         });
-        // On macOS, GPUI drives `on_next_frame` via `CVDisplayLink` without needing
-        // `window.refresh()`. Skipping `window.refresh()` while the native video layer is
-        // active avoids marking the GPUI scene dirty on steady-state 60-120 fps video frames.
+        // On macOS (`CVDisplayLink`) and Windows (`VSyncProvider` / `DwmFlush`), GPUI drives
+        // `on_next_frame` on compositor vsync without needing `window.refresh()`. Skipping
+        // `window.refresh()` while the native video layer is active avoids marking the GPUI
+        // scene dirty on steady-state 60-120 fps video frames.
         if !self.can_bypass_gpui_render_on_vsync() {
             window.refresh();
         }
@@ -993,11 +1155,11 @@ impl Desktop {
         let mut changed = false;
         let mut focus_remote = false;
         let mut any_keep_armed = false;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let native_layer_attached = self.native_video_layer.is_some();
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let mut active_native_present = false;
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         let mut active_native_needs_ui_notify = false;
 
         for tab in &mut self.sessions {
@@ -1035,7 +1197,7 @@ impl Desktop {
                 tab.viewer.frame = Some(frame);
                 tab.viewer.frame_seq = tab.viewer.frame_seq.wrapping_add(1).max(1);
                 if is_active {
-                    #[cfg(target_os = "macos")]
+                    #[cfg(any(target_os = "macos", target_os = "windows"))]
                     if native_layer_attached {
                         active_native_present = true;
                         if first_frame
@@ -1047,7 +1209,7 @@ impl Desktop {
                     } else {
                         changed = true;
                     }
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                     {
                         let _ = resolution_changed;
                         changed = true;
@@ -1058,7 +1220,7 @@ impl Desktop {
             }
         }
 
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "windows"))]
         if active_native_present {
             let presented = self.present_active_native_video_frame(window, cx);
             if !presented || active_native_needs_ui_notify {
@@ -1430,11 +1592,110 @@ fn release_custom_cursor(cursor: CustomCursorRender, window: &mut Window, cx: &m
     }
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn resolve_windows_video_viewport_px(
+    screen_bounds: Option<(f64, f64, f64, f64)>,
+    viewport_width: f64,
+    viewport_height: f64,
+    fullscreen: bool,
+    titlebar_height: f64,
+    scale_factor: f64,
+) -> Option<(i32, i32, u32, u32)> {
+    if !viewport_width.is_finite()
+        || !viewport_height.is_finite()
+        || !scale_factor.is_finite()
+        || viewport_width <= 0.0
+        || viewport_height <= 0.0
+        || scale_factor <= 0.0
+    {
+        return None;
+    }
+    let top_inset = if fullscreen { 0.0 } else { titlebar_height };
+    let expected_h = (viewport_height - top_inset).max(0.0);
+    let (x, y, width, height) = match screen_bounds {
+        Some((bx, by, bw, bh))
+            if bx.is_finite()
+                && by.is_finite()
+                && bw.is_finite()
+                && bh.is_finite()
+                && bw > 0.0
+                && bh > 0.0
+                && ((bx + bw) - viewport_width).abs() <= 1.5
+                && ((by + bh) - viewport_height).abs() <= 1.5
+                && (by - top_inset).abs() <= 1.5 =>
+        {
+            (bx, by, bw, bh)
+        }
+        _ => (0.0, top_inset, viewport_width, expected_h),
+    };
+    if width <= 0.0 || height <= 0.0 {
+        return None;
+    }
+    let px_x = (x * scale_factor).round() as i32;
+    let px_y = (y * scale_factor).round() as i32;
+    let px_right = ((x + width) * scale_factor).round() as i32;
+    let px_bottom = ((y + height) * scale_factor).round() as i32;
+    let px_w = px_right.saturating_sub(px_x);
+    let px_h = px_bottom.saturating_sub(px_y);
+    if px_w <= 0 || px_h <= 0 {
+        return None;
+    }
+    Some((px_x, px_y, px_w as u32, px_h as u32))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{HOUSEKEEPING_INTERVAL, HousekeepingDecision, HousekeepingGate};
+    use super::{
+        HOUSEKEEPING_INTERVAL, HousekeepingDecision, HousekeepingGate,
+        resolve_windows_video_viewport_px,
+    };
+
+    #[test]
+    fn windows_video_viewport_maps_dpi_fullscreen_and_stale_bounds() {
+        // 100% DPI windowed with titlebar inset
+        assert_eq!(
+            resolve_windows_video_viewport_px(
+                Some((0.0, 40.0, 1110.0, 665.0)),
+                1110.0,
+                705.0,
+                false,
+                40.0,
+                1.0,
+            ),
+            Some((0, 40, 1110, 665))
+        );
+        // 150% fractional DPI preserves exact bottom alignment with swapchain
+        assert_eq!(
+            resolve_windows_video_viewport_px(
+                Some((0.0, 40.0, 1110.0, 665.0)),
+                1110.0,
+                705.0,
+                false,
+                40.0,
+                1.5,
+            ),
+            Some((0, 60, 1665, 998))
+        );
+        // Stale screen_bounds after resize immediately derives fresh bounds
+        assert_eq!(
+            resolve_windows_video_viewport_px(
+                Some((0.0, 40.0, 1110.0, 665.0)),
+                1920.0,
+                1080.0,
+                true,
+                40.0,
+                2.0,
+            ),
+            Some((0, 0, 3840, 2160))
+        );
+        // Minimized / zero viewport collapses to None
+        assert_eq!(
+            resolve_windows_video_viewport_px(None, 0.0, 0.0, false, 40.0, 1.0),
+            None
+        );
+    }
 
     #[test]
     fn housekeeping_gate_throttles_live_video_wakeups_and_coalesces_deferred_timer() {
