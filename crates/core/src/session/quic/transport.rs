@@ -32,9 +32,9 @@ pub(super) const DATAGRAM_SEND_BUFFER_SIZE: usize = 512 * 1024;
 /// Datagram receive buffer sized for ~3 frames (768 KiB) so viewer draining keeps up
 /// with multi-block 4K keyframes without unnecessary drops.
 pub(super) const DATAGRAM_RECV_BUFFER_SIZE: usize = 768 * 1024;
-/// Minimum/maximum datagram backlog threshold (~2 frames, clamped to 192–384 KiB) above
+/// Minimum/maximum datagram backlog threshold (~2 frames, clamped to 256–384 KiB) above
 /// which stale delta frames are skipped rather than queued behind a congested send buffer.
-pub(super) const MIN_DATAGRAM_BACKLOG_LIMIT: usize = 192 * 1024;
+pub(super) const MIN_DATAGRAM_BACKLOG_LIMIT: usize = 256 * 1024;
 pub(super) const MAX_DATAGRAM_BACKLOG_LIMIT: usize = (DATAGRAM_SEND_BUFFER_SIZE * 3) / 4;
 pub(super) const UDP_SOCKET_BUFFER_SIZES: [usize; 3] =
     [4 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024];
@@ -115,7 +115,7 @@ pub(super) fn default_target_bitrate_bps(format: Format) -> u64 {
 }
 
 /// Computes the datagram send-buffer backlog skip threshold (~2 frames, clamped to
-/// 192–384 KiB) for the given target bitrate and frame rate so healthy 4K 120 Hz frames
+/// 256–384 KiB) for the given target bitrate and frame rate so healthy 4K 120 Hz frames
 /// and keyframe bursts never self-drop mid-flush.
 pub(super) fn datagram_backlog_limit_bytes(target_bitrate_bps: u64, fps: u16) -> usize {
     let fps = u64::from(fps.max(1));

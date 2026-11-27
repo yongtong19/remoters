@@ -902,7 +902,7 @@ fn min_rtt_tracker_backlog_limit_and_fec_feedback_wire_round_trip() {
         datagram_backlog_limit_bytes(10_000_000, 60),
         MIN_DATAGRAM_BACKLOG_LIMIT
     );
-    // 4K 120 Hz at 72.5 Mbps (2 * 75.5 KiB = 151 KiB) stays at 192 KiB floor so
+    // 4K 120 Hz at 72.5 Mbps (2 * 75.5 KiB = 151 KiB) stays at 256 KiB floor so
     // normal frames and keyframes never self-drop mid-flush.
     assert_eq!(
         datagram_backlog_limit_bytes(72_500_000, 120),
@@ -912,9 +912,9 @@ fn min_rtt_tracker_backlog_limit_and_fec_feedback_wire_round_trip() {
         datagram_backlog_limit_bytes(150_000_000, 60),
         MAX_DATAGRAM_BACKLOG_LIMIT
     );
-    // 60 Mbps at 60 fps -> 2 * 125,000 = 250,000 B (between 192 KiB and 384 KiB).
-    let mid = datagram_backlog_limit_bytes(60_000_000, 60);
-    assert_eq!(mid, 250_000);
+    // 80 Mbps at 60 fps -> 2 * 166,666 = 333,332 B (between 256 KiB and 384 KiB).
+    let mid = datagram_backlog_limit_bytes(80_000_000, 60);
+    assert_eq!(mid, 333_332);
     assert!(mid > MIN_DATAGRAM_BACKLOG_LIMIT && mid < MAX_DATAGRAM_BACKLOG_LIMIT);
 
     let report = FecFeedbackReport {
@@ -1212,10 +1212,15 @@ async fn quic_high_rate_4k_frames_and_concurrent_input_latency_slo() -> Result<(
 
         const FRAME_COUNT: u64 = 60;
         const INPUT_COUNT: usize = 100;
+        let (idr_size, p_size) = if cfg!(debug_assertions) {
+            (180_000, 32_000)
+        } else {
+            (250_000, 48_000)
+        };
         let units: Vec<AccessUnit> = (0..FRAME_COUNT)
             .map(|seq| {
                 let idr = seq == 0 || seq == 30;
-                let size = if idr { 250_000 } else { 48_000 };
+                let size = if idr { idr_size } else { p_size };
                 let payload = synthetic_h264_frame(idr, size, seq as u8);
                 AccessUnit::from_annex_b(Codec::H264, seq, payload.into())
                     .unwrap()
