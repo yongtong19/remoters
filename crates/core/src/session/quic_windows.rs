@@ -1,6 +1,6 @@
 use std::{
     ffi::c_void,
-    future::Future,
+    future::{Future, poll_fn},
     io,
     net::UdpSocket,
     pin::Pin,
@@ -202,10 +202,38 @@ impl AsyncTimer for HighResolutionTimer {
     }
 }
 
+/// Reusable high-resolution timer for application-layer packet pacing on Windows,
+/// falling back to Tokio's timer if high-resolution waitable timers are unavailable.
+#[derive(Debug)]
+pub(super) struct PacingTimer {
+    inner: Option<Pin<Box<HighResolutionTimer>>>,
+}
+
+impl PacingTimer {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            inner: HighResolutionTimer::new(now).map(Box::pin),
+        }
+    }
+
+    pub(super) async fn sleep_until(
+        &mut self,
+        deadline: Instant,
+        tokio_deadline: tokio::time::Instant,
+    ) {
+        if let Some(timer) = self.inner.as_mut() {
+            timer.as_mut().reset(deadline);
+            poll_fn(|cx| timer.as_mut().poll(cx)).await;
+        } else {
+            tokio::time::sleep_until(tokio_deadline).await;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{future::poll_fn, time::Duration};
+    use std::time::Duration;
 
     #[tokio::test]
     async fn timer_wakes_after_being_moved_to_an_earlier_deadline() {
@@ -229,6 +257,22 @@ mod tests {
             )
             .await
             .expect("The Windows timer did not wake the connection task.");
+            assert!(Instant::now() >= deadline);
+        }
+    }
+
+    #[tokio::test]
+    async fn pacing_timer_wakes_for_consecutive_short_deadlines() {
+        let mut timer = PacingTimer::new(Instant::now());
+        for delay in [Duration::from_millis(2), Duration::from_millis(3)] {
+            let deadline = Instant::now() + delay;
+            let tokio_deadline = tokio::time::Instant::now() + delay;
+            tokio::time::timeout(
+                Duration::from_secs(1),
+                timer.sleep_until(deadline, tokio_deadline),
+            )
+            .await
+            .expect("The Windows pacing timer did not wake.");
             assert!(Instant::now() >= deadline);
         }
     }

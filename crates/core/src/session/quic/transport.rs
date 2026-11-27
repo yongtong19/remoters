@@ -45,6 +45,10 @@ pub(super) const FRAME_EXPIRED: VarInt = VarInt::from_u32(2);
 /// Pacing burst granularity (~2 ms) to avoid sub-millisecond timer wakeups while keeping
 /// Wi-Fi airtime bursts bounded.
 const PACING_BURST_DURATION: Duration = Duration::from_millis(2);
+/// Maximum elapsed sleep duration credited after a deliberate pacing wait oversleeps
+/// (e.g., Windows' default 15.6 ms timer tick or OS timer coalescing). Bounds catch-up
+/// after long scheduler stalls while letting a 15.6 ms wake transmit its full quantum.
+const PACING_OVERSLEEP_CAP_DURATION: Duration = Duration::from_millis(25);
 /// Pacing gain: 1.75x target bitrate (within 1.5x–2.0x) so bursts drain promptly without
 /// blasting the NIC at line rate.
 const PACING_GAIN_NUM: u64 = 7;
@@ -53,6 +57,7 @@ pub(super) const MIN_PACING_TARGET_BPS: u64 = 5_000_000;
 pub(super) const MAX_PACING_TARGET_BPS: u64 = 200_000_000;
 const MIN_PACING_BURST_BYTES: usize = 4 * 1200;
 const MAX_PACING_BURST_BYTES: usize = 64 * 1024;
+const MAX_PACING_OVERSLEEP_BYTES: usize = DATAGRAM_SEND_BUFFER_SIZE;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TransportStats {
@@ -172,11 +177,23 @@ impl PacketPacer {
         (self.rate_bytes_per_sec * 8.0).round() as u64
     }
 
+    fn oversleep_cap_bytes(&self) -> f64 {
+        (self.rate_bytes_per_sec * PACING_OVERSLEEP_CAP_DURATION.as_secs_f64())
+            .clamp(self.burst_bytes, MAX_PACING_OVERSLEEP_BYTES as f64)
+    }
+
     fn refill(&mut self, now: Instant) {
         let elapsed = now.saturating_duration_since(self.last_refill);
         if !elapsed.is_zero() {
-            self.tokens = (self.tokens + elapsed.as_secs_f64() * self.rate_bytes_per_sec)
-                .min(self.burst_bytes);
+            // Preserve earned post-sleep catch-up credit while actively draining packets,
+            // but clamp back to the ~2 ms burst after an idle gap (>= 2 ms) so waking
+            // from an idle desktop never dumps a large burst.
+            let cap = if elapsed >= PACING_BURST_DURATION {
+                self.burst_bytes
+            } else {
+                self.burst_bytes.max(self.tokens)
+            };
+            self.tokens = (self.tokens + elapsed.as_secs_f64() * self.rate_bytes_per_sec).min(cap);
             self.last_refill = now;
         }
     }
@@ -200,8 +217,17 @@ impl PacketPacer {
 
     /// Consumes `bytes` tokens immediately after waking from the delay returned by
     /// [`Self::take_or_delay`].
+    ///
+    /// Credits the actual elapsed sleep duration up to a bounded catch-up cap so OS timer
+    /// coalescing (such as Windows' default 15.6 ms timer tick) does not discard elapsed
+    /// pacing budget and throttle throughput.
     pub(super) fn consume_after_sleep(&mut self, bytes: usize, now: Instant) {
-        self.refill(now);
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        if !elapsed.is_zero() {
+            let cap = self.oversleep_cap_bytes();
+            self.tokens = (self.tokens + elapsed.as_secs_f64() * self.rate_bytes_per_sec).min(cap);
+            self.last_refill = now;
+        }
         self.tokens -= bytes as f64;
     }
 }

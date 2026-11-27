@@ -19,7 +19,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
-    time::{Instant as TokioInstant, sleep_until, timeout},
+    time::{Instant as TokioInstant, timeout},
 };
 
 use super::{
@@ -273,6 +273,8 @@ impl PendingHostSession {
                 audio: audio_queue,
                 telemetry,
                 pacer: PacketPacer::new(initial_bitrate_bps, now),
+                #[cfg(windows)]
+                pacing_timer: super::windows_runtime::PacingTimer::new(now),
                 previous: None,
                 format,
             },
@@ -352,6 +354,8 @@ pub struct HostVideoSender {
     audio: Arc<AudioSendQueue>,
     telemetry: Arc<HostTransportTelemetry>,
     pacer: PacketPacer,
+    #[cfg(windows)]
+    pacing_timer: super::windows_runtime::PacingTimer,
     previous: Option<u64>,
     format: Format,
 }
@@ -451,18 +455,31 @@ impl HostVideoSender {
             .store(clamped, Ordering::Relaxed);
     }
 
+    #[cfg(windows)]
+    async fn sleep_pacing_until(&mut self, deadline: StdInstant, tokio_deadline: TokioInstant) {
+        self.pacing_timer
+            .sleep_until(deadline, tokio_deadline)
+            .await;
+    }
+
+    #[cfg(not(windows))]
+    async fn sleep_pacing_until(&mut self, _deadline: StdInstant, tokio_deadline: TokioInstant) {
+        tokio::time::sleep_until(tokio_deadline).await;
+    }
+
     async fn send_paced_datagram(
         &mut self,
         pkt: Bytes,
         frame_deadline: TokioInstant,
     ) -> Result<DatagramSendOutcome> {
-        let delay = self.pacer.take_or_delay(pkt.len(), StdInstant::now());
+        let now = StdInstant::now();
+        let delay = self.pacer.take_or_delay(pkt.len(), now);
         if !delay.is_zero() {
             let wake_at = TokioInstant::now() + delay;
             if wake_at >= frame_deadline {
                 return Ok(DatagramSendOutcome::TimedOut);
             }
-            sleep_until(wake_at).await;
+            self.sleep_pacing_until(now + delay, wake_at).await;
             self.pacer.consume_after_sleep(pkt.len(), StdInstant::now());
         }
 

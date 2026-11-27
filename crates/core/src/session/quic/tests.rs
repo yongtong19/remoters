@@ -799,6 +799,90 @@ fn packet_pacer_paces_in_two_ms_bursts_at_target_gain() {
 }
 
 #[test]
+fn packet_pacer_credits_windows_oversleeps_while_capping_idle_bursts() {
+    let t0 = std::time::Instant::now();
+    // 4K60 default target bitrate (80 Mbps -> 140 Mbps paced = 17.5 MB/s, ~35 KiB 2 ms burst).
+    let mut pacer = PacketPacer::new(80_000_000, t0);
+    let burst = pacer.burst_bytes();
+    assert_eq!(burst, 35_000);
+
+    // Simulate sending a 385 KiB keyframe (350 KiB payload + FEC) in 1200 B datagrams when
+    // OS timer granularity stretches every ~2 ms sleep to Windows' 15.6 ms tick and each
+    // datagram send advances the clock by 10 us.
+    let total_bytes = 385 * 1024;
+    let pkt_size = 1200;
+    let windows_tick = Duration::from_micros(15_600);
+    let send_step = Duration::from_micros(10);
+    let mut now = t0;
+    let mut sent = 0usize;
+    let mut sleeps = 0usize;
+    while sent < total_bytes {
+        let chunk = (total_bytes - sent).min(pkt_size);
+        let delay = pacer.take_or_delay(chunk, now);
+        if !delay.is_zero() {
+            sleeps += 1;
+            now += delay.max(windows_tick);
+            pacer.consume_after_sleep(chunk, now);
+        }
+        now += send_step;
+        sent += chunk;
+    }
+    let elapsed = now.duration_since(t0);
+    assert!(
+        elapsed < Duration::from_millis(60),
+        "385 KiB keyframe under 15.6 ms timer ticks should finish well under 120 ms budget (elapsed={elapsed:?}, sleeps={sleeps})"
+    );
+    assert!(
+        sleeps <= 3,
+        "oversleep credit should finish 385 KiB in <= 3 ticks, took {sleeps} sleeps ({elapsed:?})"
+    );
+
+    // After an idle gap (even with leftover catch-up credit from the last oversleep),
+    // waking up must remain strictly capped to the ~2 ms burst.
+    now += Duration::from_millis(100);
+    let mut idle_burst_sent = 0usize;
+    while pacer.take_or_delay(pkt_size, now).is_zero() {
+        idle_burst_sent += pkt_size;
+    }
+    assert!(
+        idle_burst_sent <= burst,
+        "waking from idle must stay capped to ~2 ms burst ({burst} B), sent {idle_burst_sent} B"
+    );
+
+    // A very long scheduler stall during a pacing sleep (e.g. 500 ms) must also stay
+    // bounded by the catch-up cap rather than crediting 500 ms of backlog.
+    let delay = pacer.take_or_delay(pkt_size, now);
+    assert!(!delay.is_zero());
+    now += Duration::from_millis(500);
+    pacer.consume_after_sleep(pkt_size, now);
+    let mut stall_burst_sent = pkt_size;
+    while pacer.take_or_delay(pkt_size, now).is_zero() {
+        stall_burst_sent += pkt_size;
+    }
+    assert!(
+        stall_burst_sent <= DATAGRAM_SEND_BUFFER_SIZE,
+        "post-stall catch-up burst must be bounded by DATAGRAM_SEND_BUFFER_SIZE, sent {stall_burst_sent} B"
+    );
+
+    // At lower bitrates (10 Mbps -> 17.5 Mbps paced = 2.1875 MB/s), the 25 ms catch-up
+    // duration cap keeps post-stall credit proportional to bitrate (~54.7 KiB), well below
+    // DATAGRAM_SEND_BUFFER_SIZE.
+    let mut low_pacer = PacketPacer::new(10_000_000, t0);
+    let mut low_now = t0;
+    while low_pacer.take_or_delay(pkt_size, low_now).is_zero() {}
+    low_now += Duration::from_millis(500);
+    low_pacer.consume_after_sleep(pkt_size, low_now);
+    let mut low_stall_sent = pkt_size;
+    while low_pacer.take_or_delay(pkt_size, low_now).is_zero() {
+        low_stall_sent += pkt_size;
+    }
+    assert!(
+        low_stall_sent <= 60_000,
+        "10 Mbps post-stall catch-up burst should stay near 25 ms (~55 KiB), sent {low_stall_sent} B"
+    );
+}
+
+#[test]
 fn min_rtt_tracker_backlog_limit_and_fec_feedback_wire_round_trip() {
     let tracker = MinRttTracker::default();
     assert_eq!(tracker.get(), None);
