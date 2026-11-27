@@ -26,37 +26,37 @@ pub(super) const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 pub(super) const REORDER_TIMEOUT: Duration = Duration::from_millis(25);
 pub(super) const MAX_VIDEO_STREAMS: u32 = 8;
 pub(super) const MAX_BIDI_STREAMS: u32 = 8;
-/// Datagram send buffer sized for ~2 video frames (384 KiB) to prevent multi-hundred-ms
-/// send queue bloat while still accommodating bursty keyframes.
-pub(super) const DATAGRAM_SEND_BUFFER_SIZE: usize = 384 * 1024;
-/// Datagram receive buffer sized for ~2–3 frames (512 KiB) so viewer draining keeps up
-/// with multi-block keyframes without unnecessary drops.
-pub(super) const DATAGRAM_RECV_BUFFER_SIZE: usize = 512 * 1024;
-/// Minimum/maximum datagram backlog threshold (~1 frame) above which stale delta frames
-/// are skipped rather than queued behind a congested send buffer.
-pub(super) const MIN_DATAGRAM_BACKLOG_LIMIT: usize = 64 * 1024;
-pub(super) const MAX_DATAGRAM_BACKLOG_LIMIT: usize = 192 * 1024;
+/// Datagram send buffer sized for a 4K keyframe + FEC (512 KiB, < 60 ms at 72 Mbps)
+/// to prevent multi-hundred-ms send queue bloat while never starving bursty keyframes.
+pub(super) const DATAGRAM_SEND_BUFFER_SIZE: usize = 512 * 1024;
+/// Datagram receive buffer sized for ~3 frames (768 KiB) so viewer draining keeps up
+/// with multi-block 4K keyframes without unnecessary drops.
+pub(super) const DATAGRAM_RECV_BUFFER_SIZE: usize = 768 * 1024;
+/// Minimum/maximum datagram backlog threshold (~2 frames, clamped to 192–384 KiB) above
+/// which stale delta frames are skipped rather than queued behind a congested send buffer.
+pub(super) const MIN_DATAGRAM_BACKLOG_LIMIT: usize = 192 * 1024;
+pub(super) const MAX_DATAGRAM_BACKLOG_LIMIT: usize = (DATAGRAM_SEND_BUFFER_SIZE * 3) / 4;
 pub(super) const UDP_SOCKET_BUFFER_SIZES: [usize; 3] =
     [4 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024];
 pub(super) const CLOSE_NORMAL: VarInt = VarInt::from_u32(0);
 pub(super) const CLOSE_REJECTED: VarInt = VarInt::from_u32(1);
 pub(super) const FRAME_EXPIRED: VarInt = VarInt::from_u32(2);
 
-/// Pacing burst granularity (~2 ms) to avoid sub-millisecond timer wakeups while keeping
-/// Wi-Fi airtime bursts bounded.
-const PACING_BURST_DURATION: Duration = Duration::from_millis(2);
+/// Pacing burst granularity (~4 ms) so 4K keyframes clear quickly without overflowing
+/// the 120 Hz video queue while keeping Wi-Fi airtime bursts bounded.
+const PACING_BURST_DURATION: Duration = Duration::from_millis(4);
 /// Maximum elapsed sleep duration credited after a deliberate pacing wait oversleeps
 /// (e.g., Windows' default 15.6 ms timer tick or OS timer coalescing). Bounds catch-up
 /// after long scheduler stalls while letting a 15.6 ms wake transmit its full quantum.
 const PACING_OVERSLEEP_CAP_DURATION: Duration = Duration::from_millis(25);
-/// Pacing gain: 1.75x target bitrate (within 1.5x–2.0x) so bursts drain promptly without
-/// blasting the NIC at line rate.
-const PACING_GAIN_NUM: u64 = 7;
-const PACING_GAIN_DEN: u64 = 4;
+/// Pacing gain: 2.0x target bitrate so 4K keyframes drain promptly without blasting
+/// the NIC at line rate or starving the 120 Hz queue during temporary ABR dips.
+const PACING_GAIN_NUM: u64 = 2;
+const PACING_GAIN_DEN: u64 = 1;
 pub(super) const MIN_PACING_TARGET_BPS: u64 = 5_000_000;
 pub(super) const MAX_PACING_TARGET_BPS: u64 = 200_000_000;
 const MIN_PACING_BURST_BYTES: usize = 4 * 1200;
-const MAX_PACING_BURST_BYTES: usize = 64 * 1024;
+const MAX_PACING_BURST_BYTES: usize = 128 * 1024;
 const MAX_PACING_OVERSLEEP_BYTES: usize = DATAGRAM_SEND_BUFFER_SIZE;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -114,16 +114,18 @@ pub(super) fn default_target_bitrate_bps(format: Format) -> u64 {
     bps.clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS)
 }
 
-/// Computes the datagram send-buffer backlog skip threshold (~1 frame, clamped to
-/// 64–192 KiB) for the given target bitrate and frame rate.
+/// Computes the datagram send-buffer backlog skip threshold (~2 frames, clamped to
+/// 192–384 KiB) for the given target bitrate and frame rate so healthy 4K 120 Hz frames
+/// and keyframe bursts never self-drop mid-flush.
 pub(super) fn datagram_backlog_limit_bytes(target_bitrate_bps: u64, fps: u16) -> usize {
     let fps = u64::from(fps.max(1));
-    let one_frame_bytes = (target_bitrate_bps / 8 / fps) as usize;
-    one_frame_bytes.clamp(MIN_DATAGRAM_BACKLOG_LIMIT, MAX_DATAGRAM_BACKLOG_LIMIT)
+    let two_frame_bytes = (target_bitrate_bps / 8 / fps).saturating_mul(2);
+    (two_frame_bytes.min(usize::MAX as u64) as usize)
+        .clamp(MIN_DATAGRAM_BACKLOG_LIMIT, MAX_DATAGRAM_BACKLOG_LIMIT)
 }
 
-/// Application-layer token-bucket packet pacer emitting ~2 ms bursts at ~1.75x the
-/// active target bitrate so large keyframes do not saturate Wi-Fi TX queues at line rate.
+/// Application-layer token-bucket packet pacer emitting ~4 ms bursts at 2.0x the
+/// active target bitrate so large keyframes clear fast without blasting the NIC at line rate.
 #[derive(Clone, Debug)]
 pub(super) struct PacketPacer {
     target_bitrate_bps: u64,
@@ -165,6 +167,10 @@ impl PacketPacer {
         self.rate_bytes_per_sec = rate_bytes_per_sec;
         self.burst_bytes = burst_bytes;
         self.tokens = self.tokens.min(self.burst_bytes);
+    }
+
+    pub(super) fn rate_bytes_per_sec(&self) -> f64 {
+        self.rate_bytes_per_sec
     }
 
     #[cfg(test)]

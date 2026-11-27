@@ -447,7 +447,7 @@ impl HostVideoSender {
     }
 
     /// Updates the target video bitrate (bits/sec) used by the application-layer packet
-    /// pacer (~1.75x target in ~2 ms bursts) and datagram backlog threshold.
+    /// pacer (2.0x target in ~4 ms bursts) and datagram backlog threshold.
     pub fn set_target_bitrate_bps(&self, bits_per_second: u64) {
         let clamped = bits_per_second.clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
         self.telemetry
@@ -540,8 +540,8 @@ impl HostVideoSender {
         self.pacer.set_target_bitrate_bps(target_bps, now);
 
         // Skip stale delta frames immediately when QUIC's datagram send queue already holds
-        // more than ~1 frame of backlog, and request a fresh recovery keyframe instead of
-        // building multi-hundred-ms queues.
+        // more than ~2 frames of backlog (>= 192 KiB), and request a fresh recovery keyframe
+        // instead of building multi-hundred-ms queues.
         let backlog = self.datagram_backlog_bytes();
         let backlog_limit = datagram_backlog_limit_bytes(target_bps, self.format.frames_per_second);
         if !unit.is_random_access() && backlog > backlog_limit {
@@ -571,7 +571,7 @@ impl HostVideoSender {
             )?
         {
             let est_wire_bytes = (unit.bytes().len() as f64) * (1.0 + f64::from(parity_ratio));
-            let paced_bytes_per_sec = ((target_bps as f64) * 1.75 / 8.0).max(1.0);
+            let paced_bytes_per_sec = self.pacer.rate_bytes_per_sec().max(1.0);
             let expected_pacing = Duration::from_secs_f64(est_wire_bytes / paced_bytes_per_sec);
             let frame_budget = VIDEO_WRITE_TIMEOUT
                 .max(expected_pacing.saturating_add(Duration::from_millis(80)))

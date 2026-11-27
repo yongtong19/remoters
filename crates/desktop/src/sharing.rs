@@ -42,7 +42,7 @@ use crate::{
     privacy::{PrivacyScreenGuard, PrivacyTarget},
 };
 
-const PEER_VIDEO_QUEUE_CAPACITY: usize = 2;
+const PEER_VIDEO_QUEUE_CAPACITY: usize = 4;
 /// Coalescing window for `HostInput::Keyframe` bursts across peers.
 const KEYFRAME_COALESCE_WINDOW: Duration = Duration::from_millis(100);
 /// Minimum interval between global recovery keyframes triggered on behalf of a
@@ -50,10 +50,11 @@ const KEYFRAME_COALESCE_WINDOW: Duration = Duration::from_millis(100);
 const SLOW_PEER_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 /// Window during which a peer with recent queue drops is treated as congested.
 const SLOW_PEER_CONGESTION_WINDOW: Duration = Duration::from_secs(2);
-/// Clamped ~1-frame QUIC datagram backlog threshold for ABR congestion detection,
-/// matching `crates/core/src/session/quic/transport.rs`.
-const ABR_MIN_BACKLOG_THRESHOLD_BYTES: usize = 64 * 1024;
-const ABR_MAX_BACKLOG_THRESHOLD_BYTES: usize = 192 * 1024;
+/// Clamped ~2-frame QUIC datagram backlog threshold (256–384 KiB) for ABR congestion
+/// detection, keeping normal 4K 120 Hz keyframe bursts below threshold while staying
+/// within 75% of the 512 KiB QUIC datagram send buffer.
+const ABR_MIN_BACKLOG_THRESHOLD_BYTES: usize = 256 * 1024;
+const ABR_MAX_BACKLOG_THRESHOLD_BYTES: usize = 384 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
@@ -838,8 +839,8 @@ fn should_request_fanout_idr(total_peers: usize, sent_count: usize, dropped_coun
 
 fn abr_backlog_threshold_bytes(target_bitrate_bps: u32, fps: u16) -> usize {
     let fps = u64::from(fps.max(1));
-    let one_frame_bytes = (u64::from(target_bitrate_bps) / 8 / fps) as usize;
-    one_frame_bytes.clamp(
+    let two_frame_bytes = (u64::from(target_bitrate_bps) / 8 / fps).saturating_mul(2);
+    (two_frame_bytes.min(usize::MAX as u64) as usize).clamp(
         ABR_MIN_BACKLOG_THRESHOLD_BYTES,
         ABR_MAX_BACKLOG_THRESHOLD_BYTES,
     )
@@ -866,6 +867,7 @@ fn sample_quic_transport(video: &HostVideoSender) -> PeerTransportSnapshot {
 
 #[derive(Clone, Copy, Debug, Default)]
 struct PeerTransportAbrState {
+    last_sampled_tx_bytes: Option<u64>,
     last_sampled_lost_packets: Option<u64>,
     last_sampled_congestion_events: Option<u64>,
     last_sampled_dropped_frames: Option<u64>,
@@ -882,6 +884,7 @@ impl PeerTransportAbrState {
             last_transport_min_rtt = Some(min_rtt);
         }
         Self {
+            last_sampled_tx_bytes: Some(snapshot.stats.tx_bytes),
             last_sampled_lost_packets: Some(snapshot.stats.lost_packets),
             last_sampled_congestion_events: Some(snapshot.congestion_events),
             last_sampled_dropped_frames: Some(snapshot.dropped_frames),
@@ -911,12 +914,31 @@ impl PeerTransportAbrState {
         {
             signal.rtt_inflated = true;
         }
-        if let Some(prev_lost) = self.last_sampled_lost_packets {
-            signal.lost_packets_delta = signal
-                .lost_packets_delta
-                .saturating_add(snapshot.stats.lost_packets.saturating_sub(prev_lost));
-        }
+        let tx_delta = self
+            .last_sampled_tx_bytes
+            .map_or(0, |prev_tx| snapshot.stats.tx_bytes.saturating_sub(prev_tx));
+        self.last_sampled_tx_bytes = Some(snapshot.stats.tx_bytes);
+
+        let lost_delta = self.last_sampled_lost_packets.map_or(0, |prev_lost| {
+            snapshot.stats.lost_packets.saturating_sub(prev_lost)
+        });
         self.last_sampled_lost_packets = Some(snapshot.stats.lost_packets);
+
+        // Keep the worst-case peer's (lost, tx) pair so a healthy peer's traffic cannot
+        // dilute a congested peer's loss rate in multi-viewer sessions.
+        let prev_sent = (signal.tx_bytes_delta / 1200).max(1);
+        let peer_sent = (tx_delta / 1200).max(1);
+        let peer_rate_worse = u128::from(lost_delta) * u128::from(prev_sent)
+            > u128::from(signal.lost_packets_delta) * u128::from(peer_sent);
+        let peer_more_loss_at_tie = u128::from(lost_delta) * u128::from(prev_sent)
+            == u128::from(signal.lost_packets_delta) * u128::from(peer_sent)
+            && lost_delta > signal.lost_packets_delta;
+        if peer_rate_worse || peer_more_loss_at_tie {
+            signal.lost_packets_delta = lost_delta;
+            signal.tx_bytes_delta = tx_delta;
+        } else if signal.lost_packets_delta == 0 {
+            signal.tx_bytes_delta = signal.tx_bytes_delta.max(tx_delta);
+        }
 
         if let Some(prev_cong) = self.last_sampled_congestion_events {
             signal.congestion_events_delta = signal
@@ -1141,11 +1163,12 @@ impl ActiveBroadcast {
             self.apply_target_bitrate(next_bps);
             if crate::metrics::enabled() {
                 eprintln!(
-                    "[remoters:abr] bitrate={:.2}Mbps cap={:.2}Mbps rtt_inflated={} lost_delta={} cong_delta={} backlog={} drop_delta={} rtt={:.2}ms",
+                    "[remoters:abr] bitrate={:.2}Mbps cap={:.2}Mbps rtt_inflated={} lost_delta={} tx_bytes_delta={} cong_delta={} backlog={} drop_delta={} rtt={:.2}ms",
                     next_bps as f64 / 1_000_000.0,
                     self.abr.ceiling_bps() as f64 / 1_000_000.0,
                     signal.rtt_inflated,
                     signal.lost_packets_delta,
+                    signal.tx_bytes_delta,
                     signal.congestion_events_delta,
                     signal.datagram_backlog_congested,
                     signal.queue_drops_delta,
@@ -2492,20 +2515,26 @@ mod tests {
     }
 
     #[test]
-    fn abr_backlog_threshold_matches_one_frame_and_clamps_bounds() {
+    fn abr_backlog_threshold_matches_two_frames_and_clamps_bounds() {
         use super::{
             ABR_MAX_BACKLOG_THRESHOLD_BYTES, ABR_MIN_BACKLOG_THRESHOLD_BYTES,
             abr_backlog_threshold_bytes,
         };
 
-        // Low bitrate clamps to 64 KiB floor.
+        // Low bitrate clamps to 256 KiB floor.
         assert_eq!(
             abr_backlog_threshold_bytes(5_000_000, 60),
             ABR_MIN_BACKLOG_THRESHOLD_BYTES
         );
-        // 50 Mbps at 60fps -> ~104,166 bytes (~1 frame).
-        assert_eq!(abr_backlog_threshold_bytes(50_000_000, 60), 104_166);
-        // Very high bitrate clamps to 192 KiB ceiling.
+        // 4K 120 Hz at 72.5 Mbps (2 * 75.5 KiB = 151 KiB) stays at 256 KiB floor so
+        // 120 KB keyframe bursts never trigger false backlog congestion.
+        assert_eq!(
+            abr_backlog_threshold_bytes(72_500_000, 120),
+            ABR_MIN_BACKLOG_THRESHOLD_BYTES
+        );
+        // 80 Mbps at 60 fps -> 2 * 166,666 = 333,332 bytes (~2 frames).
+        assert_eq!(abr_backlog_threshold_bytes(80_000_000, 60), 333_332);
+        // Very high bitrate clamps to 384 KiB ceiling (75% of 512 KiB send buffer).
         assert_eq!(
             abr_backlog_threshold_bytes(150_000_000, 60),
             ABR_MAX_BACKLOG_THRESHOLD_BYTES
@@ -2518,7 +2547,7 @@ mod tests {
     }
 
     #[test]
-    fn peer_transport_abr_state_surfaces_min_rtt_backlog_congestion_and_drops() {
+    fn peer_transport_abr_state_surfaces_min_rtt_backlog_loss_rate_and_drops() {
         use std::time::{Duration, Instant};
 
         use remoters_core::session::TransportStats;
@@ -2530,15 +2559,17 @@ mod tests {
             codec: Codec::Hevc,
             width: 3840,
             height: 2160,
-            frames_per_second: 60,
+            frames_per_second: 120,
             hdr: false,
         };
         let t0 = Instant::now();
         let mut abr = AbrController::new(format, None, t0);
         let threshold = abr_backlog_threshold_bytes(abr.applied_bps(), format.frames_per_second);
+        assert_eq!(threshold, 256 * 1024);
 
         let initial = PeerTransportSnapshot {
             stats: TransportStats {
+                tx_bytes: 10_000_000,
                 rtt: Duration::from_millis(4),
                 lost_packets: 10,
                 ..Default::default()
@@ -2550,74 +2581,114 @@ mod tests {
         };
         let mut tracker = PeerTransportAbrState::from_initial(initial, t0);
 
-        // Clean poll with below-threshold backlog produces no congestion.
+        // Clean poll with 120 KB keyframe burst, 0.3% Wi-Fi loss (5 / 1,500 pkts),
+        // Quinn congestion_event, and +18 ms RTT jitter stays completely uncongested.
         let t1 = t0 + Duration::from_millis(200);
         let mut signal = AbrSignal::default();
-        tracker.observe(
-            PeerTransportSnapshot {
-                datagram_backlog_bytes: threshold,
-                ..initial
+        let snap1 = PeerTransportSnapshot {
+            stats: TransportStats {
+                tx_bytes: initial.stats.tx_bytes + 1_800_000,
+                rtt: Duration::from_millis(21),
+                lost_packets: initial.stats.lost_packets + 5,
+                ..Default::default()
             },
-            threshold,
-            t1,
-            &mut signal,
-        );
+            min_rtt: Some(Duration::from_millis(3)),
+            datagram_backlog_bytes: 120 * 1024,
+            congestion_events: initial.congestion_events + 1,
+            dropped_frames: initial.dropped_frames,
+        };
+        tracker.observe(snap1, threshold, t1, &mut signal);
         assert!(!signal.is_congested());
+        assert_eq!(signal.tx_bytes_delta, 1_800_000);
+        assert_eq!(signal.lost_packets_delta, 5);
+        assert_eq!(signal.congestion_events_delta, 1);
         assert_eq!(abr.update(signal, t1), None);
 
-        // Backlog crossing threshold flags datagram_backlog_congested and backs off ABR.
+        // Two consecutive ticks (400 ms) crossing the 256 KiB backlog threshold back off ABR.
         let t2 = t1 + Duration::from_millis(200);
         let mut signal = AbrSignal::default();
-        tracker.observe(
-            PeerTransportSnapshot {
-                datagram_backlog_bytes: threshold + 1,
-                ..initial
+        let snap2 = PeerTransportSnapshot {
+            stats: TransportStats {
+                tx_bytes: snap1.stats.tx_bytes + 1_800_000,
+                rtt: Duration::from_millis(4),
+                lost_packets: snap1.stats.lost_packets,
+                ..Default::default()
             },
-            threshold,
-            t2,
-            &mut signal,
-        );
+            datagram_backlog_bytes: threshold + 1,
+            ..snap1
+        };
+        tracker.observe(snap2, threshold, t2, &mut signal);
         assert!(signal.datagram_backlog_congested);
-        assert_eq!(abr.update(signal, t2), Some(42_500_000));
+        assert_eq!(abr.update(signal, t2), None); // 1st tick held by hysteresis
 
-        // QUIC congestion_events and dropped_frames deltas surface independently of lost_packets.
         let t3 = t2 + Duration::from_millis(200);
         let mut signal = AbrSignal::default();
-        tracker.observe(
-            PeerTransportSnapshot {
-                congestion_events: initial.congestion_events + 1,
-                dropped_frames: initial.dropped_frames + 2,
-                ..initial
+        let snap3 = PeerTransportSnapshot {
+            stats: TransportStats {
+                tx_bytes: snap2.stats.tx_bytes + 1_800_000,
+                rtt: Duration::from_millis(4),
+                lost_packets: snap2.stats.lost_packets,
+                ..Default::default()
             },
-            threshold,
-            t3,
-            &mut signal,
-        );
-        assert_eq!(signal.congestion_events_delta, 1);
-        assert_eq!(signal.queue_drops_delta, 2);
-        assert_eq!(signal.lost_packets_delta, 0);
-        assert_eq!(abr.update(signal, t3), Some(36_125_000));
+            datagram_backlog_bytes: threshold + 1,
+            ..snap2
+        };
+        tracker.observe(snap3, threshold, t3, &mut signal);
+        assert!(signal.datagram_backlog_congested);
+        assert_eq!(abr.update(signal, t3), Some(61_625_000));
 
-        // Transport min_rtt (2ms) lowers baseline so an 18ms RTT sample immediately flags inflation.
+        // Heavy dropped_frames burst (>= 4 in one 200 ms window) backs off immediately.
         let t4 = t3 + Duration::from_millis(200);
         let mut signal = AbrSignal::default();
-        tracker.observe(
-            PeerTransportSnapshot {
-                stats: TransportStats {
-                    rtt: Duration::from_millis(18),
-                    lost_packets: initial.stats.lost_packets,
-                    ..Default::default()
-                },
-                min_rtt: Some(Duration::from_millis(2)),
-                datagram_backlog_bytes: 0,
-                congestion_events: initial.congestion_events + 1,
-                dropped_frames: initial.dropped_frames + 2,
+        let snap4 = PeerTransportSnapshot {
+            stats: TransportStats {
+                tx_bytes: snap3.stats.tx_bytes + 1_500_000,
+                rtt: Duration::from_millis(4),
+                lost_packets: snap3.stats.lost_packets,
+                ..Default::default()
             },
-            threshold,
-            t4,
-            &mut signal,
-        );
+            datagram_backlog_bytes: 0,
+            dropped_frames: snap3.dropped_frames + 4,
+            ..snap3
+        };
+        tracker.observe(snap4, threshold, t4, &mut signal);
+        assert_eq!(signal.queue_drops_delta, 4);
+        assert_eq!(abr.update(signal, t4), Some(52_381_250));
+
+        // Transport min_rtt (2 ms) lowers baseline so a sustained +25 ms RTT spike (27 ms)
+        // flags inflation and backs off after 2 consecutive ticks (400 ms hysteresis).
+        let t5 = t4 + Duration::from_millis(200);
+        let mut signal = AbrSignal::default();
+        let snap5 = PeerTransportSnapshot {
+            stats: TransportStats {
+                tx_bytes: snap4.stats.tx_bytes + 1_500_000,
+                rtt: Duration::from_millis(27),
+                lost_packets: snap4.stats.lost_packets,
+                ..Default::default()
+            },
+            min_rtt: Some(Duration::from_millis(2)),
+            datagram_backlog_bytes: 0,
+            ..snap4
+        };
+        tracker.observe(snap5, threshold, t5, &mut signal);
         assert!(signal.rtt_inflated);
-        assert_eq!(abr.update(signal, t4), Some(30_706_250));
+        assert_eq!(abr.update(signal, t5), None); // 1st RTT spike tick held by hysteresis
+
+        let t6 = t5 + Duration::from_millis(200);
+        let mut signal = AbrSignal::default();
+        let snap6 = PeerTransportSnapshot {
+            stats: TransportStats {
+                tx_bytes: snap5.stats.tx_bytes + 1_500_000,
+                rtt: Duration::from_millis(27),
+                lost_packets: snap5.stats.lost_packets,
+                ..Default::default()
+            },
+            min_rtt: Some(Duration::from_millis(2)),
+            datagram_backlog_bytes: 0,
+            ..snap5
+        };
+        tracker.observe(snap6, threshold, t6, &mut signal);
+        assert!(signal.rtt_inflated);
+        assert_eq!(abr.update(signal, t6), Some(44_524_063));
     }
 }

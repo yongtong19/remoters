@@ -40,13 +40,20 @@ pub const MAX_BITRATE_BPS: u32 = 150_000_000;
 /// Polling cadence for host-side Adaptive Bitrate (ABR).
 pub const ABR_POLL_INTERVAL: Duration = Duration::from_millis(200);
 const ABR_BACKOFF_COOLDOWN: Duration = Duration::from_millis(200);
-const ABR_RECOVERY_HOLD: Duration = Duration::from_secs(1);
+const ABR_RECOVERY_HOLD: Duration = Duration::from_millis(1_500);
 const ABR_BACKOFF_NUM: f64 = 85.0;
 const ABR_BACKOFF_DEN: f64 = 100.0;
-const ABR_RECOVERY_RATE_PER_SEC: f64 = 0.05;
+const ABR_RECOVERY_RATE_PER_SEC: f64 = 0.20;
+const ABR_RECOVERY_MIN_ADDITIVE_BPS_PER_SEC: f64 = 2_000_000.0;
 const ABR_MIN_APPLY_STEP_BPS: u32 = 250_000;
-const ABR_RTT_INFLATION_MIN: Duration = Duration::from_millis(15);
+const ABR_RTT_INFLATION_MIN: Duration = Duration::from_millis(25);
 const ABR_MIN_RTT_WINDOW: Duration = Duration::from_secs(15);
+const ABR_HYSTERESIS_TICKS: u8 = 2;
+const ABR_MIN_LOST_PACKETS: u64 = 5;
+const ABR_LOSS_RATE_NUM: u64 = 3;
+const ABR_LOSS_RATE_DEN: u64 = 100;
+const ABR_EST_PACKET_BYTES: u64 = 1200;
+const ABR_HEAVY_DROPS_THRESHOLD: u64 = 4;
 
 #[derive(Clone)]
 pub struct BitrateControl(Arc<AtomicU32>);
@@ -138,7 +145,7 @@ impl PeerRttBaseline {
         self.window_min = Some(self.window_min.map_or(rtt, |prev| prev.min(rtt)));
 
         let delta = rtt.saturating_sub(min_rtt);
-        let threshold = ABR_RTT_INFLATION_MIN.max(min_rtt / 2);
+        let threshold = ABR_RTT_INFLATION_MIN.max(min_rtt);
         delta >= threshold
     }
 
@@ -152,6 +159,7 @@ impl PeerRttBaseline {
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct AbrSignal {
     pub rtt_inflated: bool,
+    pub tx_bytes_delta: u64,
     pub lost_packets_delta: u64,
     pub queue_drops_delta: u64,
     pub congestion_events_delta: u64,
@@ -159,21 +167,53 @@ pub struct AbrSignal {
 }
 
 impl AbrSignal {
+    /// Returns `true` when packet loss exceeds what 0-RTT adaptive FEC cleanly absorbs:
+    /// at least 5 lost packets AND >= 3% estimated loss rate over the poll window.
+    pub const fn is_loss_congested(&self) -> bool {
+        let est_sent = self.tx_bytes_delta / ABR_EST_PACKET_BYTES;
+        let est_sent_packets = if est_sent == 0 { 1 } else { est_sent };
+        self.lost_packets_delta >= ABR_MIN_LOST_PACKETS
+            && self.lost_packets_delta.saturating_mul(ABR_LOSS_RATE_DEN)
+                >= est_sent_packets.saturating_mul(ABR_LOSS_RATE_NUM)
+    }
+
+    /// Returns `true` for severe single-window congestion that warrants immediate backoff
+    /// without waiting for 2-tick hysteresis (>= 3% loss or >= 4 dropped frames in 200 ms).
+    pub const fn is_severely_congested(&self) -> bool {
+        self.is_loss_congested() || self.queue_drops_delta >= ABR_HEAVY_DROPS_THRESHOLD
+    }
+
+    /// Returns `true` when any ABR congestion signal (severe or soft) is present on this tick.
+    ///
+    /// Standalone QUIC `congestion_events_delta` is intentionally excluded because Quinn
+    /// increments it on isolated single-packet losses that FEC recovers in 0-RTT.
     pub const fn is_congested(&self) -> bool {
         self.rtt_inflated
-            || self.lost_packets_delta > 0
+            || self.is_loss_congested()
             || self.queue_drops_delta > 0
-            || self.congestion_events_delta > 0
             || self.datagram_backlog_congested
+    }
+}
+
+/// Resolution-aware ABR minimum bitrate floor so high-resolution streams never collapse
+/// to unwatchable 4–5 Mbps bitrates under transient congestion.
+pub fn abr_floor_bitrate(format: Format) -> u32 {
+    let area = u32::from(format.width) * u32::from(format.height);
+    if area > 4_000_000 {
+        15_000_000
+    } else if area > 2_500_000 {
+        10_000_000
+    } else {
+        MIN_BITRATE_BPS
     }
 }
 
 /// Host-side Adaptive Bitrate controller.
 ///
-/// Reacts quickly (~0.85x within ~200 ms) to RTT inflation, packet loss deltas,
-/// or per-peer queue drops, and recovers slowly (~+5%/s after a brief stability
-/// hold) bounded between [`MIN_BITRATE_BPS`] and the format target or manual
-/// user bitrate ceiling.
+/// Ignores isolated Wi-Fi packet loss absorbed by 0-RTT FEC and single-tick jitter/keyframe
+/// bursts via 2-tick (400 ms) hysteresis, backs off smoothly (`0.85x` per cooldown) on
+/// sustained congestion or severe loss/drop spikes down to a resolution-aware floor, and
+/// recovers responsively (`max(+20%/s, +2 Mbps/s)` after a 1.5 s stability hold).
 #[derive(Clone, Debug)]
 pub struct AbrController {
     floor_bps: u32,
@@ -184,6 +224,9 @@ pub struct AbrController {
     last_tick_at: Instant,
     last_backoff_at: Option<Instant>,
     last_congestion_at: Option<Instant>,
+    consecutive_rtt_ticks: u8,
+    consecutive_backlog_ticks: u8,
+    consecutive_drop_ticks: u8,
 }
 
 impl AbrController {
@@ -193,7 +236,7 @@ impl AbrController {
             .map(|m| u32::from(m.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS)) * 1_000_000);
         let initial_bps = manual_cap_bps.unwrap_or(auto_target_bps);
         Self {
-            floor_bps: MIN_BITRATE_BPS,
+            floor_bps: abr_floor_bitrate(format),
             auto_target_bps,
             manual_cap_bps,
             current_bps: f64::from(initial_bps),
@@ -201,6 +244,9 @@ impl AbrController {
             last_tick_at: now,
             last_backoff_at: None,
             last_congestion_at: None,
+            consecutive_rtt_ticks: 0,
+            consecutive_backlog_ticks: 0,
+            consecutive_drop_ticks: 0,
         }
     }
 
@@ -231,6 +277,9 @@ impl AbrController {
     /// Returns the immediate bitrate (bps) to push to `BitrateControl`.
     pub fn set_manual_override(&mut self, mbps: Option<u16>, now: Instant) -> u32 {
         self.last_tick_at = now;
+        self.consecutive_rtt_ticks = 0;
+        self.consecutive_backlog_ticks = 0;
+        self.consecutive_drop_ticks = 0;
         match mbps {
             Some(mbps) => {
                 let cap = u32::from(mbps.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS)) * 1_000_000;
@@ -268,7 +317,28 @@ impl AbrController {
         let floor = self.floor_bps();
         let ceiling = self.ceiling_bps();
 
-        if signal.is_congested() {
+        self.consecutive_rtt_ticks = if signal.rtt_inflated {
+            self.consecutive_rtt_ticks.saturating_add(1)
+        } else {
+            0
+        };
+        self.consecutive_backlog_ticks = if signal.datagram_backlog_congested {
+            self.consecutive_backlog_ticks.saturating_add(1)
+        } else {
+            0
+        };
+        self.consecutive_drop_ticks = if signal.queue_drops_delta > 0 {
+            self.consecutive_drop_ticks.saturating_add(1)
+        } else {
+            0
+        };
+
+        let confirmed_congestion = signal.is_severely_congested()
+            || self.consecutive_rtt_ticks >= ABR_HYSTERESIS_TICKS
+            || self.consecutive_backlog_ticks >= ABR_HYSTERESIS_TICKS
+            || self.consecutive_drop_ticks >= ABR_HYSTERESIS_TICKS;
+
+        if confirmed_congestion {
             self.last_congestion_at = Some(now);
             let cooldown_elapsed = self
                 .last_backoff_at
@@ -288,6 +358,12 @@ impl AbrController {
             return None;
         }
 
+        // Single-tick soft signal (isolated RTT blip, momentary keyframe backlog, or
+        // 1–3 frame hiccup): hold steady without backing off or ramping up on this tick.
+        if signal.is_congested() {
+            return None;
+        }
+
         if self
             .last_congestion_at
             .is_some_and(|t| now.saturating_duration_since(t) < ABR_RECOVERY_HOLD)
@@ -296,8 +372,10 @@ impl AbrController {
         }
 
         if (self.current_bps.round() as u32) < ceiling && !dt.is_zero() {
-            let growth = 1.0 + ABR_RECOVERY_RATE_PER_SEC * dt.as_secs_f64();
-            self.current_bps = (self.current_bps * growth).min(f64::from(ceiling));
+            let dt_secs = dt.as_secs_f64();
+            let mult_next = self.current_bps * (1.0 + ABR_RECOVERY_RATE_PER_SEC * dt_secs);
+            let add_next = self.current_bps + ABR_RECOVERY_MIN_ADDITIVE_BPS_PER_SEC * dt_secs;
+            self.current_bps = mult_next.max(add_next).min(f64::from(ceiling));
             let candidate = (self.current_bps.round() as u32).clamp(floor, ceiling);
             if candidate != self.applied_bps
                 && (candidate == ceiling
@@ -1094,20 +1172,22 @@ mod tests {
     }
 
     #[test]
-    fn abr_backs_off_quickly_recovers_slowly_and_clamps_floor_and_ceiling() {
+    fn abr_backs_off_on_sustained_congestion_recovers_responsively_and_clamps_bounds() {
         use std::time::{Duration, Instant};
 
-        let format = virtual_format_with(3840, 2160, 60, Codec::Hevc).unwrap(); // 50 Mbps target
+        let format = virtual_format_with(3840, 2160, 60, Codec::Hevc).unwrap(); // 50 Mbps target, 15 Mbps floor
         let t0 = Instant::now();
         let mut abr = super::AbrController::new(format, None, t0);
         assert_eq!(abr.ceiling_bps(), 50_000_000);
+        assert_eq!(abr.floor_bps(), 15_000_000);
         assert_eq!(abr.applied_bps(), 50_000_000);
 
-        // Loss event at t+200ms triggers immediate 0.85x backoff (50 -> 42.5 Mbps).
+        // Severe loss (>= 5 packets AND >= 3% loss rate) triggers immediate 0.85x backoff (50 -> 42.5 Mbps).
         let t1 = t0 + Duration::from_millis(200);
         let next = abr.update(
             super::AbrSignal {
-                lost_packets_delta: 2,
+                tx_bytes_delta: 1_250_000, // ~1,041 packets
+                lost_packets_delta: 40,    // ~3.8% loss
                 ..Default::default()
             },
             t1,
@@ -1115,12 +1195,12 @@ mod tests {
         assert_eq!(next, Some(42_500_000));
         assert_eq!(abr.applied_bps(), 42_500_000);
 
-        // A second congestion tick inside the 200ms cooldown does not double-drop.
+        // A second severe tick inside the 200 ms cooldown does not double-drop.
         let t1_fast = t1 + Duration::from_millis(50);
         assert_eq!(
             abr.update(
                 super::AbrSignal {
-                    queue_drops_delta: 1,
+                    queue_drops_delta: 4,
                     ..Default::default()
                 },
                 t1_fast,
@@ -1129,7 +1209,7 @@ mod tests {
         );
         assert_eq!(abr.applied_bps(), 42_500_000);
 
-        // Repeated congestion ticks every 200ms drive bitrate down to the 5 Mbps floor and clamp.
+        // Repeated sustained RTT inflation ticks drive bitrate down to the 15 Mbps 4K floor and clamp.
         let mut now = t1;
         for _ in 0..30 {
             now += Duration::from_millis(200);
@@ -1141,33 +1221,34 @@ mod tests {
                 now,
             );
         }
-        assert_eq!(abr.applied_bps(), super::MIN_BITRATE_BPS);
-        assert_eq!(abr.current_bps(), super::MIN_BITRATE_BPS);
+        assert_eq!(abr.applied_bps(), 15_000_000);
+        assert_eq!(abr.current_bps(), 15_000_000);
 
         // Further congestion at the floor stays clamped and does not emit redundant updates.
         now += Duration::from_millis(200);
         assert_eq!(
             abr.update(
                 super::AbrSignal {
-                    lost_packets_delta: 5,
+                    tx_bytes_delta: 375_000, // ~312 packets
+                    lost_packets_delta: 20,  // ~6.4% loss
                     ..Default::default()
                 },
                 now,
             ),
             None
         );
-        assert_eq!(abr.applied_bps(), super::MIN_BITRATE_BPS);
+        assert_eq!(abr.applied_bps(), 15_000_000);
 
-        // Clean ticks during the 1s stability hold do not ramp prematurely.
+        // Clean ticks during the 1.5 s stability hold do not ramp prematurely.
         let congestion_end = now;
-        for _ in 0..4 {
+        for _ in 0..7 {
             now += Duration::from_millis(200);
             assert_eq!(abr.update(super::AbrSignal::default(), now), None);
         }
-        assert_eq!(abr.applied_bps(), super::MIN_BITRATE_BPS);
+        assert_eq!(abr.applied_bps(), 15_000_000);
 
-        // After stability hold, clean ticks ramp slowly (~+5%/s).
-        now = congestion_end + Duration::from_secs(1);
+        // After the 1.5 s hold, clean ticks ramp responsively (~+20%/s, at least +2 Mbps/s).
+        now = congestion_end + Duration::from_millis(1_600);
         let _ = abr.update(super::AbrSignal::default(), now);
         let before_ramp = abr.current_bps();
         for _ in 0..5 {
@@ -1176,12 +1257,12 @@ mod tests {
         }
         let after_1s = abr.current_bps();
         assert!(
-            after_1s > before_ramp && after_1s <= (before_ramp as f64 * 1.08) as u32,
-            "expected ~+5%/s slow recovery, got {before_ramp} -> {after_1s}"
+            after_1s >= before_ramp + 2_000_000 && after_1s <= (before_ramp as f64 * 1.25) as u32,
+            "expected responsive ~+20%/s (>= +2 Mbps/s) recovery, got {before_ramp} -> {after_1s}"
         );
 
-        // Prolonged clean link recovers smoothly and clamps at the 50 Mbps auto ceiling.
-        for _ in 0..400 {
+        // Clean link recovers smoothly all the way back to the 50 Mbps ceiling within ~10 s.
+        for _ in 0..50 {
             now += Duration::from_millis(200);
             let _ = abr.update(super::AbrSignal::default(), now);
         }
@@ -1193,22 +1274,47 @@ mod tests {
     fn abr_respects_manual_bitrate_override_as_ceiling() {
         use std::time::{Duration, Instant};
 
-        let format = virtual_format_with(3840, 2160, 60, Codec::Hevc).unwrap(); // 50 Mbps auto
+        let format = virtual_format_with(3840, 2160, 120, Codec::Hevc).unwrap(); // 72.5 Mbps auto, 15 Mbps 4K floor
         let t0 = Instant::now();
+
+        // Explicit low manual override (5 Mbps on 4K) clamps the floor below 15 Mbps and stays at 5 Mbps.
+        let mut low_abr = super::AbrController::new(format, Some(5), t0);
+        assert_eq!(low_abr.ceiling_bps(), 5_000_000);
+        assert_eq!(low_abr.floor_bps(), 5_000_000);
+        assert_eq!(low_abr.applied_bps(), 5_000_000);
+        let mut now = t0;
+        for _ in 0..20 {
+            now += Duration::from_millis(200);
+            assert_eq!(low_abr.update(super::AbrSignal::default(), now), None);
+        }
+        assert_eq!(low_abr.applied_bps(), 5_000_000);
+
+        // Explicit 20 Mbps user cap on 4K never exceeds 20 Mbps, backs off on sustained congestion,
+        // and recovers back to 20 Mbps.
         let mut abr = super::AbrController::new(format, Some(20), t0);
         assert_eq!(abr.manual_cap_bps(), Some(20_000_000));
         assert_eq!(abr.ceiling_bps(), 20_000_000);
         assert_eq!(abr.applied_bps(), 20_000_000);
 
-        // Clean link must never exceed the 20 Mbps user cap.
-        let mut now = t0;
+        now = t0;
         for _ in 0..50 {
             now += Duration::from_millis(200);
             assert_eq!(abr.update(super::AbrSignal::default(), now), None);
         }
         assert_eq!(abr.applied_bps(), 20_000_000);
 
-        // Congestion still backs off below the user cap to protect latency.
+        // Two consecutive ticks with minor drops confirm congestion and back off below the user cap.
+        now += Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    queue_drops_delta: 1,
+                    ..Default::default()
+                },
+                now,
+            ),
+            None
+        );
         now += Duration::from_millis(200);
         assert_eq!(
             abr.update(
@@ -1222,22 +1328,26 @@ mod tests {
         );
 
         // Recovery climbs back up to the 20 Mbps user cap and stops there.
-        for _ in 0..50 {
+        for _ in 0..30 {
             now += Duration::from_millis(200);
             let _ = abr.update(super::AbrSignal::default(), now);
         }
         assert_eq!(abr.applied_bps(), 20_000_000);
 
-        // Raising the manual override to 80 Mbps takes effect immediately.
+        // Raising the manual override to 100 Mbps takes effect immediately and stays capped at 100 Mbps.
         now += Duration::from_millis(200);
-        assert_eq!(abr.set_manual_override(Some(80), now), 80_000_000);
-        assert_eq!(abr.ceiling_bps(), 80_000_000);
+        assert_eq!(abr.set_manual_override(Some(100), now), 100_000_000);
+        assert_eq!(abr.ceiling_bps(), 100_000_000);
+        assert_eq!(abr.applied_bps(), 100_000_000);
+        now += Duration::from_millis(200);
+        assert_eq!(abr.update(super::AbrSignal::default(), now), None);
+        assert_eq!(abr.applied_bps(), 100_000_000);
 
-        // Returning to Auto restores the 50 Mbps format ceiling.
+        // Returning to Auto restores the 72.5 Mbps 4K 120 Hz format ceiling.
         now += Duration::from_millis(200);
-        assert_eq!(abr.set_manual_override(None, now), 50_000_000);
+        assert_eq!(abr.set_manual_override(None, now), 72_500_000);
         assert_eq!(abr.manual_cap_bps(), None);
-        assert_eq!(abr.ceiling_bps(), 50_000_000);
+        assert_eq!(abr.ceiling_bps(), 72_500_000);
     }
 
     #[test]
@@ -1250,72 +1360,252 @@ mod tests {
         assert!(!baseline.observe_is_inflated(Duration::ZERO, t0));
         assert_eq!(baseline.baseline_min(), None);
 
-        // Establish 4ms LAN baseline; small jitter (10ms) does not false-trigger.
+        // Establish 4 ms LAN baseline; normal Wi-Fi jitter spikes (+18 ms -> 22 ms) do not false-trigger.
         assert!(!baseline.observe_is_inflated(Duration::from_millis(4), t0));
         assert!(
             !baseline
-                .observe_is_inflated(Duration::from_millis(10), t0 + Duration::from_millis(200))
+                .observe_is_inflated(Duration::from_millis(22), t0 + Duration::from_millis(200))
         );
 
-        // +15ms bufferbloat spike (4 -> 20ms) triggers inflation.
+        // +25 ms bufferbloat spike (4 -> 29 ms) triggers inflation.
         assert!(
             baseline
-                .observe_is_inflated(Duration::from_millis(20), t0 + Duration::from_millis(400))
+                .observe_is_inflated(Duration::from_millis(29), t0 + Duration::from_millis(400))
         );
 
-        // After the 15s window rolls over on a permanently higher-RTT path (25ms),
-        // the baseline adapts so steady 25ms is no longer flagged as congested.
+        // On higher-RTT WAN/VPN links (e.g. 40 ms min_rtt), threshold scales to max(25 ms, min_rtt) = 40 ms.
+        let mut wan = super::PeerRttBaseline::default();
+        assert!(!wan.observe_is_inflated(Duration::from_millis(40), t0));
+        assert!(
+            !wan.observe_is_inflated(Duration::from_millis(70), t0 + Duration::from_millis(200))
+        );
+        assert!(
+            wan.observe_is_inflated(Duration::from_millis(80), t0 + Duration::from_millis(400))
+        );
+
+        // After the 15 s window rolls over on a permanently higher-RTT path (35 ms),
+        // the baseline adapts so steady 35 ms is no longer flagged as congested.
         let t_shift = t0 + Duration::from_secs(16);
-        let _ = baseline.observe_is_inflated(Duration::from_millis(25), t_shift);
+        let _ = baseline.observe_is_inflated(Duration::from_millis(35), t_shift);
         let t_settled = t_shift + Duration::from_secs(16);
-        assert!(!baseline.observe_is_inflated(Duration::from_millis(25), t_settled));
-        assert_eq!(baseline.baseline_min(), Some(Duration::from_millis(25)));
+        assert!(!baseline.observe_is_inflated(Duration::from_millis(35), t_settled));
+        assert_eq!(baseline.baseline_min(), Some(Duration::from_millis(35)));
     }
 
     #[test]
-    fn abr_reacts_to_congestion_events_and_datagram_backlog_and_transport_min_rtt() {
+    fn abr_ignores_isolated_congestion_events_and_applies_hysteresis_to_soft_signals() {
         use std::time::{Duration, Instant};
 
         let format = virtual_format_with(3840, 2160, 60, Codec::Hevc).unwrap(); // 50 Mbps auto
         let t0 = Instant::now();
         let mut abr = super::AbrController::new(format, None, t0);
 
-        // QUIC congestion_events_delta triggers 0.85x backoff even without packet loss or drops.
-        let t1 = t0 + Duration::from_millis(200);
-        assert_eq!(
-            abr.update(
-                super::AbrSignal {
-                    congestion_events_delta: 1,
-                    ..Default::default()
-                },
-                t1,
-            ),
-            Some(42_500_000)
-        );
+        // Standalone QUIC congestion_events_delta (fired on isolated single-packet losses)
+        // must never trigger ABR backoff.
+        let mut now = t0;
+        for _ in 0..10 {
+            now += Duration::from_millis(200);
+            assert_eq!(
+                abr.update(
+                    super::AbrSignal {
+                        congestion_events_delta: 3,
+                        tx_bytes_delta: 1_250_000,
+                        lost_packets_delta: 2, // ~0.2% loss, handled by FEC
+                        ..Default::default()
+                    },
+                    now,
+                ),
+                None
+            );
+        }
+        assert_eq!(abr.applied_bps(), 50_000_000);
 
-        // Excessive datagram send-buffer backlog triggers another 0.85x backoff after cooldown.
-        let t2 = t1 + Duration::from_millis(200);
+        // Isolated 1-tick datagram backlog spike followed by clean tick is ignored by hysteresis.
+        now += Duration::from_millis(200);
         assert_eq!(
             abr.update(
                 super::AbrSignal {
                     datagram_backlog_congested: true,
                     ..Default::default()
                 },
-                t2,
+                now,
             ),
-            Some(36_125_000)
+            None
+        );
+        now += Duration::from_millis(200);
+        assert_eq!(abr.update(super::AbrSignal::default(), now), None);
+        assert_eq!(abr.applied_bps(), 50_000_000);
+
+        // Two consecutive ticks (400 ms) of datagram backlog confirm congestion and trigger 0.85x backoff.
+        now += Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    datagram_backlog_congested: true,
+                    ..Default::default()
+                },
+                now,
+            ),
+            None
+        );
+        now += Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    datagram_backlog_congested: true,
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(42_500_000)
         );
 
-        // Seeding PeerRttBaseline with a lower transport min_rtt lets the very first
-        // elevated RTT poll detect inflation immediately, while still re-baselining after 15s.
+        // Seeding PeerRttBaseline with a lower transport min_rtt lets elevated RTT (+25 ms)
+        // detect inflation immediately, while still re-baselining after 15 s.
         let mut baseline = super::PeerRttBaseline::default();
         baseline.observe_min(Duration::from_millis(3), t0);
-        assert!(baseline.observe_is_inflated(Duration::from_millis(20), t0));
+        assert!(!baseline.observe_is_inflated(Duration::from_millis(20), t0));
+        assert!(baseline.observe_is_inflated(Duration::from_millis(28), t0));
         let t_shift = t0 + Duration::from_secs(16);
-        let _ = baseline.observe_is_inflated(Duration::from_millis(22), t_shift);
+        let _ = baseline.observe_is_inflated(Duration::from_millis(30), t_shift);
         let t_settled = t_shift + Duration::from_secs(16);
-        assert!(!baseline.observe_is_inflated(Duration::from_millis(22), t_settled));
-        assert_eq!(baseline.baseline_min(), Some(Duration::from_millis(22)));
+        assert!(!baseline.observe_is_inflated(Duration::from_millis(30), t_settled));
+        assert_eq!(baseline.baseline_min(), Some(Duration::from_millis(30)));
+    }
+
+    #[test]
+    fn abr_4k_120hz_wifi_lan_simulation_stays_at_full_bitrate() {
+        use std::time::{Duration, Instant};
+
+        // 4K 120 Hz Auto mode -> 72.5 Mbps target (~1,812,500 B / ~1,510 packets per 200 ms).
+        let format = virtual_format_with(3840, 2160, 120, Codec::Hevc).unwrap();
+        assert_eq!(target_bitrate(format), 72_500_000);
+        let t0 = Instant::now();
+        let mut abr = super::AbrController::new(format, None, t0);
+        let mut rtt_baseline = super::PeerRttBaseline::default();
+        rtt_baseline.observe_min(Duration::from_millis(3), t0);
+
+        // Simulate 60 seconds (300 ticks @ 200 ms) of realistic Wi-Fi LAN 4K 120 Hz streaming:
+        // - 0.2–0.5% isolated packet loss (3–8 lost packets per 200 ms out of ~1,510 packets)
+        // - Frequent Quinn congestion_events triggered by isolated losses
+        // - Occasional +18 ms Wi-Fi RTT jitter spikes (3 ms -> 21 ms)
+        // - Occasional single-tick +30 ms Wi-Fi beacon jitter spike followed by clean RTT
+        // - Periodic 120 KB keyframe bursts (well under the 256 KiB ABR backlog threshold)
+        // - Rare isolated 1–2 frame hiccup (every 20 ticks, never consecutive)
+        let mut now = t0;
+        for tick in 0..300u64 {
+            now += Duration::from_millis(200);
+            let tx_bytes_delta = if tick % 10 == 0 {
+                // Periodic 120 KB keyframe burst inside this 200 ms window.
+                1_932_500
+            } else {
+                1_812_500
+            };
+            let lost_packets_delta = match tick % 5 {
+                0 => 3, // ~0.20% loss
+                1 => 7, // ~0.46% loss
+                2 => 5, // ~0.33% loss
+                3 => 1, // single packet loss
+                _ => 0,
+            };
+            let congestion_events_delta = u64::from(lost_packets_delta > 0);
+            let rtt = if tick % 17 == 0 {
+                Duration::from_millis(33) // isolated single-tick +30 ms Wi-Fi spike
+            } else if tick % 4 == 0 {
+                Duration::from_millis(21) // +18 ms Wi-Fi jitter spike
+            } else {
+                Duration::from_millis(4)
+            };
+            let rtt_inflated = rtt_baseline.observe_is_inflated(rtt, now);
+            let queue_drops_delta = if tick % 23 == 5 { 2 } else { 0 };
+            // 120 KB keyframe burst never exceeds the 256 KiB backlog threshold.
+            let datagram_backlog_congested = false;
+
+            let signal = super::AbrSignal {
+                rtt_inflated,
+                tx_bytes_delta,
+                lost_packets_delta,
+                queue_drops_delta,
+                congestion_events_delta,
+                datagram_backlog_congested,
+            };
+            let update = abr.update(signal, now);
+            assert_eq!(
+                update, None,
+                "ABR must not drop bitrate on healthy 4K 120 Hz Wi-Fi LAN (tick={tick}, signal={signal:?})"
+            );
+            assert_eq!(abr.applied_bps(), 72_500_000);
+        }
+    }
+
+    #[test]
+    fn abr_real_congestion_backs_off_to_resolution_floor_and_recovers_within_15s() {
+        use std::time::{Duration, Instant};
+
+        // Check resolution-aware floors across 4K, 1440p, and 1080p.
+        let uhd_120 = virtual_format_with(3840, 2160, 120, Codec::Hevc).unwrap();
+        let qhd_60 = virtual_format_with(2560, 1440, 60, Codec::Hevc).unwrap();
+        let fhd_60 = virtual_format_with(1920, 1080, 60, Codec::Hevc).unwrap();
+        assert_eq!(super::abr_floor_bitrate(uhd_120), 15_000_000);
+        assert_eq!(super::abr_floor_bitrate(qhd_60), 10_000_000);
+        assert_eq!(super::abr_floor_bitrate(fhd_60), 5_000_000);
+
+        let t0 = Instant::now();
+        let mut abr = super::AbrController::new(uhd_120, None, t0);
+        let mut rtt_baseline = super::PeerRttBaseline::default();
+        rtt_baseline.observe_min(Duration::from_millis(3), t0);
+        assert_eq!(abr.applied_bps(), 72_500_000);
+
+        // Phase 1: Sustained real congestion (5%+ loss, +40 ms RTT inflation, and heavy drops)
+        // drives 4K 120 Hz smoothly down to its 15 Mbps resolution-aware floor.
+        let mut now = t0;
+        for tick in 0..20u64 {
+            now += Duration::from_millis(200);
+            let rtt_inflated = rtt_baseline.observe_is_inflated(Duration::from_millis(43), now);
+            assert!(rtt_inflated);
+            let signal = match tick % 3 {
+                0 => super::AbrSignal {
+                    tx_bytes_delta: 1_800_000, // ~1,500 packets
+                    lost_packets_delta: 90,    // 6.0% loss
+                    ..Default::default()
+                },
+                1 => super::AbrSignal {
+                    rtt_inflated: true,
+                    ..Default::default()
+                },
+                _ => super::AbrSignal {
+                    queue_drops_delta: 5, // heavy drops in one 200 ms window
+                    ..Default::default()
+                },
+            };
+            let _ = abr.update(signal, now);
+        }
+        assert_eq!(abr.applied_bps(), 15_000_000);
+
+        // Phase 2: Congestion clears. ABR recovers back to full 72.5 Mbps within 15 seconds.
+        let clear_at = now;
+        let mut recovered_at = None;
+        for _ in 0..75 {
+            now += Duration::from_millis(200);
+            let _ = abr.update(
+                super::AbrSignal {
+                    tx_bytes_delta: 1_200_000,
+                    lost_packets_delta: 2, // minor 0.2% background Wi-Fi loss does not stall recovery
+                    ..Default::default()
+                },
+                now,
+            );
+            if abr.applied_bps() == 72_500_000 {
+                recovered_at = Some(now.duration_since(clear_at));
+                break;
+            }
+        }
+        let recovery_time = recovered_at.expect("ABR should recover back to 72.5 Mbps within 15 s");
+        assert!(
+            recovery_time >= Duration::from_secs(6) && recovery_time <= Duration::from_secs(15),
+            "expected 15 -> 72.5 Mbps recovery in ~6–15 s, got {recovery_time:?}"
+        );
+        assert_eq!(abr.applied_bps(), 72_500_000);
     }
 
     #[test]

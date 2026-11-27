@@ -761,31 +761,31 @@ async fn quic_host_supports_concurrent_viewers_with_per_viewer_control_override(
 }
 
 #[test]
-fn packet_pacer_paces_in_two_ms_bursts_at_target_gain() {
+fn packet_pacer_paces_in_four_ms_bursts_at_target_gain() {
     let t0 = std::time::Instant::now();
     let mut pacer = PacketPacer::new(40_000_000, t0);
-    // 40 Mbps * 1.75 = 70 Mbps pacing rate -> 17.5 KiB per 2 ms burst.
-    assert_eq!(pacer.pacing_rate_bps(), 70_000_000);
+    // 40 Mbps * 2.0 = 80 Mbps pacing rate -> 40,000 B per 4 ms burst.
+    assert_eq!(pacer.pacing_rate_bps(), 80_000_000);
     let burst = pacer.burst_bytes();
-    assert!((16_000..=19_000).contains(&burst));
+    assert!((38_000..=42_000).contains(&burst));
 
-    // Small frame fits completely inside initial burst with zero delay.
+    // Moderate frame fits completely inside initial burst with zero delay.
     let mut now = t0;
-    for _ in 0..10 {
+    for _ in 0..25 {
         assert_eq!(pacer.take_or_delay(1200, now), Duration::ZERO);
     }
 
-    // Draining the rest of the burst triggers a ~2 ms sleep to refill a fresh burst.
+    // Draining the rest of the burst triggers a ~4 ms sleep to refill a fresh burst.
     let mut delay = Duration::ZERO;
-    for _ in 0..10 {
+    for _ in 0..20 {
         delay = pacer.take_or_delay(1200, now);
         if !delay.is_zero() {
             break;
         }
     }
     assert!(
-        delay >= Duration::from_micros(1_500) && delay <= Duration::from_millis(3),
-        "expected ~2 ms burst delay, got {delay:?}"
+        delay >= Duration::from_micros(3_500) && delay <= Duration::from_millis(5),
+        "expected ~4 ms burst delay, got {delay:?}"
     );
     now += delay;
     pacer.consume_after_sleep(1200, now);
@@ -794,20 +794,20 @@ fn packet_pacer_paces_in_two_ms_bursts_at_target_gain() {
 
     // Dynamic target bitrate update adjusts rate and burst smoothly.
     pacer.set_target_bitrate_bps(80_000_000, now);
-    assert_eq!(pacer.pacing_rate_bps(), 140_000_000);
+    assert_eq!(pacer.pacing_rate_bps(), 160_000_000);
     assert!(pacer.burst_bytes() > burst);
 }
 
 #[test]
 fn packet_pacer_credits_windows_oversleeps_while_capping_idle_bursts() {
     let t0 = std::time::Instant::now();
-    // 4K60 default target bitrate (80 Mbps -> 140 Mbps paced = 17.5 MB/s, ~35 KiB 2 ms burst).
+    // 4K60 default target bitrate (80 Mbps -> 160 Mbps paced = 20 MB/s, 80,000 B 4 ms burst).
     let mut pacer = PacketPacer::new(80_000_000, t0);
     let burst = pacer.burst_bytes();
-    assert_eq!(burst, 35_000);
+    assert_eq!(burst, 80_000);
 
     // Simulate sending a 385 KiB keyframe (350 KiB payload + FEC) in 1200 B datagrams when
-    // OS timer granularity stretches every ~2 ms sleep to Windows' 15.6 ms tick and each
+    // OS timer granularity stretches every ~4 ms sleep to Windows' 15.6 ms tick and each
     // datagram send advances the clock by 10 us.
     let total_bytes = 385 * 1024;
     let pkt_size = 1200;
@@ -838,7 +838,7 @@ fn packet_pacer_credits_windows_oversleeps_while_capping_idle_bursts() {
     );
 
     // After an idle gap (even with leftover catch-up credit from the last oversleep),
-    // waking up must remain strictly capped to the ~2 ms burst.
+    // waking up must remain strictly capped to the ~4 ms burst.
     now += Duration::from_millis(100);
     let mut idle_burst_sent = 0usize;
     while pacer.take_or_delay(pkt_size, now).is_zero() {
@@ -846,7 +846,7 @@ fn packet_pacer_credits_windows_oversleeps_while_capping_idle_bursts() {
     }
     assert!(
         idle_burst_sent <= burst,
-        "waking from idle must stay capped to ~2 ms burst ({burst} B), sent {idle_burst_sent} B"
+        "waking from idle must stay capped to ~4 ms burst ({burst} B), sent {idle_burst_sent} B"
     );
 
     // A very long scheduler stall during a pacing sleep (e.g. 500 ms) must also stay
@@ -864,8 +864,8 @@ fn packet_pacer_credits_windows_oversleeps_while_capping_idle_bursts() {
         "post-stall catch-up burst must be bounded by DATAGRAM_SEND_BUFFER_SIZE, sent {stall_burst_sent} B"
     );
 
-    // At lower bitrates (10 Mbps -> 17.5 Mbps paced = 2.1875 MB/s), the 25 ms catch-up
-    // duration cap keeps post-stall credit proportional to bitrate (~54.7 KiB), well below
+    // At lower bitrates (10 Mbps -> 20 Mbps paced = 2.5 MB/s), the 25 ms catch-up
+    // duration cap keeps post-stall credit proportional to bitrate (~62.5 KiB), well below
     // DATAGRAM_SEND_BUFFER_SIZE.
     let mut low_pacer = PacketPacer::new(10_000_000, t0);
     let mut low_now = t0;
@@ -877,8 +877,8 @@ fn packet_pacer_credits_windows_oversleeps_while_capping_idle_bursts() {
         low_stall_sent += pkt_size;
     }
     assert!(
-        low_stall_sent <= 60_000,
-        "10 Mbps post-stall catch-up burst should stay near 25 ms (~55 KiB), sent {low_stall_sent} B"
+        low_stall_sent <= 66_000,
+        "10 Mbps post-stall catch-up burst should stay near 25 ms (~62.5 KiB), sent {low_stall_sent} B"
     );
 }
 
@@ -897,12 +897,20 @@ fn min_rtt_tracker_backlog_limit_and_fec_feedback_wire_round_trip() {
         datagram_backlog_limit_bytes(10_000_000, 60),
         MIN_DATAGRAM_BACKLOG_LIMIT
     );
+    // 4K 120 Hz at 72.5 Mbps (2 * 75.5 KiB = 151 KiB) stays at 192 KiB floor so
+    // normal frames and keyframes never self-drop mid-flush.
+    assert_eq!(
+        datagram_backlog_limit_bytes(72_500_000, 120),
+        MIN_DATAGRAM_BACKLOG_LIMIT
+    );
     assert_eq!(
         datagram_backlog_limit_bytes(150_000_000, 60),
         MAX_DATAGRAM_BACKLOG_LIMIT
     );
-    let mid = datagram_backlog_limit_bytes(50_000_000, 60);
-    assert!(mid >= MIN_DATAGRAM_BACKLOG_LIMIT && mid <= MAX_DATAGRAM_BACKLOG_LIMIT);
+    // 60 Mbps at 60 fps -> 2 * 125,000 = 250,000 B (between 192 KiB and 384 KiB).
+    let mid = datagram_backlog_limit_bytes(60_000_000, 60);
+    assert_eq!(mid, 250_000);
+    assert!(mid > MIN_DATAGRAM_BACKLOG_LIMIT && mid < MAX_DATAGRAM_BACKLOG_LIMIT);
 
     let report = FecFeedbackReport {
         recovered_frames: 3,
