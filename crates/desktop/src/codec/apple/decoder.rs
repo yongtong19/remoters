@@ -1,12 +1,13 @@
 //! In-process VideoToolbox hardware video decoder (H.264, HEVC, and AV1) on macOS.
 
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     ptr::{null, null_mut},
-    sync::OnceLock,
+    sync::{Arc, Mutex, OnceLock, Weak},
 };
 
-use anyhow::{Context, Result, anyhow, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use core_foundation::{
     base::{CFType, TCFType},
     boolean::CFBoolean,
@@ -25,16 +26,24 @@ use remoters_core::video::{Codec, Format, ReceivedFrame, nal_units, obu};
 use screencapturekit::cv::CVPixelBuffer;
 
 use super::ffi::{
-    CMBlockBufferCreateWithMemoryBlock, CMBlockBufferReplaceDataBytes, CMSampleBufferCreateReady,
-    CMVideoFormatDescriptionCreate, CMVideoFormatDescriptionCreateFromH264ParameterSets,
+    CM_BLOCK_BUFFER_CUSTOM_BLOCK_SOURCE_VERSION, CMBlockBufferCreateWithMemoryBlock,
+    CMBlockBufferCustomBlockSource, CMSampleBufferCreateReady, CMVideoFormatDescriptionCreate,
+    CMVideoFormatDescriptionCreateFromH264ParameterSets,
     CMVideoFormatDescriptionCreateFromHEVCParameterSets, DecodeCallbacks, Owned, Ref, Time, Timing,
-    VTDecompressionSessionCreate, VTDecompressionSessionDecodeFrame,
-    VTDecompressionSessionInvalidate, VTIsHardwareDecodeSupported, VTSessionSetProperty, check,
-    hdr_color_extension_pairs, kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
+    VT_DECODE_FRAME_ENABLE_ASYNCHRONOUS_DECOMPRESSION, VTDecompressionSessionCreate,
+    VTDecompressionSessionDecodeFrame, VTDecompressionSessionInvalidate,
+    VTDecompressionSessionWaitForAsynchronousFrames, VTIsHardwareDecodeSupported,
+    VTSessionSetProperty, check, hdr_color_extension_pairs,
+    kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms,
+    kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount,
     kVTDecompressionPropertyKey_RealTime,
     kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
 };
 use crate::platform::VideoFrame;
+
+const MAX_POOLED_SAMPLE_BUFFERS: usize = 4;
+const MAX_POOLED_SAMPLE_CAPACITY: usize = 4 * 1024 * 1024;
+const OUTPUT_POOL_MIN_BUFFER_COUNT: i32 = 6;
 
 /// Returns `true` when Apple VideoToolbox reports hardware-accelerated AV1 decode support.
 pub fn supports_av1_hardware_decoder() -> bool {
@@ -83,9 +92,190 @@ pub(super) fn create_av1_format_description(
     })
 }
 
+/// Bounded pool of boxed AVCC/HVCC sample scratch buffers recycled directly from
+/// CoreMedia's `CMBlockBufferCustomBlockSource::free_block` callback so steady-state
+/// H.264/HEVC decoding performs zero heap allocations and zero `CMBlockBuffer` copies.
+#[derive(Default)]
+pub(super) struct SamplePool {
+    // Intentionally stores `Box<PooledBuffer>` so the boxed `ref_con` allocation itself is
+    // reused across `Box::into_raw` / `Box::from_raw` without per-frame heap allocations.
+    #[allow(clippy::vec_box)]
+    buffers: Mutex<Vec<Box<PooledBuffer>>>,
+}
+
+impl SamplePool {
+    pub(super) fn take(self: &Arc<Self>, capacity_hint: usize) -> Box<PooledBuffer> {
+        let reused = self
+            .buffers
+            .lock()
+            .ok()
+            .and_then(|mut buffers| buffers.pop());
+        if let Some(mut buf) = reused {
+            buf.data.clear();
+            if buf.data.capacity() < capacity_hint {
+                buf.data.reserve(capacity_hint);
+            }
+            return buf;
+        }
+        Box::new(PooledBuffer {
+            data: Vec::with_capacity(capacity_hint),
+            pool: Arc::downgrade(self),
+        })
+    }
+
+    fn put(&self, mut buf: Box<PooledBuffer>) {
+        buf.data.clear();
+        if buf.data.capacity() > MAX_POOLED_SAMPLE_CAPACITY {
+            return;
+        }
+        if let Ok(mut buffers) = self.buffers.lock()
+            && buffers.len() < MAX_POOLED_SAMPLE_BUFFERS
+        {
+            buffers.push(buf);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn len(&self) -> usize {
+        self.buffers.lock().map_or(0, |buffers| buffers.len())
+    }
+}
+
+pub(super) struct PooledBuffer {
+    pub(super) data: Vec<u8>,
+    pool: Weak<SamplePool>,
+}
+
+impl PooledBuffer {
+    pub(super) fn recycle(self: Box<Self>) {
+        if let Some(pool) = self.pool.upgrade() {
+            pool.put(self);
+        }
+    }
+}
+
+extern "C" fn free_pooled_block(
+    ref_con: *mut c_void,
+    _doomed_memory_block: *mut c_void,
+    _size_in_bytes: usize,
+) {
+    if !ref_con.is_null() {
+        // SAFETY: `ref_con` came from `Box::into_raw(buf)` in `create_pooled_block_buffer`
+        // and ownership transferred to CoreMedia only when `CMBlockBufferCreateWithMemoryBlock`
+        // returned 0. `SamplePool::put` never panics across the FFI boundary.
+        let buf = unsafe { Box::from_raw(ref_con.cast::<PooledBuffer>()) };
+        buf.recycle();
+    }
+}
+
+extern "C" fn free_arc_slice_block(
+    ref_con: *mut c_void,
+    _doomed_memory_block: *mut c_void,
+    _size_in_bytes: usize,
+) {
+    if !ref_con.is_null() {
+        // SAFETY: `ref_con` came from `Box::into_raw(Box::new(bytes))` in
+        // `create_arc_block_buffer` and ownership transferred to CoreMedia only when
+        // `CMBlockBufferCreateWithMemoryBlock` returned 0.
+        unsafe { drop(Box::from_raw(ref_con.cast::<Arc<[u8]>>())) };
+    }
+}
+
+/// Wraps a `PooledBuffer` in a zero-copy `CMBlockBuffer` backed directly by `buf.data`.
+/// When CoreMedia releases the `CMBlockBuffer`, `free_pooled_block` returns `buf` to its pool.
+pub(super) fn create_pooled_block_buffer(buf: Box<PooledBuffer>) -> Result<(Owned, usize)> {
+    let len = buf.data.len();
+    if len == 0 {
+        buf.recycle();
+        bail!("Empty compressed video sample.");
+    }
+    let raw = Box::into_raw(buf);
+    // SAFETY: `raw` is exclusively owned here and `data` is non-empty, so `as_mut_ptr`
+    // is non-null and valid for `len` bytes until CoreMedia invokes `free_pooled_block`.
+    let memory = unsafe { (*raw).data.as_mut_ptr().cast::<c_void>() };
+    let source = CMBlockBufferCustomBlockSource {
+        version: CM_BLOCK_BUFFER_CUSTOM_BLOCK_SOURCE_VERSION,
+        allocate_block: None,
+        free_block: Some(free_pooled_block),
+        ref_con: raw.cast::<c_void>(),
+    };
+    let mut out = null();
+    // SAFETY: `memory` points to `len` valid bytes owned by `raw`. CoreMedia copies the
+    // fields of `source` before returning and assumes ownership of `raw` only on status 0.
+    let status = unsafe {
+        CMBlockBufferCreateWithMemoryBlock(
+            null(),
+            memory,
+            len,
+            null(),
+            &source,
+            0,
+            len,
+            0,
+            &mut out,
+        )
+    };
+    if status != 0 || out.is_null() {
+        // SAFETY: CoreMedia did not take ownership of `raw`, so reclaim and recycle it.
+        unsafe { Box::from_raw(raw) }.recycle();
+        check(status, "Wrapping a compressed video sample")?;
+        bail!("Wrapping a compressed video sample returned no object.");
+    }
+    Ok((Owned(out), len))
+}
+
+/// Wraps an `Arc<[u8]>` in a zero-copy `CMBlockBuffer` without copying the compressed payload.
+/// CoreMedia holds one `Arc` refcount until `free_arc_slice_block` runs on final release.
+pub(super) fn create_arc_block_buffer(bytes: Arc<[u8]>) -> Result<(Owned, usize)> {
+    let len = bytes.len();
+    ensure!(len > 0, "Empty compressed video sample.");
+    let raw = Box::into_raw(Box::new(bytes));
+    // SAFETY: `raw` is exclusively owned here and its `Arc<[u8]>` is non-empty.
+    // VideoToolbox only reads compressed bitstream bytes; the mutable pointer type is
+    // solely an artifact of CoreMedia's C API signature.
+    let memory = unsafe { (*raw).as_ptr().cast_mut().cast::<c_void>() };
+    let source = CMBlockBufferCustomBlockSource {
+        version: CM_BLOCK_BUFFER_CUSTOM_BLOCK_SOURCE_VERSION,
+        allocate_block: None,
+        free_block: Some(free_arc_slice_block),
+        ref_con: raw.cast::<c_void>(),
+    };
+    let mut out = null();
+    // SAFETY: `memory` points to `len` valid bytes kept alive by `raw`. CoreMedia copies
+    // the fields of `source` before returning and assumes ownership of `raw` only on status 0.
+    let status = unsafe {
+        CMBlockBufferCreateWithMemoryBlock(
+            null(),
+            memory,
+            len,
+            null(),
+            &source,
+            0,
+            len,
+            0,
+            &mut out,
+        )
+    };
+    if status != 0 || out.is_null() {
+        // SAFETY: CoreMedia did not take ownership of `raw`, so drop it here.
+        unsafe { drop(Box::from_raw(raw)) };
+        check(status, "Wrapping a compressed video sample")?;
+        bail!("Wrapping a compressed video sample returned no object.");
+    }
+    Ok((Owned(out), len))
+}
+
+#[derive(Default)]
+struct AsyncDecodeState {
+    completed: Mutex<VecDeque<Result<CVPixelBuffer>>>,
+}
+
 pub(super) struct DecodeSession {
     session: Owned,
     description: Owned,
+    // Declared after `session` so it outlives the VTDecompressionSession on drop.
+    // Held via `Arc` so moving `DecodeSession` never retags the callback context pointer.
+    state: Arc<AsyncDecodeState>,
 }
 
 impl DecodeSession {
@@ -163,13 +353,15 @@ impl DecodeSession {
                 iosurface.as_CFType(),
             ),
         ]);
+        let state = Arc::new(AsyncDecodeState::default());
         let callbacks = DecodeCallbacks {
             callback: decoded,
-            context: null_mut(),
+            context: Arc::as_ptr(&state).cast_mut().cast::<c_void>(),
         };
         let result = Self {
             session: Owned::create("Opening the hardware video decoder", |out| {
                 // SAFETY: VideoToolbox copies the callback record and retains its configuration.
+                // `state` stays alive until after `VTDecompressionSessionInvalidate` in `Drop`.
                 unsafe {
                     VTDecompressionSessionCreate(
                         null(),
@@ -182,41 +374,33 @@ impl DecodeSession {
                 }
             })?,
             description,
+            state,
         };
-        // SAFETY: The session and property value are live for the call.
+        // SAFETY: The session and property values are live for the calls.
+        // Note: Apple's VTDecompressionProperties.h explicitly warns that setting both
+        // `kVTDecompressionPropertyKey_RealTime` and
+        // `kVTDecompressionPropertyKey_MaximizePowerEfficiency` is unsupported and causes
+        // undefined behavior. `MaximizePowerEfficiency` defaults to NULL (false), so we
+        // set `RealTime = true` alone.
         unsafe {
-            VTSessionSetProperty(
+            let _ = VTSessionSetProperty(
                 result.session.0,
                 kVTDecompressionPropertyKey_RealTime,
                 CFBoolean::true_value().as_CFTypeRef().cast(),
+            );
+            // Best-effort output pool sizing so CoreVideo avoids IOSurface reallocation
+            // churn while decoded surfaces are held in PresentQueue and Metal presentation.
+            let min_buffers = CFNumber::from(OUTPUT_POOL_MIN_BUFFER_COUNT);
+            let _ = VTSessionSetProperty(
+                result.session.0,
+                kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount,
+                min_buffers.as_CFTypeRef().cast(),
             );
         }
         Ok(result)
     }
 
-    fn decode(&self, bytes: &[u8], timestamp: u64) -> Result<Option<VideoFrame>> {
-        let length = bytes.len();
-        let block = Owned::create("Allocating a compressed video sample", |out| {
-            // SAFETY: A null block requests Core Media-owned storage of the given size.
-            unsafe {
-                CMBlockBufferCreateWithMemoryBlock(
-                    null(),
-                    null_mut(),
-                    length,
-                    null(),
-                    null(),
-                    0,
-                    length,
-                    0,
-                    out,
-                )
-            }
-        })?;
-        // SAFETY: The allocated buffer is exactly large enough for the compressed bytes.
-        check(
-            unsafe { CMBlockBufferReplaceDataBytes(bytes.as_ptr(), block.0, 0, length) },
-            "Filling the compressed video sample",
-        )?;
+    fn submit_async(&self, block: Owned, length: usize, timestamp: u64) -> Result<()> {
         let timing = Timing {
             duration: Time::INVALID,
             presentation: Time::ticks(i64::try_from(timestamp)?),
@@ -238,86 +422,137 @@ impl DecodeSession {
                 )
             }
         })?;
-        let mut output = None::<Result<CVPixelBuffer>>;
-        // SAFETY: With both asynchronous and temporal processing flags clear, the
-        // callback completes before this call returns. The output slot remains live.
+        // SAFETY: `VT_DECODE_FRAME_ENABLE_ASYNCHRONOUS_DECOMPRESSION` allows VideoToolbox
+        // to decode asynchronously while retaining `sample.0` (and its zero-copy `block.0`)
+        // until decode completes; `kVTDecodeFrame_EnableTemporalProcessing` stays clear so
+        // frames are never delayed for reordering. Callback state is owned by `self.state`.
         let status = unsafe {
             VTDecompressionSessionDecodeFrame(
                 self.session.0,
                 sample.0,
-                0,
-                std::ptr::from_mut(&mut output).cast(),
+                VT_DECODE_FRAME_ENABLE_ASYNCHRONOUS_DECOMPRESSION,
+                null_mut(),
                 null_mut(),
             )
         };
-        check(status, "Submitting a compressed video frame")?;
-        let Some(surface) = output.transpose()? else {
+        check(status, "Submitting a compressed video frame")
+    }
+
+    fn wait_for_asynchronous_frames(&self) -> Result<()> {
+        // SAFETY: `self.session` is valid and `self.state` outlives any running callbacks.
+        check(
+            unsafe { VTDecompressionSessionWaitForAsynchronousFrames(self.session.0) },
+            "Waiting for asynchronous video frames",
+        )
+    }
+
+    fn try_recv_decoded(&self) -> Result<Option<VideoFrame>> {
+        let next = self
+            .state
+            .completed
+            .lock()
+            .map_err(|_| anyhow!("Hardware video decoder callback state was poisoned."))?
+            .pop_front();
+        let Some(surface) = next.transpose()? else {
             return Ok(None);
         };
-        let width = u32::try_from(surface.width())?;
-        let height = u32::try_from(surface.height())?;
-        ensure!(
-            Format::supports_dimensions(width, height),
-            "Unsupported decoded video dimensions."
-        );
-        let pixel_format = surface.pixel_format();
-        ensure!(
-            [
-                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
-                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
-                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
-                kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
-            ]
-            .contains(&pixel_format),
-            "VideoToolbox did not return a GPU-compatible NV12/P010 surface ({pixel_format:#x}).",
-        );
-        Ok(Some(VideoFrame {
-            surface,
-            width,
-            height,
-        }))
+        validate_surface(surface).map(Some)
+    }
+
+    fn flush(&self) -> Result<Vec<VideoFrame>> {
+        self.wait_for_asynchronous_frames()?;
+        let mut drained = Vec::new();
+        while let Some(frame) = self.try_recv_decoded()? {
+            drained.push(frame);
+        }
+        Ok(drained)
+    }
+
+    fn decode_block(&self, block: Owned, length: usize, timestamp: u64) -> Result<Option<VideoFrame>> {
+        self.submit_async(block, length, timestamp)?;
+        self.wait_for_asynchronous_frames()?;
+        self.try_recv_decoded()
     }
 }
 
 impl Drop for DecodeSession {
     fn drop(&mut self) {
-        // SAFETY: The session is retained in this object and every submission is synchronous.
-        unsafe { VTDecompressionSessionInvalidate(self.session.0) };
+        // SAFETY: Drain all in-flight asynchronous callbacks and invalidate the session
+        // before `self.session` is released and before `self.state` is dropped.
+        unsafe {
+            let _ = VTDecompressionSessionWaitForAsynchronousFrames(self.session.0);
+            VTDecompressionSessionInvalidate(self.session.0);
+        }
     }
 }
 
+fn validate_surface(surface: CVPixelBuffer) -> Result<VideoFrame> {
+    let width = u32::try_from(surface.width())?;
+    let height = u32::try_from(surface.height())?;
+    ensure!(
+        Format::supports_dimensions(width, height),
+        "Unsupported decoded video dimensions."
+    );
+    let pixel_format = surface.pixel_format();
+    ensure!(
+        [
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
+        ]
+        .contains(&pixel_format),
+        "VideoToolbox did not return a GPU-compatible NV12/P010 surface ({pixel_format:#x}).",
+    );
+    Ok(VideoFrame {
+        surface,
+        width,
+        height,
+    })
+}
+
 extern "C" fn decoded(
-    _: *mut c_void,
-    source: *mut c_void,
+    context: *mut c_void,
+    _source: *mut c_void,
     status: i32,
-    _: u32,
+    _info_flags: u32,
     image: Ref,
-    _: Time,
-    _: Time,
+    _presentation: Time,
+    _duration: Time,
 ) {
-    if source.is_null() {
+    // SAFETY: `DecodeSession` keeps `self.state` alive until after
+    // `VTDecompressionSessionWaitForAsynchronousFrames` and `VTDecompressionSessionInvalidate`.
+    let Some(state) = (unsafe { context.cast::<AsyncDecodeState>().as_ref() }) else {
         return;
-    }
-    // SAFETY: The synchronous submitter supplied this slot. Retain the image before
-    // returning from the callback so Core Video can keep it until the GPU is done.
-    let output = unsafe { &mut *source.cast::<Option<Result<CVPixelBuffer>>>() };
-    if status != 0 {
-        *output = Some(Err(anyhow!(
+    };
+    let item = if status != 0 {
+        Some(Err(anyhow!(
             "Hardware video decoder returned status {status}."
-        )));
-    } else if let Some(image) = unsafe { CVPixelBuffer::from_raw_borrowed(image.cast_mut()) } {
-        *output = Some(Ok(image));
+        )))
+    } else if image.is_null() {
+        None
+    } else {
+        // SAFETY: Retain the borrowed CVPixelBuffer before returning from the callback so
+        // Core Video keeps it alive until the GPU is done with it.
+        unsafe { CVPixelBuffer::from_raw_borrowed(image.cast_mut()) }.map(Ok)
+    };
+    if let Some(item) = item
+        && let Ok(mut completed) = state.completed.lock()
+    {
+        completed.push_back(item);
     }
 }
 
 #[derive(Default)]
 pub struct Decoder {
+    // Declared before `sample_pool` so `DecodeSession::drop` drains VT and releases all
+    // outstanding zero-copy CMBlockBuffers before the pool drops.
     session: Option<DecodeSession>,
     codec: Option<Codec>,
     format: Option<Format>,
     parameters: Vec<Vec<u8>>,
     av1c: Vec<u8>,
-    sample: Vec<u8>,
+    sample_pool: Arc<SamplePool>,
 }
 
 impl Decoder {
@@ -330,13 +565,60 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, frame: &ReceivedFrame) -> Result<Option<VideoFrame>> {
+        let Some((block, length)) = self.prepare_frame(frame)? else {
+            return Ok(None);
+        };
+        self.session
+            .as_ref()
+            .context("The hardware decoder is unavailable.")?
+            .decode_block(block, length, frame.rtp_timestamp)
+    }
+
+    /// Submits a frame to VideoToolbox asynchronously without blocking on completion.
+    /// Pair with `try_recv_decoded()` while more frames are queued and `flush()` when idle
+    /// so the final frame before a static screen is never held waiting for the next packet.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn submit_async(&mut self, frame: &ReceivedFrame) -> Result<()> {
+        let Some((block, length)) = self.prepare_frame(frame)? else {
+            return Ok(());
+        };
+        self.session
+            .as_ref()
+            .context("The hardware decoder is unavailable.")?
+            .submit_async(block, length, frame.rtp_timestamp)
+    }
+
+    /// Pops one completed frame from the asynchronous VideoToolbox callback queue without blocking.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn try_recv_decoded(&mut self) -> Result<Option<VideoFrame>> {
+        let Some(session) = self.session.as_ref() else {
+            return Ok(None);
+        };
+        session.try_recv_decoded()
+    }
+
+    /// Waits for all in-flight asynchronous VideoToolbox frames and returns them in order.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn flush(&mut self) -> Result<Vec<VideoFrame>> {
+        let Some(session) = self.session.as_ref() else {
+            return Ok(Vec::new());
+        };
+        session.flush()
+    }
+
+    #[cfg(test)]
+    pub(super) fn pooled_sample_count(&self) -> usize {
+        self.sample_pool.len()
+    }
+
+    fn prepare_frame(&mut self, frame: &ReceivedFrame) -> Result<Option<(Owned, usize)>> {
         if frame.codec == Codec::Av1 {
-            return self.decode_av1(frame);
+            return self.prepare_av1_frame(frame);
         }
         let mut parameters = [None, None, None];
         let mut picture = false;
         let mut keyframe = false;
-        self.sample.clear();
+        let mut sample = self.sample_pool.take(frame.bytes.len().saturating_add(16));
         for nal in nal_units(&frame.bytes) {
             let (index, video, idr) = match frame.codec {
                 Codec::H264 => match nal[0] & 0x1f {
@@ -347,7 +629,7 @@ impl Decoder {
                 },
                 Codec::Hevc => match (nal[0] >> 1) & 0x3f {
                     kind @ 32..=34 => (Some(usize::from(kind - 32)), false, false),
-                    kind @ 0..=31 => (None, true, matches!(kind, 19 | 20 | 21)),
+                    kind @ 0..=31 => (None, true, matches!(kind, 19..=21)),
                     _ => (None, false, false),
                 },
                 Codec::Av1 => unreachable!(),
@@ -355,14 +637,16 @@ impl Decoder {
             if let Some(index) = index {
                 parameters[index] = Some(nal);
             } else {
-                self.sample
+                sample
+                    .data
                     .extend_from_slice(&u32::try_from(nal.len())?.to_be_bytes());
-                self.sample.extend_from_slice(nal);
+                sample.data.extend_from_slice(nal);
             }
             picture |= video;
             keyframe |= idr;
         }
         if !picture {
+            sample.recycle();
             return Ok(None);
         }
         let count = match frame.codec {
@@ -391,15 +675,13 @@ impl Decoder {
             self.av1c.clear();
         }
         if self.codec != Some(frame.codec) {
+            sample.recycle();
             return Ok(None);
         }
-        self.session
-            .as_ref()
-            .context("The hardware decoder is unavailable.")?
-            .decode(&self.sample, frame.rtp_timestamp)
+        create_pooled_block_buffer(sample).map(Some)
     }
 
-    fn decode_av1(&mut self, frame: &ReceivedFrame) -> Result<Option<VideoFrame>> {
+    fn prepare_av1_frame(&mut self, frame: &ReceivedFrame) -> Result<Option<(Owned, usize)>> {
         let is_keyframe = obu::inspect_av1(&frame.bytes)?;
         if is_keyframe {
             let seq = obu::extract_sequence_header(&frame.bytes)
@@ -423,9 +705,6 @@ impl Decoder {
         if self.codec != Some(Codec::Av1) {
             return Ok(None);
         }
-        self.session
-            .as_ref()
-            .context("The hardware decoder is unavailable.")?
-            .decode(&frame.bytes, frame.rtp_timestamp)
+        create_arc_block_buffer(Arc::clone(&frame.bytes)).map(Some)
     }
 }

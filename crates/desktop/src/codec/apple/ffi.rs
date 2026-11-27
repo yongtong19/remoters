@@ -15,6 +15,21 @@ use core_video::image_buffer::{
 
 pub(super) type Ref = *const c_void;
 pub(super) const RTP_CLOCK: i32 = 90_000;
+pub(super) const CM_BLOCK_BUFFER_CUSTOM_BLOCK_SOURCE_VERSION: u32 = 0;
+pub(super) const VT_DECODE_FRAME_ENABLE_ASYNCHRONOUS_DECOMPRESSION: u32 = 1 << 0;
+
+pub(super) type CMBlockBufferAllocateCallback = extern "C" fn(*mut c_void, usize) -> *mut c_void;
+pub(super) type CMBlockBufferFreeCallback = extern "C" fn(*mut c_void, *mut c_void, usize);
+
+/// Matches CoreMedia's `#pragma pack(push, 4)` layout for `CMBlockBufferCustomBlockSource`
+/// (28 bytes, 4-byte alignment on 64-bit macOS).
+#[repr(C, packed(4))]
+pub(super) struct CMBlockBufferCustomBlockSource {
+    pub(super) version: u32,
+    pub(super) allocate_block: Option<CMBlockBufferAllocateCallback>,
+    pub(super) free_block: Option<CMBlockBufferFreeCallback>,
+    pub(super) ref_con: *mut c_void,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -123,17 +138,11 @@ unsafe extern "C" {
         memory: *mut c_void,
         length: usize,
         block_allocator: Ref,
-        source: Ref,
+        source: *const CMBlockBufferCustomBlockSource,
         offset: usize,
         data_length: usize,
         flags: u32,
         result: *mut Ref,
-    ) -> i32;
-    pub(super) fn CMBlockBufferReplaceDataBytes(
-        source: *const u8,
-        block: Ref,
-        offset: usize,
-        length: usize,
     ) -> i32;
     pub(super) fn CMSampleBufferCreateReady(
         allocator: Ref,
@@ -179,6 +188,8 @@ unsafe extern "C" {
     pub(super) static kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder:
         CFStringRef;
     pub(super) static kVTDecompressionPropertyKey_RealTime: CFStringRef;
+    pub(super) static kVTDecompressionPropertyKey_OutputPoolRequestedMinimumBufferCount:
+        CFStringRef;
     pub(super) static kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder:
         CFStringRef;
     pub(super) static kVTVideoEncoderSpecification_EnableLowLatencyRateControl: CFStringRef;
@@ -217,6 +228,7 @@ unsafe extern "C" {
         source: *mut c_void,
         info: *mut u32,
     ) -> i32;
+    pub(super) fn VTDecompressionSessionWaitForAsynchronousFrames(session: Ref) -> i32;
     pub(super) fn VTDecompressionSessionInvalidate(session: Ref);
 
     pub(super) fn VTCompressionSessionCreate(

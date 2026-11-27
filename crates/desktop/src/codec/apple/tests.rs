@@ -1,12 +1,23 @@
 //! Unit tests for VideoToolbox rate control, PTS clamping, encoding, and AV1 decode setup.
 
-use core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
-use remoters_core::video::{Codec, Format, obu};
+use std::{
+    mem::{align_of, offset_of, size_of},
+    sync::Arc,
+};
+
+use core_video::pixel_buffer::{
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+};
+use remoters_core::video::{Codec, Format, ReceivedFrame, obu};
 use screencapturekit::cv::CVPixelBuffer;
 
 use super::{
-    decoder::{DecodeSession, create_av1_format_description, supports_av1_hardware_decoder},
+    decoder::{
+        DecodeSession, Decoder, SamplePool, create_arc_block_buffer, create_av1_format_description,
+        create_pooled_block_buffer, supports_av1_hardware_decoder,
+    },
     encoder::HardwareEncoder,
+    ffi::{CMBlockBufferCopyDataBytes, CMBlockBufferCustomBlockSource, CMBlockBufferGetDataLength},
     rate_control::{DATA_RATE_LIMIT_WINDOW_SECS, PtsClamper, data_rate_limits},
 };
 
@@ -213,5 +224,192 @@ fn av1_hardware_decode_probe_and_av1c_format_work() {
             .expect("M3/M4 hardware AV1 SDR DecodeSession should open cleanly");
         DecodeSession::new_av1(&av1c_hdr, 1920, 1080, true)
             .expect("M3/M4 hardware AV1 HDR10 DecodeSession should open cleanly");
+    }
+}
+
+#[test]
+fn cm_block_buffer_custom_block_source_matches_coremedia_abi() {
+    // CoreMedia wraps CMBlockBufferCustomBlockSource in `#pragma pack(push, 4)`.
+    assert_eq!(size_of::<CMBlockBufferCustomBlockSource>(), 28);
+    assert_eq!(align_of::<CMBlockBufferCustomBlockSource>(), 4);
+    assert_eq!(offset_of!(CMBlockBufferCustomBlockSource, version), 0);
+    assert_eq!(offset_of!(CMBlockBufferCustomBlockSource, allocate_block), 4);
+    assert_eq!(offset_of!(CMBlockBufferCustomBlockSource, free_block), 12);
+    assert_eq!(offset_of!(CMBlockBufferCustomBlockSource, ref_con), 20);
+}
+
+#[test]
+fn zero_copy_cm_block_buffer_preserves_bytes_and_releases_cleanly() {
+    // 1. Arc<[u8]> zero-copy path (used by AV1): refcount increments while live and drops on release.
+    let empty_arc: Arc<[u8]> = Arc::from(Vec::<u8>::new());
+    assert!(create_arc_block_buffer(Arc::clone(&empty_arc)).is_err());
+    assert_eq!(Arc::strong_count(&empty_arc), 1);
+
+    for i in 0..200u8 {
+        let payload: Arc<[u8]> = Arc::from(vec![i; 4096 + usize::from(i)]);
+        assert_eq!(Arc::strong_count(&payload), 1);
+        let (block, len) =
+            create_arc_block_buffer(Arc::clone(&payload)).expect("zero-copy Arc CMBlockBuffer");
+        assert_eq!(len, payload.len());
+        assert_eq!(Arc::strong_count(&payload), 2);
+
+        let mut roundtrip = vec![0u8; len];
+        // SAFETY: `block` is a valid CMBlockBuffer of length `len`.
+        unsafe {
+            assert_eq!(CMBlockBufferGetDataLength(block.0), len);
+            assert_eq!(
+                CMBlockBufferCopyDataBytes(block.0, 0, len, roundtrip.as_mut_ptr()),
+                0
+            );
+        }
+        assert_eq!(roundtrip.as_slice(), &*payload);
+        drop(block);
+        assert_eq!(
+            Arc::strong_count(&payload),
+            1,
+            "CoreMedia FreeBlock must release the Arc refcount on finalization"
+        );
+    }
+
+    // 2. PooledBuffer zero-copy path (used by H.264/HEVC): buffer recycles back to SamplePool.
+    let pool = Arc::new(SamplePool::default());
+    let empty_buf = pool.take(64);
+    assert!(create_pooled_block_buffer(empty_buf).is_err());
+    assert_eq!(pool.len(), 1);
+
+    let mut first_ptr = None;
+    for i in 0..150u8 {
+        let mut buf = pool.take(2048);
+        buf.data.extend_from_slice(&[i ^ 0x5a; 2048]);
+        let ptr = buf.data.as_ptr();
+        if let Some(expected_ptr) = first_ptr {
+            assert_eq!(
+                ptr, expected_ptr,
+                "PooledBuffer should reuse the exact backing allocation across frames"
+            );
+        } else {
+            first_ptr = Some(ptr);
+        }
+        let (block, len) = create_pooled_block_buffer(buf).expect("zero-copy pooled CMBlockBuffer");
+        assert_eq!(len, 2048);
+        assert_eq!(pool.len(), 0);
+
+        let mut roundtrip = vec![0u8; len];
+        // SAFETY: `block` is a valid CMBlockBuffer of length `len`.
+        unsafe {
+            assert_eq!(CMBlockBufferGetDataLength(block.0), len);
+            assert_eq!(
+                CMBlockBufferCopyDataBytes(block.0, 0, len, roundtrip.as_mut_ptr()),
+                0
+            );
+        }
+        assert!(roundtrip.iter().all(|&b| b == (i ^ 0x5a)));
+        drop(block);
+        assert_eq!(
+            pool.len(),
+            1,
+            "CoreMedia FreeBlock must recycle PooledBuffer back to SamplePool"
+        );
+    }
+
+    // 3. Dropping SamplePool before an outstanding CMBlockBuffer must not crash or leak.
+    let orphan_pool = Arc::new(SamplePool::default());
+    let mut orphan_buf = orphan_pool.take(128);
+    orphan_buf.data.extend_from_slice(&[0xab; 128]);
+    let (orphan_block, _) =
+        create_pooled_block_buffer(orphan_buf).expect("orphan zero-copy CMBlockBuffer");
+    drop(orphan_pool);
+    drop(orphan_block);
+}
+
+#[test]
+fn hardware_decoder_decodes_h264_and_hevc_over_120_frames_with_zero_copy_and_async_pipeline() {
+    let surface = CVPixelBuffer::create(320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        .expect("NV12 pixel buffer");
+
+    for codec in [Codec::H264, Codec::Hevc] {
+        let format = Format {
+            codec,
+            width: 320,
+            height: 180,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let mut encoder = HardwareEncoder::new(format, 8_000_000)
+            .expect("macOS VideoToolbox hardware encoder should initialize");
+        let mut encoded_frames = Vec::with_capacity(120);
+        for index in 0..120u64 {
+            let bytes = encoder
+                .encode(&surface, index * 1_500, index % 30 == 0)
+                .expect("encode frame")
+                .expect("encoded output");
+            encoded_frames.push(ReceivedFrame {
+                codec,
+                rtp_timestamp: index * 1_500,
+                host_latency_us: 0,
+                bytes: Arc::from(bytes),
+            });
+        }
+
+        // 1. Synchronous-return `decode()` path (used by viewer.rs) across 120 frames.
+        let mut decoder = Decoder::with_format(format);
+        for (index, frame) in encoded_frames.iter().enumerate() {
+            let decoded = decoder
+                .decode(frame)
+                .unwrap_or_else(|err| panic!("decode {codec:?} frame {index} failed: {err:#}"))
+                .unwrap_or_else(|| panic!("{codec:?} frame {index} produced no VideoFrame"));
+            assert_eq!(decoded.width, 320);
+            assert_eq!(decoded.height, 180);
+            assert!(
+                [
+                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                    kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                ]
+                .contains(&decoded.surface.pixel_format()),
+                "unexpected decoded pixel format {:#x}",
+                decoded.surface.pixel_format()
+            );
+        }
+        assert!(
+            decoder.pooled_sample_count() >= 1,
+            "SamplePool should retain recycled AVCC/HVCC buffer(s) after 120 {codec:?} frames"
+        );
+        drop(decoder);
+
+        // 2. Overlapped async pipelining (`submit_async` + `try_recv_decoded` + `flush`).
+        let mut async_decoder = Decoder::with_format(format);
+        let mut total_decoded = 0usize;
+        for chunk in encoded_frames[..60].chunks(4) {
+            for frame in chunk {
+                async_decoder
+                    .submit_async(frame)
+                    .expect("submit_async should accept valid frame");
+            }
+            while let Some(decoded) = async_decoder
+                .try_recv_decoded()
+                .expect("try_recv_decoded should succeed")
+            {
+                assert_eq!(decoded.width, 320);
+                assert_eq!(decoded.height, 180);
+                total_decoded += 1;
+            }
+            for decoded in async_decoder.flush().expect("flush should drain in-flight") {
+                assert_eq!(decoded.width, 320);
+                assert_eq!(decoded.height, 180);
+                total_decoded += 1;
+            }
+        }
+        assert_eq!(
+            total_decoded, 60,
+            "async pipeline must emit every submitted {codec:?} frame without loss"
+        );
+
+        // 3. Session teardown immediately after submitting async frames (no explicit flush).
+        for frame in &encoded_frames[..4] {
+            async_decoder
+                .submit_async(frame)
+                .expect("submit_async before drop");
+        }
+        drop(async_decoder);
     }
 }
