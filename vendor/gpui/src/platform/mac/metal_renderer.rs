@@ -15,8 +15,9 @@ use cocoa::{
 use core_foundation::base::TCFType;
 use core_graphics::color_space::{CGColorSpace, kCGColorSpaceExtendedSRGB};
 use core_video::{
-    metal_texture::CVMetalTextureGetTexture, metal_texture_cache::CVMetalTextureCache,
-    pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    metal_texture::{CVMetalTexture, CVMetalTextureGetTexture},
+    metal_texture_cache::CVMetalTextureCache,
+    pixel_buffer::{CVPixelBuffer, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange},
 };
 use foreign_types::{ForeignType, ForeignTypeRef};
 use metal::{
@@ -75,6 +76,12 @@ impl Default for InstanceBufferPool {
 pub(crate) struct InstanceBuffer {
     metal_buffer: metal::Buffer,
     size: usize,
+}
+
+struct RetainedSurface {
+    _pixel_buffer: CVPixelBuffer,
+    _y_texture: CVMetalTexture,
+    _cb_cr_texture: CVMetalTexture,
 }
 
 impl InstanceBufferPool {
@@ -151,6 +158,11 @@ impl MetalRenderer {
         layer.set_device(&device);
         layer.set_pixel_format(RENDER_TARGET_PIXEL_FORMAT);
         layer.set_opaque(false);
+        // Keep triple-buffered drawables (maximumDrawableCount = 3): with
+        // allowsNextDrawableTimeout = NO, double-buffering (2) can stall the main
+        // thread in next_drawable() during ProMotion 120 Hz overlap or live window
+        // resize transactions, while GPUI's vsync-paced redraw loop and latest-frame
+        // video mailbox prevent multi-frame swapchain buildup.
         layer.set_maximum_drawable_count(3);
         unsafe {
             if let Some(colorspace) = CGColorSpace::create_with_name(kCGColorSpaceExtendedSRGB) {
@@ -395,13 +407,18 @@ impl MetalRenderer {
                 self.draw_primitives(scene, &mut instance_buffer, drawable, viewport_size);
 
             match command_buffer {
-                Ok(command_buffer) => {
+                Ok((command_buffer, retained_surfaces)) => {
                     let instance_buffer_pool = self.instance_buffer_pool.clone();
                     let instance_buffer = Cell::new(Some(instance_buffer));
+                    let retained_surfaces = Cell::new(Some(retained_surfaces));
                     let block = ConcreteBlock::new(move |_| {
                         if let Some(instance_buffer) = instance_buffer.take() {
                             instance_buffer_pool.lock().release(instance_buffer);
                         }
+                        // Release CVMetalTexture and CVPixelBuffer references only after
+                        // the GPU finishes sampling them so VideoToolbox cannot recycle
+                        // an IOSurface mid-draw.
+                        drop(retained_surfaces.take());
                     });
                     let block = block.copy();
                     command_buffer.add_completed_handler(&block);
@@ -443,11 +460,12 @@ impl MetalRenderer {
         instance_buffer: &mut InstanceBuffer,
         drawable: &metal::MetalDrawableRef,
         viewport_size: Size<DevicePixels>,
-    ) -> Result<metal::CommandBuffer> {
+    ) -> Result<(metal::CommandBuffer, Vec<RetainedSurface>)> {
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue.new_command_buffer();
         let alpha = if self.layer.is_opaque() { 1. } else { 0. };
         let mut instance_offset = 0;
+        let mut retained_surfaces = Vec::new();
 
         let mut command_encoder = new_command_encoder(
             command_buffer,
@@ -542,6 +560,7 @@ impl MetalRenderer {
                     &mut instance_offset,
                     viewport_size,
                     command_encoder,
+                    &mut retained_surfaces,
                 ),
             };
             if !ok {
@@ -565,7 +584,7 @@ impl MetalRenderer {
             location: 0,
             length: instance_offset as NSUInteger,
         });
-        Ok(command_buffer.to_owned())
+        Ok((command_buffer.to_owned(), retained_surfaces))
     }
 
     fn draw_paths_to_intermediate(
@@ -1084,10 +1103,13 @@ impl MetalRenderer {
         instance_offset: &mut usize,
         viewport_size: Size<DevicePixels>,
         command_encoder: &metal::RenderCommandEncoderRef,
+        retained_surfaces: &mut Vec<RetainedSurface>,
     ) -> bool {
         if surfaces.is_empty() {
             return true;
         }
+        // Evict unreferenced CoreVideo texture cache entries from completed frames.
+        self.core_video_texture_cache.flush(0);
         command_encoder.set_vertex_buffer(
             SurfaceInputIndex::Vertices as u64,
             Some(&self.unit_vertices),
@@ -1218,6 +1240,11 @@ impl MetalRenderer {
             }
 
             command_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
+            retained_surfaces.push(RetainedSurface {
+                _pixel_buffer: surface.image_buffer.clone(),
+                _y_texture: y_texture,
+                _cb_cr_texture: cb_cr_texture,
+            });
             *instance_offset = next_offset;
         }
         true

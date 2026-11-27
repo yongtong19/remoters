@@ -107,6 +107,11 @@ impl DirectXRendererDevices {
             device,
             device_context,
         } = directx_devices;
+        // Best-effort: limit DXGI swapchain queuing latency to 1 frame so interactive
+        // remote-desktop surfaces do not pile up behind multiple queued presents.
+        if let Ok(dxgi_device1) = device.cast::<IDXGIDevice1>() {
+            unsafe { dxgi_device1.SetMaximumFrameLatency(1) }.log_err();
+        }
         let dxgi_device = if disable_direct_composition {
             None
         } else {
