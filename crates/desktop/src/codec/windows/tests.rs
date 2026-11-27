@@ -43,8 +43,8 @@ use super::{
 fn mft_vbv_and_max_bitrate_headroom() {
     // 20 Mbps @ 60 fps => (20M / 60) * 5 / 8 = 208,333 bytes
     assert_eq!(mft_vbv_buffer_bytes(20_000_000, 60), 208_333);
-    // 50 Mbps @ 60 fps => 520,833 -> clamped to 512 KiB
-    assert_eq!(mft_vbv_buffer_bytes(50_000_000, 60), 512 * 1024);
+    // 50 Mbps @ 60 fps => (50M / 60) * 5 / 8 = 520,833 bytes (< 512 KiB ceiling)
+    assert_eq!(mft_vbv_buffer_bytes(50_000_000, 60), 520_833);
     // Floor clamp at 64 KiB
     assert_eq!(mft_vbv_buffer_bytes(5_000_000, 120), 64 * 1024);
     // Ceiling clamp at 512 KiB
