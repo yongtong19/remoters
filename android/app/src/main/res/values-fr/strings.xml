@@ -106,6 +106,8 @@
     <string name="stat_e2e_latency">Latence E2E</string>
     <string name="stat_encode_decode">Encodage / Décodage</string>
     <string name="stat_queue_jitter">File / Gigue</string>
+    <string name="stat_transport">Transport</string>
+    <string name="stat_present">Prés p95 / File</string>
     <string name="stat_rtt_loss">RTT / Perte</string>
     <string name="stat_drops">Images perdues</string>
     <string name="stat_fps">IPS</string>

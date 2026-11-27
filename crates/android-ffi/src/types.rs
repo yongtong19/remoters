@@ -67,6 +67,16 @@ struct DiscoveryOkResponse {
 
 const ROLLING_SAMPLE_CAPACITY: usize = 128;
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TransportSnapshot {
+    pub(crate) rtt: Duration,
+    pub(crate) lost_packets: u64,
+    pub(crate) udp_video_active: bool,
+    pub(crate) supports_rfi: bool,
+    pub(crate) fec_recovered_frames: u64,
+    pub(crate) fec_erased_frames: u64,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionStatsDto {
@@ -86,6 +96,11 @@ struct SessionStatsDto {
     e2e_p95_ms: f64,
     jitter_ms: f64,
     lost_packets: u64,
+    udp_video_active: bool,
+    supports_rfi: bool,
+    rfi_recovery_frames: u64,
+    fec_recovered_frames: u64,
+    fec_erased_frames: u64,
 }
 
 pub(crate) fn error_json(error: impl std::fmt::Display) -> String {
@@ -185,6 +200,7 @@ pub(crate) struct StatsAccumulator {
     window_start: Instant,
     frames: u64,
     video_bytes: u64,
+    rfi_recovery_frames: u64,
     encode_us_sum: u64,
     encode_samples: u64,
     e2e_us_sum: u64,
@@ -207,6 +223,7 @@ impl StatsAccumulator {
             window_start: Instant::now(),
             frames: 0,
             video_bytes: 0,
+            rfi_recovery_frames: 0,
             encode_us_sum: 0,
             encode_samples: 0,
             e2e_us_sum: 0,
@@ -223,9 +240,18 @@ impl StatsAccumulator {
         }
     }
 
-    pub(crate) fn record_frame(&mut self, bytes: usize, host_latency_us: u32, rtt: Duration) {
+    pub(crate) fn record_frame(
+        &mut self,
+        bytes: usize,
+        host_latency_us: u32,
+        rtt: Duration,
+        rfi_recovery: bool,
+    ) {
         self.frames += 1;
         self.video_bytes += bytes as u64;
+        if rfi_recovery {
+            self.rfi_recovery_frames = self.rfi_recovery_frames.saturating_add(1);
+        }
         let host = u64::from(host_latency_us);
         if host > 0 {
             self.encode_us_sum += host;
@@ -243,12 +269,12 @@ impl StatsAccumulator {
         self.e2e_ring.push(total_us);
     }
 
-    pub(crate) fn flush_json(&mut self, now: Instant, rtt: Duration, lost_packets: u64) -> String {
+    pub(crate) fn flush_json(&mut self, now: Instant, transport: TransportSnapshot) -> String {
         let elapsed = now.saturating_duration_since(self.window_start);
         let secs = elapsed.as_secs_f64().max(0.001);
         let fps = self.frames as f64 / secs;
         let video_bps = (self.video_bytes as f64 * 8.0) / secs;
-        let rtt_us = rtt.as_micros() as u64;
+        let rtt_us = transport.rtt.as_micros() as u64;
         if self.frames == 0 && rtt_us > 0 {
             self.rtt_ring.push(rtt_us);
         }
@@ -286,14 +312,19 @@ impl StatsAccumulator {
             hdr: self.format.hdr,
             fps,
             video_bps,
-            rtt_ms: rtt.as_secs_f64() * 1000.0,
+            rtt_ms: transport.rtt.as_secs_f64() * 1000.0,
             rtt_p95_ms: self.last_rtt_p95_ms,
             encode_ms: self.last_encode_ms,
             encode_p95_ms: self.last_encode_p95_ms,
             e2e_ms: self.last_e2e_ms,
             e2e_p95_ms: self.last_e2e_p95_ms,
             jitter_ms: self.last_jitter_ms,
-            lost_packets,
+            lost_packets: transport.lost_packets,
+            udp_video_active: transport.udp_video_active,
+            supports_rfi: transport.supports_rfi,
+            rfi_recovery_frames: self.rfi_recovery_frames,
+            fec_recovered_frames: transport.fec_recovered_frames,
+            fec_erased_frames: transport.fec_erased_frames,
         };
         serde_json::to_string(&dto).unwrap_or_else(|error| error_json(error))
     }
@@ -372,11 +403,17 @@ mod tests {
             hdr: false,
         });
         let t0 = stats.window_start;
-        stats.record_frame(125_000, 4_500, Duration::from_millis(12));
+        stats.record_frame(125_000, 4_500, Duration::from_millis(12), true);
         let json = stats.flush_json(
             t0 + Duration::from_millis(500),
-            Duration::from_millis(12),
-            3,
+            TransportSnapshot {
+                rtt: Duration::from_millis(12),
+                lost_packets: 3,
+                udp_video_active: true,
+                supports_rfi: true,
+                fec_recovered_frames: 4,
+                fec_erased_frames: 1,
+            },
         );
         let parsed: Value = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed["ok"], true);
@@ -386,6 +423,11 @@ mod tests {
         assert_eq!(parsed["codec"], "HEVC");
         assert_eq!(parsed["hdr"], false);
         assert_eq!(parsed["lostPackets"], 3);
+        assert_eq!(parsed["udpVideoActive"], true);
+        assert_eq!(parsed["supportsRfi"], true);
+        assert_eq!(parsed["rfiRecoveryFrames"], 1);
+        assert_eq!(parsed["fecRecoveredFrames"], 4);
+        assert_eq!(parsed["fecErasedFrames"], 1);
         assert!((parsed["fps"].as_f64().unwrap() - 2.0).abs() < 0.01);
         assert!((parsed["videoBps"].as_f64().unwrap() - 2_000_000.0).abs() < 1.0);
         assert!((parsed["rttMs"].as_f64().unwrap() - 12.0).abs() < 0.01);
@@ -404,12 +446,24 @@ mod tests {
             hdr: true,
         });
         let t1 = av1_hdr_stats.window_start;
-        av1_hdr_stats.record_frame(200_000, 2_000, Duration::from_millis(6));
-        let av1_json =
-            av1_hdr_stats.flush_json(t1 + Duration::from_millis(500), Duration::from_millis(6), 0);
+        av1_hdr_stats.record_frame(200_000, 2_000, Duration::from_millis(6), false);
+        let av1_json = av1_hdr_stats.flush_json(
+            t1 + Duration::from_millis(500),
+            TransportSnapshot {
+                rtt: Duration::from_millis(6),
+                lost_packets: 0,
+                udp_video_active: false,
+                supports_rfi: false,
+                fec_recovered_frames: 0,
+                fec_erased_frames: 0,
+            },
+        );
         let av1_parsed: Value = serde_json::from_str(&av1_json).unwrap();
         assert_eq!(av1_parsed["codec"], "AV1");
         assert_eq!(av1_parsed["hdr"], true);
+        assert_eq!(av1_parsed["udpVideoActive"], false);
+        assert_eq!(av1_parsed["supportsRfi"], false);
+        assert_eq!(av1_parsed["rfiRecoveryFrames"], 0);
     }
 
     #[test]
@@ -445,9 +499,16 @@ mod tests {
             let spike = i >= 18;
             let host_us = if spike { 8_000 } else { 2_000 };
             let rtt = Duration::from_millis(if spike { 16 } else { 4 });
-            stats.record_frame(40_000, host_us, rtt);
+            stats.record_frame(40_000, host_us, rtt, false);
         }
-        let json = stats.flush_json(t0 + Duration::from_millis(500), Duration::from_millis(4), 1);
+        let json = stats.flush_json(
+            t0 + Duration::from_millis(500),
+            TransportSnapshot {
+                rtt: Duration::from_millis(4),
+                lost_packets: 1,
+                ..TransportSnapshot::default()
+            },
+        );
         let parsed: Value = serde_json::from_str(&json).unwrap();
         // Steady: host=2ms, rtt=4ms (one-way 2ms) -> e2e=4ms
         // Spike (2 of 20): host=8ms, rtt=16ms (one-way 8ms) -> e2e=16ms

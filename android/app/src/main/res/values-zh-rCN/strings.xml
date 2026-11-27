@@ -106,6 +106,8 @@
     <string name="stat_e2e_latency">端到端延迟</string>
     <string name="stat_encode_decode">编码 / 解码</string>
     <string name="stat_queue_jitter">队列 / 抖动</string>
+    <string name="stat_transport">传输协议</string>
+    <string name="stat_present">显示 p95 / 队列</string>
     <string name="stat_rtt_loss">RTT / 丢包</string>
     <string name="stat_drops">丢帧</string>
     <string name="stat_fps">帧率</string>

@@ -5,6 +5,7 @@ interface SessionCallback {
     fun onVideoFrame(
         codec: Int,
         keyframe: Boolean,
+        rfiRecovery: Boolean,
         width: Int,
         height: Int,
         data: ByteArray,

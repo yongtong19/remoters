@@ -127,9 +127,17 @@ interface SessionVideoEngine {
         VideoDecoder.VideoTelemetrySnapshot(decodeMs = averageDecodeMs)
     fun setHdr(enabled: Boolean)
     fun setFramePacingMode(mode: VideoDecoder.FramePacingMode)
+    fun setTargetFps(fps: Int) = Unit
     fun setOnOutputFormatChangedListener(listener: ((width: Int, height: Int) -> Unit)?)
     fun setSurface(surface: Surface?)
-    fun decodeFrame(codecType: Int, keyframe: Boolean, width: Int, height: Int, data: ByteArray)
+    fun decodeFrame(
+        codecType: Int,
+        keyframe: Boolean,
+        width: Int,
+        height: Int,
+        data: ByteArray,
+        rfiRecovery: Boolean = false
+    )
     fun release()
 }
 
@@ -204,12 +212,20 @@ private class AndroidVideoEngine(
     override fun setFramePacingMode(mode: VideoDecoder.FramePacingMode) =
         decoder.setFramePacingMode(mode)
 
+    override fun setTargetFps(fps: Int) = decoder.setTargetFps(fps)
+
     override fun setOnOutputFormatChangedListener(listener: ((width: Int, height: Int) -> Unit)?) =
         decoder.setOnOutputFormatChangedListener(listener)
 
     override fun setSurface(surface: Surface?) = decoder.setSurface(surface)
-    override fun decodeFrame(codecType: Int, keyframe: Boolean, width: Int, height: Int, data: ByteArray) =
-        decoder.decodeFrame(codecType, keyframe, width, height, data)
+    override fun decodeFrame(
+        codecType: Int,
+        keyframe: Boolean,
+        width: Int,
+        height: Int,
+        data: ByteArray,
+        rfiRecovery: Boolean
+    ) = decoder.decodeFrame(codecType, keyframe, width, height, data, rfiRecovery)
 
     override fun release() = decoder.release()
 }
@@ -342,6 +358,9 @@ class SessionCoordinator(
             val video = videoFactory().apply {
                 setHdr(normalizedRequest.hdr)
                 setFramePacingMode(normalizedRequest.framePacingMode)
+                if (normalizedRequest.maxFps > 0) {
+                    setTargetFps(normalizedRequest.maxFps)
+                }
             }
             val audio = audioFactory()
             val startInBackground = !foregroundActive
@@ -797,6 +816,7 @@ class SessionCoordinator(
             override fun onVideoFrame(
                 codec: Int,
                 keyframe: Boolean,
+                rfiRecovery: Boolean,
                 width: Int,
                 height: Int,
                 data: ByteArray,
@@ -814,7 +834,7 @@ class SessionCoordinator(
                         listener?.invoke(session.id, width, height)
                     }
                 }
-                session.videoDecoder.decodeFrame(codec, keyframe, width, height, data)
+                session.videoDecoder.decodeFrame(codec, keyframe, width, height, data, rfiRecovery)
             }
 
             override fun onAudioPcm(pcm16Le: ByteArray, sampleRate: Int, channels: Int) {
@@ -825,6 +845,9 @@ class SessionCoordinator(
             override fun onStatsJson(json: String) {
                 if (isStale()) return
                 val parsed = JsonParsers.parseStats(json) ?: return
+                if (parsed.targetFps > 0) {
+                    session.videoDecoder.setTargetFps(parsed.targetFps)
+                }
                 val telemetry = session.videoDecoder.telemetrySnapshot()
                 val decodeMs = if (telemetry.decodeMs > 0.0) {
                     telemetry.decodeMs

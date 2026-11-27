@@ -4,16 +4,21 @@ import android.media.MediaCodec
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.util.Log
+import android.view.Choreographer
 import android.view.Surface
 import java.util.ArrayDeque
 import java.util.Arrays
 import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.abs
+import kotlin.math.ceil
 
 class VideoDecoder {
 
@@ -32,7 +37,13 @@ class VideoDecoder {
         val viewerJitterMs: Double = 0.0,
         val droppedQueue: Long = 0L,
         val droppedDecoder: Long = 0L,
-        val droppedPacer: Long = 0L
+        val droppedPacer: Long = 0L,
+        val presentIntervalP95Ms: Double = 0.0,
+        val presentIntervalMaxMs: Double = 0.0,
+        val presentStutters: Long = 0L,
+        val presentQueueDepth: Int = 0,
+        val jitterBufferTargetFrames: Int = 1,
+        val rfiRecoveryFrames: Long = 0L
     ) {
         val totalDroppedFrames: Long
             get() = droppedQueue + droppedDecoder + droppedPacer
@@ -51,6 +62,10 @@ class VideoDecoder {
         private set
 
     @Volatile
+    var targetFps: Int = DEFAULT_TARGET_FPS
+        private set
+
+    @Volatile
     var averageDecodeMs: Double = 0.0
         private set
 
@@ -65,6 +80,15 @@ class VideoDecoder {
 
     fun setFramePacingMode(mode: FramePacingMode) {
         framePacingMode = mode
+        val pipeline = synchronized(stateLock) { activePipeline }
+        pipeline?.onFramePacingModeChanged(mode)
+    }
+
+    fun setTargetFps(fps: Int) {
+        val clamped = fps.coerceIn(1, 120)
+        targetFps = clamped
+        val pipeline = synchronized(stateLock) { activePipeline }
+        pipeline?.setTargetFps(clamped)
     }
 
     fun setHdr(enabled: Boolean) {
@@ -84,7 +108,7 @@ class VideoDecoder {
             oldPipeline = activePipeline
             activePipeline = null
             if (newSurface != null && newSurface.isValid) {
-                newPipeline = DecoderPipeline(newSurface)
+                newPipeline = DecoderPipeline(newSurface, targetFps)
                 activePipeline = newPipeline
                 replay = pendingKeyframe?.copyWithClonedData()
             } else {
@@ -110,6 +134,7 @@ class VideoDecoder {
         width: Int,
         height: Int,
         data: ByteArray,
+        rfiRecovery: Boolean = false,
         hdr: Boolean = requestedHdr
     ) {
         if (width <= 0 || height <= 0 || data.isEmpty()) return
@@ -120,6 +145,7 @@ class VideoDecoder {
         val frame = EncodedFrame(
             codecType = codecType,
             keyframe = keyframe,
+            rfiRecovery = rfiRecovery,
             width = width,
             height = height,
             hdr = hdr,
@@ -129,6 +155,8 @@ class VideoDecoder {
 
         synchronized(stateLock) {
             if (released) return
+            // Only cache true random-access IDR frames for cold-start surface replay;
+            // RFI recovery P-frames depend on prior DPB state and cannot bootstrap a fresh decoder.
             if (keyframe) {
                 pendingKeyframe = frame.copyWithClonedData()
             }
@@ -136,7 +164,7 @@ class VideoDecoder {
             pipeline = if (activeSurface != null && activeSurface.isValid) activePipeline else null
         }
 
-        // Non-blocking enqueue so MediaCodec never stalls the Rust QUIC/JNI thread.
+        // Non-blocking enqueue so MediaCodec never stalls the Rust QUIC/UDP JNI thread.
         pipeline?.enqueue(frame)
     }
 
@@ -158,11 +186,38 @@ class VideoDecoder {
         averageDecodeMs = if (prev <= 0.0) elapsedMs else prev * 0.8 + elapsedMs * 0.2
     }
 
-    private inner class DecoderPipeline(private val targetSurface: Surface) {
+    private inner class DecoderPipeline(
+        private val targetSurface: Surface,
+        initialTargetFps: Int
+    ) {
         private val inputQueue = FrameInputQueue(INPUT_QUEUE_CAPACITY)
         private val ptsClock = MonotonicPtsClock()
         private val timingTracker = DecodeTimingTracker(MAX_TRACKED_SUBMIT_TIMES)
         private val stopping = AtomicBoolean(false)
+
+        // Strict lock ordering: never nest codecRenderLock and presentLock.
+        private val codecRenderLock = Any()
+        private val presentLock = ReentrantLock()
+        private val presentCondition = presentLock.newCondition()
+        private val presentQueue = AdaptivePresentQueue<ReadyOutputBuffer>(initialTargetFps)
+        private var presentClosed = false
+        private var vsyncPending = false
+        private var choreographerScheduled = false
+        private var pipelineTargetFps = initialTargetFps.coerceIn(1, 120)
+
+        private val mainHandler: Handler? = runCatching {
+            Looper.getMainLooper()?.let { Handler(it) }
+        }.getOrNull()
+
+        private val choreographerCallback = Choreographer.FrameCallback {
+            presentLock.withLock {
+                choreographerScheduled = false
+                if (!presentClosed) {
+                    vsyncPending = true
+                    presentCondition.signal()
+                }
+            }
+        }
 
         private var codec: MediaCodec? = null
         private var currentCodecType: Int = -1
@@ -175,6 +230,9 @@ class VideoDecoder {
         private var outputRunning: AtomicBoolean? = null
         private var outputThread: Thread? = null
         @Volatile
+        private var presentRunning: AtomicBoolean? = null
+        private var presentThread: Thread? = null
+        @Volatile
         private var inputThread: Thread? = null
 
         fun start() {
@@ -184,6 +242,25 @@ class VideoDecoder {
             }
             inputThread = thread
             thread.start()
+        }
+
+        fun setTargetFps(fps: Int) {
+            val clamped = fps.coerceIn(1, 120)
+            presentLock.withLock {
+                pipelineTargetFps = clamped
+                presentQueue.setTargetFps(clamped)
+            }
+        }
+
+        fun onFramePacingModeChanged(mode: FramePacingMode) {
+            presentLock.withLock {
+                if (mode == FramePacingMode.LOWEST_LATENCY && presentQueue.hasPending()) {
+                    presentCondition.signal()
+                } else if (mode == FramePacingMode.BALANCED && presentQueue.hasPending()) {
+                    scheduleChoreographerIfNeededLocked()
+                    presentCondition.signal()
+                }
+            }
         }
 
         fun enqueue(frame: EncodedFrame) {
@@ -200,6 +277,8 @@ class VideoDecoder {
             }
             inputQueue.close()
             outputRunning?.set(false)
+            presentRunning?.set(false)
+            wakePresentForClose()
             val thread = inputThread
             if (thread != null && thread !== Thread.currentThread()) {
                 try {
@@ -210,6 +289,47 @@ class VideoDecoder {
                 if (thread.isAlive) {
                     thread.interrupt()
                 }
+            }
+        }
+
+        private fun wakePresentForClose() {
+            presentLock.withLock {
+                presentClosed = true
+                vsyncPending = true
+                presentCondition.signalAll()
+            }
+            mainHandler?.post {
+                runCatching {
+                    Choreographer.getInstance().removeFrameCallback(choreographerCallback)
+                }
+            }
+        }
+
+        private fun scheduleChoreographerIfNeededLocked() {
+            if (choreographerScheduled || presentClosed) return
+            val handler = mainHandler ?: return
+            choreographerScheduled = true
+            val posted = handler.post {
+                val shouldPost = presentLock.withLock {
+                    if (presentClosed) {
+                        choreographerScheduled = false
+                        false
+                    } else {
+                        true
+                    }
+                }
+                if (!shouldPost) return@post
+                try {
+                    Choreographer.getInstance().postFrameCallback(choreographerCallback)
+                } catch (_: Exception) {
+                    presentLock.withLock {
+                        choreographerScheduled = false
+                        presentCondition.signal()
+                    }
+                }
+            }
+            if (!posted) {
+                choreographerScheduled = false
             }
         }
 
@@ -244,7 +364,9 @@ class VideoDecoder {
                 }
             }
 
-            if (awaitingKeyframe && !frame.keyframe) {
+            // RFI recovery P-frames reference an older intact DPB entry on the running MediaCodec,
+            // so allow them through without forcing an IDR keyframe or resetting the decoder.
+            if (awaitingKeyframe && !frame.keyframe && !frame.rfiRecovery) {
                 return
             }
 
@@ -283,10 +405,20 @@ class VideoDecoder {
                     val queueWaitUs = (submitNs - frame.receivedNs).coerceAtLeast(0L) / 1_000L
                     telemetryTracker.recordQueueWaitUs(queueWaitUs)
                 }
-                timingTracker.recordSubmit(ptsUs, submitNs, receivedNs)
+                timingTracker.recordSubmit(
+                    ptsUs = ptsUs,
+                    nowNs = submitNs,
+                    receivedNs = receivedNs,
+                    encodedBytes = frame.data.size
+                )
+                // Only set BUFFER_FLAG_KEY_FRAME on true IDR keyframes; RFI recovery frames are
+                // inter-coded P-frames referencing an older DPB frame.
                 val flags = if (frame.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 activeCodec.queueInputBuffer(inputIndex, 0, frame.data.size, ptsUs, flags)
-                if (frame.keyframe) {
+                if (frame.rfiRecovery) {
+                    telemetryTracker.recordRfiRecovery()
+                }
+                if (frame.keyframe || frame.rfiRecovery) {
                     awaitingKeyframe = false
                 }
             } catch (e: Exception) {
@@ -308,40 +440,55 @@ class VideoDecoder {
             releaseCodec()
             val mime = mimeForCodec(codecType)
             return try {
-                val attempt = configureWithLowLatencyFallback(
-                    configureLowLatency = {
+                val attempt = configureWithTieredFallback(
+                    configureFullLowLatency = {
                         createAndStartCodec(
                             mime = mime,
                             width = width,
                             height = height,
                             hdr = hdr,
-                            includeVendorAndOperatingRate = true
+                            includeOperatingRate = true,
+                            includeVendorKeys = true
                         )
                     },
-                    configureFallback = {
+                    configureOperatingRateOnly = {
                         createAndStartCodec(
                             mime = mime,
                             width = width,
                             height = height,
                             hdr = hdr,
-                            includeVendorAndOperatingRate = false
+                            includeOperatingRate = true,
+                            includeVendorKeys = false
                         )
                     },
-                    onLowLatencyFailure = { error ->
+                    configureStandardFallback = {
+                        createAndStartCodec(
+                            mime = mime,
+                            width = width,
+                            height = height,
+                            hdr = hdr,
+                            includeOperatingRate = false,
+                            includeVendorKeys = false
+                        )
+                    },
+                    onTierFailure = { tier, error ->
                         Log.w(
                             TAG,
-                            "Low-latency vendor/operating-rate MediaCodec config rejected for $mime ${width}x$height, retrying standard config",
+                            "MediaCodec low-latency config tier $tier rejected for $mime ${width}x$height, falling back",
                             error
                         )
                     }
                 )
                 val instance = attempt.value
-                codec = instance
+                synchronized(codecRenderLock) {
+                    codec = instance
+                }
                 currentCodecType = codecType
                 currentWidth = width
                 currentHeight = height
                 currentHdr = hdr
                 awaitingKeyframe = false
+                startPresentThread(instance)
                 startOutputThread(instance)
                 true
             } catch (e: Exception) {
@@ -356,14 +503,16 @@ class VideoDecoder {
             width: Int,
             height: Int,
             hdr: Boolean,
-            includeVendorAndOperatingRate: Boolean
+            includeOperatingRate: Boolean,
+            includeVendorKeys: Boolean
         ): MediaCodec {
             val format = buildMediaFormat(
                 mime = mime,
                 width = width,
                 height = height,
                 hdr = hdr,
-                includeVendorAndOperatingRate = includeVendorAndOperatingRate
+                includeOperatingRate = includeOperatingRate,
+                includeVendorKeys = includeVendorKeys
             )
             val instance = createDecoderForMime(mime)
             try {
@@ -374,6 +523,48 @@ class VideoDecoder {
             } catch (e: Exception) {
                 safeReleaseCodec(instance)
                 throw e
+            }
+        }
+
+        private fun startPresentThread(activeCodec: MediaCodec) {
+            presentLock.withLock {
+                presentQueue.clear()
+                presentQueue.setTargetFps(pipelineTargetFps)
+                presentClosed = false
+                vsyncPending = false
+                choreographerScheduled = false
+            }
+            val running = AtomicBoolean(true)
+            presentRunning = running
+            val thread = Thread({ runPresentLoop(activeCodec, running) }, "VideoPresent").apply {
+                isDaemon = true
+                priority = Thread.MAX_PRIORITY - 1
+            }
+            presentThread = thread
+            thread.start()
+        }
+
+        private fun stopPresentThread() {
+            val running = presentRunning
+            val thread = presentThread
+            presentRunning = null
+            presentThread = null
+            running?.set(false)
+            wakePresentForClose()
+            if (thread != null && thread !== Thread.currentThread()) {
+                try {
+                    thread.join(SHUTDOWN_JOIN_TIMEOUT_MS)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                }
+                if (thread.isAlive) {
+                    thread.interrupt()
+                }
+            }
+            // Discard any remaining queued descriptors; MediaCodec release immediately follows.
+            presentLock.withLock {
+                presentQueue.clear()
+                choreographerScheduled = false
             }
         }
 
@@ -406,10 +597,97 @@ class VideoDecoder {
             }
         }
 
+        private fun releaseBufferSafely(activeCodec: MediaCodec, index: Int, render: Boolean): Boolean {
+            synchronized(codecRenderLock) {
+                if (codec !== activeCodec) return false
+                return try {
+                    activeCodec.releaseOutputBuffer(index, render)
+                    true
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
+
+        private fun runPresentLoop(activeCodec: MediaCodec, running: AtomicBoolean) {
+            while (running.get() && !stopping.get()) {
+                val popResult: AdaptivePresentQueue.PopResult<ReadyOutputBuffer>
+                val currentFps: Int
+                presentLock.withLock {
+                    while (!presentQueue.hasPending() && running.get() && !stopping.get() && !presentClosed) {
+                        try {
+                            presentCondition.await()
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            return
+                        }
+                    }
+                    if (!running.get() || stopping.get() || presentClosed) {
+                        return
+                    }
+                    val mode = framePacingMode
+                    if (mode == FramePacingMode.BALANCED && !vsyncPending) {
+                        scheduleChoreographerIfNeededLocked()
+                        val fallbackWaitNs = (presentQueue.cadenceNs() * 2L)
+                            .coerceIn(PRESENT_MIN_WAIT_NS, BALANCED_MAX_PRIME_WAIT_NS)
+                        try {
+                            presentCondition.awaitNanos(fallbackWaitNs)
+                        } catch (_: InterruptedException) {
+                            Thread.currentThread().interrupt()
+                            return
+                        }
+                    }
+                    if (!running.get() || stopping.get() || presentClosed) {
+                        return
+                    }
+                    vsyncPending = false
+                    val effectiveMode = framePacingMode
+                    val nowNs = System.nanoTime()
+                    popResult = presentQueue.popForVsync(effectiveMode, nowNs)
+                    currentFps = pipelineTargetFps
+                    if (popResult.hasMore && effectiveMode == FramePacingMode.BALANCED) {
+                        scheduleChoreographerIfNeededLocked()
+                    }
+                }
+
+                // Release all trimmed/dropped output buffers outside presentLock.
+                for (dropped in popResult.droppedItems) {
+                    releaseBufferSafely(activeCodec, dropped.index, false)
+                    telemetryTracker.recordPacerDrop()
+                }
+
+                val toRender = popResult.frame
+                if (toRender != null) {
+                    val presentNs = System.nanoTime()
+                    val rendered = releaseBufferSafely(activeCodec, toRender.index, true)
+                    if (rendered) {
+                        if (toRender.hasTiming) {
+                            val viewerTotalUs = if (toRender.receivedNs > 0L) {
+                                ((presentNs - toRender.receivedNs).coerceAtLeast(0L) / 1_000L)
+                                    .coerceAtLeast(toRender.decodeUs)
+                            } else {
+                                toRender.decodeUs
+                            }
+                            recordDecodeLatencyMs(toRender.decodeUs / 1_000.0)
+                            telemetryTracker.recordFrameDecoded(
+                                decodeUs = toRender.decodeUs,
+                                viewerTotalUs = viewerTotalUs
+                            )
+                        }
+                        telemetryTracker.recordPresentInterval(presentNs, currentFps)
+                    }
+                }
+                telemetryTracker.recordPresentQueueState(
+                    depth = popResult.remainingDepth,
+                    targetFrames = popResult.targetFrames
+                )
+            }
+        }
+
         private fun runOutputLoop(activeCodec: MediaCodec, running: AtomicBoolean) {
             val info = MediaCodec.BufferInfo()
             val readyBuffers = ArrayList<ReadyOutputBuffer>(4)
-            val durationsUs = LongArray(2)
+            val timingOut = LongArray(4)
             while (running.get() && !stopping.get()) {
                 try {
                     val firstIndex = activeCodec.dequeueOutputBuffer(info, OUTPUT_POLL_TIMEOUT_US)
@@ -421,14 +699,14 @@ class VideoDecoder {
                         continue
                     }
                     readyBuffers.clear()
-                    readyBuffers.add(ReadyOutputBuffer(firstIndex, info.size, info.presentationTimeUs))
+                    readyBuffers.add(captureReadyBuffer(firstIndex, info.size, info.presentationTimeUs, timingOut))
 
-                    // Drain any additional immediately-ready frames so frame pacing can drop stale ones.
+                    // Drain any additional immediately-ready frames so frame pacing sees the full burst.
                     while (running.get() && !stopping.get()) {
                         val nextIndex = activeCodec.dequeueOutputBuffer(info, 0L)
                         if (nextIndex >= 0) {
                             readyBuffers.add(
-                                ReadyOutputBuffer(nextIndex, info.size, info.presentationTimeUs)
+                                captureReadyBuffer(nextIndex, info.size, info.presentationTimeUs, timingOut)
                             )
                         } else if (nextIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                             notifyOutputFormat(activeCodec)
@@ -437,27 +715,91 @@ class VideoDecoder {
                         }
                     }
 
-                    val decisions = selectRenderDecisions(readyBuffers.size, framePacingMode)
-                    for (i in readyBuffers.indices) {
-                        val buf = readyBuffers[i]
-                        val render = decisions[i] && buf.size > 0
-                        val hasTiming = timingTracker.completeDetailed(
-                            buf.ptsUs,
-                            System.nanoTime(),
-                            durationsUs
-                        )
-                        activeCodec.releaseOutputBuffer(buf.index, render)
-                        if (render && hasTiming) {
-                            val decodeUs = durationsUs[0]
-                            val viewerTotalUs = durationsUs[1]
-                            recordDecodeLatencyMs(decodeUs / 1_000.0)
-                            telemetryTracker.recordFrameDecoded(
-                                decodeUs = decodeUs,
-                                viewerTotalUs = viewerTotalUs
-                            )
-                        } else if (!render && buf.size > 0) {
+                    val mode = framePacingMode
+                    if (mode == FramePacingMode.LOWEST_LATENCY) {
+                        // Drain any stale frames if we just switched from BALANCED to LOWEST_LATENCY.
+                        val leftover = drainPresentQueueOnModeSwitch()
+                        for (stale in leftover) {
+                            releaseBufferSafely(activeCodec, stale.index, false)
                             telemetryTracker.recordPacerDrop()
                         }
+
+                        val decisions = selectRenderDecisions(readyBuffers.size, mode)
+                        val currentFps = targetFps
+                        for (i in readyBuffers.indices) {
+                            val buf = readyBuffers[i]
+                            val render = decisions[i] && buf.size > 0
+                            val presentNs = System.nanoTime()
+                            val releasedOk = releaseBufferSafely(activeCodec, buf.index, render)
+                            if (render && releasedOk) {
+                                if (buf.hasTiming) {
+                                    recordDecodeLatencyMs(buf.decodeUs / 1_000.0)
+                                    telemetryTracker.recordFrameDecoded(
+                                        decodeUs = buf.decodeUs,
+                                        viewerTotalUs = buf.viewerTotalUs
+                                    )
+                                }
+                                telemetryTracker.recordPresentInterval(presentNs, currentFps)
+                            } else if (!render && buf.size > 0) {
+                                telemetryTracker.recordPacerDrop()
+                            }
+                        }
+                        telemetryTracker.recordPresentQueueState(depth = 0, targetFrames = 1)
+                    } else {
+                        // BALANCED mode: push decoded buffers into AdaptivePresentQueue for
+                        // Choreographer-paced vsync presentation with adaptive jitter buffer,
+                        // trim hysteresis, clock-drift drain, and low-motion eviction preference.
+                        var evictedToRelease: List<ReadyOutputBuffer>? = null
+                        var lastDepth = 0
+                        var lastTarget = 1
+                        val nowNs = System.nanoTime()
+                        presentLock.withLock {
+                            if (presentClosed) {
+                                evictedToRelease = readyBuffers.toList()
+                            } else {
+                                var evictedAccum: MutableList<ReadyOutputBuffer>? = null
+                                var shouldSignal = false
+                                for (buf in readyBuffers) {
+                                    if (buf.size <= 0) {
+                                        if (evictedAccum == null) evictedAccum = ArrayList(2)
+                                        evictedAccum.add(buf)
+                                        continue
+                                    }
+                                    val pushRes = presentQueue.push(
+                                        frame = buf,
+                                        encodedBytes = buf.encodedBytes,
+                                        mode = FramePacingMode.BALANCED,
+                                        nowNs = nowNs
+                                    )
+                                    if (pushRes.evicted.isNotEmpty()) {
+                                        if (evictedAccum == null) evictedAccum = ArrayList(2)
+                                        evictedAccum.addAll(pushRes.evicted)
+                                    }
+                                    lastDepth = pushRes.depth
+                                    lastTarget = pushRes.targetFrames
+                                    if (pushRes.becameNonEmpty) {
+                                        shouldSignal = true
+                                    }
+                                }
+                                if (presentQueue.hasPending()) {
+                                    scheduleChoreographerIfNeededLocked()
+                                    if (shouldSignal) {
+                                        presentCondition.signal()
+                                    }
+                                }
+                                evictedToRelease = evictedAccum
+                            }
+                        }
+                        evictedToRelease?.forEach { evicted ->
+                            releaseBufferSafely(activeCodec, evicted.index, false)
+                            if (evicted.size > 0) {
+                                telemetryTracker.recordPacerDrop()
+                            }
+                        }
+                        telemetryTracker.recordPresentQueueState(
+                            depth = lastDepth,
+                            targetFrames = lastTarget
+                        )
                     }
                 } catch (e: Exception) {
                     if (running.get() && !stopping.get()) {
@@ -468,6 +810,36 @@ class VideoDecoder {
             }
         }
 
+        private fun drainPresentQueueOnModeSwitch(): List<ReadyOutputBuffer> {
+            return presentLock.withLock {
+                if (!presentQueue.hasPending()) {
+                    emptyList()
+                } else {
+                    presentQueue.drainAll()
+                }
+            }
+        }
+
+        private fun captureReadyBuffer(
+            index: Int,
+            size: Int,
+            ptsUs: Long,
+            timingOut: LongArray
+        ): ReadyOutputBuffer {
+            val nowNs = System.nanoTime()
+            val hasTiming = timingTracker.completeDetailed(ptsUs, nowNs, timingOut)
+            return ReadyOutputBuffer(
+                index = index,
+                size = size,
+                ptsUs = ptsUs,
+                decodeUs = if (hasTiming) timingOut[0] else 0L,
+                viewerTotalUs = if (hasTiming) timingOut[1] else 0L,
+                receivedNs = if (hasTiming) timingOut[2] else 0L,
+                encodedBytes = if (hasTiming) timingOut[3].toInt() else 0,
+                hasTiming = hasTiming
+            )
+        }
+
         private fun notifyOutputFormat(activeCodec: MediaCodec) {
             val outputFormat = runCatching { activeCodec.outputFormat }.getOrNull() ?: return
             val dims = extractOutputFormatDimensions(outputFormat) ?: return
@@ -476,9 +848,13 @@ class VideoDecoder {
 
         private fun releaseCodec() {
             stopOutputThread()
+            stopPresentThread()
             timingTracker.clear()
-            val existing = codec
-            codec = null
+            val existing: MediaCodec?
+            synchronized(codecRenderLock) {
+                existing = codec
+                codec = null
+            }
             currentCodecType = -1
             currentWidth = 0
             currentHeight = 0
@@ -494,12 +870,14 @@ class VideoDecoder {
         width: Int,
         height: Int,
         hdr: Boolean,
-        includeVendorAndOperatingRate: Boolean
+        includeOperatingRate: Boolean,
+        includeVendorKeys: Boolean
     ): MediaFormat {
         return MediaFormat.createVideoFormat(mime, width, height).apply {
             val integerKeys = buildLowLatencyIntegerKeys(
                 apiLevel = Build.VERSION.SDK_INT,
-                includeVendorAndOperatingRate = includeVendorAndOperatingRate
+                includeOperatingRate = includeOperatingRate,
+                includeVendorKeys = includeVendorKeys
             )
             for ((key, value) in integerKeys) {
                 setInteger(key, value)
@@ -543,7 +921,8 @@ class VideoDecoder {
         val height: Int,
         val hdr: Boolean,
         val data: ByteArray,
-        val receivedNs: Long = 0L
+        val receivedNs: Long = 0L,
+        val rfiRecovery: Boolean = false
     ) {
         fun copyWithClonedData(): EncodedFrame = copy(data = data.copyOf())
     }
@@ -551,7 +930,12 @@ class VideoDecoder {
     private data class ReadyOutputBuffer(
         val index: Int,
         val size: Int,
-        val ptsUs: Long
+        val ptsUs: Long,
+        val decodeUs: Long = 0L,
+        val viewerTotalUs: Long = 0L,
+        val receivedNs: Long = 0L,
+        val encodedBytes: Int = 0,
+        val hasTiming: Boolean = false
     )
 
     internal class FrameInputQueue(capacity: Int = INPUT_QUEUE_CAPACITY) {
@@ -572,13 +956,30 @@ class VideoDecoder {
                 deque.addLast(frame)
             } else {
                 if (deque.size >= maxCapacity) {
+                    val head = deque.peekFirst()
                     // Preserve a pending keyframe at head so decoder startup is not corrupted.
-                    if (deque.peekFirst()?.keyframe == true) {
+                    if (head?.keyframe == true) {
+                        if (frame.rfiRecovery) {
+                            // Never drop an RFI recovery frame if we can drop a trailing non-keyframe.
+                            if (deque.size > 1) {
+                                deque.removeLast()
+                                dropped = 1
+                            } else {
+                                dropped = 1
+                                return@withLock dropped
+                            }
+                        } else {
+                            dropped = 1
+                            return@withLock dropped
+                        }
+                    } else if (head?.rfiRecovery == true && !frame.rfiRecovery) {
+                        // Preserve a pending RFI recovery frame over regular P-frames.
                         dropped = 1
                         return@withLock dropped
+                    } else {
+                        deque.removeFirst()
+                        dropped = 1
                     }
-                    deque.removeFirst()
-                    dropped = 1
                 }
                 deque.addLast(frame)
             }
@@ -610,6 +1011,355 @@ class VideoDecoder {
             deque.clear()
             available.signalAll()
         }
+    }
+
+    internal class ArrivalJitterEstimator {
+        private var lastArrivalNs: Long = 0L
+        private val excessUs = LongArray(JITTER_RING_CAPACITY)
+        private val sortedScratch = LongArray(JITTER_RING_CAPACITY)
+        private var len = 0
+        private var next = 0
+
+        fun observe(nowNs: Long, cadenceNs: Long) {
+            val prev = lastArrivalNs
+            lastArrivalNs = nowNs
+            if (prev == 0L) return
+            val dtNs = (nowNs - prev).coerceAtLeast(0L)
+            if (dtNs > ARRIVAL_IDLE_RESET_NS) return
+            val excess = (dtNs - cadenceNs).coerceAtLeast(0L) / 1_000L
+            excessUs[next] = excess
+            next = (next + 1) % JITTER_RING_CAPACITY
+            if (len < JITTER_RING_CAPACITY) {
+                len++
+            }
+        }
+
+        fun tailExcessMs(): Double {
+            if (len == 0) return 0.0
+            System.arraycopy(excessUs, 0, sortedScratch, 0, len)
+            Arrays.sort(sortedScratch, 0, len)
+            val idx = if (len >= 8) len - 2 else len - 1
+            return sortedScratch[idx].toDouble() / 1_000.0
+        }
+
+        fun reset() {
+            lastArrivalNs = 0L
+            len = 0
+            next = 0
+        }
+    }
+
+    internal class ClockDriftEstimator {
+        private var arrivalsSinceVsync = 0
+        private var smoothedDepthExcess = 0.0
+        private var smoothedImbalance = 0.0
+        private var sustainedPositiveVsyncs = 0
+        private var sustainedSurplusVsyncs = 0
+
+        fun reset() {
+            arrivalsSinceVsync = 0
+            smoothedDepthExcess = 0.0
+            smoothedImbalance = 0.0
+            sustainedPositiveVsyncs = 0
+            sustainedSurplusVsyncs = 0
+        }
+
+        fun recordArrival() {
+            arrivalsSinceVsync++
+        }
+
+        fun observeVsync(queueLen: Int, target: Int): Boolean {
+            val arrivals = arrivalsSinceVsync
+            arrivalsSinceVsync = 0
+
+            val imbalance = arrivals.toDouble() - 1.0
+            smoothedImbalance = smoothedImbalance * (1.0 - DRIFT_IMBALANCE_EWMA_ALPHA) +
+                imbalance * DRIFT_IMBALANCE_EWMA_ALPHA
+
+            val depthExcess = queueLen.toDouble() - target.toDouble()
+            smoothedDepthExcess = smoothedDepthExcess * (1.0 - DRIFT_DEPTH_EWMA_ALPHA) +
+                depthExcess * DRIFT_DEPTH_EWMA_ALPHA
+
+            if (queueLen > target && arrivals > 0) {
+                sustainedSurplusVsyncs = (sustainedSurplusVsyncs + 1).coerceAtMost(255)
+            } else {
+                sustainedSurplusVsyncs = 0
+            }
+
+            val driftReady = if (
+                queueLen > target &&
+                arrivals > 0 &&
+                smoothedDepthExcess >= DRIFT_TRIM_EXCESS_THRESHOLD &&
+                smoothedImbalance >= 0.0
+            ) {
+                sustainedPositiveVsyncs = (sustainedPositiveVsyncs + 1).coerceAtMost(255)
+                sustainedPositiveVsyncs >= DRIFT_TRIM_HYSTERESIS_VSYNCS
+            } else {
+                sustainedPositiveVsyncs = 0
+                false
+            }
+
+            return driftReady || sustainedSurplusVsyncs >= STEADY_SURPLUS_TRIM_VSYNCS
+        }
+
+        fun onTrim() {
+            smoothedDepthExcess = (smoothedDepthExcess - 1.0).coerceAtLeast(0.0)
+            sustainedPositiveVsyncs = 0
+            sustainedSurplusVsyncs = 0
+        }
+    }
+
+    internal class AdaptivePresentQueue<T>(targetFps: Int = DEFAULT_TARGET_FPS) {
+        data class PushResult<T>(
+            val evicted: List<T>,
+            val becameNonEmpty: Boolean,
+            val depth: Int,
+            val targetFrames: Int
+        )
+
+        data class PopResult<T>(
+            val frame: T?,
+            val droppedItems: List<T>,
+            val hasMore: Boolean,
+            val remainingDepth: Int,
+            val targetFrames: Int
+        )
+
+        private data class QueuedFrame<T>(
+            val frame: T,
+            val encodedBytes: Int
+        )
+
+        private val queue = ArrayList<QueuedFrame<T>>(PRESENT_QUEUE_CAPACITY + 2)
+        private var cadenceNs: Long = 1_000_000_000L / targetFps.coerceIn(1, 120).toLong()
+        private val jitter = ArrivalJitterEstimator()
+        private val drift = ClockDriftEstimator()
+        private var avgFrameBytes = 0.0
+        private var priming = false
+        private var primeStartedNs = 0L
+        private var excessVsyncs = 0
+
+        fun cadenceNs(): Long = cadenceNs
+
+        fun setTargetFps(targetFps: Int) {
+            val fps = targetFps.coerceIn(1, 120).toLong()
+            cadenceNs = 1_000_000_000L / fps
+        }
+
+        fun targetFrames(mode: FramePacingMode): Int = when (mode) {
+            FramePacingMode.LOWEST_LATENCY -> 1
+            FramePacingMode.BALANCED -> {
+                val cadenceMs = (cadenceNs.toDouble() / 1_000_000.0).coerceAtLeast(1.0)
+                val jitterMs = jitter.tailExcessMs()
+                val bufferedMs = if (jitterMs > 3.0) {
+                    (jitterMs + 2.0).coerceAtMost(34.0)
+                } else {
+                    jitterMs.coerceAtLeast(1.0)
+                }
+                ceil(bufferedMs / cadenceMs).toInt().coerceIn(
+                    BALANCED_MIN_TARGET_FRAMES,
+                    BALANCED_MAX_TARGET_FRAMES
+                )
+            }
+        }
+
+        fun push(
+            frame: T,
+            encodedBytes: Int,
+            mode: FramePacingMode,
+            nowNs: Long
+        ): PushResult<T> {
+            jitter.observe(nowNs, cadenceNs)
+            if (encodedBytes > 0) {
+                val size = encodedBytes.toDouble()
+                avgFrameBytes = if (avgFrameBytes == 0.0) {
+                    size
+                } else {
+                    avgFrameBytes * (1.0 - FRAME_SIZE_EWMA_ALPHA) + size * FRAME_SIZE_EWMA_ALPHA
+                }
+            }
+            when (mode) {
+                FramePacingMode.LOWEST_LATENCY -> drift.reset()
+                FramePacingMode.BALANCED -> drift.recordArrival()
+            }
+            val target = targetFrames(mode)
+            val cap = when (mode) {
+                FramePacingMode.LOWEST_LATENCY -> LOWEST_LATENCY_QUEUE_CAPACITY
+                FramePacingMode.BALANCED -> (target + 2).coerceIn(4, PRESENT_QUEUE_CAPACITY)
+            }
+            val becameNonEmpty = queue.isEmpty()
+            queue.add(QueuedFrame(frame, encodedBytes))
+            var evicted: MutableList<T>? = null
+            while (queue.size > cap) {
+                val dropped = when (mode) {
+                    FramePacingMode.LOWEST_LATENCY -> queue.removeAt(0).frame
+                    FramePacingMode.BALANCED -> evictLowMotionOrOldest()
+                } ?: break
+                if (evicted == null) evicted = ArrayList(2)
+                evicted.add(dropped)
+            }
+            return PushResult(
+                evicted = evicted ?: emptyList(),
+                becameNonEmpty = becameNonEmpty,
+                depth = queue.size,
+                targetFrames = target
+            )
+        }
+
+        private fun evictLowMotionOrOldest(): T? {
+            if (queue.size <= 1) return null
+            // Never evict the newest frame (index size - 1). Among older candidates,
+            // prefer the smallest frame below 0.7 * avgFrameBytes so trims hide inside
+            // low-motion frames while preserving chronological order.
+            val candidateEnd = queue.size - 1
+            if (avgFrameBytes > 0.0) {
+                val threshold = avgFrameBytes * LOW_MOTION_SIZE_RATIO
+                var bestIdx = -1
+                var bestBytes = Int.MAX_VALUE
+                for (idx in 0 until candidateEnd) {
+                    val bytes = queue[idx].encodedBytes
+                    if (bytes > 0 && bytes.toDouble() < threshold && bytes < bestBytes) {
+                        bestIdx = idx
+                        bestBytes = bytes
+                    }
+                }
+                if (bestIdx >= 0) {
+                    return queue.removeAt(bestIdx).frame
+                }
+            }
+            return queue.removeAt(0).frame
+        }
+
+        fun popForVsync(mode: FramePacingMode, nowNs: Long): PopResult<T> {
+            val target = targetFrames(mode)
+            if (queue.isEmpty()) {
+                priming = true
+                primeStartedNs = 0L
+                excessVsyncs = 0
+                drift.reset()
+                return PopResult(
+                    frame = null,
+                    droppedItems = emptyList(),
+                    hasMore = false,
+                    remainingDepth = 0,
+                    targetFrames = target
+                )
+            }
+            return when (mode) {
+                FramePacingMode.LOWEST_LATENCY -> {
+                    priming = false
+                    primeStartedNs = 0L
+                    excessVsyncs = 0
+                    drift.reset()
+                    var dropped: MutableList<T>? = null
+                    while (queue.size > LOWEST_LATENCY_QUEUE_CAPACITY) {
+                        if (dropped == null) dropped = ArrayList(2)
+                        dropped.add(queue.removeAt(0).frame)
+                    }
+                    val frame = queue.removeAt(0).frame
+                    PopResult(
+                        frame = frame,
+                        droppedItems = dropped ?: emptyList(),
+                        hasMore = queue.isNotEmpty(),
+                        remainingDepth = queue.size,
+                        targetFrames = 1
+                    )
+                }
+                FramePacingMode.BALANCED -> {
+                    val justPrimed = if (priming) {
+                        if (primeStartedNs == 0L) {
+                            primeStartedNs = nowNs
+                        }
+                        val waitedNs = (nowNs - primeStartedNs).coerceAtLeast(0L)
+                        if (queue.size < target && waitedNs < BALANCED_MAX_PRIME_WAIT_NS) {
+                            excessVsyncs = 0
+                            return PopResult(
+                                frame = null,
+                                droppedItems = emptyList(),
+                                hasMore = true,
+                                remainingDepth = queue.size,
+                                targetFrames = target
+                            )
+                        }
+                        priming = false
+                        primeStartedNs = 0L
+                        drift.reset()
+                        true
+                    } else {
+                        false
+                    }
+
+                    val driftTrim = if (justPrimed) {
+                        false
+                    } else {
+                        drift.observeVsync(queue.size, target)
+                    }
+
+                    var dropped: MutableList<T>? = null
+                    if (queue.size > target + 2) {
+                        dropped = arrayListOf(queue.removeAt(0).frame)
+                        excessVsyncs = 0
+                        drift.onTrim()
+                    } else if (queue.size > target + 1) {
+                        excessVsyncs = (excessVsyncs + 1).coerceAtMost(255)
+                        if (excessVsyncs >= BALANCED_TRIM_HYSTERESIS_VSYNCS || driftTrim) {
+                            evictLowMotionOrOldest()?.let { evicted ->
+                                dropped = arrayListOf(evicted)
+                            }
+                            excessVsyncs = 0
+                            drift.onTrim()
+                        }
+                    } else {
+                        excessVsyncs = 0
+                        if (driftTrim && queue.size > target) {
+                            evictLowMotionOrOldest()?.let { evicted ->
+                                dropped = arrayListOf(evicted)
+                                drift.onTrim()
+                            }
+                        }
+                    }
+
+                    val frame = queue.removeAt(0).frame
+                    PopResult(
+                        frame = frame,
+                        droppedItems = dropped ?: emptyList(),
+                        hasMore = queue.isNotEmpty(),
+                        remainingDepth = queue.size,
+                        targetFrames = target
+                    )
+                }
+            }
+        }
+
+        fun drainAll(): List<T> {
+            if (queue.isEmpty()) return emptyList()
+            val all = ArrayList<T>(queue.size)
+            for (item in queue) {
+                all.add(item.frame)
+            }
+            queue.clear()
+            priming = false
+            primeStartedNs = 0L
+            excessVsyncs = 0
+            drift.reset()
+            return all
+        }
+
+        fun clear() {
+            queue.clear()
+            jitter.reset()
+            drift.reset()
+            avgFrameBytes = 0.0
+            priming = false
+            primeStartedNs = 0L
+            excessVsyncs = 0
+        }
+
+        fun hasPending(): Boolean = queue.isNotEmpty()
+
+        fun size(): Int = queue.size
+
+        fun avgFrameBytes(): Double = avgFrameBytes
     }
 
     internal class MonotonicPtsClock(
@@ -661,6 +1411,17 @@ class VideoDecoder {
             return sortedScratch[idx].toDouble() / 1_000.0
         }
 
+        fun maxMs(): Double {
+            if (len == 0) return 0.0
+            var maxVal = 0L
+            for (i in 0 until len) {
+                if (samples[i] > maxVal) {
+                    maxVal = samples[i]
+                }
+            }
+            return maxVal.toDouble() / 1_000.0
+        }
+
         fun jitterMs(): Double {
             if (len < 2) return 0.0
             val start = if (len == cap) next else 0
@@ -685,9 +1446,15 @@ class VideoDecoder {
         private val queueRing = LatencySampleRing(capacity)
         private val decodeRing = LatencySampleRing(capacity)
         private val viewerRing = LatencySampleRing(capacity)
+        private val presentIntervalRing = LatencySampleRing(capacity)
+        private var lastPresentNs: Long = 0L
         private val droppedQueue = AtomicLong(0L)
         private val droppedDecoder = AtomicLong(0L)
         private val droppedPacer = AtomicLong(0L)
+        private val presentStutters = AtomicLong(0L)
+        private val presentQueueDepth = AtomicInteger(0)
+        private val jitterBufferTargetFrames = AtomicInteger(1)
+        private val rfiRecoveryFrames = AtomicLong(0L)
 
         fun recordQueueWaitUs(waitUs: Long) = synchronized(lock) {
             queueRing.push(waitUs)
@@ -696,6 +1463,37 @@ class VideoDecoder {
         fun recordFrameDecoded(decodeUs: Long, viewerTotalUs: Long) = synchronized(lock) {
             decodeRing.push(decodeUs)
             viewerRing.push(viewerTotalUs)
+        }
+
+        fun recordPresentInterval(nowNs: Long, targetFps: Int) {
+            var isStutter = false
+            synchronized(lock) {
+                val prev = lastPresentNs
+                lastPresentNs = nowNs
+                if (prev == 0L) return
+                val dtNs = nowNs - prev
+                if (dtNs <= 0L || dtNs > PRESENT_IDLE_GAP_NS) return
+                val dtUs = dtNs / 1_000L
+                presentIntervalRing.push(dtUs)
+                val fps = targetFps.coerceIn(1, 120).toLong()
+                val nominalUs = 1_000_000L / fps
+                val stutterThresholdUs = ((nominalUs * 7L) / 4L).coerceAtLeast(15_000L)
+                isStutter = dtUs > stutterThresholdUs
+            }
+            if (isStutter) {
+                presentStutters.incrementAndGet()
+            }
+        }
+
+        fun recordPresentQueueState(depth: Int, targetFrames: Int) {
+            presentQueueDepth.set(depth.coerceAtLeast(0))
+            jitterBufferTargetFrames.set(targetFrames.coerceAtLeast(1))
+        }
+
+        fun recordRfiRecovery(count: Int = 1) {
+            if (count > 0) {
+                rfiRecoveryFrames.addAndGet(count.toLong())
+            }
         }
 
         fun recordQueueDrop(count: Int) {
@@ -727,7 +1525,13 @@ class VideoDecoder {
                 viewerJitterMs = viewerRing.jitterMs(),
                 droppedQueue = droppedQueue.get(),
                 droppedDecoder = droppedDecoder.get(),
-                droppedPacer = droppedPacer.get()
+                droppedPacer = droppedPacer.get(),
+                presentIntervalP95Ms = presentIntervalRing.p95Ms(),
+                presentIntervalMaxMs = presentIntervalRing.maxMs(),
+                presentStutters = presentStutters.get(),
+                presentQueueDepth = presentQueueDepth.get(),
+                jitterBufferTargetFrames = jitterBufferTargetFrames.get(),
+                rfiRecoveryFrames = rfiRecoveryFrames.get()
             )
         }
     }
@@ -738,21 +1542,29 @@ class VideoDecoder {
         private val ptsRing = LongArray(cap)
         private val submitNsRing = LongArray(cap)
         private val receivedNsRing = LongArray(cap)
+        private val encodedBytesRing = IntArray(cap)
         private var head = 0
         private var count = 0
 
-        fun recordSubmit(ptsUs: Long, nowNs: Long, receivedNs: Long = nowNs) = synchronized(lock) {
+        fun recordSubmit(
+            ptsUs: Long,
+            nowNs: Long,
+            receivedNs: Long = nowNs,
+            encodedBytes: Int = 0
+        ) = synchronized(lock) {
             if (count == cap) {
                 // Overwrite oldest entry without allocating.
                 ptsRing[head] = ptsUs
                 submitNsRing[head] = nowNs
                 receivedNsRing[head] = receivedNs
+                encodedBytesRing[head] = encodedBytes
                 head = (head + 1) % cap
             } else {
                 val tail = (head + count) % cap
                 ptsRing[tail] = ptsUs
                 submitNsRing[tail] = nowNs
                 receivedNsRing[tail] = receivedNs
+                encodedBytesRing[tail] = encodedBytes
                 count++
             }
         }
@@ -767,10 +1579,16 @@ class VideoDecoder {
         fun completeDetailed(ptsUs: Long, nowNs: Long, outDurationsUs: LongArray): Boolean = synchronized(lock) {
             val slot = findSlotLocked(ptsUs) ?: return false
             val decodeNs = (nowNs - submitNsRing[slot]).coerceAtLeast(0L)
-            val viewerNs = (nowNs - receivedNsRing[slot]).coerceAtLeast(decodeNs)
+            val receivedNs = receivedNsRing[slot]
+            val viewerNs = (nowNs - receivedNs).coerceAtLeast(decodeNs)
+            val encodedBytes = encodedBytesRing[slot]
             removeSlotLocked(slot)
             outDurationsUs[0] = decodeNs / 1_000L
             outDurationsUs[1] = viewerNs / 1_000L
+            if (outDurationsUs.size >= 4) {
+                outDurationsUs[2] = receivedNs
+                outDurationsUs[3] = encodedBytes.toLong()
+            }
             true
         }
 
@@ -809,6 +1627,7 @@ class VideoDecoder {
                     ptsRing[dst] = ptsRing[src]
                     submitNsRing[dst] = submitNsRing[src]
                     receivedNsRing[dst] = receivedNsRing[src]
+                    encodedBytesRing[dst] = encodedBytesRing[src]
                 }
             }
             count--
@@ -817,7 +1636,8 @@ class VideoDecoder {
 
     internal data class ConfigAttemptResult<T>(
         val value: T,
-        val usedFallback: Boolean
+        val usedFallback: Boolean,
+        val tier: Int = if (usedFallback) 2 else 0
     )
 
     internal data class DecoderCandidate(
@@ -851,6 +1671,40 @@ class VideoDecoder {
         internal const val KEY_CROP_TOP = "crop-top"
         internal const val KEY_CROP_RIGHT = "crop-right"
         internal const val KEY_CROP_BOTTOM = "crop-bottom"
+
+        internal const val DEFAULT_TARGET_FPS = 60
+        internal const val INPUT_QUEUE_CAPACITY = 12
+        internal const val BALANCED_MAX_BACKLOG = 2
+        internal const val PRESENT_QUEUE_CAPACITY = 6
+        internal const val LOWEST_LATENCY_QUEUE_CAPACITY = 2
+        internal const val BALANCED_MIN_TARGET_FRAMES = 1
+        internal const val BALANCED_MAX_TARGET_FRAMES = 4
+        internal const val BALANCED_MAX_PRIME_WAIT_NS = 36_000_000L
+        internal const val BALANCED_TRIM_HYSTERESIS_VSYNCS = 6
+        internal const val LOW_MOTION_SIZE_RATIO = 0.7
+        internal const val FRAME_SIZE_EWMA_ALPHA = 0.05
+        internal const val DRIFT_DEPTH_EWMA_ALPHA = 0.05
+        internal const val DRIFT_IMBALANCE_EWMA_ALPHA = 0.02
+        internal const val DRIFT_TRIM_EXCESS_THRESHOLD = 0.85
+        internal const val DRIFT_TRIM_HYSTERESIS_VSYNCS = 12
+        internal const val STEADY_SURPLUS_TRIM_VSYNCS = 26
+        internal const val JITTER_RING_CAPACITY = 256
+        internal const val ARRIVAL_IDLE_RESET_NS = 120_000_000L
+        internal const val PRESENT_IDLE_GAP_NS = 250_000_000L
+        internal const val MAX_TRACKED_SUBMIT_TIMES = 64
+        internal const val ROLLING_SAMPLE_CAPACITY = 128
+
+        private const val INPUT_TIMEOUT_US = 8_000L
+        private const val OUTPUT_POLL_TIMEOUT_US = 5_000L
+        private const val PRESENT_MIN_WAIT_NS = 8_000_000L
+        private const val SHUTDOWN_JOIN_TIMEOUT_MS = 300L
+
+        private val SOFTWARE_CODEC_PREFIXES = listOf(
+            "c2.android.",
+            "omx.google.",
+            "omx.ffmpeg.",
+            "c2.vpx."
+        )
 
         internal fun resolveOutputFormatDimensions(
             formatWidth: Int,
@@ -896,35 +1750,31 @@ class VideoDecoder {
             )
         }
 
-        internal const val INPUT_QUEUE_CAPACITY = 2
-        internal const val BALANCED_MAX_BACKLOG = 2
-        internal const val MAX_TRACKED_SUBMIT_TIMES = 64
-        internal const val ROLLING_SAMPLE_CAPACITY = 128
-
-        private const val INPUT_TIMEOUT_US = 8_000L
-        private const val OUTPUT_POLL_TIMEOUT_US = 5_000L
-        private const val SHUTDOWN_JOIN_TIMEOUT_MS = 300L
-
-        private val SOFTWARE_CODEC_PREFIXES = listOf(
-            "c2.android.",
-            "omx.google.",
-            "omx.ffmpeg.",
-            "c2.vpx."
-        )
-
         fun probeSupportedCodecsMask(): Int = probeSupportedCodecsMask(listDecoderCandidates())
 
         internal fun buildLowLatencyIntegerKeys(
             apiLevel: Int,
             includeVendorAndOperatingRate: Boolean
+        ): Map<String, Int> = buildLowLatencyIntegerKeys(
+            apiLevel = apiLevel,
+            includeOperatingRate = includeVendorAndOperatingRate,
+            includeVendorKeys = includeVendorAndOperatingRate
+        )
+
+        internal fun buildLowLatencyIntegerKeys(
+            apiLevel: Int,
+            includeOperatingRate: Boolean,
+            includeVendorKeys: Boolean
         ): Map<String, Int> {
             val keys = LinkedHashMap<String, Int>()
             if (apiLevel >= Build.VERSION_CODES.R) {
                 keys[KEY_LOW_LATENCY_NAME] = 1
             }
             keys[KEY_PRIORITY_NAME] = 0
-            if (includeVendorAndOperatingRate) {
+            if (includeOperatingRate) {
                 keys[KEY_OPERATING_RATE_NAME] = Short.MAX_VALUE.toInt()
+            }
+            if (includeVendorKeys) {
                 keys[KEY_VENDOR_QTI_LOW_LATENCY] = 1
                 keys[KEY_VENDOR_RTC_LOW_LATENCY] = 1
                 keys[KEY_VENDOR_GENERIC_LOW_LATENCY] = 1
@@ -938,10 +1788,29 @@ class VideoDecoder {
             onLowLatencyFailure: (Exception) -> Unit = {}
         ): ConfigAttemptResult<T> {
             return try {
-                ConfigAttemptResult(value = configureLowLatency(), usedFallback = false)
+                ConfigAttemptResult(value = configureLowLatency(), usedFallback = false, tier = 0)
             } catch (e: Exception) {
                 onLowLatencyFailure(e)
-                ConfigAttemptResult(value = configureFallback(), usedFallback = true)
+                ConfigAttemptResult(value = configureFallback(), usedFallback = true, tier = 2)
+            }
+        }
+
+        internal fun <T> configureWithTieredFallback(
+            configureFullLowLatency: () -> T,
+            configureOperatingRateOnly: () -> T,
+            configureStandardFallback: () -> T,
+            onTierFailure: (tier: Int, error: Exception) -> Unit = { _, _ -> }
+        ): ConfigAttemptResult<T> {
+            return try {
+                ConfigAttemptResult(value = configureFullLowLatency(), usedFallback = false, tier = 0)
+            } catch (e: Exception) {
+                onTierFailure(0, e)
+                try {
+                    ConfigAttemptResult(value = configureOperatingRateOnly(), usedFallback = true, tier = 1)
+                } catch (e2: Exception) {
+                    onTierFailure(1, e2)
+                    ConfigAttemptResult(value = configureStandardFallback(), usedFallback = true, tier = 2)
+                }
             }
         }
 

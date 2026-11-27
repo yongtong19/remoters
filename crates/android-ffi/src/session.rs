@@ -30,7 +30,7 @@ use crate::{
         call_on_audio_pcm, call_on_closed, call_on_ready, call_on_stats_json, call_on_video_frame,
         read_jstring,
     },
-    types::StatsAccumulator,
+    types::{StatsAccumulator, TransportSnapshot},
 };
 
 const STATS_INTERVAL: Duration = Duration::from_millis(500);
@@ -321,14 +321,29 @@ fn run_session_worker(
                     }
                     _ = stats_tick.tick() => {
                         let transport = session.transport_stats();
-                        let json = stats.flush_json(Instant::now(), transport.rtt, transport.lost_packets);
+                        let json = stats.flush_json(
+                            Instant::now(),
+                            TransportSnapshot {
+                                rtt: transport.rtt,
+                                lost_packets: transport.lost_packets,
+                                udp_video_active: session.udp_video_active(),
+                                supports_rfi: session.supports_rfi(),
+                                fec_recovered_frames: session.fec_recovered_frames(),
+                                fec_erased_frames: session.fec_erased_frames(),
+                            },
+                        );
                         call_on_stats_json(&mut env, callback.as_obj(), &json);
                     }
                     frame = session.recv() => {
                         match frame {
                             Ok(Some(frame)) => {
                                 let rtt = session.rtt();
-                                stats.record_frame(frame.bytes.len(), frame.host_latency_us, rtt);
+                                stats.record_frame(
+                                    frame.bytes.len(),
+                                    frame.host_latency_us,
+                                    rtt,
+                                    frame.rfi_recovery,
+                                );
                                 call_on_video_frame(&mut env, callback.as_obj(), format, &frame);
                             }
                             Ok(None) => break Ok(()),

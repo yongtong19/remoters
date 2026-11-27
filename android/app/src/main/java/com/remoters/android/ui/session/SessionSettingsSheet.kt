@@ -100,6 +100,7 @@ internal fun SessionSettingsSheet(
                         buildString {
                             append("${stats.codec} / ${stats.width}×${stats.height}")
                             if (showHdr) append(" / HDR")
+                            append(if (stats.udpVideoActive) " / UDP" else " / QUIC")
                         }
                     } else {
                         stringResource(R.string.session_telemetry_title)

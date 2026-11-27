@@ -1,9 +1,12 @@
 package com.remoters.android.video
 
 import com.remoters.android.ui.JsonParsers
+import com.remoters.android.ui.StreamStats
 import com.remoters.android.ui.session.formatFrameDrops
 import com.remoters.android.ui.session.formatLatencyWithP95
+import com.remoters.android.ui.session.formatPresentPacing
 import com.remoters.android.ui.session.formatQueueJitter
+import com.remoters.android.ui.session.formatTransportTelemetry
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -434,5 +437,226 @@ class VideoDecoderTest {
                 )
             )
         )
+    }
+
+    @Test
+    fun tieredLowLatencyFallbackKeepsOperatingRateBeforeStandardFallback() {
+        val tier2Keys = VideoDecoder.buildLowLatencyIntegerKeys(
+            apiLevel = 35,
+            includeOperatingRate = true,
+            includeVendorKeys = false
+        )
+        assertEquals(1, tier2Keys[VideoDecoder.KEY_LOW_LATENCY_NAME])
+        assertEquals(0, tier2Keys[VideoDecoder.KEY_PRIORITY_NAME])
+        assertEquals(Short.MAX_VALUE.toInt(), tier2Keys[VideoDecoder.KEY_OPERATING_RATE_NAME])
+        assertFalse(tier2Keys.containsKey(VideoDecoder.KEY_VENDOR_QTI_LOW_LATENCY))
+
+        val failedTiers = mutableListOf<Int>()
+        val resTier1 = VideoDecoder.configureWithTieredFallback(
+            configureFullLowLatency = { throw IllegalArgumentException("vendor key rejected") },
+            configureOperatingRateOnly = { "op-rate-codec" },
+            configureStandardFallback = { "std-codec" },
+            onTierFailure = { tier, _ -> failedTiers.add(tier) }
+        )
+        assertEquals("op-rate-codec", resTier1.value)
+        assertEquals(1, resTier1.tier)
+        assertTrue(resTier1.usedFallback)
+        assertEquals(listOf(0), failedTiers)
+
+        failedTiers.clear()
+        val resTier2 = VideoDecoder.configureWithTieredFallback(
+            configureFullLowLatency = { throw IllegalArgumentException("vendor key rejected") },
+            configureOperatingRateOnly = { throw IllegalArgumentException("op-rate rejected") },
+            configureStandardFallback = { "std-codec" },
+            onTierFailure = { tier, _ -> failedTiers.add(tier) }
+        )
+        assertEquals("std-codec", resTier2.value)
+        assertEquals(2, resTier2.tier)
+        assertEquals(listOf(0, 1), failedTiers)
+    }
+
+    @Test
+    fun adaptivePresentQueueMatchesDesktopJitterHysteresisLowMotionAndZeroIdleStall() {
+        val ms = 1_000_000L
+        val cadence120Ns = 1_000_000_000L / 120L
+
+        // 1. Clean LAN at 120Hz -> target stays 1 frame (minimal latency).
+        val clean = VideoDecoder.AdaptivePresentQueue<Int>(120)
+        var t = 1_000_000_000L
+        for (i in 0 until 60) {
+            clean.push(i, 20_000, VideoDecoder.FramePacingMode.BALANCED, t)
+            clean.popForVsync(VideoDecoder.FramePacingMode.BALANCED, t)
+            t += cadence120Ns
+        }
+        assertEquals(1, clean.targetFrames(VideoDecoder.FramePacingMode.BALANCED))
+
+        // 2. Jittery Wi-Fi (~14ms tail excess over 2s window) -> target adapts to 2..3 frames.
+        val jittery = VideoDecoder.AdaptivePresentQueue<Int>(120)
+        t = 1_000_000_000L
+        for (i in 0 until 40) {
+            jittery.push(i, 20_000, VideoDecoder.FramePacingMode.BALANCED, t)
+            jittery.popForVsync(VideoDecoder.FramePacingMode.BALANCED, t)
+            val step = if (i % 10 == 0) cadence120Ns + 14 * ms else cadence120Ns
+            t += step
+        }
+        val adaptedTarget = jittery.targetFrames(VideoDecoder.FramePacingMode.BALANCED)
+        assertTrue("Expected target >= 2 under 14ms jitter, got $adaptedTarget", adaptedTarget in 2..4)
+
+        // 3. Zero idle-frame stall: after empty queue triggers priming, a single idle frame is
+        // released once BALANCED_MAX_PRIME_WAIT_NS (36ms) elapses instead of stalling forever.
+        val idle = VideoDecoder.AdaptivePresentQueue<Int>(120)
+        t = 2_000_000_000L
+        // Seed jitter so target >= 2
+        for (i in 0 until 12) {
+            idle.push(i, 10_000, VideoDecoder.FramePacingMode.BALANCED, t)
+            idle.popForVsync(VideoDecoder.FramePacingMode.BALANCED, t)
+            t += if (i % 3 == 0) cadence120Ns + 16 * ms else cadence120Ns
+        }
+        // Empty pop enters priming mode
+        val emptyPop = idle.popForVsync(VideoDecoder.FramePacingMode.BALANCED, t)
+        assertNull(emptyPop.frame)
+        assertFalse(emptyPop.hasMore)
+
+        // Single idle frame arrives after mouse nudge (>120ms idle gap does not pollute jitter)
+        t += 200 * ms
+        idle.push(999, 10_000, VideoDecoder.FramePacingMode.BALANCED, t)
+        val firstPrimeWait = idle.popForVsync(VideoDecoder.FramePacingMode.BALANCED, t)
+        assertNull(firstPrimeWait.frame)
+        assertTrue(firstPrimeWait.hasMore)
+
+        // After 36ms max prime wait, single frame is released cleanly with zero stall.
+        val afterPrimeWait = idle.popForVsync(
+            VideoDecoder.FramePacingMode.BALANCED,
+            t + VideoDecoder.BALANCED_MAX_PRIME_WAIT_NS
+        )
+        assertEquals(999, afterPrimeWait.frame)
+        assertFalse(afterPrimeWait.hasMore)
+
+        // 4. Trim hysteresis (6 vsyncs) + low-motion trim preference (<0.7x avg bytes, never newest).
+        val trimQ = VideoDecoder.AdaptivePresentQueue<Int>(120)
+        t = 5_000_000_000L
+        // Establish avgFrameBytes ~= 50_000
+        for (i in 0 until 30) {
+            trimQ.push(i, 50_000, VideoDecoder.FramePacingMode.BALANCED, t)
+            trimQ.popForVsync(VideoDecoder.FramePacingMode.BALANCED, t)
+            t += cadence120Ns
+        }
+        assertEquals(1, trimQ.targetFrames(VideoDecoder.FramePacingMode.BALANCED))
+        // Push 3 frames (target + 2 = 3 -> len > target + 1): middle frame is tiny low-motion (5_000 < 0.7 * 50_000).
+        trimQ.push(101, 50_000, VideoDecoder.FramePacingMode.BALANCED, t)
+        trimQ.push(102, 5_000, VideoDecoder.FramePacingMode.BALANCED, t + 1 * ms)
+        trimQ.push(103, 50_000, VideoDecoder.FramePacingMode.BALANCED, t + 2 * ms)
+        // First 5 vsyncs maintain len=3 without trimming (hysteresis = 6)
+        for (k in 0 until VideoDecoder.BALANCED_TRIM_HYSTERESIS_VSYNCS - 1) {
+            val res = trimQ.popForVsync(VideoDecoder.FramePacingMode.BALANCED, t + (k + 1) * cadence120Ns)
+            assertTrue(res.droppedItems.isEmpty())
+            trimQ.push(200 + k, 50_000, VideoDecoder.FramePacingMode.BALANCED, t + (k + 1) * cadence120Ns)
+        }
+        // Inject a low-motion candidate among older frames before the 6th hysteresis vsync
+        val beforeTrim = trimQ.popForVsync(
+            VideoDecoder.FramePacingMode.BALANCED,
+            t + VideoDecoder.BALANCED_TRIM_HYSTERESIS_VSYNCS * cadence120Ns
+        )
+        assertEquals(1, beforeTrim.droppedItems.size)
+
+        // Direct low-motion preference check on overflow cap: newest is never evicted, low-motion older frame is.
+        val lowMotion = VideoDecoder.AdaptivePresentQueue<Int>(120)
+        t = 9_000_000_000L
+        for (i in 0 until 20) {
+            lowMotion.push(i, 60_000, VideoDecoder.FramePacingMode.BALANCED, t)
+            lowMotion.popForVsync(VideoDecoder.FramePacingMode.BALANCED, t)
+            t += cadence120Ns
+        }
+        lowMotion.push(1, 60_000, VideoDecoder.FramePacingMode.BALANCED, t)
+        lowMotion.push(2, 4_000, VideoDecoder.FramePacingMode.BALANCED, t + 1 * ms) // low-motion
+        lowMotion.push(3, 60_000, VideoDecoder.FramePacingMode.BALANCED, t + 2 * ms)
+        lowMotion.push(4, 60_000, VideoDecoder.FramePacingMode.BALANCED, t + 3 * ms)
+        // Cap is 4; pushing frame 5 triggers eviction -> must evict frame 2 (low-motion), NOT frame 1 or newest frame 5!
+        val overflowRes = lowMotion.push(5, 60_000, VideoDecoder.FramePacingMode.BALANCED, t + 4 * ms)
+        assertEquals(listOf(2), overflowRes.evicted)
+
+        // 5. Sustained 1-frame surplus drains after STEADY_SURPLUS_TRIM_VSYNCS (26) vsyncs.
+        val surplus = VideoDecoder.AdaptivePresentQueue<Int>(120)
+        t = 12_000_000_000L
+        surplus.push(0, 40_000, VideoDecoder.FramePacingMode.BALANCED, t)
+        surplus.push(1, 40_000, VideoDecoder.FramePacingMode.BALANCED, t + 1 * ms)
+        var trimmed = false
+        for (v in 1..VideoDecoder.STEADY_SURPLUS_TRIM_VSYNCS + 2) {
+            t += cadence120Ns
+            surplus.push(10 + v, 40_000, VideoDecoder.FramePacingMode.BALANCED, t)
+            val pop = surplus.popForVsync(VideoDecoder.FramePacingMode.BALANCED, t)
+            if (pop.droppedItems.isNotEmpty()) {
+                trimmed = true
+                break
+            }
+        }
+        assertTrue("Expected sustained 1-frame surplus to drain within steady surplus window", trimmed)
+    }
+
+    @Test
+    fun tracksPresentIntervalsStuttersRfiAndFormatsTransportAndPresentHud() {
+        val tracker = VideoDecoder.VideoTelemetryTracker()
+        val ms = 1_000_000L
+        var nowNs = 10_000_000_000L
+        // 120Hz nominal = 8.33ms, stutter threshold = max(14.58ms, 15ms) = 15ms
+        tracker.recordPresentInterval(nowNs, targetFps = 120)
+        for (i in 0 until 18) {
+            nowNs += 8_333_000L
+            tracker.recordPresentInterval(nowNs, targetFps = 120)
+        }
+        // Inject one 22ms stutter spike
+        nowNs += 22 * ms
+        tracker.recordPresentInterval(nowNs, targetFps = 120)
+        // Idle gap > 250ms must NOT count as stutter
+        nowNs += 400 * ms
+        tracker.recordPresentInterval(nowNs, targetFps = 120)
+
+        tracker.recordPresentQueueState(depth = 1, targetFrames = 2)
+        tracker.recordRfiRecovery(2)
+
+        val snap = tracker.snapshot()
+        assertEquals(1L, snap.presentStutters)
+        assertEquals(22.0, snap.presentIntervalMaxMs, 0.1)
+        assertTrue(snap.presentIntervalP95Ms >= 8.3)
+        assertEquals(1, snap.presentQueueDepth)
+        assertEquals(2, snap.jitterBufferTargetFrames)
+        assertEquals(2L, snap.rfiRecoveryFrames)
+
+        val udpStats = StreamStats(
+            width = 2656,
+            height = 1220,
+            udpVideoActive = true,
+            supportsRfi = true,
+            rfiRecoveryFrames = 2,
+            fecRecoveredFrames = 5
+        )
+        assertEquals("UDP · RFI 2 · FEC 5", formatTransportTelemetry(udpStats, snap))
+        assertEquals("QUIC", formatTransportTelemetry(StreamStats(width = 1920, height = 1080)))
+        assertEquals("—", formatTransportTelemetry(StreamStats()))
+        assertTrue(formatPresentPacing(snap).contains("1 stut · PQ 1/2"))
+    }
+
+    @Test
+    fun frameInputQueuePreservesRfiRecoveryFramesUnderOverflow() {
+        val queue = VideoDecoder.FrameInputQueue(capacity = 2)
+        fun frame(id: Byte, keyframe: Boolean = false, rfi: Boolean = false) = VideoDecoder.EncodedFrame(
+            codecType = VideoDecoder.CODEC_HEVC,
+            keyframe = keyframe,
+            width = 1920,
+            height = 1080,
+            hdr = false,
+            data = byteArrayOf(id),
+            rfiRecovery = rfi
+        )
+
+        // RFI recovery frame at head is preserved when regular P-frames overflow capacity.
+        assertEquals(0, queue.enqueue(frame(1, rfi = true)))
+        assertEquals(0, queue.enqueue(frame(2)))
+        assertEquals(1, queue.enqueue(frame(3)))
+        val first = queue.pollNow()!!
+        assertTrue(first.rfiRecovery)
+        assertEquals(1.toByte(), first.data[0])
+        assertEquals(2.toByte(), queue.pollNow()!!.data[0])
+        assertNull(queue.pollNow())
     }
 }

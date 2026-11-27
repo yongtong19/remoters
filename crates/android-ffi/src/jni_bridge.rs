@@ -67,6 +67,7 @@ pub(crate) fn call_on_video_frame(
         };
         let codec_int = codec_to_int(frame.codec);
         let keyframe = is_keyframe(frame.codec, &frame.bytes);
+        let rfi_recovery = frame.rfi_recovery;
         let width = i32::from(format.width);
         let height = i32::from(format.height);
         let host_latency_us = i64::from(frame.host_latency_us);
@@ -74,10 +75,11 @@ pub(crate) fn call_on_video_frame(
             .call_method(
                 callback,
                 "onVideoFrame",
-                "(IZII[BJ)V",
+                "(IZZII[BJ)V",
                 &[
                     JValue::Int(codec_int),
                     JValue::Bool(u8::from(keyframe)),
+                    JValue::Bool(u8::from(rfi_recovery)),
                     JValue::Int(width),
                     JValue::Int(height),
                     JValue::Object(&bytes),

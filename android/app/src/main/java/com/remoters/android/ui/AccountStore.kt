@@ -48,7 +48,12 @@ data class StreamStats(
     val e2eMs: Double = 0.0,
     val e2eP95Ms: Double = 0.0,
     val jitterMs: Double = 0.0,
-    val lostPackets: Long = 0L
+    val lostPackets: Long = 0L,
+    val udpVideoActive: Boolean = false,
+    val supportsRfi: Boolean = false,
+    val rfiRecoveryFrames: Long = 0L,
+    val fecRecoveredFrames: Long = 0L,
+    val fecErasedFrames: Long = 0L
 )
 
 class AccountPreferences(context: Context) {
@@ -220,7 +225,12 @@ object JsonParsers {
                 e2eMs = obj.optDouble("e2eMs", 0.0),
                 e2eP95Ms = obj.optDouble("e2eP95Ms", 0.0),
                 jitterMs = obj.optDouble("jitterMs", 0.0),
-                lostPackets = obj.optLong("lostPackets", 0L)
+                lostPackets = obj.optLong("lostPackets", 0L),
+                udpVideoActive = obj.optBoolean("udpVideoActive", false),
+                supportsRfi = obj.optBoolean("supportsRfi", false),
+                rfiRecoveryFrames = obj.optLong("rfiRecoveryFrames", 0L),
+                fecRecoveredFrames = obj.optLong("fecRecoveredFrames", 0L),
+                fecErasedFrames = obj.optLong("fecErasedFrames", 0L)
             )
         }.getOrNull()
     }

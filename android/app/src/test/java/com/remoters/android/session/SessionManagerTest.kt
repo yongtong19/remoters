@@ -87,6 +87,8 @@ class SessionManagerTest {
         )
         var hdrEnabled: Boolean = false
         var pacingMode: VideoDecoder.FramePacingMode = VideoDecoder.FramePacingMode.LOWEST_LATENCY
+        var configuredTargetFps: Int = 60
+        var rfiFrameCount: Int = 0
         var surfaceAttachedCount: Int = 0
         var surfaceDetachedCount: Int = 0
         var released: Boolean = false
@@ -102,6 +104,10 @@ class SessionManagerTest {
             pacingMode = mode
         }
 
+        override fun setTargetFps(fps: Int) {
+            configuredTargetFps = fps
+        }
+
         override fun setOnOutputFormatChangedListener(listener: ((width: Int, height: Int) -> Unit)?) {
             outputFormatListener = listener
         }
@@ -115,8 +121,11 @@ class SessionManagerTest {
             keyframe: Boolean,
             width: Int,
             height: Int,
-            data: ByteArray
-        ) = Unit
+            data: ByteArray,
+            rfiRecovery: Boolean
+        ) {
+            if (rfiRecovery) rfiFrameCount++
+        }
 
         override fun release() {
             released = true
@@ -374,7 +383,7 @@ class SessionManagerTest {
         val firstCb = native.callbacksByHandle[firstHandle]!!
 
         // Container reports 1920x1080, then decoder output format reports actual decoded 3840x2160
-        firstCb.onVideoFrame(1, true, 1920, 1080, byteArrayOf(1), 1000L)
+        firstCb.onVideoFrame(1, true, false, 1920, 1080, byteArrayOf(1), 1000L)
         assertEquals(1920, session.frameWidth)
         assertEquals(1080, session.frameHeight)
 
@@ -382,10 +391,11 @@ class SessionManagerTest {
         assertEquals(3840, session.frameWidth)
         assertEquals(2160, session.frameHeight)
 
-        // Subsequent frame with same 1920x1080 container must NOT overwrite decoded 3840x2160
-        firstCb.onVideoFrame(1, false, 1920, 1080, byteArrayOf(2), 1000L)
+        // Subsequent RFI recovery frame with same 1920x1080 container must NOT overwrite decoded 3840x2160
+        firstCb.onVideoFrame(1, false, true, 1920, 1080, byteArrayOf(2), 1000L)
         assertEquals(3840, session.frameWidth)
         assertEquals(2160, session.frameHeight)
+        assertEquals(1, engines[0].first.rfiFrameCount)
         assertEquals(listOf(1920 to 1080, 3840 to 2160), observedSizes)
 
         // User mutes audio, then switches resolution to 2560x1440 @ 120fps in-session
@@ -432,11 +442,15 @@ class SessionManagerTest {
         val cb = native.callbacksByHandle[session.nativeHandle]!!
 
         cb.onStatsJson(
-            """{"ok":true,"width":1920,"height":1080,"targetFps":120,"codec":"HEVC","hdr":false,"fps":119.5,"videoBps":35000000.0,"rttMs":4.0,"rttP95Ms":6.0,"encodeMs":2.0,"encodeP95Ms":3.5,"e2eMs":4.0,"e2eP95Ms":6.5,"jitterMs":0.3,"lostPackets":0}"""
+            """{"ok":true,"width":1920,"height":1080,"targetFps":120,"codec":"HEVC","hdr":false,"fps":119.5,"videoBps":35000000.0,"rttMs":4.0,"rttP95Ms":6.0,"encodeMs":2.0,"encodeP95Ms":3.5,"e2eMs":4.0,"e2eP95Ms":6.5,"jitterMs":0.3,"lostPackets":0,"udpVideoActive":true,"supportsRfi":true,"rfiRecoveryFrames":2,"fecRecoveredFrames":3,"fecErasedFrames":0}"""
         )
 
         val snap = session.state.value
         assertEquals(2.4, snap.decodeMs, 0.01)
+        assertTrue(snap.stats.udpVideoActive)
+        assertTrue(snap.stats.supportsRfi)
+        assertEquals(2L, snap.stats.rfiRecoveryFrames)
+        assertEquals(3L, snap.stats.fecRecoveredFrames)
         // Effective E2E = 4.0 (host+net) + 3.2 (viewer queue+decode) = 7.2ms
         assertEquals(7.2, snap.effectiveE2eMs, 0.01)
         // Effective E2E p95 = 6.5 + 5.0 = 11.5ms

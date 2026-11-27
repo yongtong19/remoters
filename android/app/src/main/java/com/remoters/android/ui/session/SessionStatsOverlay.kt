@@ -146,6 +146,14 @@ internal fun SessionTelemetryRows(
         formatQueueJitter(videoTelemetry.queueMs, effectiveJitterMs)
     )
     TelemetryRow(
+        stringResource(R.string.stat_transport),
+        formatTransportTelemetry(stats, videoTelemetry)
+    )
+    TelemetryRow(
+        stringResource(R.string.stat_present),
+        formatPresentPacing(videoTelemetry)
+    )
+    TelemetryRow(
         stringResource(R.string.stat_rtt_loss),
         "${formatMs(stats.rttMs)} / ${stats.lostPackets}"
     )
@@ -230,6 +238,38 @@ internal fun formatFrameDrops(telemetry: VideoDecoder.VideoTelemetrySnapshot): S
     } else {
         "$total (Q${telemetry.droppedQueue} D${telemetry.droppedDecoder} P${telemetry.droppedPacer})"
     }
+}
+
+internal fun formatTransportTelemetry(
+    stats: StreamStats,
+    telemetry: VideoDecoder.VideoTelemetrySnapshot = VideoDecoder.VideoTelemetrySnapshot()
+): String {
+    if (stats.width <= 0 && !stats.udpVideoActive && !stats.supportsRfi && stats.fecRecoveredFrames <= 0L) {
+        return "—"
+    }
+    return buildString {
+        append(if (stats.udpVideoActive) "UDP" else "QUIC")
+        val rfiCount = maxOf(stats.rfiRecoveryFrames, telemetry.rfiRecoveryFrames)
+        if (rfiCount > 0L) {
+            append(" · RFI $rfiCount")
+        } else if (stats.supportsRfi) {
+            append(" · RFI")
+        }
+        if (stats.fecRecoveredFrames > 0L) {
+            append(" · FEC ${stats.fecRecoveredFrames}")
+        }
+    }
+}
+
+internal fun formatPresentPacing(telemetry: VideoDecoder.VideoTelemetrySnapshot): String {
+    val hasInterval = telemetry.presentIntervalP95Ms.isFinite() && telemetry.presentIntervalP95Ms > 0.0
+    val target = telemetry.jitterBufferTargetFrames.coerceAtLeast(1)
+    val depth = telemetry.presentQueueDepth.coerceAtLeast(0)
+    if (!hasInterval && telemetry.presentStutters <= 0L && depth == 0) {
+        return "— · PQ 0/$target"
+    }
+    val presText = if (hasInterval) "${formatMsCompact(telemetry.presentIntervalP95Ms)} ms" else "—"
+    return "$presText · ${telemetry.presentStutters} stut · PQ $depth/$target"
 }
 
 internal fun formatMbps(bps: Double): String {
