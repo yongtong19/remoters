@@ -95,6 +95,26 @@ pub struct PeerRttBaseline {
 }
 
 impl PeerRttBaseline {
+    /// Incorporates a lower non-zero minimum RTT observed at the transport layer
+    /// (e.g. between 200 ms ABR polls) without breaking the 15 s route-shift window.
+    pub fn observe_min(&mut self, min_rtt: Duration, now: Instant) {
+        if min_rtt.is_zero() {
+            return;
+        }
+        match self.window_started {
+            None => {
+                self.baseline_min = Some(min_rtt);
+                self.window_min = Some(min_rtt);
+                self.window_started = Some(now);
+            }
+            Some(_) => {
+                self.baseline_min =
+                    Some(self.baseline_min.map_or(min_rtt, |prev| prev.min(min_rtt)));
+                self.window_min = Some(self.window_min.map_or(min_rtt, |prev| prev.min(min_rtt)));
+            }
+        }
+    }
+
     pub fn observe_is_inflated(&mut self, rtt: Duration, now: Instant) -> bool {
         if rtt.is_zero() {
             return false;
@@ -134,11 +154,17 @@ pub struct AbrSignal {
     pub rtt_inflated: bool,
     pub lost_packets_delta: u64,
     pub queue_drops_delta: u64,
+    pub congestion_events_delta: u64,
+    pub datagram_backlog_congested: bool,
 }
 
 impl AbrSignal {
     pub const fn is_congested(&self) -> bool {
-        self.rtt_inflated || self.lost_packets_delta > 0 || self.queue_drops_delta > 0
+        self.rtt_inflated
+            || self.lost_packets_delta > 0
+            || self.queue_drops_delta > 0
+            || self.congestion_events_delta > 0
+            || self.datagram_backlog_congested
     }
 }
 
@@ -1244,6 +1270,52 @@ mod tests {
         let t_settled = t_shift + Duration::from_secs(16);
         assert!(!baseline.observe_is_inflated(Duration::from_millis(25), t_settled));
         assert_eq!(baseline.baseline_min(), Some(Duration::from_millis(25)));
+    }
+
+    #[test]
+    fn abr_reacts_to_congestion_events_and_datagram_backlog_and_transport_min_rtt() {
+        use std::time::{Duration, Instant};
+
+        let format = virtual_format_with(3840, 2160, 60, Codec::Hevc).unwrap(); // 50 Mbps auto
+        let t0 = Instant::now();
+        let mut abr = super::AbrController::new(format, None, t0);
+
+        // QUIC congestion_events_delta triggers 0.85x backoff even without packet loss or drops.
+        let t1 = t0 + Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    congestion_events_delta: 1,
+                    ..Default::default()
+                },
+                t1,
+            ),
+            Some(42_500_000)
+        );
+
+        // Excessive datagram send-buffer backlog triggers another 0.85x backoff after cooldown.
+        let t2 = t1 + Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    datagram_backlog_congested: true,
+                    ..Default::default()
+                },
+                t2,
+            ),
+            Some(36_125_000)
+        );
+
+        // Seeding PeerRttBaseline with a lower transport min_rtt lets the very first
+        // elevated RTT poll detect inflation immediately, while still re-baselining after 15s.
+        let mut baseline = super::PeerRttBaseline::default();
+        baseline.observe_min(Duration::from_millis(3), t0);
+        assert!(baseline.observe_is_inflated(Duration::from_millis(20), t0));
+        let t_shift = t0 + Duration::from_secs(16);
+        let _ = baseline.observe_is_inflated(Duration::from_millis(22), t_shift);
+        let t_settled = t_shift + Duration::from_secs(16);
+        assert!(!baseline.observe_is_inflated(Duration::from_millis(22), t_settled));
+        assert_eq!(baseline.baseline_min(), Some(Duration::from_millis(22)));
     }
 
     #[test]

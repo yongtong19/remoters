@@ -14,8 +14,8 @@ use remoters_core::{
     Input,
     session::{
         AudioFrame, AuxSender, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, ClipboardData,
-        CursorUpdate, HostInput, HostSession, PendingHostSession, ReceivedFile, SessionHost,
-        StreamPreference, TransportStats,
+        CursorUpdate, HostInput, HostSession, HostVideoSender, PendingHostSession, ReceivedFile,
+        SessionHost, StreamPreference, TransportStats,
         webrtc::{
             IncomingWebRtcOffer, PendingWebRtcPeer, WebRtcAuxSender, WebRtcHostSession,
             WebRtcOfferError, WebRtcOfferFormat, WebRtcOfferResponse,
@@ -50,6 +50,10 @@ const KEYFRAME_COALESCE_WINDOW: Duration = Duration::from_millis(100);
 const SLOW_PEER_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
 /// Window during which a peer with recent queue drops is treated as congested.
 const SLOW_PEER_CONGESTION_WINDOW: Duration = Duration::from_secs(2);
+/// Clamped ~1-frame QUIC datagram backlog threshold for ABR congestion detection,
+/// matching `crates/core/src/session/quic/transport.rs`.
+const ABR_MIN_BACKLOG_THRESHOLD_BYTES: usize = 64 * 1024;
+const ABR_MAX_BACKLOG_THRESHOLD_BYTES: usize = 192 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
@@ -359,11 +363,13 @@ impl Host {
                                                                 mbps,
                                                                 Instant::now(),
                                                             );
-                                                        broadcast
-                                                            .media()
-                                                            .encoder
-                                                            .bitrate_control()
-                                                            .set_bps(Some(next_bps));
+                                                        broadcast.apply_target_bitrate(next_bps);
+                                                    } else {
+                                                        // Restore peer pacer bitrate if a rejected
+                                                        // BITRATE_REQUEST touched its transport state.
+                                                        broadcast.sync_pacer_bitrate(
+                                                            broadcast.abr.applied_bps(),
+                                                        );
                                                     }
                                                 }
                                                 HostInput::Clipboard(data) => {
@@ -830,6 +836,108 @@ fn should_request_fanout_idr(total_peers: usize, sent_count: usize, dropped_coun
     !(total_peers > 1 && sent_count > 0)
 }
 
+fn abr_backlog_threshold_bytes(target_bitrate_bps: u32, fps: u16) -> usize {
+    let fps = u64::from(fps.max(1));
+    let one_frame_bytes = (u64::from(target_bitrate_bps) / 8 / fps) as usize;
+    one_frame_bytes.clamp(
+        ABR_MIN_BACKLOG_THRESHOLD_BYTES,
+        ABR_MAX_BACKLOG_THRESHOLD_BYTES,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+struct PeerTransportSnapshot {
+    stats: TransportStats,
+    min_rtt: Option<Duration>,
+    datagram_backlog_bytes: usize,
+    congestion_events: u64,
+    dropped_frames: u64,
+}
+
+fn sample_quic_transport(video: &HostVideoSender) -> PeerTransportSnapshot {
+    PeerTransportSnapshot {
+        stats: video.transport_stats(),
+        min_rtt: video.min_rtt(),
+        datagram_backlog_bytes: video.datagram_backlog_bytes(),
+        congestion_events: video.congestion_events(),
+        dropped_frames: video.dropped_frames(),
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PeerTransportAbrState {
+    last_sampled_lost_packets: Option<u64>,
+    last_sampled_congestion_events: Option<u64>,
+    last_sampled_dropped_frames: Option<u64>,
+    last_transport_min_rtt: Option<Duration>,
+    rtt_baseline: PeerRttBaseline,
+}
+
+impl PeerTransportAbrState {
+    fn from_initial(snapshot: PeerTransportSnapshot, now: Instant) -> Self {
+        let mut rtt_baseline = PeerRttBaseline::default();
+        let mut last_transport_min_rtt = None;
+        if let Some(min_rtt) = snapshot.min_rtt.filter(|rtt| !rtt.is_zero()) {
+            rtt_baseline.observe_min(min_rtt, now);
+            last_transport_min_rtt = Some(min_rtt);
+        }
+        Self {
+            last_sampled_lost_packets: Some(snapshot.stats.lost_packets),
+            last_sampled_congestion_events: Some(snapshot.congestion_events),
+            last_sampled_dropped_frames: Some(snapshot.dropped_frames),
+            last_transport_min_rtt,
+            rtt_baseline,
+        }
+    }
+
+    fn observe(
+        &mut self,
+        snapshot: PeerTransportSnapshot,
+        backlog_threshold_bytes: usize,
+        now: Instant,
+        signal: &mut AbrSignal,
+    ) {
+        if let Some(min_rtt) = snapshot.min_rtt.filter(|rtt| !rtt.is_zero())
+            && self
+                .last_transport_min_rtt
+                .is_none_or(|prev| min_rtt < prev)
+        {
+            self.last_transport_min_rtt = Some(min_rtt);
+            self.rtt_baseline.observe_min(min_rtt, now);
+        }
+        if self
+            .rtt_baseline
+            .observe_is_inflated(snapshot.stats.rtt, now)
+        {
+            signal.rtt_inflated = true;
+        }
+        if let Some(prev_lost) = self.last_sampled_lost_packets {
+            signal.lost_packets_delta = signal
+                .lost_packets_delta
+                .saturating_add(snapshot.stats.lost_packets.saturating_sub(prev_lost));
+        }
+        self.last_sampled_lost_packets = Some(snapshot.stats.lost_packets);
+
+        if let Some(prev_cong) = self.last_sampled_congestion_events {
+            signal.congestion_events_delta = signal
+                .congestion_events_delta
+                .saturating_add(snapshot.congestion_events.saturating_sub(prev_cong));
+        }
+        self.last_sampled_congestion_events = Some(snapshot.congestion_events);
+
+        if let Some(prev_drops) = self.last_sampled_dropped_frames {
+            signal.queue_drops_delta = signal
+                .queue_drops_delta
+                .saturating_add(snapshot.dropped_frames.saturating_sub(prev_drops));
+        }
+        self.last_sampled_dropped_frames = Some(snapshot.dropped_frames);
+
+        if snapshot.datagram_backlog_bytes > backlog_threshold_bytes {
+            signal.datagram_backlog_congested = true;
+        }
+    }
+}
+
 struct PeerHandle {
     addr: SocketAddr,
     can_control: bool,
@@ -837,13 +945,12 @@ struct PeerHandle {
     video_tx: mpsc::Sender<AccessUnit>,
     video_task: TokioJoinHandle<()>,
     input_task: TokioJoinHandle<()>,
-    transport_stats: Option<watch::Receiver<Option<TransportStats>>>,
+    transport_stats: Option<watch::Receiver<Option<PeerTransportSnapshot>>>,
+    transport_abr: PeerTransportAbrState,
     transport_drops: Arc<AtomicU64>,
     queue_drops: u64,
     last_sampled_queue_drops: u64,
     last_sampled_transport_drops: u64,
-    last_sampled_lost_packets: Option<u64>,
-    rtt_baseline: PeerRttBaseline,
     awaiting_keyframe: bool,
     last_queue_drop_at: Option<Instant>,
     last_slow_recovery_at: Option<Instant>,
@@ -878,12 +985,23 @@ struct ActiveBroadcast {
     controller_id: Option<u64>,
     abr: AbrController,
     abr_tick: Interval,
+    pacer_bitrate_tx: watch::Sender<u64>,
     keyframes: KeyframeCoalescer,
     latest_max_rtt: Duration,
     stats: HostStats,
 }
 
 impl ActiveBroadcast {
+    fn apply_target_bitrate(&self, next_bps: u32) {
+        if let Some(media) = self.media.as_ref() {
+            media.encoder.bitrate_control().set_bps(Some(next_bps));
+        }
+        self.sync_pacer_bitrate(next_bps);
+    }
+
+    fn sync_pacer_bitrate(&self, target_bps: u32) {
+        let _ = self.pacer_bitrate_tx.send(u64::from(target_bps));
+    }
     fn sync_privacy_screen(&mut self, enabled: bool) {
         let changed = sync_privacy_guard(
             &mut self.privacy_screen,
@@ -975,26 +1093,21 @@ impl ActiveBroadcast {
         let mut max_rtt = Duration::ZERO;
         let mut slow_peer_ready_for_idr = false;
         let multi_peer = self.peers.len() > 1;
+        let backlog_threshold =
+            abr_backlog_threshold_bytes(self.abr.applied_bps(), self.format.frames_per_second);
 
         for peer_id in &self.peer_order {
             let Some(peer) = self.peers.get_mut(peer_id) else {
                 continue;
             };
             if let Some(rx) = peer.transport_stats.as_ref()
-                && let Some(stats) = *rx.borrow()
+                && let Some(snapshot) = *rx.borrow()
             {
-                if stats.rtt > max_rtt {
-                    max_rtt = stats.rtt;
+                if snapshot.stats.rtt > max_rtt {
+                    max_rtt = snapshot.stats.rtt;
                 }
-                if peer.rtt_baseline.observe_is_inflated(stats.rtt, now) {
-                    signal.rtt_inflated = true;
-                }
-                if let Some(prev_lost) = peer.last_sampled_lost_packets {
-                    signal.lost_packets_delta = signal
-                        .lost_packets_delta
-                        .saturating_add(stats.lost_packets.saturating_sub(prev_lost));
-                }
-                peer.last_sampled_lost_packets = Some(stats.lost_packets);
+                peer.transport_abr
+                    .observe(snapshot, backlog_threshold, now, &mut signal);
             }
 
             let queue_delta = peer
@@ -1025,16 +1138,16 @@ impl ActiveBroadcast {
 
         self.latest_max_rtt = max_rtt;
         if let Some(next_bps) = self.abr.update(signal, now) {
-            if let Some(media) = self.media.as_ref() {
-                media.encoder.bitrate_control().set_bps(Some(next_bps));
-            }
+            self.apply_target_bitrate(next_bps);
             if crate::metrics::enabled() {
                 eprintln!(
-                    "[remoters:abr] bitrate={:.2}Mbps cap={:.2}Mbps rtt_inflated={} lost_delta={} drop_delta={} rtt={:.2}ms",
+                    "[remoters:abr] bitrate={:.2}Mbps cap={:.2}Mbps rtt_inflated={} lost_delta={} cong_delta={} backlog={} drop_delta={} rtt={:.2}ms",
                     next_bps as f64 / 1_000_000.0,
                     self.abr.ceiling_bps() as f64 / 1_000_000.0,
                     signal.rtt_inflated,
                     signal.lost_packets_delta,
+                    signal.congestion_events_delta,
+                    signal.datagram_backlog_congested,
                     signal.queue_drops_delta,
                     max_rtt.as_secs_f64() * 1000.0,
                 );
@@ -1070,39 +1183,54 @@ impl ActiveBroadcast {
         let input_tx = self.peer_events_tx.clone();
         let transport_drops = Arc::new(AtomicU64::new(0));
         let video_drops = transport_drops.clone();
-        let (aux, transport_stats, video_task, input_task) = match session {
+        let (aux, transport_stats, transport_abr, video_task, input_task) = match session {
             PeerSession::Quic(session) => {
                 let aux = PeerAux::Quic(session.aux_sender());
                 if let Some(update) = self.media().cursor_watcher.latest_cursor() {
                     aux.send_cursor(update);
                 }
                 let (mut video, mut inputs) = session.split();
-                let (stats_tx, stats_rx) = watch::channel(Some(video.transport_stats()));
+                let mut bitrate_rx = self.pacer_bitrate_tx.subscribe();
+                let initial_pacer_bps = *bitrate_rx.borrow_and_update();
+                video.set_target_bitrate_bps(initial_pacer_bps);
+                let initial_snapshot = sample_quic_transport(&video);
+                let transport_abr =
+                    PeerTransportAbrState::from_initial(initial_snapshot, Instant::now());
+                let (stats_tx, stats_rx) = watch::channel(Some(initial_snapshot));
                 let video_task = tokio::spawn(async move {
                     let mut outcome = Ok(());
                     let mut stats_tick = time::interval(ABR_POLL_INTERVAL);
                     stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    let mut bitrate_watch_open = true;
                     loop {
                         tokio::select! {
                             biased;
+                            changed = bitrate_rx.changed(), if bitrate_watch_open => {
+                                match changed {
+                                    Ok(()) => {
+                                        let target_bps = *bitrate_rx.borrow_and_update();
+                                        video.set_target_bitrate_bps(target_bps);
+                                    }
+                                    Err(_) => {
+                                        bitrate_watch_open = false;
+                                    }
+                                }
+                            }
                             maybe_unit = video_rx.recv() => {
                                 let Some(unit) = maybe_unit else {
                                     break;
                                 };
                                 match video.send(&unit).await {
-                                    Ok(true) => {}
-                                    Ok(false) => {
-                                        video_drops.fetch_add(1, Ordering::Relaxed);
-                                    }
+                                    Ok(_) => {}
                                     Err(error) => {
                                         outcome = Err(error);
                                         break;
                                     }
                                 }
-                                let _ = stats_tx.send(Some(video.transport_stats()));
+                                let _ = stats_tx.send(Some(sample_quic_transport(&video)));
                             }
                             _ = stats_tick.tick() => {
-                                let _ = stats_tx.send(Some(video.transport_stats()));
+                                let _ = stats_tx.send(Some(sample_quic_transport(&video)));
                             }
                         }
                     }
@@ -1126,7 +1254,7 @@ impl ActiveBroadcast {
                     };
                     let _ = input_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
                 });
-                (aux, Some(stats_rx), video_task, input_task)
+                (aux, Some(stats_rx), transport_abr, video_task, input_task)
             }
             PeerSession::WebRtc(session) => {
                 let aux = PeerAux::WebRtc(session.aux_sender());
@@ -1165,7 +1293,13 @@ impl ActiveBroadcast {
                     };
                     let _ = input_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
                 });
-                (aux, None, video_task, input_task)
+                (
+                    aux,
+                    None,
+                    PeerTransportAbrState::default(),
+                    video_task,
+                    input_task,
+                )
             }
         };
 
@@ -1180,12 +1314,11 @@ impl ActiveBroadcast {
                 video_task,
                 input_task,
                 transport_stats,
+                transport_abr,
                 transport_drops,
                 queue_drops: 0,
                 last_sampled_queue_drops: 0,
                 last_sampled_transport_drops: 0,
-                last_sampled_lost_packets: None,
-                rtt_baseline: PeerRttBaseline::default(),
                 awaiting_keyframe: false,
                 last_queue_drop_at: None,
                 last_slow_recovery_at: None,
@@ -1722,6 +1855,8 @@ fn finalize_broadcast(
     let (peer_events_tx, peer_events_rx) = mpsc::channel(256);
     let mut abr_tick = time::interval(ABR_POLL_INTERVAL);
     abr_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let abr = AbrController::new(format, initial_bitrate_mbps, Instant::now());
+    let (pacer_bitrate_tx, _) = watch::channel(u64::from(abr.applied_bps()));
     let mut broadcast = ActiveBroadcast {
         format,
         media: Some(BroadcastMedia {
@@ -1740,8 +1875,9 @@ fn finalize_broadcast(
         peer_order: Vec::new(),
         peers: HashMap::new(),
         controller_id: becomes_controller.then_some(peer_id),
-        abr: AbrController::new(format, initial_bitrate_mbps, Instant::now()),
+        abr,
         abr_tick,
+        pacer_bitrate_tx,
         keyframes: KeyframeCoalescer::default(),
         latest_max_rtt: Duration::ZERO,
         stats: HostStats::new(),
@@ -2353,5 +2489,135 @@ mod tests {
 
         // Multi-peer: ALL peers drop simultaneously -> request coalesced IDR.
         assert!(should_request_fanout_idr(2, 0, 2));
+    }
+
+    #[test]
+    fn abr_backlog_threshold_matches_one_frame_and_clamps_bounds() {
+        use super::{
+            ABR_MAX_BACKLOG_THRESHOLD_BYTES, ABR_MIN_BACKLOG_THRESHOLD_BYTES,
+            abr_backlog_threshold_bytes,
+        };
+
+        // Low bitrate clamps to 64 KiB floor.
+        assert_eq!(
+            abr_backlog_threshold_bytes(5_000_000, 60),
+            ABR_MIN_BACKLOG_THRESHOLD_BYTES
+        );
+        // 50 Mbps at 60fps -> ~104,166 bytes (~1 frame).
+        assert_eq!(abr_backlog_threshold_bytes(50_000_000, 60), 104_166);
+        // Very high bitrate clamps to 192 KiB ceiling.
+        assert_eq!(
+            abr_backlog_threshold_bytes(150_000_000, 60),
+            ABR_MAX_BACKLOG_THRESHOLD_BYTES
+        );
+        // Zero fps is safely guarded.
+        assert_eq!(
+            abr_backlog_threshold_bytes(50_000_000, 0),
+            ABR_MAX_BACKLOG_THRESHOLD_BYTES
+        );
+    }
+
+    #[test]
+    fn peer_transport_abr_state_surfaces_min_rtt_backlog_congestion_and_drops() {
+        use std::time::{Duration, Instant};
+
+        use remoters_core::session::TransportStats;
+
+        use super::{PeerTransportAbrState, PeerTransportSnapshot, abr_backlog_threshold_bytes};
+        use crate::codec::{AbrController, AbrSignal};
+
+        let format = Format {
+            codec: Codec::Hevc,
+            width: 3840,
+            height: 2160,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let t0 = Instant::now();
+        let mut abr = AbrController::new(format, None, t0);
+        let threshold = abr_backlog_threshold_bytes(abr.applied_bps(), format.frames_per_second);
+
+        let initial = PeerTransportSnapshot {
+            stats: TransportStats {
+                rtt: Duration::from_millis(4),
+                lost_packets: 10,
+                ..Default::default()
+            },
+            min_rtt: Some(Duration::from_millis(3)),
+            datagram_backlog_bytes: 0,
+            congestion_events: 2,
+            dropped_frames: 1,
+        };
+        let mut tracker = PeerTransportAbrState::from_initial(initial, t0);
+
+        // Clean poll with below-threshold backlog produces no congestion.
+        let t1 = t0 + Duration::from_millis(200);
+        let mut signal = AbrSignal::default();
+        tracker.observe(
+            PeerTransportSnapshot {
+                datagram_backlog_bytes: threshold,
+                ..initial
+            },
+            threshold,
+            t1,
+            &mut signal,
+        );
+        assert!(!signal.is_congested());
+        assert_eq!(abr.update(signal, t1), None);
+
+        // Backlog crossing threshold flags datagram_backlog_congested and backs off ABR.
+        let t2 = t1 + Duration::from_millis(200);
+        let mut signal = AbrSignal::default();
+        tracker.observe(
+            PeerTransportSnapshot {
+                datagram_backlog_bytes: threshold + 1,
+                ..initial
+            },
+            threshold,
+            t2,
+            &mut signal,
+        );
+        assert!(signal.datagram_backlog_congested);
+        assert_eq!(abr.update(signal, t2), Some(42_500_000));
+
+        // QUIC congestion_events and dropped_frames deltas surface independently of lost_packets.
+        let t3 = t2 + Duration::from_millis(200);
+        let mut signal = AbrSignal::default();
+        tracker.observe(
+            PeerTransportSnapshot {
+                congestion_events: initial.congestion_events + 1,
+                dropped_frames: initial.dropped_frames + 2,
+                ..initial
+            },
+            threshold,
+            t3,
+            &mut signal,
+        );
+        assert_eq!(signal.congestion_events_delta, 1);
+        assert_eq!(signal.queue_drops_delta, 2);
+        assert_eq!(signal.lost_packets_delta, 0);
+        assert_eq!(abr.update(signal, t3), Some(36_125_000));
+
+        // Transport min_rtt (2ms) lowers baseline so an 18ms RTT sample immediately flags inflation.
+        let t4 = t3 + Duration::from_millis(200);
+        let mut signal = AbrSignal::default();
+        tracker.observe(
+            PeerTransportSnapshot {
+                stats: TransportStats {
+                    rtt: Duration::from_millis(18),
+                    lost_packets: initial.stats.lost_packets,
+                    ..Default::default()
+                },
+                min_rtt: Some(Duration::from_millis(2)),
+                datagram_backlog_bytes: 0,
+                congestion_events: initial.congestion_events + 1,
+                dropped_frames: initial.dropped_frames + 2,
+            },
+            threshold,
+            t4,
+            &mut signal,
+        );
+        assert!(signal.rtt_inflated);
+        assert_eq!(abr.update(signal, t4), Some(30_706_250));
     }
 }
