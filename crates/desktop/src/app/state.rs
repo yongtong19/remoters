@@ -11,7 +11,10 @@ use gpui::{Bounds, Context, Entity, FocusHandle, Pixels, SharedString, Window, p
 use gpui_component::{IndexPath, input::InputState, select::SelectState};
 use remoters_core::{
     Button, DEFAULT_PORT, Point,
-    network::discovery::{DiscoveredHost, DiscoveryBeacon, DiscoveryScanner},
+    network::{
+        Pairing,
+        discovery::{DiscoveredHost, DiscoveryBeacon, DiscoveryScanner},
+    },
     session::{CodecPreference, CursorShape, DisplayPreference, StreamPreference},
 };
 use tokio::sync::Notify;
@@ -431,6 +434,15 @@ impl Desktop {
             wake,
             vsync_frame_scheduled: false,
         };
+        if let Some(pacing) = startup.pacing {
+            desktop.frame_pacing = pacing;
+        }
+        if let Some(bitrate) = startup.bitrate_mbps {
+            desktop.bitrate_mbps = Some(bitrate);
+        }
+        if let Some(fps) = startup.fps_cap {
+            desktop.fps_cap = Some(fps);
+        }
         if startup.share {
             desktop.share(cx);
             desktop.sync_account_sharing();
@@ -446,6 +458,38 @@ impl Desktop {
                     format!("error={}\n", i18n::tr().sharing_failed_to_start)
                 };
                 let _ = std::fs::write(path, contents);
+            }
+        } else if let Some(addr) = startup.connect {
+            let code = startup
+                .connect_code
+                .clone()
+                .or_else(|| std::env::var("REMOTERS_CONNECT_CODE").ok())
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            match code {
+                Some(raw_code) => match Pairing::parse(&raw_code) {
+                    Ok(pairing) => {
+                        let target_key = session_target_key(addr, &raw_code);
+                        if let Err(err) = desktop.open_or_focus_session(
+                            addr.ip().to_string(),
+                            target_key,
+                            addr,
+                            raw_code,
+                            pairing,
+                            window,
+                            cx,
+                        ) {
+                            desktop.status = Some((format!("{err:#}"), true));
+                        }
+                    }
+                    Err(err) => desktop.status = Some((format!("{err:#}"), true)),
+                },
+                None => {
+                    desktop.status = Some((
+                        "Missing pairing code (--code or REMOTERS_CONNECT_CODE).".into(),
+                        true,
+                    ));
+                }
             }
         }
         desktop

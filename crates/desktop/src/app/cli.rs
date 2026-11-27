@@ -3,7 +3,12 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use anyhow::Result;
 use gpui::{AssetSource, SharedString};
 
-use crate::{platform::display::DisplaySource, sharing::HostControlMode, ui};
+use crate::{
+    platform::display::DisplaySource,
+    sharing::HostControlMode,
+    ui,
+    viewer::FramePacingMode,
+};
 
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct StartupOptions {
@@ -16,6 +21,11 @@ pub(crate) struct StartupOptions {
     pub(crate) invite_file: Option<std::path::PathBuf>,
     pub(crate) account_server: Option<String>,
     pub(crate) debug_log: Option<std::path::PathBuf>,
+    pub(crate) connect: Option<SocketAddrV4>,
+    pub(crate) connect_code: Option<String>,
+    pub(crate) pacing: Option<FramePacingMode>,
+    pub(crate) bitrate_mbps: Option<u16>,
+    pub(crate) fps_cap: Option<u16>,
 }
 
 impl StartupOptions {
@@ -82,6 +92,42 @@ impl StartupOptions {
                         .strip_prefix("--debug-log=")
                         .map(std::path::PathBuf::from);
                 }
+                "--connect" => {
+                    if let Some(value) = args.next() {
+                        options.connect = remoters_core::network::endpoint(value.as_ref()).ok();
+                    }
+                }
+                "--code" => {
+                    options.connect_code = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                }
+                "--pacing" => {
+                    if let Some(value) = args.next() {
+                        options.pacing = match value.as_ref().to_ascii_lowercase().as_str() {
+                            "low-latency" | "lowest-latency" | "low" => {
+                                Some(FramePacingMode::LowestLatency)
+                            }
+                            "balanced" => Some(FramePacingMode::Balanced),
+                            _ => options.pacing,
+                        };
+                    }
+                }
+                "--bitrate" => {
+                    if let Some(value) = args.next()
+                        && let Ok(mbps) = value.as_ref().parse::<u16>()
+                    {
+                        options.bitrate_mbps = Some(mbps.clamp(5, 150));
+                    }
+                }
+                "--fps" => {
+                    if let Some(value) = args.next()
+                        && let Ok(fps) = value.as_ref().parse::<u16>()
+                    {
+                        options.fps_cap = Some(fps.clamp(30, 120));
+                    }
+                }
                 _ => {}
             }
         }
@@ -125,6 +171,27 @@ mod tests {
             parsed.debug_log,
             Some(std::path::PathBuf::from("/tmp/remoters-host.log"))
         );
+
+        let connect = StartupOptions::from_iter([
+            "--connect",
+            "192.168.1.20:47821",
+            "--code",
+            "TESTCODE",
+            "--pacing",
+            "balanced",
+            "--bitrate",
+            "40",
+            "--fps",
+            "120",
+        ]);
+        assert_eq!(connect.connect, Some("192.168.1.20:47821".parse().unwrap()));
+        assert_eq!(connect.connect_code.as_deref(), Some("TESTCODE"));
+        assert_eq!(
+            connect.pacing,
+            Some(crate::viewer::FramePacingMode::Balanced)
+        );
+        assert_eq!(connect.bitrate_mbps, Some(40));
+        assert_eq!(connect.fps_cap, Some(120));
     }
 }
 

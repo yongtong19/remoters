@@ -165,7 +165,7 @@ impl Desktop {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_or_focus_session(
+    pub(super) fn open_or_focus_session(
         &mut self,
         title: String,
         target_key: String,
