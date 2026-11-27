@@ -331,6 +331,7 @@ mod imp {
     impl WindowsVideoLayer {
         /// Returns whether the native Windows DirectComposition video layer is enabled via
         /// `REMOTERS_NATIVE_VIDEO_LAYER` (default `true`).
+        #[allow(dead_code)]
         pub fn env_enabled() -> bool {
             env_enabled()
         }

@@ -8,6 +8,7 @@
 //! top of `AVSampleBufferDisplayLayer`, while steady-state decoded `CVPixelBuffer` frames
 //! enqueue directly to the display layer without triggering GPUI tree re-renders.
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub const NATIVE_VIDEO_LAYER_ENV: &str = "REMOTERS_NATIVE_VIDEO_LAYER";
 
 /// Parses `REMOTERS_NATIVE_VIDEO_LAYER`. Enabled by default; `"0"`, `"false"`, `"no"`,
@@ -23,6 +24,7 @@ pub fn parse_env_enabled(raw: Option<&str>) -> bool {
 }
 
 /// Returns `true` unless `REMOTERS_NATIVE_VIDEO_LAYER` explicitly disables the native layer.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn env_enabled() -> bool {
     parse_env_enabled(std::env::var(NATIVE_VIDEO_LAYER_ENV).ok().as_deref())
 }

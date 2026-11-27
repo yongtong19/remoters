@@ -18,11 +18,13 @@ pub const NVENC_ASYNC_RING_LEN: usize = 2;
 /// Invalidation (RFI) is enabled for H.264/HEVC (`usable_dpb_window = 11`
 /// frames, ~92 ms of history at 120 Hz, ~183 ms at 60 Hz).
 pub const NVENC_RFI_MAX_REF_FRAMES: u32 = 12;
-/// AV1 bitstream specification caps the DPB at 8 reference slots
-/// (`usable_dpb_window = 7` frames, ~58 ms at 120 Hz).
-pub const NVENC_RFI_AV1_MAX_REF_FRAMES: u32 = 8;
+/// Ada Lovelace NVENC AV1 retains fewer short-term reference slots than
+/// H.264/HEVC; capping AV1 RFI DPB at 6 (`usable_dpb_window = 5` frames,
+/// ~42 ms at 120 Hz) keeps hardware invalidation reliable with direct
+/// fallback `6 -> disabled`.
+pub const NVENC_RFI_AV1_MAX_REF_FRAMES: u32 = 6;
 /// Conservative fallback DPB depth tried before disabling RFI if a GPU or
-/// driver rejects the default 12-frame (or 8-frame AV1) DPB allocation.
+/// driver rejects the default 12-frame H.264/HEVC DPB allocation.
 pub const NVENC_RFI_FALLBACK_MAX_REF_FRAMES: u32 = 6;
 /// Number of recent encoded `(seq, nvenc_timestamp)` entries tracked by `RfiTracker`.
 pub const NVENC_RFI_HISTORY_CAPACITY: usize = 24;
@@ -407,7 +409,7 @@ impl NvencRfiConfig {
     }
 
     /// Resolves RFI DPB depth for a specific NVENC codec GUID, capping AV1 at
-    /// `NVENC_RFI_AV1_MAX_REF_FRAMES` (8) so both the NVENC codec struct and
+    /// `NVENC_RFI_AV1_MAX_REF_FRAMES` (6) so both the NVENC codec struct and
     /// `RfiTracker` agree on the exact DPB capacity.
     pub fn resolve_for_codec(
         requested: bool,
@@ -425,7 +427,7 @@ impl NvencRfiConfig {
 
     /// Returns the next more conservative RFI configuration to retry when
     /// `nvEncInitializeEncoder` rejects the current DPB depth:
-    /// `12 -> 6 -> disabled` (or `8 -> 6 -> disabled` for AV1, `<=6 -> disabled`).
+    /// `12 -> 6 -> disabled` for H.264/HEVC, `<=6 -> disabled` (including AV1).
     pub const fn fallback(self) -> Option<Self> {
         if !self.enabled {
             return None;
@@ -457,8 +459,9 @@ pub struct NvencInitAttempt {
 }
 
 /// Builds the ordered `nvEncInitializeEncoder` fallback schedule:
-/// 1. Keep RFI enabled while stepping DPB depth down (`12 -> 6` for H.264/HEVC,
-///    `8 -> 6` for AV1) before downgrading multipass or VBR->CBR.
+/// 1. Keep RFI enabled while stepping DPB depth down (`12 -> 6` for H.264/HEVC;
+///    AV1 starts at `6` and falls back directly to disabled) before downgrading
+///    multipass or VBR->CBR.
 /// 2. Only if every RFI-enabled configuration is rejected, retry with RFI
 ///    disabled starting from the preferred RC/multipass profile.
 pub fn nvenc_init_fallback_plan(
@@ -555,7 +558,7 @@ pub fn apply_hevc_rfi(hevc: &mut NV_ENC_CONFIG_HEVC, cfg: NvencRfiConfig) {
 }
 
 pub fn apply_av1_rfi(av1: &mut NV_ENC_CONFIG_AV1, cfg: NvencRfiConfig) {
-    // AV1 spec caps DPB slots at 8.
+    // Ada Lovelace NVENC AV1 RFI is capped at NVENC_RFI_AV1_MAX_REF_FRAMES (6).
     av1.maxNumRefFramesInDPB = if cfg.enabled {
         cfg.max_ref_frames.clamp(2, NVENC_RFI_AV1_MAX_REF_FRAMES)
     } else {
@@ -1879,7 +1882,7 @@ mod tests {
         assert_eq!(NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION, 28);
         assert_eq!(NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES, 47);
         assert_eq!(NVENC_RFI_MAX_REF_FRAMES, 12);
-        assert_eq!(NVENC_RFI_AV1_MAX_REF_FRAMES, 8);
+        assert_eq!(NVENC_RFI_AV1_MAX_REF_FRAMES, 6);
         assert_eq!(NVENC_RFI_FALLBACK_MAX_REF_FRAMES, 6);
         assert_eq!(NVENC_RFI_HISTORY_CAPACITY, 24);
 
@@ -1932,9 +1935,9 @@ mod tests {
         );
         assert_eq!(h264_cfg.max_ref_frames, 12);
         assert_eq!(hevc_cfg.max_ref_frames, 12);
-        assert_eq!(av1_cfg.max_ref_frames, 8);
+        assert_eq!(av1_cfg.max_ref_frames, 6);
 
-        // Graceful fallback ladder: 12 -> 6 -> disabled (H.264/HEVC) and 8 -> 6 -> disabled (AV1).
+        // Graceful fallback ladder: 12 -> 6 -> disabled (H.264/HEVC) and 6 -> disabled (AV1).
         let step6 = h264_cfg.fallback().unwrap();
         assert_eq!(
             step6,
@@ -1944,7 +1947,7 @@ mod tests {
             }
         );
         assert_eq!(step6.fallback(), Some(NvencRfiConfig::default()));
-        assert_eq!(av1_cfg.fallback(), Some(step6));
+        assert_eq!(av1_cfg.fallback(), Some(NvencRfiConfig::default()));
 
         let clamped_low = NvencRfiConfig::resolve(true, true, 1);
         assert_eq!(clamped_low.max_ref_frames, 2);
@@ -1969,13 +1972,13 @@ mod tests {
         assert_eq!(hevc.maxNumRefFramesInDPB, 0);
 
         let mut av1: NV_ENC_CONFIG_AV1 = unsafe { std::mem::zeroed() };
-        // Defense-in-depth: apply_av1_rfi caps to 8 even if passed a 12-slot or 16-slot config.
+        // Defense-in-depth: apply_av1_rfi caps to 6 even if passed a 12-slot or 16-slot config.
         apply_av1_rfi(&mut av1, av1_cfg);
-        assert_eq!(av1.maxNumRefFramesInDPB, 8);
+        assert_eq!(av1.maxNumRefFramesInDPB, 6);
         apply_av1_rfi(&mut av1, enabled);
-        assert_eq!(av1.maxNumRefFramesInDPB, 8);
+        assert_eq!(av1.maxNumRefFramesInDPB, 6);
         apply_av1_rfi(&mut av1, clamped_high);
-        assert_eq!(av1.maxNumRefFramesInDPB, 8);
+        assert_eq!(av1.maxNumRefFramesInDPB, 6);
         apply_av1_rfi(&mut av1, step6);
         assert_eq!(av1.maxNumRefFramesInDPB, 6);
         apply_av1_rfi(&mut av1, disabled);
@@ -1990,7 +1993,7 @@ mod tests {
             NV_ENC_CODEC_HEVC_GUID,
             NVENC_RFI_MAX_REF_FRAMES,
         );
-        let rfi_8 = NvencRfiConfig::resolve_for_codec(
+        let rfi_av1 = NvencRfiConfig::resolve_for_codec(
             true,
             true,
             NV_ENC_CODEC_AV1_GUID,
@@ -1998,6 +2001,7 @@ mod tests {
         );
         let rfi_6 = NvencRfiConfig::resolve(true, true, NVENC_RFI_FALLBACK_MAX_REF_FRAMES);
         let rfi_off = NvencRfiConfig::default();
+        assert_eq!(rfi_av1, rfi_6);
 
         // H.264/HEVC VBR + quarter-res multipass: steps 12 -> 6 before downgrading multipass/VBR,
         // and only tries rfi=disabled if all RFI-enabled attempts fail.
@@ -2035,17 +2039,17 @@ mod tests {
             ]
         );
 
-        // AV1 CBR + off: exact 8 -> 6 -> disabled sequence.
+        // AV1 CBR + off: starts at 6 and falls back directly 6 -> disabled (no redundant 6 retry).
         let plan_av1 = nvenc_init_fallback_plan(
             "cbr",
             NV_ENC_PARAMS_RC_CBR,
             "off",
             NV_ENC_MULTI_PASS_DISABLED,
-            rfi_8,
+            rfi_av1,
         );
         assert_eq!(
             plan_av1.iter().map(|a| a.rfi).collect::<Vec<_>>(),
-            vec![rfi_8, rfi_6, rfi_off]
+            vec![rfi_av1, rfi_off]
         );
 
         // Already at 6 slots: exact 6 -> disabled (no redundant 6 retry).
@@ -2213,18 +2217,18 @@ mod tests {
         );
         assert_eq!(invalidated, vec![41 * step_120hz]);
 
-        // AV1 8-slot DPB tracker -> usable_dpb_window = 7 (hit at 6-frame gap, miss at 7-frame gap).
+        // AV1 6-slot DPB tracker -> usable_dpb_window = 5 (hit at 4-frame gap, miss at 5-frame gap).
         let mut av1_tracker = RfiTracker::new(true, NVENC_RFI_AV1_MAX_REF_FRAMES);
-        assert_eq!(av1_tracker.dpb_depth(), 8);
-        assert_eq!(av1_tracker.usable_dpb_window(), 7);
-        for seq in 0..=6u64 {
+        assert_eq!(av1_tracker.dpb_depth(), 6);
+        assert_eq!(av1_tracker.usable_dpb_window(), 5);
+        for seq in 0..=4u64 {
             av1_tracker.record_frame(seq, seq * step_120hz, seq == 0);
         }
         assert_eq!(
             av1_tracker.invalidate_after(0, |_| true),
-            RfiOutcome::Invalidated { count: 6 }
+            RfiOutcome::Invalidated { count: 4 }
         );
-        av1_tracker.record_frame(7, 7 * step_120hz, false);
+        av1_tracker.record_frame(5, 5 * step_120hz, false);
         assert_eq!(
             av1_tracker.invalidate_after(0, |_| true),
             RfiOutcome::FallbackKeyframe

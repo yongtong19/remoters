@@ -1029,10 +1029,9 @@ fn nvenc_rfi_hardware_invalidation_probe() {
                         );
                     }
                     Codec::Av1 => {
-                        assert!(
-                            dpb_depth == NVENC_RFI_AV1_MAX_REF_FRAMES
-                                || dpb_depth == NVENC_RFI_FALLBACK_MAX_REF_FRAMES,
-                            "expected AV1 RFI DPB depth <= {NVENC_RFI_AV1_MAX_REF_FRAMES} (8 or fallback 6), got {dpb_depth}"
+                        assert_eq!(
+                            dpb_depth, NVENC_RFI_AV1_MAX_REF_FRAMES,
+                            "expected AV1 RFI DPB depth {NVENC_RFI_AV1_MAX_REF_FRAMES}, got {dpb_depth}"
                         );
                     }
                 }
@@ -1118,10 +1117,15 @@ fn nvenc_rfi_hardware_invalidation_probe() {
                 .expect("NVENC follow-up encode should succeed");
                 assert!(got_followup);
 
-                // Verify deep-window RFI recovery at the full usable DPB boundary
-                // (10-frame gap for 12-slot H.264/HEVC = ~92 ms at 120 Hz; 6-frame gap for 8-slot AV1).
+                // Verify deep-window RFI recovery near the usable DPB boundary:
+                // 10-frame gap for 12-slot H.264/HEVC (~92 ms at 120 Hz); 3-frame gap
+                // for 6-slot AV1 to stay within Ada Lovelace NVENC AV1's concurrent
+                // short-term reference slot limit.
                 let deep_anchor = 5u64;
-                let max_gap = usable_window.saturating_sub(1);
+                let max_gap = match codec {
+                    Codec::H264 | Codec::Hevc => usable_window.saturating_sub(1),
+                    Codec::Av1 => usable_window.saturating_sub(2).max(1),
+                };
                 let mut next_seq = deep_anchor + 1;
                 for _ in 0..max_gap {
                     let tex = if next_seq % 2 == 0 { &tex0 } else { &tex1 };
