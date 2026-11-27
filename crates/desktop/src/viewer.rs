@@ -32,7 +32,7 @@ use crate::{
     platform::VideoFrame,
 };
 
-const DECODE_QUEUE_CAPACITY: usize = 2;
+const DECODE_QUEUE_CAPACITY: usize = 6;
 const BALANCED_PACING_CAPACITY: usize = 2;
 const MAX_COMMAND_QUEUE: usize = 512;
 const GAMEPAD_SOFT_LIMIT: usize = 96;
@@ -585,9 +585,12 @@ impl Connection {
                                     )
                                 })
                                 .transpose()?;
+                            let _viewer_debug_http = crate::webrtc_http::start_viewer_debug_server();
+                            let _viewer_debug_guard = ViewerDebugClearGuard;
                             let result = tokio::select! {
                                 _ = &mut stopped => Ok(()),
                                 result = run(
+                                    address,
                                     &mut session,
                                     &mut commands,
                                     &events,
@@ -692,8 +695,17 @@ impl Connection {
     }
 }
 
+struct ViewerDebugClearGuard;
+
+impl Drop for ViewerDebugClearGuard {
+    fn drop(&mut self) {
+        crate::debug::clear_viewer_session();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
+    peer_address: SocketAddrV4,
     session: &mut ViewerSession,
     commands: &mut CommandReceiver,
     events: &Sender<Event>,
@@ -846,7 +858,7 @@ async fn run(
                 Ok(())
             })?;
 
-    let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
+    let mut stats_tick = tokio::time::interval(Duration::from_millis(250));
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_cursor: Option<CursorUpdate> = None;
     let loop_result: Result<()> = loop {
@@ -967,6 +979,44 @@ async fn run(
                 let transport = session.transport_stats();
                 rtt_us.store(transport.rtt.as_micros() as u64, Ordering::Relaxed);
                 telemetry.record_transport(transport);
+                let snap = telemetry.snapshot();
+                let kf_reasons = session.keyframe_request_breakdown();
+                let pacing = FramePacingMode::from_u8(frame_pacing.load(Ordering::Acquire));
+                crate::debug::update_viewer_stats(crate::debug::ViewerDebugStats {
+                    active: true,
+                    uptime_ms: 0,
+                    peer_addr: Some(peer_address.to_string()),
+                    format: Some(crate::debug::DebugFormat::from_format(format)),
+                    pacing_mode: pacing.label(),
+                    fps: snap.fps,
+                    video_mbps: snap.video_bps / 1_000_000.0,
+                    net_rx_mbps: (snap.net_rx_bytes_per_sec * 8.0) / 1_000_000.0,
+                    rtt_ms: snap.rtt_ms,
+                    rtt_p95_ms: snap.rtt_p95_ms,
+                    min_rtt_ms: session.min_rtt().map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+                    encode_ms: snap.encode_ms,
+                    decode_ms: snap.decode_ms,
+                    decode_p95_ms: snap.decode_p95_ms,
+                    queue_ms: snap.queue_ms,
+                    queue_p95_ms: snap.queue_p95_ms,
+                    e2e_ms: snap.e2e_ms,
+                    e2e_p95_ms: snap.e2e_p95_ms,
+                    jitter_ms: snap.jitter_ms,
+                    lost_packets: snap.lost_packets,
+                    congestion_events: session.congestion_events(),
+                    dropped_decode_queue: snap.dropped_decode_queue,
+                    dropped_pacer: snap.dropped_pacer,
+                    dropped_slot_overwrite: snap.dropped_slot_overwrite,
+                    fec_recovered_frames: session.fec_recovered_frames(),
+                    fec_erased_frames: session.fec_erased_frames(),
+                    keyframe_requests: crate::debug::DebugKeyframeReasons {
+                        output_full: kf_reasons.output_full,
+                        reorder_timeout: kf_reasons.reorder_timeout,
+                        fec_expired: kf_reasons.fec_expired,
+                        fec_evicted: kf_reasons.fec_evicted,
+                        stream_error: kf_reasons.stream_error,
+                    },
+                });
             }
             frame = session.recv(), if can_recv_video => {
                 match frame {

@@ -61,6 +61,7 @@ pub fn start_signaling_server(
     let debug_handler: DebugHttpHandler = Arc::new(|path| match path {
         "/api/debug/stats" => Some(crate::debug::host_stats_json()),
         "/api/debug/events" => Some(crate::debug::host_events_json()),
+        "/api/debug/viewer" => Some(crate::debug::viewer_stats_json()),
         _ => None,
     });
     match WebRtcHttpServer::bind_with_debug(http_addr, pairing_code, STATIC_ASSETS, Some(debug_handler)) {
@@ -69,6 +70,33 @@ pub fn start_signaling_server(
             eprintln!(
                 "WebRTC HTTP signaling unavailable on {http_addr}: {error:#}; continuing with QUIC only."
             );
+            None
+        }
+    }
+}
+
+/// Starts a loopback-only HTTP debug server (`127.0.0.1:47823`, overridden by
+/// `REMOTERS_VIEWER_DEBUG_PORT`, `0` disables) serving viewer + local debug streams.
+pub fn start_viewer_debug_server() -> Option<WebRtcHttpServer> {
+    let port = match std::env::var("REMOTERS_VIEWER_DEBUG_PORT") {
+        Ok(raw) => match raw.trim().parse::<u16>() {
+            Ok(0) => return None,
+            Ok(p) => p,
+            Err(_) => 47823,
+        },
+        Err(_) => 47823,
+    };
+    let addr = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+    let debug_handler: DebugHttpHandler = Arc::new(|path| match path {
+        "/api/debug/viewer" => Some(crate::debug::viewer_stats_json()),
+        "/api/debug/stats" => Some(crate::debug::host_stats_json()),
+        "/api/debug/events" => Some(crate::debug::host_events_json()),
+        _ => None,
+    });
+    match WebRtcHttpServer::bind_with_debug(addr, String::new(), &[], Some(debug_handler)) {
+        Ok((server, _offers)) => Some(server),
+        Err(error) => {
+            eprintln!("Viewer debug HTTP server unavailable on {addr}: {error:#}");
             None
         }
     }

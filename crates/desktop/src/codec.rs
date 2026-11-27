@@ -53,6 +53,9 @@ const ABR_HYSTERESIS_TICKS: u8 = 2;
 const ABR_MIN_LOST_PACKETS: u64 = 5;
 const ABR_LOSS_RATE_NUM: u64 = 3;
 const ABR_LOSS_RATE_DEN: u64 = 100;
+const ABR_FEC_PROTECTED_MIN_LOST_PACKETS: u64 = 10;
+const ABR_FEC_PROTECTED_LOSS_RATE_NUM: u64 = 10;
+const ABR_FEC_PROTECTED_LOSS_RATE_DEN: u64 = 100;
 const ABR_EST_PACKET_BYTES: u64 = 1200;
 const ABR_HEAVY_DROPS_THRESHOLD: u64 = 4;
 
@@ -158,14 +161,33 @@ pub struct AbrSignal {
     pub queue_drops_delta: u64,
     pub congestion_events_delta: u64,
     pub datagram_backlog_congested: bool,
+    pub fec_erased_delta: u64,
+    pub fec_recovered_delta: u64,
 }
 
 impl AbrSignal {
     /// Returns `true` when packet loss exceeds what 0-RTT adaptive FEC cleanly absorbs:
-    /// at least 5 lost packets AND >= 3% estimated loss rate over the poll window.
+    /// - 2+ unrecoverable FEC erasures in a single tick immediately indicate true loss;
+    /// - when FEC recovered every lost packet cleanly with no RTT inflation or send backlog,
+    ///   require >= 10 packets AND >= 10% loss before backing off;
+    /// - otherwise back off at >= 5 lost packets AND >= 3% estimated loss rate.
     pub const fn is_loss_congested(&self) -> bool {
+        if self.fec_erased_delta >= 2 {
+            return true;
+        }
         let est_sent = self.tx_bytes_delta / ABR_EST_PACKET_BYTES;
         let est_sent_packets = if est_sent == 0 { 1 } else { est_sent };
+        if self.fec_recovered_delta > 0
+            && self.fec_erased_delta == 0
+            && !self.rtt_inflated
+            && !self.datagram_backlog_congested
+        {
+            return self.lost_packets_delta >= ABR_FEC_PROTECTED_MIN_LOST_PACKETS
+                && self
+                    .lost_packets_delta
+                    .saturating_mul(ABR_FEC_PROTECTED_LOSS_RATE_DEN)
+                    >= est_sent_packets.saturating_mul(ABR_FEC_PROTECTED_LOSS_RATE_NUM);
+        }
         self.lost_packets_delta >= ABR_MIN_LOST_PACKETS
             && self.lost_packets_delta.saturating_mul(ABR_LOSS_RATE_DEN)
                 >= est_sent_packets.saturating_mul(ABR_LOSS_RATE_NUM)
@@ -186,6 +208,7 @@ impl AbrSignal {
             || self.is_loss_congested()
             || self.queue_drops_delta > 0
             || self.datagram_backlog_congested
+            || self.fec_erased_delta > 0
     }
 }
 
@@ -1229,6 +1252,67 @@ mod tests {
     }
 
     #[test]
+    fn abr_ignores_fec_absorbed_wifi_loss_without_queueing_delay() {
+        use std::time::{Duration, Instant};
+
+        let format = virtual_format_with(3840, 2160, 120, Codec::Hevc).unwrap();
+        let t0 = Instant::now();
+        let mut abr = super::AbrController::new(format, Some(100), t0);
+        assert_eq!(abr.applied_bps(), 100_000_000);
+
+        // 5% Wi-Fi packet loss fully recovered by FEC with no RTT inflation or backlog stays at 100 Mbps.
+        let mut now = t0;
+        for _ in 0..10 {
+            now += Duration::from_millis(200);
+            assert_eq!(
+                abr.update(
+                    super::AbrSignal {
+                        tx_bytes_delta: 2_400_000, // 2,000 packets
+                        lost_packets_delta: 100,   // 5% physical loss
+                        fec_recovered_delta: 8,
+                        fec_erased_delta: 0,
+                        ..Default::default()
+                    },
+                    now,
+                ),
+                None
+            );
+        }
+        assert_eq!(abr.applied_bps(), 100_000_000);
+
+        // >= 10% packet loss even with FEC recovery triggers backoff immediately.
+        now += Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    tx_bytes_delta: 1_200_000, // 1,000 packets
+                    lost_packets_delta: 110,   // 11% loss
+                    fec_recovered_delta: 4,
+                    fec_erased_delta: 0,
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(85_000_000)
+        );
+
+        // >= 2 unrecoverable FEC erasures trigger immediate backoff even with small packet counts.
+        now += Duration::from_millis(250);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    tx_bytes_delta: 1_200_000,
+                    lost_packets_delta: 10,
+                    fec_erased_delta: 2,
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(72_250_000)
+        );
+    }
+
+    #[test]
     fn abr_respects_manual_bitrate_override_as_ceiling() {
         use std::time::{Duration, Instant};
 
@@ -1501,6 +1585,7 @@ mod tests {
                 queue_drops_delta,
                 congestion_events_delta,
                 datagram_backlog_congested,
+                ..Default::default()
             };
             let update = abr.update(signal, now);
             assert_eq!(

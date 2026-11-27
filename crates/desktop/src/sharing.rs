@@ -883,6 +883,8 @@ struct PeerTransportAbrState {
     last_sampled_lost_packets: Option<u64>,
     last_sampled_congestion_events: Option<u64>,
     last_sampled_dropped_frames: Option<u64>,
+    last_sampled_fec_erased: Option<u64>,
+    last_sampled_fec_recovered: Option<u64>,
     last_transport_min_rtt: Option<Duration>,
     rtt_baseline: PeerRttBaseline,
 }
@@ -900,6 +902,8 @@ impl PeerTransportAbrState {
             last_sampled_lost_packets: Some(snapshot.stats.lost_packets),
             last_sampled_congestion_events: Some(snapshot.congestion_events),
             last_sampled_dropped_frames: Some(snapshot.dropped_frames),
+            last_sampled_fec_erased: Some(snapshot.fec_erased_frames),
+            last_sampled_fec_recovered: Some(snapshot.fec_recovered_frames),
             last_transport_min_rtt,
             rtt_baseline,
         }
@@ -965,6 +969,20 @@ impl PeerTransportAbrState {
                 .saturating_add(snapshot.dropped_frames.saturating_sub(prev_drops));
         }
         self.last_sampled_dropped_frames = Some(snapshot.dropped_frames);
+
+        if let Some(prev_erased) = self.last_sampled_fec_erased {
+            signal.fec_erased_delta = signal
+                .fec_erased_delta
+                .saturating_add(snapshot.fec_erased_frames.saturating_sub(prev_erased));
+        }
+        self.last_sampled_fec_erased = Some(snapshot.fec_erased_frames);
+
+        if let Some(prev_recovered) = self.last_sampled_fec_recovered {
+            signal.fec_recovered_delta = signal
+                .fec_recovered_delta
+                .saturating_add(snapshot.fec_recovered_frames.saturating_sub(prev_recovered));
+        }
+        self.last_sampled_fec_recovered = Some(snapshot.fec_recovered_frames);
 
         if snapshot.datagram_backlog_bytes > backlog_threshold_bytes {
             signal.datagram_backlog_congested = true;

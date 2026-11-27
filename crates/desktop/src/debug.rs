@@ -117,6 +117,46 @@ pub struct HostDebugStats {
     pub peers: Vec<DebugPeerInfo>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
+pub struct DebugKeyframeReasons {
+    pub output_full: u64,
+    pub reorder_timeout: u64,
+    pub fec_expired: u64,
+    pub fec_evicted: u64,
+    pub stream_error: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct ViewerDebugStats {
+    pub active: bool,
+    pub uptime_ms: u64,
+    pub peer_addr: Option<String>,
+    pub format: Option<DebugFormat>,
+    pub pacing_mode: &'static str,
+    pub fps: f64,
+    pub video_mbps: f64,
+    pub net_rx_mbps: f64,
+    pub rtt_ms: f64,
+    pub rtt_p95_ms: f64,
+    pub min_rtt_ms: f64,
+    pub encode_ms: f64,
+    pub decode_ms: f64,
+    pub decode_p95_ms: f64,
+    pub queue_ms: f64,
+    pub queue_p95_ms: f64,
+    pub e2e_ms: f64,
+    pub e2e_p95_ms: f64,
+    pub jitter_ms: f64,
+    pub lost_packets: u64,
+    pub congestion_events: u64,
+    pub dropped_decode_queue: u64,
+    pub dropped_pacer: u64,
+    pub dropped_slot_overwrite: u64,
+    pub fec_recovered_frames: u64,
+    pub fec_erased_frames: u64,
+    pub keyframe_requests: DebugKeyframeReasons,
+}
+
 #[derive(Serialize)]
 struct HostDebugEventsPayload {
     uptime_ms: u64,
@@ -376,6 +416,7 @@ struct DebugRegistry {
     started_at: Instant,
     log_file: Mutex<Option<RotatingLogFile>>,
     host: Mutex<HostDebugState>,
+    viewer: Mutex<ViewerDebugStats>,
 }
 
 impl DebugRegistry {
@@ -390,6 +431,10 @@ impl DebugRegistry {
             started_at: now,
             log_file: Mutex::new(env_file),
             host: Mutex::new(HostDebugState::new(now)),
+            viewer: Mutex::new(ViewerDebugStats {
+                pacing_mode: "Low latency",
+                ..ViewerDebugStats::default()
+            }),
         }
     }
 
@@ -693,6 +738,27 @@ impl DebugRegistry {
         };
         serde_json::to_vec(&payload).unwrap_or_else(|_| b"{\"events\":[]}".to_vec())
     }
+
+    fn update_viewer_stats(&self, now: Instant, mut stats: ViewerDebugStats) {
+        stats.uptime_ms = self.uptime_ms(now);
+        *self.viewer.lock().unwrap_or_else(|e| e.into_inner()) = stats;
+    }
+
+    fn clear_viewer_session(&self, now: Instant) {
+        let mut viewer = self.viewer.lock().unwrap_or_else(|e| e.into_inner());
+        *viewer = ViewerDebugStats {
+            uptime_ms: self.uptime_ms(now),
+            pacing_mode: "Low latency",
+            ..ViewerDebugStats::default()
+        };
+    }
+
+    fn viewer_stats_json(&self) -> Vec<u8> {
+        let now = Instant::now();
+        let mut snap = self.viewer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        snap.uptime_ms = self.uptime_ms(now);
+        serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec())
+    }
 }
 
 fn registry() -> &'static DebugRegistry {
@@ -790,6 +856,18 @@ pub fn host_stats_json() -> Vec<u8> {
 
 pub fn host_events_json() -> Vec<u8> {
     registry().host_events_json()
+}
+
+pub fn update_viewer_stats(stats: ViewerDebugStats) {
+    registry().update_viewer_stats(Instant::now(), stats);
+}
+
+pub fn clear_viewer_session() {
+    registry().clear_viewer_session(Instant::now());
+}
+
+pub fn viewer_stats_json() -> Vec<u8> {
+    registry().viewer_stats_json()
 }
 
 #[cfg(test)]
@@ -914,5 +992,66 @@ mod tests {
         assert!(contents.contains("event kind=probe ok=true"));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn debug_registry_tracks_and_clears_viewer_stats() {
+        let reg = DebugRegistry::new();
+        let t0 = reg.started_at;
+        let fmt = super::DebugFormat {
+            width: 3840,
+            height: 2160,
+            fps: 120,
+            codec: "HEVC",
+            hdr: false,
+        };
+        reg.update_viewer_stats(
+            t0 + Duration::from_millis(250),
+            super::ViewerDebugStats {
+                active: true,
+                uptime_ms: 0,
+                peer_addr: Some("192.168.1.20:47821".into()),
+                format: Some(fmt),
+                pacing_mode: "Low latency",
+                fps: 119.8,
+                video_mbps: 68.4,
+                net_rx_mbps: 75.1,
+                rtt_ms: 8.2,
+                rtt_p95_ms: 12.1,
+                min_rtt_ms: 5.9,
+                encode_ms: 3.4,
+                decode_ms: 1.9,
+                decode_p95_ms: 2.6,
+                queue_ms: 0.5,
+                queue_p95_ms: 1.1,
+                e2e_ms: 14.0,
+                e2e_p95_ms: 19.4,
+                jitter_ms: 1.2,
+                lost_packets: 12,
+                congestion_events: 2,
+                dropped_decode_queue: 0,
+                dropped_pacer: 0,
+                dropped_slot_overwrite: 1,
+                fec_recovered_frames: 4,
+                fec_erased_frames: 0,
+                keyframe_requests: super::DebugKeyframeReasons {
+                    output_full: 0,
+                    reorder_timeout: 1,
+                    fec_expired: 0,
+                    fec_evicted: 0,
+                    stream_error: 0,
+                },
+            },
+        );
+        let json: serde_json::Value = serde_json::from_slice(&reg.viewer_stats_json()).unwrap();
+        assert_eq!(json["active"], true);
+        assert_eq!(json["peer_addr"], "192.168.1.20:47821");
+        assert_eq!(json["keyframe_requests"]["reorder_timeout"], 1);
+        assert_eq!(json["dropped_slot_overwrite"], 1);
+
+        reg.clear_viewer_session(t0 + Duration::from_millis(500));
+        let cleared: serde_json::Value = serde_json::from_slice(&reg.viewer_stats_json()).unwrap();
+        assert_eq!(cleared["active"], false);
+        assert_eq!(cleared["peer_addr"], serde_json::Value::Null);
     }
 }
