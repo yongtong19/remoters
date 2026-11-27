@@ -13,6 +13,7 @@ use std::ffi::c_void;
 // ---------------------------------------------------------------------------
 
 pub const NVENC_INFINITE_GOPLENGTH: u32 = 0xffff_ffff;
+pub const NVENC_ASYNC_RING_LEN: usize = 2;
 
 pub const fn nvenc_api_version(major: u32, minor: u32) -> u32 {
     major | (minor << 24)
@@ -47,6 +48,7 @@ pub struct NvencApiVersions {
     pub create_bitstream_ver: u32,
     pub lock_bitstream_ver: u32,
     pub pic_params_ver: u32,
+    pub event_params_ver: u32,
 }
 
 impl NvencApiVersions {
@@ -83,6 +85,7 @@ impl NvencApiVersions {
             create_bitstream_ver: nvenc_struct_version(v, 1),
             lock_bitstream_ver: nvenc_struct_version(v, 1) | (1 << 31),
             pic_params_ver: nvenc_struct_version(v, 6) | (1 << 31),
+            event_params_ver: nvenc_struct_version(v, 1),
         }
     }
 
@@ -105,6 +108,7 @@ impl NvencApiVersions {
             create_bitstream_ver: nvenc_struct_version(v, 1),
             lock_bitstream_ver: nvenc_struct_version(v, 2),
             pic_params_ver: nvenc_struct_version(v, 6) | (1 << 31),
+            event_params_ver: nvenc_struct_version(v, 1),
         }
     }
 }
@@ -144,14 +148,36 @@ pub fn env_encoder_preference() -> WinEncoderPreference {
 }
 
 pub fn parse_nvenc_intra_refresh(value: Option<&str>) -> bool {
-    value
-        .map(str::trim)
-        .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "yes" | "on"))
+    value.map(str::trim).is_some_and(|v| {
+        v == "1"
+            || v.eq_ignore_ascii_case("true")
+            || v.eq_ignore_ascii_case("yes")
+            || v.eq_ignore_ascii_case("on")
+    })
 }
 
 pub fn env_nvenc_intra_refresh() -> bool {
     let val = std::env::var("REMOTERS_NVENC_INTRA_REFRESH").ok();
     parse_nvenc_intra_refresh(val.as_deref())
+}
+
+pub fn parse_nvenc_async(value: Option<&str>) -> bool {
+    match value.map(str::trim) {
+        Some(v)
+            if v == "0"
+                || v.eq_ignore_ascii_case("false")
+                || v.eq_ignore_ascii_case("no")
+                || v.eq_ignore_ascii_case("off") =>
+        {
+            false
+        }
+        _ => true,
+    }
+}
+
+pub fn env_nvenc_async() -> bool {
+    let val = std::env::var("REMOTERS_NVENC_ASYNC").ok();
+    parse_nvenc_async(val.as_deref())
 }
 
 pub fn parse_nvenc_preset(value: Option<&str>) -> (&'static str, NvGuid) {
@@ -243,11 +269,88 @@ pub fn nvenc_max_bitrate(bitrate: u32, rc_mode: u32) -> u32 {
 
 /// Computes periodic intra-refresh `(period_frames, count_frames)` for the
 /// given frame rate, ensuring `0 < count < period`.
+///
+/// Targets a ~3-second refresh cycle (`period = 3 * fps`, floor 60) with a
+/// smooth ~1/3-second rolling intra wave (`count = fps / 3`, clamped `10..=60`,
+/// squarely in the `fps / 4 ..= fps / 2` low-latency band) so recovery heals
+/// corruption quickly without bitrate spikes.
 pub fn nvenc_intra_refresh_params(fps: u32) -> (u32, u32) {
     let fps = fps.max(1);
-    let period = fps.saturating_mul(4).max(60);
-    let count = (fps / 2).clamp(15, 60).min(period.saturating_sub(1));
+    let period = fps.saturating_mul(3).max(60);
+    let count = (fps / 3).clamp(10, 60).min(period.saturating_sub(1));
     (period, count)
+}
+
+/// Resolved periodic intra-refresh configuration applied to H.264/HEVC/AV1
+/// NVENC codec configs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NvencIntraRefreshConfig {
+    pub enabled: bool,
+    pub single_slice: bool,
+    pub period: u32,
+    pub count: u32,
+}
+
+impl NvencIntraRefreshConfig {
+    pub fn resolve(
+        requested: bool,
+        caps_intra_refresh: bool,
+        caps_single_slice_ir: bool,
+        fps: u32,
+    ) -> Self {
+        if !(requested && caps_intra_refresh) {
+            return Self::default();
+        }
+        let (period, count) = nvenc_intra_refresh_params(fps);
+        Self {
+            enabled: true,
+            single_slice: caps_single_slice_ir,
+            period,
+            count,
+        }
+    }
+}
+
+pub fn apply_h264_intra_refresh(h264: &mut NV_ENC_CONFIG_H264, cfg: NvencIntraRefreshConfig) {
+    h264.flags &= !(H264_FLAG_ENABLE_INTRA_REFRESH | H264_FLAG_SINGLE_SLICE_IR);
+    if cfg.enabled {
+        h264.flags |= H264_FLAG_ENABLE_INTRA_REFRESH;
+        if cfg.single_slice {
+            h264.flags |= H264_FLAG_SINGLE_SLICE_IR;
+        }
+        h264.intraRefreshPeriod = cfg.period;
+        h264.intraRefreshCnt = cfg.count;
+    } else {
+        h264.intraRefreshPeriod = 0;
+        h264.intraRefreshCnt = 0;
+    }
+}
+
+pub fn apply_hevc_intra_refresh(hevc: &mut NV_ENC_CONFIG_HEVC, cfg: NvencIntraRefreshConfig) {
+    hevc.flags &= !(HEVC_FLAG_ENABLE_INTRA_REFRESH | HEVC_FLAG_SINGLE_SLICE_IR);
+    if cfg.enabled {
+        hevc.flags |= HEVC_FLAG_ENABLE_INTRA_REFRESH;
+        if cfg.single_slice {
+            hevc.flags |= HEVC_FLAG_SINGLE_SLICE_IR;
+        }
+        hevc.intraRefreshPeriod = cfg.period;
+        hevc.intraRefreshCnt = cfg.count;
+    } else {
+        hevc.intraRefreshPeriod = 0;
+        hevc.intraRefreshCnt = 0;
+    }
+}
+
+pub fn apply_av1_intra_refresh(av1: &mut NV_ENC_CONFIG_AV1, cfg: NvencIntraRefreshConfig) {
+    av1.flags &= !AV1_FLAG_ENABLE_INTRA_REFRESH;
+    if cfg.enabled {
+        av1.flags |= AV1_FLAG_ENABLE_INTRA_REFRESH;
+        av1.intraRefreshPeriod = cfg.period;
+        av1.intraRefreshCnt = cfg.count;
+    } else {
+        av1.intraRefreshPeriod = 0;
+        av1.intraRefreshCnt = 0;
+    }
 }
 
 /// Maps a WinSDK `DXGI_FORMAT` numeric discriminant to the matching zero-copy
@@ -405,8 +508,12 @@ pub const NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE: u32 = 20;
 pub const NV_ENC_CAPS_SUPPORT_INTRA_REFRESH: u32 = 25;
 pub const NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE: u32 = 26;
 pub const NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION: u32 = 28;
+pub const NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT: u32 = 30;
 pub const NV_ENC_CAPS_SUPPORT_10BIT_ENCODE: u32 = 39;
 pub const NV_ENC_CAPS_SINGLE_SLICE_INTRA_REFRESH: u32 = 50;
+
+// NV_ENC_LOCK_BITSTREAM flags
+pub const NV_ENC_LOCK_BITSTREAM_DO_NOT_WAIT: u32 = 1 << 0;
 
 // VUI colorimetry values (ISO/IEC 23091-4 / ITU-T H.273)
 pub const NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED: u32 = 5;
@@ -816,6 +923,16 @@ pub struct NV_ENC_PIC_PARAMS {
     pub reserved4: [*mut c_void; 57],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NV_ENC_EVENT_PARAMS {
+    pub version: u32,
+    pub reserved: u32,
+    pub completionEvent: *mut c_void,
+    pub reserved1: [u32; 253],
+    pub reserved2: [*mut c_void; 64],
+}
+
 // Function pointer typedefs matching NVENCAPI (__stdcall / extern "system")
 pub type PNVENCOPENENCODESESSION =
     Option<unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> NvencStatus>;
@@ -852,6 +969,10 @@ pub type PNVENCLOCKBITSTREAM =
     Option<unsafe extern "system" fn(*mut c_void, *mut NV_ENC_LOCK_BITSTREAM) -> NvencStatus>;
 pub type PNVENCUNLOCKBITSTREAM =
     Option<unsafe extern "system" fn(*mut c_void, *mut c_void) -> NvencStatus>;
+pub type PNVENCREGISTERASYNCEVENT =
+    Option<unsafe extern "system" fn(*mut c_void, *mut NV_ENC_EVENT_PARAMS) -> NvencStatus>;
+pub type PNVENCUNREGISTERASYNCEVENT =
+    Option<unsafe extern "system" fn(*mut c_void, *mut NV_ENC_EVENT_PARAMS) -> NvencStatus>;
 pub type PNVENCMAPINPUTRESOURCE =
     Option<unsafe extern "system" fn(*mut c_void, *mut NV_ENC_MAP_INPUT_RESOURCE) -> NvencStatus>;
 pub type PNVENCUNMAPINPUTRESOURCE =
@@ -901,8 +1022,8 @@ pub struct NV_ENCODE_API_FUNCTION_LIST {
     pub nvEncUnlockInputBuffer: *mut c_void,
     pub nvEncGetEncodeStats: *mut c_void,
     pub nvEncGetSequenceParams: *mut c_void,
-    pub nvEncRegisterAsyncEvent: *mut c_void,
-    pub nvEncUnregisterAsyncEvent: *mut c_void,
+    pub nvEncRegisterAsyncEvent: PNVENCREGISTERASYNCEVENT,
+    pub nvEncUnregisterAsyncEvent: PNVENCUNREGISTERASYNCEVENT,
     pub nvEncMapInputResource: PNVENCMAPINPUTRESOURCE,
     pub nvEncUnmapInputResource: PNVENCUNMAPINPUTRESOURCE,
     pub nvEncDestroyEncoder: PNVENCDESTROYENCODER,
@@ -1006,6 +1127,7 @@ mod tests {
         assert_eq!(offset_of!(NV_ENC_INITIALIZE_PARAMS, presetGUID), 20);
         assert_eq!(offset_of!(NV_ENC_INITIALIZE_PARAMS, encodeWidth), 36);
         assert_eq!(offset_of!(NV_ENC_INITIALIZE_PARAMS, frameRateNum), 52);
+        assert_eq!(offset_of!(NV_ENC_INITIALIZE_PARAMS, enableEncodeAsync), 60);
         assert_eq!(offset_of!(NV_ENC_INITIALIZE_PARAMS, enablePTD), 64);
         assert_eq!(offset_of!(NV_ENC_INITIALIZE_PARAMS, encodeConfig), 88);
         assert_eq!(offset_of!(NV_ENC_INITIALIZE_PARAMS, tuningInfo), 136);
@@ -1059,6 +1181,11 @@ mod tests {
         assert_eq!(offset_of!(NV_ENC_PIC_PARAMS, pictureType), 72);
         assert_eq!(offset_of!(NV_ENC_PIC_PARAMS, codecPicParams), 80);
 
+        assert_eq!(size_of::<NV_ENC_EVENT_PARAMS>(), 1544);
+        assert_eq!(offset_of!(NV_ENC_EVENT_PARAMS, completionEvent), 8);
+        assert_eq!(offset_of!(NV_ENC_EVENT_PARAMS, reserved1), 16);
+        assert_eq!(offset_of!(NV_ENC_EVENT_PARAMS, reserved2), 1032);
+
         assert_eq!(size_of::<NV_ENCODE_API_FUNCTION_LIST>(), 2552);
         assert_eq!(
             offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncOpenEncodeSession),
@@ -1067,6 +1194,14 @@ mod tests {
         assert_eq!(
             offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncInitializeEncoder),
             96
+        );
+        assert_eq!(
+            offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncRegisterAsyncEvent),
+            192
+        );
+        assert_eq!(
+            offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncUnregisterAsyncEvent),
+            200
         );
         assert_eq!(
             offset_of!(NV_ENCODE_API_FUNCTION_LIST, nvEncMapInputResource),
@@ -1113,10 +1248,18 @@ mod tests {
         // 12.2 driver negotiates 12.1.
         let v12_2 = NvencApiVersions::negotiate((12 << 4) | 2).unwrap();
         assert_eq!(v12_2, NvencApiVersions::v12_1());
+        assert_eq!(
+            v12_2.event_params_ver,
+            nvenc_struct_version(nvenc_api_version(12, 1), 1)
+        );
 
         // 12.0 driver negotiates 12.0.
         let v12_0 = NvencApiVersions::negotiate((12 << 4) | 0).unwrap();
         assert_eq!(v12_0, NvencApiVersions::v12_0());
+        assert_eq!(
+            v12_0.event_params_ver,
+            nvenc_struct_version(nvenc_api_version(12, 0), 1)
+        );
         assert_ne!(v12_0.init_params_ver, v12_2.init_params_ver);
         assert_ne!(v12_0.lock_bitstream_ver, v12_2.lock_bitstream_ver);
 
@@ -1156,16 +1299,112 @@ mod tests {
         );
 
         // VBR 1.5x peak ceiling (capped at 150 Mbps) vs CBR 1.0x
-        assert_eq!(nvenc_max_bitrate(72_500_000, NV_ENC_PARAMS_RC_VBR), 108_750_000);
-        assert_eq!(nvenc_max_bitrate(120_000_000, NV_ENC_PARAMS_RC_VBR), 150_000_000);
-        assert_eq!(nvenc_max_bitrate(72_500_000, NV_ENC_PARAMS_RC_CBR), 72_500_000);
+        assert_eq!(
+            nvenc_max_bitrate(72_500_000, NV_ENC_PARAMS_RC_VBR),
+            108_750_000
+        );
+        assert_eq!(
+            nvenc_max_bitrate(120_000_000, NV_ENC_PARAMS_RC_VBR),
+            150_000_000
+        );
+        assert_eq!(
+            nvenc_max_bitrate(72_500_000, NV_ENC_PARAMS_RC_CBR),
+            72_500_000
+        );
 
+        let (p30, c30) = nvenc_intra_refresh_params(30);
+        assert_eq!((p30, c30), (90, 10));
         let (p60, c60) = nvenc_intra_refresh_params(60);
-        assert_eq!((p60, c60), (240, 30));
+        assert_eq!((p60, c60), (180, 20));
         let (p120, c120) = nvenc_intra_refresh_params(120);
-        assert_eq!((p120, c120), (480, 60));
-        assert!(c60 > 0 && c60 < p60);
-        assert!(c120 > 0 && c120 < p120);
+        assert_eq!((p120, c120), (360, 40));
+        let (p144, c144) = nvenc_intra_refresh_params(144);
+        assert_eq!((p144, c144), (432, 48));
+        for fps in [0u32, 1, 15, 24, 30, 60, 90, 120, 144, 240] {
+            let (p, c) = nvenc_intra_refresh_params(fps);
+            assert!(c > 0 && c < p, "fps={fps}: expected 0 < {c} < {p}");
+            if fps >= 30 {
+                assert!(
+                    (fps * 2..=fps * 3).contains(&p),
+                    "fps={fps}: period={p} should be within 2x..=3x fps"
+                );
+                assert!(
+                    (fps / 4..=fps / 2).contains(&c) || c == 60,
+                    "fps={fps}: count={c} should be within fps/4..=fps/2 (or capped at 60)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn intra_refresh_config_applies_and_clears_all_codec_structs() {
+        assert_eq!(NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT, 30);
+        assert_eq!(NVENC_ASYNC_RING_LEN, 2);
+
+        let disabled = NvencIntraRefreshConfig::resolve(false, true, true, 60);
+        assert!(!disabled.enabled);
+        assert_eq!((disabled.period, disabled.count), (0, 0));
+
+        let unsupported = NvencIntraRefreshConfig::resolve(true, false, true, 60);
+        assert!(!unsupported.enabled);
+
+        let enabled_ss = NvencIntraRefreshConfig::resolve(true, true, true, 60);
+        assert_eq!(
+            enabled_ss,
+            NvencIntraRefreshConfig {
+                enabled: true,
+                single_slice: true,
+                period: 180,
+                count: 20,
+            }
+        );
+
+        let enabled_no_ss = NvencIntraRefreshConfig::resolve(true, true, false, 120);
+        assert_eq!(
+            enabled_no_ss,
+            NvencIntraRefreshConfig {
+                enabled: true,
+                single_slice: false,
+                period: 360,
+                count: 40,
+            }
+        );
+
+        let mut h264: NV_ENC_CONFIG_H264 = unsafe { std::mem::zeroed() };
+        apply_h264_intra_refresh(&mut h264, enabled_ss);
+        assert_ne!(h264.flags & H264_FLAG_ENABLE_INTRA_REFRESH, 0);
+        assert_ne!(h264.flags & H264_FLAG_SINGLE_SLICE_IR, 0);
+        assert_eq!((h264.intraRefreshPeriod, h264.intraRefreshCnt), (180, 20));
+        apply_h264_intra_refresh(&mut h264, enabled_no_ss);
+        assert_ne!(h264.flags & H264_FLAG_ENABLE_INTRA_REFRESH, 0);
+        assert_eq!(h264.flags & H264_FLAG_SINGLE_SLICE_IR, 0);
+        assert_eq!((h264.intraRefreshPeriod, h264.intraRefreshCnt), (360, 40));
+        apply_h264_intra_refresh(&mut h264, disabled);
+        assert_eq!(
+            h264.flags & (H264_FLAG_ENABLE_INTRA_REFRESH | H264_FLAG_SINGLE_SLICE_IR),
+            0
+        );
+        assert_eq!((h264.intraRefreshPeriod, h264.intraRefreshCnt), (0, 0));
+
+        let mut hevc: NV_ENC_CONFIG_HEVC = unsafe { std::mem::zeroed() };
+        apply_hevc_intra_refresh(&mut hevc, enabled_ss);
+        assert_ne!(hevc.flags & HEVC_FLAG_ENABLE_INTRA_REFRESH, 0);
+        assert_ne!(hevc.flags & HEVC_FLAG_SINGLE_SLICE_IR, 0);
+        assert_eq!((hevc.intraRefreshPeriod, hevc.intraRefreshCnt), (180, 20));
+        apply_hevc_intra_refresh(&mut hevc, disabled);
+        assert_eq!(
+            hevc.flags & (HEVC_FLAG_ENABLE_INTRA_REFRESH | HEVC_FLAG_SINGLE_SLICE_IR),
+            0
+        );
+        assert_eq!((hevc.intraRefreshPeriod, hevc.intraRefreshCnt), (0, 0));
+
+        let mut av1: NV_ENC_CONFIG_AV1 = unsafe { std::mem::zeroed() };
+        apply_av1_intra_refresh(&mut av1, enabled_ss);
+        assert_ne!(av1.flags & AV1_FLAG_ENABLE_INTRA_REFRESH, 0);
+        assert_eq!((av1.intraRefreshPeriod, av1.intraRefreshCnt), (180, 20));
+        apply_av1_intra_refresh(&mut av1, disabled);
+        assert_eq!(av1.flags & AV1_FLAG_ENABLE_INTRA_REFRESH, 0);
+        assert_eq!((av1.intraRefreshPeriod, av1.intraRefreshCnt), (0, 0));
     }
 
     #[test]
@@ -1174,10 +1413,27 @@ mod tests {
         assert!(!parse_nvenc_intra_refresh(Some("0")));
         assert!(parse_nvenc_intra_refresh(Some("1")));
         assert!(parse_nvenc_intra_refresh(Some("true")));
+        assert!(parse_nvenc_intra_refresh(Some("True")));
+        assert!(parse_nvenc_intra_refresh(Some("YES")));
+        assert!(parse_nvenc_intra_refresh(Some("On")));
+
+        assert!(parse_nvenc_async(None));
+        assert!(parse_nvenc_async(Some("1")));
+        assert!(parse_nvenc_async(Some("true")));
+        assert!(!parse_nvenc_async(Some("0")));
+        assert!(!parse_nvenc_async(Some("false")));
+        assert!(!parse_nvenc_async(Some("OFF")));
+        assert!(!parse_nvenc_async(Some("no")));
 
         assert_eq!(parse_nvenc_preset(None), ("p1", NV_ENC_PRESET_P1_GUID));
-        assert_eq!(parse_nvenc_preset(Some("P2")), ("p2", NV_ENC_PRESET_P2_GUID));
-        assert_eq!(parse_nvenc_preset(Some("p4")), ("p4", NV_ENC_PRESET_P4_GUID));
+        assert_eq!(
+            parse_nvenc_preset(Some("P2")),
+            ("p2", NV_ENC_PRESET_P2_GUID)
+        );
+        assert_eq!(
+            parse_nvenc_preset(Some("p4")),
+            ("p4", NV_ENC_PRESET_P4_GUID)
+        );
 
         assert_eq!(parse_nvenc_rc_mode(None), ("vbr", NV_ENC_PARAMS_RC_VBR));
         assert_eq!(

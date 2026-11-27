@@ -3,6 +3,7 @@
 //! and direct NVENC (with transparent Media Foundation MFT fallback).
 
 use std::{
+    collections::VecDeque,
     mem::ManuallyDrop,
     sync::{
         Arc,
@@ -17,7 +18,7 @@ use gpui::ID3D11Texture2D;
 use remoters_core::video::{AccessUnit, Codec, Format, MAX_ACCESS_UNIT, nal_units, obu};
 use tokio::sync::mpsc;
 use windows::Win32::{
-    Foundation::HMODULE,
+    Foundation::{HMODULE, WAIT_OBJECT_0},
     Graphics::{
         Direct3D::D3D_DRIVER_TYPE_UNKNOWN,
         Direct3D11::{D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice},
@@ -60,8 +61,10 @@ use super::{
     },
     d3d_convert::SurfaceConverter,
     mft_encoder::{MftBackend, apply_bitrate_settings, set_codec_u32},
-    nvenc::NvencEncoder,
-    nvenc_ffi::{NvencFrameInfo, WinEncoderPreference, env_encoder_preference},
+    nvenc::{ASYNC_WAIT_TIMEOUT_MS, NvencEncoder},
+    nvenc_ffi::{
+        NVENC_ASYNC_RING_LEN, NvencFrameInfo, WinEncoderPreference, env_encoder_preference,
+    },
 };
 
 /// Idle interval for static-screen keepalive P-frames (~5 fps) so encoder VBV,
@@ -231,6 +234,17 @@ struct PreparedFrame {
     is_keepalive: bool,
 }
 
+struct InFlightNvencFrame {
+    submit_at: Instant,
+    cap_age_ms: f64,
+    queue_ms: f64,
+    conv_ms: f64,
+    present_100ns: i64,
+    arrived_100ns: i64,
+    is_keepalive: bool,
+    force_keyframe: bool,
+}
+
 enum EncoderBackend {
     Nvenc(NvencEncoder),
     Mft(MftBackend),
@@ -352,6 +366,7 @@ struct NativeEncoder {
     pending_present_100ns: i64,
     pending_arrived_100ns: i64,
     pending_is_keepalive: bool,
+    nvenc_in_flight: VecDeque<InFlightNvencFrame>,
     stats: StageStats,
     log_enabled: bool,
     keyframe: bool,
@@ -360,6 +375,7 @@ struct NativeEncoder {
 
 impl Drop for NativeEncoder {
     fn drop(&mut self) {
+        self.nvenc_in_flight.clear();
         if let EncoderBackend::Nvenc(nv) = &mut self.backend {
             nv.clear_registered_surfaces();
         }
@@ -628,6 +644,7 @@ impl NativeEncoder {
             pending_present_100ns: 0,
             pending_arrived_100ns: 0,
             pending_is_keepalive: false,
+            nvenc_in_flight: VecDeque::with_capacity(NVENC_ASYNC_RING_LEN),
             stats: StageStats::default(),
             log_enabled,
             keyframe: true,
@@ -692,56 +709,84 @@ impl NativeEncoder {
         }
     }
 
-    fn prepare_frame(
+    fn prepare_captured_frame(
         &mut self,
-        pace_remaining: &mut Option<Duration>,
+        out: Option<&mut EncodedOutput<'_>>,
     ) -> Result<Option<PreparedFrame>> {
         self.sync_cursor_capture_mode();
-        *pace_remaining = None;
-        if let Some(acquired) = self.capture.acquire()? {
-            let submit_start_100ns = query_qpc_100ns();
-            let cap_age_ms =
-                ((acquired.arrived_100ns - acquired.present_100ns) as f64 / 10_000.0).max(0.0);
-            let queue_ms =
-                ((submit_start_100ns - acquired.arrived_100ns) as f64 / 10_000.0).max(0.0);
-            let time = next_clamped_sample_time(
-                acquired.capture_stamp,
-                self.last_capture_stamp,
-                self.last_time,
-                self.duration,
-            );
-            let conv_start = Instant::now();
-            let backend = &mut self.backend;
-            let idx = self.converter.convert(
-                &self.gpu,
-                &acquired.texture,
-                acquired.source_width,
-                acquired.source_height,
-                || {
-                    if let EncoderBackend::Nvenc(nv) = backend {
-                        nv.clear_registered_surfaces();
+        let Some(acquired) = self.capture.acquire()? else {
+            return Ok(None);
+        };
+        let submit_start_100ns = query_qpc_100ns();
+        let cap_age_ms =
+            ((acquired.arrived_100ns - acquired.present_100ns) as f64 / 10_000.0).max(0.0);
+        let queue_ms = ((submit_start_100ns - acquired.arrived_100ns) as f64 / 10_000.0).max(0.0);
+        let time = next_clamped_sample_time(
+            acquired.capture_stamp,
+            self.last_capture_stamp,
+            self.last_time,
+            self.duration,
+        );
+        let conv_start = Instant::now();
+        let capture_name = self.capture.name();
+        let log_enabled = self.log_enabled;
+        let backend = &mut self.backend;
+        let nvenc_in_flight = &mut self.nvenc_in_flight;
+        let stats = &mut self.stats;
+        let mut drain_err: Option<anyhow::Error> = None;
+        let idx = self.converter.convert(
+            &self.gpu,
+            &acquired.texture,
+            acquired.source_width,
+            acquired.source_height,
+            || {
+                if let EncoderBackend::Nvenc(nv) = backend {
+                    if let Some(out) = out {
+                        if let Err(err) = drain_all_nvenc_parts(
+                            nv,
+                            nvenc_in_flight,
+                            out,
+                            stats,
+                            capture_name,
+                            log_enabled,
+                        ) {
+                            drain_err = Some(err);
+                        }
+                    } else {
+                        nvenc_in_flight.clear();
+                        nv.drain_pending_discard();
                     }
-                },
-            )?;
-            let conv_ms = conv_start.elapsed().as_secs_f64() * 1000.0;
-            let present_100ns = acquired.present_100ns;
-            let arrived_100ns = acquired.arrived_100ns;
-            let capture_stamp = acquired.capture_stamp;
-            drop(acquired);
-            self.converter.last_surface_idx = Some(idx);
-            self.last_capture_stamp = Some(capture_stamp);
-            return Ok(Some(PreparedFrame {
-                surface_idx: idx,
-                time,
-                cap_age_ms,
-                queue_ms,
-                conv_ms,
-                present_100ns,
-                arrived_100ns,
-                is_keepalive: false,
-            }));
+                    nv.clear_registered_surfaces();
+                }
+            },
+        )?;
+        if let Some(err) = drain_err {
+            return Err(err);
         }
+        let conv_ms = conv_start.elapsed().as_secs_f64() * 1000.0;
+        let present_100ns = acquired.present_100ns;
+        let arrived_100ns = acquired.arrived_100ns;
+        let capture_stamp = acquired.capture_stamp;
+        drop(acquired);
+        self.converter.last_surface_idx = Some(idx);
+        self.last_capture_stamp = Some(capture_stamp);
+        Ok(Some(PreparedFrame {
+            surface_idx: idx,
+            time,
+            cap_age_ms,
+            queue_ms,
+            conv_ms,
+            present_100ns,
+            arrived_100ns,
+            is_keepalive: false,
+        }))
+    }
 
+    fn prepare_keepalive_frame(
+        &mut self,
+        pace_remaining: &mut Option<Duration>,
+    ) -> Option<PreparedFrame> {
+        *pace_remaining = None;
         if self.has_encoded
             && let Some(idx) = self.converter.last_surface_idx
         {
@@ -754,12 +799,12 @@ impl NativeEncoder {
             let elapsed = self.last_submit.elapsed();
             if elapsed < required {
                 *pace_remaining = Some(required - elapsed);
-                return Ok(None);
+                return None;
             }
             let time = self.last_time.saturating_add(self.duration);
             let now_100ns = query_qpc_100ns();
             self.last_capture_stamp = Some(now_100ns);
-            return Ok(Some(PreparedFrame {
+            return Some(PreparedFrame {
                 surface_idx: idx,
                 time,
                 cap_age_ms: 0.0,
@@ -768,10 +813,20 @@ impl NativeEncoder {
                 present_100ns: now_100ns,
                 arrived_100ns: now_100ns,
                 is_keepalive: !urgent,
-            }));
+            });
         }
+        None
+    }
 
-        Ok(None)
+    fn prepare_frame(
+        &mut self,
+        pace_remaining: &mut Option<Duration>,
+    ) -> Result<Option<PreparedFrame>> {
+        *pace_remaining = None;
+        if let Some(frame) = self.prepare_captured_frame(None)? {
+            return Ok(Some(frame));
+        }
+        Ok(self.prepare_keepalive_frame(pace_remaining))
     }
 
     fn poll(&mut self, force_idr: bool, wait_ms: u32, state: &mut EncodedOutput<'_>) -> Result<()> {
@@ -782,13 +837,54 @@ impl NativeEncoder {
         }
     }
 
-    fn encode_nvenc_frame(
+    fn complete_oldest_nvenc(
+        &mut self,
+        out: &mut EncodedOutput<'_>,
+        already_signaled: bool,
+    ) -> Result<bool> {
+        let capture_name = self.capture.name();
+        let log_enabled = self.log_enabled;
+        let EncoderBackend::Nvenc(nv) = &mut self.backend else {
+            return Ok(false);
+        };
+        complete_oldest_nvenc_parts(
+            nv,
+            &mut self.nvenc_in_flight,
+            out,
+            &mut self.stats,
+            capture_name,
+            log_enabled,
+            already_signaled,
+        )
+    }
+
+    fn drain_all_nvenc(&mut self, out: &mut EncodedOutput<'_>) -> Result<()> {
+        let capture_name = self.capture.name();
+        let log_enabled = self.log_enabled;
+        let EncoderBackend::Nvenc(nv) = &mut self.backend else {
+            return Ok(());
+        };
+        drain_all_nvenc_parts(
+            nv,
+            &mut self.nvenc_in_flight,
+            out,
+            &mut self.stats,
+            capture_name,
+            log_enabled,
+        )
+    }
+
+    fn submit_nvenc_frame(
         &mut self,
         frame: PreparedFrame,
         out: &mut EncodedOutput<'_>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let target_bitrate =
             effective_bitrate_from_raw(self.format, self.bitrate_override.load(Ordering::Acquire));
+        if target_bitrate != self.active_bitrate {
+            // Drain any in-flight async frames before live nvEncReconfigureEncoder.
+            self.drain_all_nvenc(out)?;
+        }
         let tex = self.converter.texture(frame.surface_idx);
         let dxgi_fmt = if self.use_p010 {
             DXGI_FORMAT_P010.0
@@ -796,17 +892,9 @@ impl NativeEncoder {
             DXGI_FORMAT_NV12.0
         };
         let duration = self.duration;
-        self.pending_cap_age_ms = frame.cap_age_ms;
-        self.pending_queue_ms = frame.queue_ms;
-        self.pending_conv_ms = frame.conv_ms;
-        self.pending_present_100ns = frame.present_100ns;
-        self.pending_arrived_100ns = frame.arrived_100ns;
-        self.pending_is_keepalive = frame.is_keepalive;
-
+        let force_keyframe = self.keyframe;
         let submit_at = Instant::now();
-        let mut emitted = false;
-        let mut encode_elapsed = Duration::ZERO;
-        {
+        let submitted = {
             let EncoderBackend::Nvenc(nv) = &mut self.backend else {
                 unreachable!()
             };
@@ -820,62 +908,182 @@ impl NativeEncoder {
                 }
                 self.active_bitrate = target_bitrate;
             }
-            let force_keyframe = self.keyframe;
-            let mut last_info = NvencFrameInfo::default();
-            nv.encode_texture(
-                &tex,
-                dxgi_fmt,
-                frame.time,
-                duration,
-                force_keyframe,
-                |slice, out_time, info| {
-                    encode_elapsed = submit_at.elapsed();
-                    last_info = info;
-                    let encode_us = encode_elapsed.as_micros().min(u128::from(u32::MAX)) as u32;
-                    let host_latency_us = host_latency_us_from_100ns(
-                        query_qpc_100ns(),
-                        frame.arrived_100ns,
-                        encode_us,
-                    );
-                    if !slice.is_empty() {
-                        out.emit(slice, &[], out_time, encode_us, host_latency_us);
-                        emitted = true;
-                    }
-                },
-            )?;
-            if emitted {
-                crate::debug::record_encoder_frame(
-                    last_info.bytes,
-                    force_keyframe
-                        || last_info.pic_type == super::nvenc_ffi::NV_ENC_PIC_TYPE_IDR,
-                    Some(last_info.avg_qp),
-                    encode_elapsed.as_secs_f64() * 1000.0,
-                    self.pending_cap_age_ms,
-                    self.pending_conv_ms,
-                    self.pending_is_keepalive,
-                );
-            }
-        }
+            nv.submit_texture(&tex, dxgi_fmt, frame.time, duration, force_keyframe)?
+        };
 
+        if submitted {
+            self.nvenc_in_flight.push_back(InFlightNvencFrame {
+                submit_at,
+                cap_age_ms: frame.cap_age_ms,
+                queue_ms: frame.queue_ms,
+                conv_ms: frame.conv_ms,
+                present_100ns: frame.present_100ns,
+                arrived_100ns: frame.arrived_100ns,
+                is_keepalive: frame.is_keepalive,
+                force_keyframe,
+            });
+        }
         self.keyframe = false;
         self.has_encoded = true;
         self.last_time = frame.time;
         self.submit_at = submit_at;
         self.last_submit = submit_at;
-        if emitted && !self.pending_is_keepalive {
-            let enc_ms = encode_elapsed.as_secs_f64() * 1000.0;
-            let total_ms =
-                ((query_qpc_100ns() - self.pending_present_100ns) as f64 / 10_000.0).max(0.0);
-            self.record_frame_stats(enc_ms, total_ms);
+        Ok(submitted)
+    }
+
+    fn encode_nvenc_frame_sync(
+        &mut self,
+        frame: PreparedFrame,
+        out: &mut EncodedOutput<'_>,
+    ) -> Result<()> {
+        if self.submit_nvenc_frame(frame, out)? {
+            let _ = self.complete_oldest_nvenc(out, false)?;
+        }
+        Ok(())
+    }
+
+    /// Overlaps DDA/WGC capture + D3D11 conversion of the next frame with the
+    /// currently in-flight NVENC async encode when a newer frame is available,
+    /// and drains/waits the in-flight slot immediately whenever no newer frame
+    /// is ready so static-screen last frames incur zero added latency.
+    fn overlap_or_drain_nvenc_async(&mut self, out: &mut EncodedOutput<'_>) -> Result<()> {
+        let (in_flight, ring_len, already_ready) = match &mut self.backend {
+            EncoderBackend::Nvenc(nv) => {
+                (nv.in_flight_count(), nv.ring_len(), nv.poll_oldest_ready())
+            }
+            EncoderBackend::Mft(_) => return Ok(()),
+        };
+        if in_flight == 0 {
+            return Ok(());
+        }
+        if in_flight >= ring_len {
+            let _ = self.complete_oldest_nvenc(out, already_ready)?;
+            return Ok(());
+        }
+        if already_ready {
+            let _ = self.complete_oldest_nvenc(out, true)?;
+            return Ok(());
+        }
+
+        // Clear any stale auto-reset wake signal from the frame we just acquired
+        // before probing for a newer capture frame, so `wake_event` is guaranteed
+        // to fire if a genuinely newer frame arrives while NVENC is encoding.
+        let wake_event = self.wake.raw_event();
+        unsafe {
+            let _ = WaitForSingleObject(wake_event, 0);
+        }
+        if let Some(next_frame) = self.prepare_captured_frame(Some(out))? {
+            let _ = self.submit_nvenc_frame(next_frame, out)?;
+            let now_full = match &self.backend {
+                EncoderBackend::Nvenc(nv) => nv.in_flight_count() >= nv.ring_len(),
+                EncoderBackend::Mft(_) => false,
+            };
+            if now_full {
+                let _ = self.complete_oldest_nvenc(out, false)?;
+            }
+            return Ok(());
+        }
+
+        let oldest_event = match &self.backend {
+            EncoderBackend::Nvenc(nv) => nv.oldest_completion_event(),
+            EncoderBackend::Mft(_) => None,
+        };
+        let Some(oldest_event) = oldest_event else {
+            let _ = self.complete_oldest_nvenc(out, false)?;
+            return Ok(());
+        };
+
+        // Wait on both NVENC completion (index 0, prioritized on tie) and new
+        // capture arrival (index 1). If the screen is static, index 0 fires the
+        // instant NVENC finishes with zero added latency.
+        let handles = [oldest_event, wake_event];
+        let wait = unsafe { WaitForMultipleObjects(&handles, false, ASYNC_WAIT_TIMEOUT_MS) };
+        if wait == WAIT_OBJECT_0 {
+            let _ = self.complete_oldest_nvenc(out, true)?;
+        } else if wait.0 == WAIT_OBJECT_0.0 + 1 {
+            if let Some(next_frame) = self.prepare_captured_frame(Some(out))? {
+                let _ = self.submit_nvenc_frame(next_frame, out)?;
+                let now_full = match &self.backend {
+                    EncoderBackend::Nvenc(nv) => nv.in_flight_count() >= nv.ring_len(),
+                    EncoderBackend::Mft(_) => false,
+                };
+                if now_full {
+                    let _ = self.complete_oldest_nvenc(out, false)?;
+                }
+            } else {
+                // Non-capture wake (keyframe request or shutdown): drain the
+                // in-flight slot immediately without waiting further.
+                let _ = self.complete_oldest_nvenc(out, false)?;
+            }
+        } else {
+            let _ = self.complete_oldest_nvenc(out, false)?;
         }
         Ok(())
     }
 
     fn poll_nvenc(&mut self, wait_ms: u32, out: &mut EncodedOutput<'_>) -> Result<()> {
+        let is_async = matches!(&self.backend, EncoderBackend::Nvenc(nv) if nv.is_async());
+        if !is_async {
+            let wake_seen = self.wake.snapshot();
+            let mut pace_remaining = None;
+            if let Some(frame) = self.prepare_frame(&mut pace_remaining)? {
+                return self.encode_nvenc_frame_sync(frame, out);
+            }
+
+            if wait_ms > 0 {
+                let mut wait_dur = Duration::from_millis(u64::from(wait_ms));
+                if let Some(rem) = pace_remaining {
+                    wait_dur = wait_dur.min(rem);
+                }
+                self.wake.wait_timeout(wake_seen, wait_dur);
+                let mut ignored = None;
+                if let Some(frame) = self.prepare_frame(&mut ignored)? {
+                    return self.encode_nvenc_frame_sync(frame, out);
+                }
+            }
+            return Ok(());
+        }
+
+        // Async double-buffered NVENC path:
+        // 1. Emit any already-completed frame immediately.
+        loop {
+            let ready = match &mut self.backend {
+                EncoderBackend::Nvenc(nv) => nv.poll_oldest_ready(),
+                EncoderBackend::Mft(_) => false,
+            };
+            if !ready {
+                break;
+            }
+            let _ = self.complete_oldest_nvenc(out, true)?;
+        }
+
+        // 2. If a newer capture frame is ready and a slot is free, submit it
+        //    and overlap or drain immediately.
         let wake_seen = self.wake.snapshot();
+        let can_submit = match &self.backend {
+            EncoderBackend::Nvenc(nv) => nv.can_submit(),
+            EncoderBackend::Mft(_) => false,
+        };
+        if can_submit && let Some(frame) = self.prepare_captured_frame(Some(out))? {
+            let _ = self.submit_nvenc_frame(frame, out)?;
+            return self.overlap_or_drain_nvenc_async(out);
+        }
+
+        // 3. If a previous frame is still in-flight and no newer capture frame
+        //    was immediately ready, overlap with an arriving frame or drain it
+        //    as soon as NVENC signals completion (zero static-screen latency).
+        let has_in_flight = match &self.backend {
+            EncoderBackend::Nvenc(nv) => nv.in_flight_count() > 0,
+            EncoderBackend::Mft(_) => false,
+        };
+        if has_in_flight {
+            return self.overlap_or_drain_nvenc_async(out);
+        }
+
+        // 4. Pipeline idle (in_flight == 0): emit keepalive if due, else wait.
         let mut pace_remaining = None;
-        if let Some(frame) = self.prepare_frame(&mut pace_remaining)? {
-            return self.encode_nvenc_frame(frame, out);
+        if let Some(keepalive) = self.prepare_keepalive_frame(&mut pace_remaining) {
+            return self.encode_nvenc_frame_sync(keepalive, out);
         }
 
         if wait_ms > 0 {
@@ -884,9 +1092,13 @@ impl NativeEncoder {
                 wait_dur = wait_dur.min(rem);
             }
             self.wake.wait_timeout(wake_seen, wait_dur);
+            if let Some(frame) = self.prepare_captured_frame(Some(out))? {
+                let _ = self.submit_nvenc_frame(frame, out)?;
+                return self.overlap_or_drain_nvenc_async(out);
+            }
             let mut ignored = None;
-            if let Some(frame) = self.prepare_frame(&mut ignored)? {
-                return self.encode_nvenc_frame(frame, out);
+            if let Some(keepalive) = self.prepare_keepalive_frame(&mut ignored) {
+                return self.encode_nvenc_frame_sync(keepalive, out);
             }
         }
         Ok(())
@@ -1114,6 +1326,94 @@ impl NativeEncoder {
         unsafe { buffer.Unlock() }?;
         Ok(())
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_oldest_nvenc_parts(
+    nv: &mut NvencEncoder,
+    nvenc_in_flight: &mut VecDeque<InFlightNvencFrame>,
+    out: &mut EncodedOutput<'_>,
+    stats: &mut StageStats,
+    capture_name: &'static str,
+    log_enabled: bool,
+    already_signaled: bool,
+) -> Result<bool> {
+    let Some(meta) = nvenc_in_flight.pop_front() else {
+        return Ok(false);
+    };
+    let mut emitted = false;
+    let mut encode_elapsed = Duration::ZERO;
+    let mut last_info = NvencFrameInfo::default();
+    let completed = nv.complete_oldest(already_signaled, |slice, out_time, info| {
+        encode_elapsed = meta.submit_at.elapsed();
+        last_info = info;
+        let encode_us = encode_elapsed.as_micros().min(u128::from(u32::MAX)) as u32;
+        let host_latency_us =
+            host_latency_us_from_100ns(query_qpc_100ns(), meta.arrived_100ns, encode_us);
+        if !slice.is_empty() {
+            out.emit(slice, &[], out_time, encode_us, host_latency_us);
+            emitted = true;
+        }
+    })?;
+    if completed && emitted {
+        let enc_ms = encode_elapsed.as_secs_f64() * 1000.0;
+        crate::debug::record_encoder_frame(
+            last_info.bytes,
+            meta.force_keyframe || last_info.pic_type == super::nvenc_ffi::NV_ENC_PIC_TYPE_IDR,
+            Some(last_info.avg_qp),
+            enc_ms,
+            meta.cap_age_ms,
+            meta.conv_ms,
+            meta.is_keepalive,
+        );
+        if log_enabled && !meta.is_keepalive {
+            let total_ms = ((query_qpc_100ns() - meta.present_100ns) as f64 / 10_000.0).max(0.0);
+            stats.cap_age_sum_ms += meta.cap_age_ms;
+            stats.queue_sum_ms += meta.queue_ms;
+            stats.conv_sum_ms += meta.conv_ms;
+            stats.enc_sum_ms += enc_ms;
+            stats.total_sum_ms += total_ms;
+            stats.total_max_ms = stats.total_max_ms.max(total_ms);
+            stats.count += 1;
+            if stats.count >= 60 {
+                let n = f64::from(stats.count);
+                eprintln!(
+                    "[remoters:win] backend={capture_name}/nvenc cap_age={:.2}ms queue={:.2}ms conv={:.2}ms enc={:.2}ms total={:.2}ms max={:.2}ms (n={})",
+                    stats.cap_age_sum_ms / n,
+                    stats.queue_sum_ms / n,
+                    stats.conv_sum_ms / n,
+                    stats.enc_sum_ms / n,
+                    stats.total_sum_ms / n,
+                    stats.total_max_ms,
+                    stats.count,
+                );
+                *stats = StageStats::default();
+            }
+        }
+    }
+    Ok(completed)
+}
+
+fn drain_all_nvenc_parts(
+    nv: &mut NvencEncoder,
+    nvenc_in_flight: &mut VecDeque<InFlightNvencFrame>,
+    out: &mut EncodedOutput<'_>,
+    stats: &mut StageStats,
+    capture_name: &'static str,
+    log_enabled: bool,
+) -> Result<()> {
+    while !nvenc_in_flight.is_empty() {
+        let _ = complete_oldest_nvenc_parts(
+            nv,
+            nvenc_in_flight,
+            out,
+            stats,
+            capture_name,
+            log_enabled,
+            false,
+        )?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

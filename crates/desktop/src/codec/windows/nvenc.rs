@@ -5,14 +5,26 @@
 //! and configures Sunshine-grade ultra-low-latency CBR + single-frame VBV +
 //! periodic intra refresh with live `NvEncReconfigureEncoder` bitrate updates.
 
-use std::ffi::{CStr, c_void};
+use std::{
+    collections::VecDeque,
+    ffi::{CStr, c_void},
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use gpui::{ID3D11Device, ID3D11Texture2D};
 use remoters_core::video::Codec;
+use windows::Win32::{
+    Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+    System::Threading::{CreateEventW, WaitForSingleObject},
+};
 use windows_core::Interface;
 
 use super::nvenc_ffi::*;
+
+/// Maximum time to wait for a single NVENC async completion event before
+/// failing cleanly (prevents hangs on GPU TDR / device reset).
+pub(super) const ASYNC_WAIT_TIMEOUT_MS: u32 = 5_000;
+const ASYNC_DRAIN_DROP_TIMEOUT_MS: u32 = 1_000;
 
 type PfnGetMaxSupportedVersion = unsafe extern "system" fn(*mut u32) -> NvencStatus;
 type PfnCreateInstance = unsafe extern "system" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NvencStatus;
@@ -119,6 +131,12 @@ struct UnmapGuard<'a> {
     _marker: std::marker::PhantomData<&'a ()>,
 }
 
+impl UnmapGuard<'_> {
+    fn disarm(&mut self) -> *mut c_void {
+        std::mem::replace(&mut self.mapped, std::ptr::null_mut())
+    }
+}
+
 impl Drop for UnmapGuard<'_> {
     fn drop(&mut self) {
         if !self.mapped.is_null()
@@ -146,6 +164,53 @@ impl Drop for UnlockGuard<'_> {
     }
 }
 
+struct BitstreamSlot {
+    bitstream: *mut c_void,
+    event: HANDLE,
+    event_registered: bool,
+}
+
+struct PendingEncode {
+    slot_idx: usize,
+    mapped_resource: *mut c_void,
+    raw_tex_ptr: usize,
+    // Retain a COM refcount so the underlying ID3D11Texture2D cannot be
+    // released while NVENC is asynchronously reading from it.
+    _texture: ID3D11Texture2D,
+    timestamp_100ns: i64,
+    signaled: bool,
+}
+
+fn destroy_bitstream_slots(
+    fns: &NV_ENCODE_API_FUNCTION_LIST,
+    versions: NvencApiVersions,
+    encoder: *mut c_void,
+    slots: &mut Vec<BitstreamSlot>,
+) {
+    // Teardown order: UnregisterAsyncEvent -> CloseHandle -> DestroyBitstreamBuffer.
+    for slot in slots.drain(..) {
+        if slot.event_registered
+            && !slot.event.is_invalid()
+            && !encoder.is_null()
+            && let Some(unreg) = fns.nvEncUnregisterAsyncEvent
+        {
+            let mut ev: NV_ENC_EVENT_PARAMS = unsafe { std::mem::zeroed() };
+            ev.version = versions.event_params_ver;
+            ev.completionEvent = slot.event.0;
+            let _ = unsafe { unreg(encoder, &mut ev) };
+        }
+        if !slot.event.is_invalid() {
+            let _ = unsafe { CloseHandle(slot.event) };
+        }
+        if !slot.bitstream.is_null()
+            && !encoder.is_null()
+            && let Some(destroy_bs) = fns.nvEncDestroyBitstreamBuffer
+        {
+            let _ = unsafe { destroy_bs(encoder, slot.bitstream) };
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct NvencConfigSummary {
     pub api_version: String,
@@ -154,13 +219,19 @@ pub(super) struct NvencConfigSummary {
     pub multipass: &'static str,
     pub vbv_kb: u32,
     pub intra_refresh: bool,
+    pub ir_period: u32,
+    pub ir_cnt: u32,
     pub p010: bool,
+    pub async_encode: bool,
 }
 
 pub(super) struct NvencEncoder {
     // Declared before `lib` so NVENC session teardown happens before FreeLibrary.
+    pending: VecDeque<PendingEncode>,
     registered: Vec<RegisteredSurface>,
-    bitstream: *mut c_void,
+    slots: Vec<BitstreamSlot>,
+    next_slot: usize,
+    async_mode: bool,
     encoder: *mut c_void,
     encode_config: Box<NV_ENC_CONFIG>,
     init_params: NV_ENC_INITIALIZE_PARAMS,
@@ -356,11 +427,9 @@ fn build_nvenc_config(
     multipass: u32,
     use_p010: bool,
     buffer_format: u32,
-    enable_intra_refresh: bool,
-    caps_single_slice_ir: bool,
+    intra_refresh: NvencIntraRefreshConfig,
     caps_custom_vbv: bool,
-    ir_period: u32,
-    ir_cnt: u32,
+    enable_async: bool,
 ) -> Result<(Box<NV_ENC_CONFIG>, NV_ENC_INITIALIZE_PARAMS)> {
     let mut preset_cfg: NV_ENC_PRESET_CONFIG = unsafe { std::mem::zeroed() };
     preset_cfg.version = lib.versions.preset_config_ver;
@@ -413,20 +482,8 @@ fn build_nvenc_config(
             h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
             h264.chromaFormatIDC = 1;
             h264.flags |= H264_FLAG_REPEAT_SPSPPS;
-            h264.flags &= !(H264_FLAG_ENABLE_FILLER
-                | H264_FLAG_ENABLE_INTRA_REFRESH
-                | H264_FLAG_SINGLE_SLICE_IR);
-            if enable_intra_refresh {
-                h264.flags |= H264_FLAG_ENABLE_INTRA_REFRESH;
-                if caps_single_slice_ir {
-                    h264.flags |= H264_FLAG_SINGLE_SLICE_IR;
-                }
-                h264.intraRefreshPeriod = ir_period;
-                h264.intraRefreshCnt = ir_cnt;
-            } else {
-                h264.intraRefreshPeriod = 0;
-                h264.intraRefreshCnt = 0;
-            }
+            h264.flags &= !H264_FLAG_ENABLE_FILLER;
+            apply_h264_intra_refresh(h264, intra_refresh);
             h264.h264VUIParameters.videoSignalTypePresentFlag = 1;
             h264.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
             h264.h264VUIParameters.videoFullRangeFlag = 1;
@@ -444,26 +501,13 @@ fn build_nvenc_config(
             let hevc = unsafe { &mut encode_config.encodeCodecConfig.hevcConfig };
             hevc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
             hevc.flags |= HEVC_FLAG_REPEAT_SPSPPS;
-            hevc.flags &= !(HEVC_FLAG_ENABLE_FILLER
-                | HEVC_FLAG_CHROMA_MASK
-                | HEVC_FLAG_BIT_DEPTH_MASK
-                | HEVC_FLAG_ENABLE_INTRA_REFRESH
-                | HEVC_FLAG_SINGLE_SLICE_IR);
+            hevc.flags &=
+                !(HEVC_FLAG_ENABLE_FILLER | HEVC_FLAG_CHROMA_MASK | HEVC_FLAG_BIT_DEPTH_MASK);
             hevc.flags |= HEVC_FLAG_CHROMA_420;
             if use_p010 {
                 hevc.flags |= 2 << 11; // pixelBitDepthMinus8 = 2 (10-bit)
             }
-            if enable_intra_refresh {
-                hevc.flags |= HEVC_FLAG_ENABLE_INTRA_REFRESH;
-                if caps_single_slice_ir {
-                    hevc.flags |= HEVC_FLAG_SINGLE_SLICE_IR;
-                }
-                hevc.intraRefreshPeriod = ir_period;
-                hevc.intraRefreshCnt = ir_cnt;
-            } else {
-                hevc.intraRefreshPeriod = 0;
-                hevc.intraRefreshCnt = 0;
-            }
+            apply_hevc_intra_refresh(hevc, intra_refresh);
             hevc.hevcVUIParameters.videoSignalTypePresentFlag = 1;
             hevc.hevcVUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
             hevc.hevcVUIParameters.colourDescriptionPresentFlag = 1;
@@ -488,20 +532,12 @@ fn build_nvenc_config(
                 | AV1_FLAG_ENABLE_PADDING
                 | AV1_FLAG_CHROMA_MASK
                 | AV1_FLAG_INPUT_BIT_DEPTH_MASK
-                | AV1_FLAG_OUTPUT_BIT_DEPTH_MASK
-                | AV1_FLAG_ENABLE_INTRA_REFRESH);
+                | AV1_FLAG_OUTPUT_BIT_DEPTH_MASK);
             av1.flags |= AV1_FLAG_REPEAT_SEQ_HDR | AV1_FLAG_CHROMA_420;
             if use_p010 {
                 av1.flags |= (2 << 12) | (2 << 15);
             }
-            if enable_intra_refresh {
-                av1.flags |= AV1_FLAG_ENABLE_INTRA_REFRESH;
-                av1.intraRefreshPeriod = ir_period;
-                av1.intraRefreshCnt = ir_cnt;
-            } else {
-                av1.intraRefreshPeriod = 0;
-                av1.intraRefreshCnt = 0;
-            }
+            apply_av1_intra_refresh(av1, intra_refresh);
             if use_p010 {
                 av1.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
                 av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_SMPTE2084;
@@ -527,7 +563,7 @@ fn build_nvenc_config(
     init_params.darHeight = height;
     init_params.frameRateNum = fps.max(1);
     init_params.frameRateDen = 1;
-    init_params.enableEncodeAsync = 0;
+    init_params.enableEncodeAsync = u32::from(enable_async);
     init_params.enablePTD = 1;
     init_params.encodeConfig = &mut *encode_config;
     init_params.maxEncodeWidth = width;
@@ -536,6 +572,320 @@ fn build_nvenc_config(
     init_params.bufferFormat = buffer_format;
 
     Ok((encode_config, init_params))
+}
+
+struct InitializedSession {
+    encode_config: Box<NV_ENC_CONFIG>,
+    init_params: NV_ENC_INITIALIZE_PARAMS,
+    slots: Vec<BitstreamSlot>,
+    async_mode: bool,
+    use_p010: bool,
+    buffer_format: u32,
+    supports_dyn_bitrate: bool,
+    rc_mode: u32,
+    summary: NvencConfigSummary,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn initialize_session(
+    lib: &NvencLibrary,
+    encoder: *mut c_void,
+    codec: Codec,
+    hdr: bool,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u32,
+    vbv_override_kb: Option<u32>,
+    preset_name: &'static str,
+    preset_guid: NvGuid,
+    initial_rc_name: &'static str,
+    initial_rc_mode: u32,
+    initial_multipass_name: &'static str,
+    initial_multipass: u32,
+    want_intra_refresh: bool,
+    enable_async: bool,
+    log_enabled: bool,
+) -> Result<InitializedSession> {
+    let encode_guid = codec_to_guid(codec);
+    ensure!(
+        supports_encode_guid(&lib.fns, encoder, encode_guid)?,
+        "NVIDIA GPU does not support hardware NVENC encoding for {codec:?}."
+    );
+
+    let caps_10bit = query_cap(
+        &lib.fns,
+        lib.versions,
+        encoder,
+        encode_guid,
+        NV_ENC_CAPS_SUPPORT_10BIT_ENCODE,
+    ) != 0;
+    let caps_intra_refresh = query_cap(
+        &lib.fns,
+        lib.versions,
+        encoder,
+        encode_guid,
+        NV_ENC_CAPS_SUPPORT_INTRA_REFRESH,
+    ) != 0;
+    let caps_single_slice_ir = query_cap(
+        &lib.fns,
+        lib.versions,
+        encoder,
+        encode_guid,
+        NV_ENC_CAPS_SINGLE_SLICE_INTRA_REFRESH,
+    ) != 0;
+    let caps_custom_vbv = query_cap(
+        &lib.fns,
+        lib.versions,
+        encoder,
+        encode_guid,
+        NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE,
+    ) != 0;
+    let supports_dyn_bitrate = query_cap(
+        &lib.fns,
+        lib.versions,
+        encoder,
+        encode_guid,
+        NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE,
+    ) != 0;
+
+    let want_p010 = hdr && matches!(codec, Codec::Hevc | Codec::Av1);
+    let use_p010 = want_p010
+        && caps_10bit
+        && supports_input_format(
+            &lib.fns,
+            encoder,
+            encode_guid,
+            NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
+        );
+    if want_p010 && !use_p010 && log_enabled {
+        eprintln!(
+            "[remoters:win] nvenc 10-bit P010 unavailable for {codec:?}; falling back to 8-bit NV12 SDR"
+        );
+    }
+
+    let buffer_format = if use_p010 {
+        NV_ENC_BUFFER_FORMAT_YUV420_10BIT
+    } else {
+        NV_ENC_BUFFER_FORMAT_NV12
+    };
+
+    let intra_refresh = NvencIntraRefreshConfig::resolve(
+        want_intra_refresh,
+        caps_intra_refresh,
+        caps_single_slice_ir,
+        fps,
+    );
+    let vbv_bits = nvenc_effective_vbv_bits(bitrate, fps, vbv_override_kb);
+    let init_fn = lib
+        .fns
+        .nvEncInitializeEncoder
+        .context("NVENC missing nvEncInitializeEncoder.")?;
+
+    let mut rc_name = initial_rc_name;
+    let mut rc_mode = initial_rc_mode;
+    let mut multipass_name = initial_multipass_name;
+    let mut multipass = initial_multipass;
+    let mut tuning_info = if rc_mode == NV_ENC_PARAMS_RC_VBR {
+        NV_ENC_TUNING_INFO_LOW_LATENCY
+    } else {
+        NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY
+    };
+
+    let (mut encode_config, mut init_params) = build_nvenc_config(
+        lib,
+        encoder,
+        codec,
+        encode_guid,
+        preset_guid,
+        tuning_info,
+        width,
+        height,
+        fps,
+        bitrate,
+        vbv_bits,
+        rc_mode,
+        multipass,
+        use_p010,
+        buffer_format,
+        intra_refresh,
+        caps_custom_vbv,
+        enable_async,
+    )?;
+
+    let mut status = unsafe { init_fn(encoder, &mut init_params) };
+    if status != NV_ENC_SUCCESS && multipass != NV_ENC_MULTI_PASS_DISABLED {
+        if log_enabled {
+            eprintln!(
+                "[remoters:win] nvenc init failed with multipass={multipass_name} (status={status}); retrying multipass=off"
+            );
+        }
+        multipass_name = "off";
+        multipass = NV_ENC_MULTI_PASS_DISABLED;
+        let rebuilt = build_nvenc_config(
+            lib,
+            encoder,
+            codec,
+            encode_guid,
+            preset_guid,
+            tuning_info,
+            width,
+            height,
+            fps,
+            bitrate,
+            vbv_bits,
+            rc_mode,
+            multipass,
+            use_p010,
+            buffer_format,
+            intra_refresh,
+            caps_custom_vbv,
+            enable_async,
+        )?;
+        encode_config = rebuilt.0;
+        init_params = rebuilt.1;
+        status = unsafe { init_fn(encoder, &mut init_params) };
+    }
+
+    if status != NV_ENC_SUCCESS && rc_mode == NV_ENC_PARAMS_RC_VBR {
+        if log_enabled {
+            eprintln!(
+                "[remoters:win] nvenc init failed with rc=vbr (status={status}); falling back to ultra_low_latency cbr"
+            );
+        }
+        rc_name = "cbr";
+        rc_mode = NV_ENC_PARAMS_RC_CBR;
+        multipass_name = "off";
+        multipass = NV_ENC_MULTI_PASS_DISABLED;
+        tuning_info = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        let rebuilt = build_nvenc_config(
+            lib,
+            encoder,
+            codec,
+            encode_guid,
+            preset_guid,
+            tuning_info,
+            width,
+            height,
+            fps,
+            bitrate,
+            vbv_bits,
+            rc_mode,
+            multipass,
+            use_p010,
+            buffer_format,
+            intra_refresh,
+            caps_custom_vbv,
+            enable_async,
+        )?;
+        encode_config = rebuilt.0;
+        init_params = rebuilt.1;
+        status = unsafe { init_fn(encoder, &mut init_params) };
+    }
+
+    check_status(&lib.fns, encoder, status, "nvEncInitializeEncoder")?;
+
+    let create_bs = lib
+        .fns
+        .nvEncCreateBitstreamBuffer
+        .context("NVENC missing nvEncCreateBitstreamBuffer.")?;
+    let slot_count = if enable_async {
+        NVENC_ASYNC_RING_LEN
+    } else {
+        1
+    };
+    let mut slots = Vec::with_capacity(slot_count);
+    let slots_result = (|| -> Result<()> {
+        for _ in 0..slot_count {
+            let mut bs_params: NV_ENC_CREATE_BITSTREAM_BUFFER = unsafe { std::mem::zeroed() };
+            bs_params.version = lib.versions.create_bitstream_ver;
+            check_status(
+                &lib.fns,
+                encoder,
+                unsafe { create_bs(encoder, &mut bs_params) },
+                "nvEncCreateBitstreamBuffer",
+            )?;
+            ensure!(
+                !bs_params.bitstreamBuffer.is_null(),
+                "NVENC returned a null bitstream buffer."
+            );
+            let mut slot = BitstreamSlot {
+                bitstream: bs_params.bitstreamBuffer,
+                event: HANDLE::default(),
+                event_registered: false,
+            };
+            if enable_async {
+                let reg_event = lib
+                    .fns
+                    .nvEncRegisterAsyncEvent
+                    .context("NVENC missing nvEncRegisterAsyncEvent.")?;
+                let event = unsafe { CreateEventW(None, false, false, None) }
+                    .context("CreateEventW failed for NVENC async completion event.")?;
+                slot.event = event;
+                let mut ev_params: NV_ENC_EVENT_PARAMS = unsafe { std::mem::zeroed() };
+                ev_params.version = lib.versions.event_params_ver;
+                ev_params.completionEvent = event.0;
+                let reg_status = unsafe { reg_event(encoder, &mut ev_params) };
+                if reg_status != NV_ENC_SUCCESS {
+                    slots.push(slot);
+                    return check_status(&lib.fns, encoder, reg_status, "nvEncRegisterAsyncEvent");
+                }
+                slot.event_registered = true;
+            }
+            slots.push(slot);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = slots_result {
+        destroy_bitstream_slots(&lib.fns, lib.versions, encoder, &mut slots);
+        return Err(err);
+    }
+
+    let summary = NvencConfigSummary {
+        api_version: format!("{}.{}", lib.versions.major, lib.versions.minor),
+        preset: preset_name,
+        rc_mode: rc_name,
+        multipass: multipass_name,
+        vbv_kb: vbv_bits / (8 * 1024),
+        intra_refresh: intra_refresh.enabled,
+        ir_period: intra_refresh.period,
+        ir_cnt: intra_refresh.count,
+        p010: use_p010,
+        async_encode: enable_async,
+    };
+
+    if log_enabled {
+        eprintln!(
+            "[remoters:win] selected_encoder=nvenc api={} codec={codec:?} {}x{}@{}fps preset={} rc={} mp={} async={} p010={} vbv_kb={} ir={}({}/{}) dyn_br={}",
+            summary.api_version,
+            width,
+            height,
+            fps,
+            summary.preset,
+            summary.rc_mode,
+            summary.multipass,
+            summary.async_encode,
+            summary.p010,
+            summary.vbv_kb,
+            summary.intra_refresh,
+            summary.ir_period,
+            summary.ir_cnt,
+            supports_dyn_bitrate,
+        );
+    }
+
+    Ok(InitializedSession {
+        encode_config,
+        init_params,
+        slots,
+        async_mode: enable_async,
+        use_p010,
+        buffer_format,
+        supports_dyn_bitrate,
+        rc_mode,
+        summary,
+    })
 }
 
 impl NvencEncoder {
@@ -550,290 +900,167 @@ impl NvencEncoder {
         bitrate: u32,
         log_enabled: bool,
     ) -> Result<Self> {
-        let lib = NvencLibrary::load()?;
-        let encoder = open_d3d11_session(&lib, device)?;
+        Self::new_with_options(
+            device,
+            codec,
+            hdr,
+            width,
+            height,
+            fps,
+            bitrate,
+            log_enabled,
+            env_nvenc_async(),
+            env_nvenc_intra_refresh(),
+        )
+    }
 
-        let (ir_period, ir_cnt) = nvenc_intra_refresh_params(fps);
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new_with_options(
+        device: &ID3D11Device,
+        codec: Codec,
+        hdr: bool,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate: u32,
+        log_enabled: bool,
+        want_async: bool,
+        want_intra_refresh: bool,
+    ) -> Result<Self> {
+        let lib = NvencLibrary::load()?;
+        let mut encoder = open_d3d11_session(&lib, device)?;
+
         let vbv_override_kb = env_nvenc_vbv_kb();
         let (preset_name, preset_guid) = env_nvenc_preset();
-        let (mut rc_name, mut rc_mode) = env_nvenc_rc_mode();
-        let (mut multipass_name, mut multipass) = env_nvenc_multipass();
-        let want_intra_refresh = env_nvenc_intra_refresh();
+        let (rc_name, rc_mode) = env_nvenc_rc_mode();
+        let (multipass_name, multipass) = env_nvenc_multipass();
 
-        let init_result = (|| -> Result<(
-            Box<NV_ENC_CONFIG>,
-            NV_ENC_INITIALIZE_PARAMS,
-            *mut c_void,
-            bool,
-            u32,
-            bool,
-            NvencConfigSummary,
-        )> {
-            let encode_guid = codec_to_guid(codec);
-            ensure!(
-                supports_encode_guid(&lib.fns, encoder, encode_guid)?,
-                "NVIDIA GPU does not support hardware NVENC encoding for {codec:?}."
-            );
+        let encode_guid = codec_to_guid(codec);
+        let caps_async = query_cap(
+            &lib.fns,
+            lib.versions,
+            encoder,
+            encode_guid,
+            NV_ENC_CAPS_ASYNC_ENCODE_SUPPORT,
+        ) != 0;
+        let try_async = want_async
+            && caps_async
+            && lib.fns.nvEncRegisterAsyncEvent.is_some()
+            && lib.fns.nvEncUnregisterAsyncEvent.is_some();
 
-            let caps_10bit = query_cap(
-                &lib.fns,
-                lib.versions,
-                encoder,
-                encode_guid,
-                NV_ENC_CAPS_SUPPORT_10BIT_ENCODE,
-            ) != 0;
-            let caps_intra_refresh = query_cap(
-                &lib.fns,
-                lib.versions,
-                encoder,
-                encode_guid,
-                NV_ENC_CAPS_SUPPORT_INTRA_REFRESH,
-            ) != 0;
-            let caps_single_slice_ir = query_cap(
-                &lib.fns,
-                lib.versions,
-                encoder,
-                encode_guid,
-                NV_ENC_CAPS_SINGLE_SLICE_INTRA_REFRESH,
-            ) != 0;
-            let caps_custom_vbv = query_cap(
-                &lib.fns,
-                lib.versions,
-                encoder,
-                encode_guid,
-                NV_ENC_CAPS_SUPPORT_CUSTOM_VBV_BUF_SIZE,
-            ) != 0;
-            let supports_dyn_bitrate = query_cap(
-                &lib.fns,
-                lib.versions,
-                encoder,
-                encode_guid,
-                NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE,
-            ) != 0;
-
-            let want_p010 = hdr && matches!(codec, Codec::Hevc | Codec::Av1);
-            let use_p010 = want_p010
-                && caps_10bit
-                && supports_input_format(
-                    &lib.fns,
-                    encoder,
-                    encode_guid,
-                    NV_ENC_BUFFER_FORMAT_YUV420_10BIT,
-                );
-            if want_p010 && !use_p010 && log_enabled {
-                eprintln!(
-                    "[remoters:win] nvenc 10-bit P010 unavailable for {codec:?}; falling back to 8-bit NV12 SDR"
-                );
-            }
-
-            let buffer_format = if use_p010 {
-                NV_ENC_BUFFER_FORMAT_YUV420_10BIT
-            } else {
-                NV_ENC_BUFFER_FORMAT_NV12
-            };
-
-            let enable_intra_refresh = want_intra_refresh && caps_intra_refresh;
-            let vbv_bits = nvenc_effective_vbv_bits(bitrate, fps, vbv_override_kb);
-            let init_fn = lib
-                .fns
-                .nvEncInitializeEncoder
-                .context("NVENC missing nvEncInitializeEncoder.")?;
-
-            let mut tuning_info = if rc_mode == NV_ENC_PARAMS_RC_VBR {
-                NV_ENC_TUNING_INFO_LOW_LATENCY
-            } else {
-                NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY
-            };
-
-            let (mut encode_config, mut init_params) = build_nvenc_config(
+        let session = if try_async {
+            match initialize_session(
                 &lib,
                 encoder,
                 codec,
-                encode_guid,
-                preset_guid,
-                tuning_info,
+                hdr,
                 width,
                 height,
                 fps,
                 bitrate,
-                vbv_bits,
+                vbv_override_kb,
+                preset_name,
+                preset_guid,
+                rc_name,
                 rc_mode,
+                multipass_name,
                 multipass,
-                use_p010,
-                buffer_format,
-                enable_intra_refresh,
-                caps_single_slice_ir,
-                caps_custom_vbv,
-                ir_period,
-                ir_cnt,
-            )?;
-
-            let mut status = unsafe { init_fn(encoder, &mut init_params) };
-            if status != NV_ENC_SUCCESS && multipass != NV_ENC_MULTI_PASS_DISABLED {
-                if log_enabled {
-                    eprintln!(
-                        "[remoters:win] nvenc init failed with multipass={multipass_name} (status={status}); retrying multipass=off"
-                    );
+                want_intra_refresh,
+                true,
+                log_enabled,
+            ) {
+                Ok(session) => session,
+                Err(async_err) => {
+                    if let Some(destroy) = lib.fns.nvEncDestroyEncoder {
+                        let _ = unsafe { destroy(encoder) };
+                    }
+                    if log_enabled {
+                        eprintln!(
+                            "[remoters:win] nvenc async init/event registration failed ({async_err:#}); falling back to synchronous mode"
+                        );
+                    }
+                    encoder = open_d3d11_session(&lib, device)?;
+                    match initialize_session(
+                        &lib,
+                        encoder,
+                        codec,
+                        hdr,
+                        width,
+                        height,
+                        fps,
+                        bitrate,
+                        vbv_override_kb,
+                        preset_name,
+                        preset_guid,
+                        rc_name,
+                        rc_mode,
+                        multipass_name,
+                        multipass,
+                        want_intra_refresh,
+                        false,
+                        log_enabled,
+                    ) {
+                        Ok(session) => session,
+                        Err(sync_err) => {
+                            if let Some(destroy) = lib.fns.nvEncDestroyEncoder {
+                                let _ = unsafe { destroy(encoder) };
+                            }
+                            return Err(sync_err);
+                        }
+                    }
                 }
-                multipass_name = "off";
-                multipass = NV_ENC_MULTI_PASS_DISABLED;
-                let rebuilt = build_nvenc_config(
-                    &lib,
-                    encoder,
-                    codec,
-                    encode_guid,
-                    preset_guid,
-                    tuning_info,
-                    width,
-                    height,
-                    fps,
-                    bitrate,
-                    vbv_bits,
-                    rc_mode,
-                    multipass,
-                    use_p010,
-                    buffer_format,
-                    enable_intra_refresh,
-                    caps_single_slice_ir,
-                    caps_custom_vbv,
-                    ir_period,
-                    ir_cnt,
-                )?;
-                encode_config = rebuilt.0;
-                init_params = rebuilt.1;
-                status = unsafe { init_fn(encoder, &mut init_params) };
             }
-
-            if status != NV_ENC_SUCCESS && rc_mode == NV_ENC_PARAMS_RC_VBR {
-                if log_enabled {
-                    eprintln!(
-                        "[remoters:win] nvenc init failed with rc=vbr (status={status}); falling back to ultra_low_latency cbr"
-                    );
-                }
-                rc_name = "cbr";
-                rc_mode = NV_ENC_PARAMS_RC_CBR;
-                multipass_name = "off";
-                multipass = NV_ENC_MULTI_PASS_DISABLED;
-                tuning_info = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
-                let rebuilt = build_nvenc_config(
-                    &lib,
-                    encoder,
-                    codec,
-                    encode_guid,
-                    preset_guid,
-                    tuning_info,
-                    width,
-                    height,
-                    fps,
-                    bitrate,
-                    vbv_bits,
-                    rc_mode,
-                    multipass,
-                    use_p010,
-                    buffer_format,
-                    enable_intra_refresh,
-                    caps_single_slice_ir,
-                    caps_custom_vbv,
-                    ir_period,
-                    ir_cnt,
-                )?;
-                encode_config = rebuilt.0;
-                init_params = rebuilt.1;
-                status = unsafe { init_fn(encoder, &mut init_params) };
-            }
-
-            check_status(&lib.fns, encoder, status, "nvEncInitializeEncoder")?;
-
-            let create_bs = lib
-                .fns
-                .nvEncCreateBitstreamBuffer
-                .context("NVENC missing nvEncCreateBitstreamBuffer.")?;
-            let mut bs_params: NV_ENC_CREATE_BITSTREAM_BUFFER = unsafe { std::mem::zeroed() };
-            bs_params.version = lib.versions.create_bitstream_ver;
-            check_status(
-                &lib.fns,
+        } else {
+            match initialize_session(
+                &lib,
                 encoder,
-                unsafe { create_bs(encoder, &mut bs_params) },
-                "nvEncCreateBitstreamBuffer",
-            )?;
-            ensure!(
-                !bs_params.bitstreamBuffer.is_null(),
-                "NVENC returned a null bitstream buffer."
-            );
-
-            let summary = NvencConfigSummary {
-                api_version: format!("{}.{}", lib.versions.major, lib.versions.minor),
-                preset: preset_name,
-                rc_mode: rc_name,
-                multipass: multipass_name,
-                vbv_kb: vbv_bits / (8 * 1024),
-                intra_refresh: enable_intra_refresh,
-                p010: use_p010,
-            };
-
-            if log_enabled {
-                eprintln!(
-                    "[remoters:win] selected_encoder=nvenc api={} codec={codec:?} {}x{}@{}fps preset={} rc={} mp={} p010={} vbv_kb={} ir={} dyn_br={}",
-                    summary.api_version,
-                    width,
-                    height,
-                    fps,
-                    summary.preset,
-                    summary.rc_mode,
-                    summary.multipass,
-                    summary.p010,
-                    summary.vbv_kb,
-                    summary.intra_refresh,
-                    supports_dyn_bitrate,
-                );
-            }
-
-            Ok((
-                encode_config,
-                init_params,
-                bs_params.bitstreamBuffer,
-                use_p010,
-                buffer_format,
-                supports_dyn_bitrate,
-                summary,
-            ))
-        })();
-
-        let (
-            encode_config,
-            init_params,
-            bitstream,
-            use_p010,
-            buffer_format,
-            supports_dyn_bitrate,
-            config_summary,
-        ) = match init_result {
-            Ok(parts) => parts,
-            Err(err) => {
-                if let Some(destroy) = lib.fns.nvEncDestroyEncoder {
-                    let _ = unsafe { destroy(encoder) };
+                codec,
+                hdr,
+                width,
+                height,
+                fps,
+                bitrate,
+                vbv_override_kb,
+                preset_name,
+                preset_guid,
+                rc_name,
+                rc_mode,
+                multipass_name,
+                multipass,
+                want_intra_refresh,
+                false,
+                log_enabled,
+            ) {
+                Ok(session) => session,
+                Err(err) => {
+                    if let Some(destroy) = lib.fns.nvEncDestroyEncoder {
+                        let _ = unsafe { destroy(encoder) };
+                    }
+                    return Err(err);
                 }
-                return Err(err);
             }
         };
 
         Ok(Self {
+            pending: VecDeque::with_capacity(session.slots.len()),
             registered: Vec::with_capacity(4),
-            bitstream,
+            slots: session.slots,
+            next_slot: 0,
+            async_mode: session.async_mode,
             encoder,
-            encode_config,
-            init_params,
+            encode_config: session.encode_config,
+            init_params: session.init_params,
             _device: device.clone(),
             lib,
             width,
             height,
             fps: fps.max(1),
-            use_p010,
-            buffer_format,
-            supports_dyn_bitrate,
-            rc_mode,
+            use_p010: session.use_p010,
+            buffer_format: session.buffer_format,
+            supports_dyn_bitrate: session.supports_dyn_bitrate,
+            rc_mode: session.rc_mode,
             vbv_override_kb,
-            config_summary,
+            config_summary: session.summary,
             frame_idx: 0,
         })
     }
@@ -842,11 +1069,97 @@ impl NvencEncoder {
         self.use_p010
     }
 
+    pub(super) fn is_async(&self) -> bool {
+        self.async_mode
+    }
+
+    pub(super) fn ring_len(&self) -> usize {
+        self.slots.len()
+    }
+
+    pub(super) fn in_flight_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(super) fn can_submit(&self) -> bool {
+        self.pending.len() < self.slots.len()
+    }
+
+    /// Returns the Win32 completion event handle for the oldest in-flight async
+    /// frame if it has not yet been signaled.
+    pub(super) fn oldest_completion_event(&self) -> Option<HANDLE> {
+        if !self.async_mode {
+            return None;
+        }
+        let front = self.pending.front()?;
+        if front.signaled {
+            return None;
+        }
+        let ev = self.slots[front.slot_idx].event;
+        (!ev.is_invalid()).then_some(ev)
+    }
+
+    /// Non-blocking check for whether the oldest in-flight frame is ready to be
+    /// locked and emitted. Records the consumed auto-reset signal so subsequent
+    /// completion never double-waits on the event.
+    pub(super) fn poll_oldest_ready(&mut self) -> bool {
+        let Some(front) = self.pending.front_mut() else {
+            return false;
+        };
+        if front.signaled || !self.async_mode {
+            front.signaled = true;
+            return true;
+        }
+        let ev = self.slots[front.slot_idx].event;
+        if !ev.is_invalid() && unsafe { WaitForSingleObject(ev, 0) } == WAIT_OBJECT_0 {
+            front.signaled = true;
+            return true;
+        }
+        false
+    }
+
     pub(super) fn config_summary(&self) -> &NvencConfigSummary {
         &self.config_summary
     }
 
+    /// Drains and discards any in-flight async frames, waiting briefly for their
+    /// completion events and unlocking/unmapping all resources cleanly.
+    pub(super) fn drain_pending_discard(&mut self) {
+        while let Some(front) = self.pending.pop_front() {
+            let slot = &self.slots[front.slot_idx];
+            let mut ready = !self.async_mode || front.signaled;
+            if !ready && !slot.event.is_invalid() {
+                ready = unsafe { WaitForSingleObject(slot.event, ASYNC_DRAIN_DROP_TIMEOUT_MS) }
+                    == WAIT_OBJECT_0;
+            }
+            if ready
+                && !self.encoder.is_null()
+                && !slot.bitstream.is_null()
+                && let Some(lock_fn) = self.lib.fns.nvEncLockBitstream
+            {
+                let mut lock: NV_ENC_LOCK_BITSTREAM = unsafe { std::mem::zeroed() };
+                lock.version = self.lib.versions.lock_bitstream_ver;
+                lock.outputBitstream = slot.bitstream;
+                if unsafe { lock_fn(self.encoder, &mut lock) } == NV_ENC_SUCCESS
+                    && let Some(unlock_fn) = self.lib.fns.nvEncUnlockBitstream
+                {
+                    let _ = unsafe { unlock_fn(self.encoder, slot.bitstream) };
+                }
+            }
+            if !front.mapped_resource.is_null()
+                && !self.encoder.is_null()
+                && let Some(unmap_fn) = self.lib.fns.nvEncUnmapInputResource
+            {
+                let _ = unsafe { unmap_fn(self.encoder, front.mapped_resource) };
+            }
+            drop(front._texture);
+        }
+    }
+
     pub(super) fn clear_registered_surfaces(&mut self) {
+        // Must drain & unmap any in-flight async frames BEFORE unregistering
+        // their underlying D3D11 textures.
+        self.drain_pending_discard();
         if let Some(unregister) = self.lib.fns.nvEncUnregisterResource {
             for entry in self.registered.drain(..) {
                 if !entry.registered.is_null() {
@@ -867,6 +1180,9 @@ impl NvencEncoder {
         let Some(reconf_fn) = self.lib.fns.nvEncReconfigureEncoder else {
             return Ok(self.config_summary.vbv_kb);
         };
+        if !self.pending.is_empty() {
+            self.drain_pending_discard();
+        }
         let max_bitrate = nvenc_max_bitrate(bitrate, self.rc_mode);
         self.encode_config.rcParams.averageBitRate = bitrate;
         self.encode_config.rcParams.maxBitRate = max_bitrate;
@@ -902,9 +1218,23 @@ impl NvencEncoder {
         {
             return Ok(existing.registered);
         }
-        // Cap cache to avoid leaking entries if the caller rotates dynamic textures.
+        // Cap cache to avoid leaking entries if the caller rotates dynamic textures,
+        // never evicting any surface still referenced by an in-flight async encode.
         if self.registered.len() >= 16 {
-            self.clear_registered_surfaces();
+            let pending_ptrs: Vec<usize> = self.pending.iter().map(|p| p.raw_tex_ptr).collect();
+            let unregister = self.lib.fns.nvEncUnregisterResource;
+            let encoder = self.encoder;
+            self.registered.retain(|entry| {
+                if pending_ptrs.contains(&entry.raw_ptr) {
+                    return true;
+                }
+                if !entry.registered.is_null()
+                    && let Some(unreg) = unregister
+                {
+                    let _ = unsafe { unreg(encoder, entry.registered) };
+                }
+                false
+            });
         }
         let register_fn = self
             .lib
@@ -940,18 +1270,26 @@ impl NvencEncoder {
         Ok(reg.registeredResource)
     }
 
-    pub(super) fn encode_texture<F>(
+    /// Submits a D3D11 texture to the next bitstream slot.
+    ///
+    /// In async mode (`is_async() == true`), returns immediately after queuing
+    /// the GPU encode with the slot's registered Win32 completion event while
+    /// keeping the input resource mapped until `complete_oldest()` finishes.
+    /// Returns `Ok(true)` if an output slot is now pending completion, or
+    /// `Ok(false)` if NVENC reported `NV_ENC_ERR_NEED_MORE_INPUT`.
+    pub(super) fn submit_texture(
         &mut self,
         texture: &ID3D11Texture2D,
         dxgi_format: i32,
         timestamp_100ns: i64,
         duration_100ns: i64,
         force_keyframe: bool,
-        on_packet: F,
-    ) -> Result<()>
-    where
-        F: FnOnce(&[u8], i64, NvencFrameInfo),
-    {
+    ) -> Result<bool> {
+        ensure!(
+            self.pending.len() < self.slots.len(),
+            "NVENC bitstream ring is full; complete the oldest in-flight frame first."
+        );
+        let slot_idx = self.next_slot;
         let buffer_format =
             dxgi_format_to_nvenc_buffer_format(dxgi_format).unwrap_or(self.buffer_format);
         let registered = self.ensure_registered(texture, buffer_format)?;
@@ -970,7 +1308,7 @@ impl NvencEncoder {
             unsafe { map_fn(self.encoder, &mut map) },
             "nvEncMapInputResource",
         )?;
-        let _unmap_guard = UnmapGuard {
+        let mut unmap_guard = UnmapGuard {
             encoder: self.encoder,
             unmap_fn: self.lib.fns.nvEncUnmapInputResource,
             mapped: map.mappedResource,
@@ -982,6 +1320,7 @@ impl NvencEncoder {
             .fns
             .nvEncEncodePicture
             .context("NVENC missing nvEncEncodePicture.")?;
+        let slot = &self.slots[slot_idx];
         let mut pic: NV_ENC_PIC_PARAMS = unsafe { std::mem::zeroed() };
         pic.version = self.lib.versions.pic_params_ver;
         pic.inputWidth = self.width;
@@ -996,7 +1335,12 @@ impl NvencEncoder {
         pic.inputTimeStamp = timestamp_100ns.max(0) as u64;
         pic.inputDuration = duration_100ns.max(1) as u64;
         pic.inputBuffer = map.mappedResource;
-        pic.outputBitstream = self.bitstream;
+        pic.outputBitstream = slot.bitstream;
+        pic.completionEvent = if self.async_mode {
+            slot.event.0
+        } else {
+            std::ptr::null_mut()
+        };
         pic.bufferFmt = if map.mappedBufferFmt != NV_ENC_BUFFER_FORMAT_UNDEFINED {
             map.mappedBufferFmt
         } else {
@@ -1012,9 +1356,58 @@ impl NvencEncoder {
         let status = unsafe { encode_fn(self.encoder, &mut pic) };
         self.frame_idx = self.frame_idx.wrapping_add(1);
         if status == NV_ENC_ERR_NEED_MORE_INPUT {
-            return Ok(());
+            return Ok(false);
         }
         check_status(&self.lib.fns, self.encoder, status, "nvEncEncodePicture")?;
+
+        let mapped_resource = unmap_guard.disarm();
+        self.pending.push_back(PendingEncode {
+            slot_idx,
+            mapped_resource,
+            raw_tex_ptr: texture.as_raw() as usize,
+            _texture: texture.clone(),
+            timestamp_100ns,
+            signaled: !self.async_mode,
+        });
+        self.next_slot = (self.next_slot + 1) % self.slots.len();
+        Ok(true)
+    }
+
+    /// Waits for (if async and not already signaled), locks, emits, unlocks, and
+    /// unmaps the oldest in-flight NVENC bitstream slot.
+    pub(super) fn complete_oldest<F>(
+        &mut self,
+        already_signaled: bool,
+        on_packet: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(&[u8], i64, NvencFrameInfo),
+    {
+        let Some(front) = self.pending.pop_front() else {
+            return Ok(false);
+        };
+        let slot_bitstream = self.slots[front.slot_idx].bitstream;
+        let slot_event = self.slots[front.slot_idx].event;
+        let _tex_keepalive = front._texture;
+        let _unmap_guard = UnmapGuard {
+            encoder: self.encoder,
+            unmap_fn: self.lib.fns.nvEncUnmapInputResource,
+            mapped: front.mapped_resource,
+            _marker: std::marker::PhantomData,
+        };
+
+        if self.async_mode && !(already_signaled || front.signaled) {
+            ensure!(
+                !slot_event.is_invalid(),
+                "NVENC async slot missing Win32 completion event."
+            );
+            let wait = unsafe { WaitForSingleObject(slot_event, ASYNC_WAIT_TIMEOUT_MS) };
+            ensure!(
+                wait == WAIT_OBJECT_0,
+                "NVENC async completion event wait failed or timed out (wait={}).",
+                wait.0
+            );
+        }
 
         let lock_fn = self
             .lib
@@ -1023,7 +1416,7 @@ impl NvencEncoder {
             .context("NVENC missing nvEncLockBitstream.")?;
         let mut lock: NV_ENC_LOCK_BITSTREAM = unsafe { std::mem::zeroed() };
         lock.version = self.lib.versions.lock_bitstream_ver;
-        lock.outputBitstream = self.bitstream;
+        lock.outputBitstream = slot_bitstream;
         check_status(
             &self.lib.fns,
             self.encoder,
@@ -1034,7 +1427,7 @@ impl NvencEncoder {
             let _unlock_guard = UnlockGuard {
                 encoder: self.encoder,
                 unlock_fn: self.lib.fns.nvEncUnlockBitstream,
-                bitstream: self.bitstream,
+                bitstream: slot_bitstream,
                 _marker: std::marker::PhantomData,
             };
 
@@ -1048,7 +1441,7 @@ impl NvencEncoder {
             } else {
                 &[]
             };
-            let out_time = i64::try_from(lock.outputTimeStamp).unwrap_or(timestamp_100ns);
+            let out_time = i64::try_from(lock.outputTimeStamp).unwrap_or(front.timestamp_100ns);
             let info = NvencFrameInfo {
                 bytes: slice.len(),
                 pic_type: lock.pictureType,
@@ -1059,19 +1452,53 @@ impl NvencEncoder {
             on_packet(slice, out_time, info);
         }
         drop(_unmap_guard);
+        drop(_tex_keepalive);
+        Ok(true)
+    }
+
+    #[cfg(test)]
+    pub(super) fn encode_texture<F>(
+        &mut self,
+        texture: &ID3D11Texture2D,
+        dxgi_format: i32,
+        timestamp_100ns: i64,
+        duration_100ns: i64,
+        force_keyframe: bool,
+        on_packet: F,
+    ) -> Result<()>
+    where
+        F: FnOnce(&[u8], i64, NvencFrameInfo),
+    {
+        if !self.can_submit() {
+            self.drain_pending_discard();
+        }
+        if self.submit_texture(
+            texture,
+            dxgi_format,
+            timestamp_100ns,
+            duration_100ns,
+            force_keyframe,
+        )? {
+            let _ = self.complete_oldest(false, on_packet)?;
+        }
         Ok(())
     }
 }
 
 impl Drop for NvencEncoder {
     fn drop(&mut self) {
+        // Strict NVENC teardown order:
+        // 1. Drain/unmap in-flight frames + unregister D3D11 input surfaces
+        // 2. UnregisterAsyncEvent + CloseHandle + DestroyBitstreamBuffer
+        // 3. DestroyEncoder
+        // 4. (Field drops) _device -> NvencLibrary::drop (FreeLibrary)
         self.clear_registered_surfaces();
-        if !self.bitstream.is_null()
-            && let Some(destroy_bs) = self.lib.fns.nvEncDestroyBitstreamBuffer
-        {
-            let _ = unsafe { destroy_bs(self.encoder, self.bitstream) };
-            self.bitstream = std::ptr::null_mut();
-        }
+        destroy_bitstream_slots(
+            &self.lib.fns,
+            self.lib.versions,
+            self.encoder,
+            &mut self.slots,
+        );
         if !self.encoder.is_null()
             && let Some(destroy) = self.lib.fns.nvEncDestroyEncoder
         {

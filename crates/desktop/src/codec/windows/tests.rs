@@ -522,12 +522,19 @@ fn nvenc_direct_hardware_encode_supports_non_16_9_mobile_resolutions() {
             ) {
                 Ok(mut enc) => {
                     let mut got_idr = false;
-                    enc.encode_texture(&nv12, DXGI_FORMAT_NV12.0, 0, 166_666, true, |bytes, _, _| {
-                        let unit = AccessUnit::from_annex_b(codec, 0, bytes.to_vec().into())
-                            .expect("non-16:9 NVENC IDR access unit should parse cleanly");
-                        assert!(unit.is_random_access());
-                        got_idr = true;
-                    })
+                    enc.encode_texture(
+                        &nv12,
+                        DXGI_FORMAT_NV12.0,
+                        0,
+                        166_666,
+                        true,
+                        |bytes, _, _| {
+                            let unit = AccessUnit::from_annex_b(codec, 0, bytes.to_vec().into())
+                                .expect("non-16:9 NVENC IDR access unit should parse cleanly");
+                            assert!(unit.is_random_access());
+                            got_idr = true;
+                        },
+                    )
                     .expect("non-16:9 NVENC encode should succeed");
                     assert!(got_idr, "expected IDR bytes for {codec:?} {width}x{height}");
                 }
@@ -777,6 +784,176 @@ fn nvenc_hdr_p010_encode_probe() {
             }
             Err(err) => {
                 println!("NVENC HDR P010 probe skipped for {codec:?}: {err:#}");
+            }
+        }
+    }
+}
+
+#[test]
+fn nvenc_async_double_buffered_and_intra_refresh_probe() {
+    let Ok(gpu) = VideoDevice::new(None) else {
+        println!("Skipping NVENC async double-buffer probe: no hardware D3D11 video device.");
+        return;
+    };
+    let (width, height, fps) = (1280u32, 720u32, 60u32);
+    let make_nv12 = || -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let mut tex = None;
+        unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.unwrap();
+        tex.unwrap()
+    };
+    let tex0 = make_nv12();
+    let tex1 = make_nv12();
+
+    for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+        // 1. Exercise double-buffered async ring + periodic intra-refresh.
+        match NvencEncoder::new_with_options(
+            &gpu.device,
+            codec,
+            false,
+            width,
+            height,
+            fps,
+            20_000_000,
+            true,
+            true,
+            true,
+        ) {
+            Ok(mut enc) => {
+                let summary = enc.config_summary().clone();
+                if summary.intra_refresh {
+                    assert_eq!((summary.ir_period, summary.ir_cnt), (180, 20));
+                }
+                if enc.is_async() {
+                    assert_eq!(enc.ring_len(), 2);
+                    assert!(enc.can_submit());
+                    assert!(
+                        enc.submit_texture(&tex0, DXGI_FORMAT_NV12.0, 0, 166_666, true)
+                            .expect("async submit slot 0 (IDR) should succeed")
+                    );
+                    assert_eq!(enc.in_flight_count(), 1);
+                    assert!(enc.can_submit());
+                    assert!(
+                        enc.submit_texture(&tex1, DXGI_FORMAT_NV12.0, 166_666, 166_666, false)
+                            .expect("async submit slot 1 (P) should succeed")
+                    );
+                    assert_eq!(enc.in_flight_count(), 2);
+                    assert!(!enc.can_submit());
+
+                    let mut got_idr = false;
+                    assert!(
+                        enc.complete_oldest(false, |bytes, ts, _| {
+                            assert_eq!(ts, 0);
+                            let unit = AccessUnit::from_annex_b(codec, 0, bytes.to_vec().into())
+                                .expect("async NVENC IDR access unit should parse cleanly");
+                            assert!(unit.is_random_access());
+                            got_idr = true;
+                        })
+                        .expect("async complete slot 0 should succeed")
+                    );
+                    assert!(got_idr);
+                    assert_eq!(enc.in_flight_count(), 1);
+
+                    let mut got_p = false;
+                    assert!(
+                        enc.complete_oldest(false, |bytes, ts, _| {
+                            assert_eq!(ts, 166_666);
+                            let _ = AccessUnit::from_annex_b(codec, 1, bytes.to_vec().into())
+                                .expect("async NVENC P access unit should parse cleanly");
+                            got_p = true;
+                        })
+                        .expect("async complete slot 1 should succeed")
+                    );
+                    assert!(got_p);
+                    assert_eq!(enc.in_flight_count(), 0);
+                } else {
+                    assert_eq!(enc.ring_len(), 1);
+                }
+
+                // Live bitrate reconfigure + follow-up encode must remain healthy.
+                enc.set_bitrate(28_000_000)
+                    .expect("NVENC async set_bitrate should succeed");
+                let mut got_post_reconf = false;
+                enc.encode_texture(
+                    &tex0,
+                    DXGI_FORMAT_NV12.0,
+                    333_332,
+                    166_666,
+                    false,
+                    |bytes, _, _| {
+                        let _ = AccessUnit::from_annex_b(codec, 2, bytes.to_vec().into())
+                            .expect("post-reconfigure NVENC access unit should parse cleanly");
+                        got_post_reconf = true;
+                    },
+                )
+                .expect("post-reconfigure NVENC encode should succeed");
+                assert!(got_post_reconf);
+
+                // Drop with an in-flight frame to verify Drop drains & tears down cleanly.
+                if enc.is_async() {
+                    let _ = enc
+                        .submit_texture(&tex1, DXGI_FORMAT_NV12.0, 499_998, 166_666, false)
+                        .expect("pre-drop async submit should succeed");
+                    assert_eq!(enc.in_flight_count(), 1);
+                }
+                drop(enc);
+                println!(
+                    "NVENC async={}/ir={}({}/{}) probe succeeded for {codec:?}.",
+                    summary.async_encode, summary.intra_refresh, summary.ir_period, summary.ir_cnt
+                );
+            }
+            Err(err) => {
+                println!("NVENC async probe skipped for {codec:?}: {err:#}");
+            }
+        }
+
+        // 2. Verify explicit synchronous fallback path (enableEncodeAsync = 0).
+        match NvencEncoder::new_with_options(
+            &gpu.device,
+            codec,
+            false,
+            width,
+            height,
+            fps,
+            20_000_000,
+            false,
+            false,
+            false,
+        ) {
+            Ok(mut enc) => {
+                assert!(!enc.is_async());
+                assert_eq!(enc.ring_len(), 1);
+                let mut got = false;
+                enc.encode_texture(
+                    &tex0,
+                    DXGI_FORMAT_NV12.0,
+                    0,
+                    166_666,
+                    true,
+                    |bytes, _, _| {
+                        let unit = AccessUnit::from_annex_b(codec, 0, bytes.to_vec().into())
+                            .expect("sync NVENC IDR access unit should parse cleanly");
+                        assert!(unit.is_random_access());
+                        got = true;
+                    },
+                )
+                .expect("sync NVENC fallback encode should succeed");
+                assert!(got);
+            }
+            Err(err) => {
+                println!("NVENC sync fallback probe skipped for {codec:?}: {err:#}");
             }
         }
     }
