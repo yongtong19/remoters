@@ -156,9 +156,9 @@ pub fn env_nvenc_intra_refresh() -> bool {
 
 pub fn parse_nvenc_preset(value: Option<&str>) -> (&'static str, NvGuid) {
     match value.map(str::trim) {
-        Some(v) if v.eq_ignore_ascii_case("p1") => ("p1", NV_ENC_PRESET_P1_GUID),
+        Some(v) if v.eq_ignore_ascii_case("p2") => ("p2", NV_ENC_PRESET_P2_GUID),
         Some(v) if v.eq_ignore_ascii_case("p4") => ("p4", NV_ENC_PRESET_P4_GUID),
-        _ => ("p2", NV_ENC_PRESET_P2_GUID),
+        _ => ("p1", NV_ENC_PRESET_P1_GUID),
     }
 }
 
@@ -1175,8 +1175,8 @@ mod tests {
         assert!(parse_nvenc_intra_refresh(Some("1")));
         assert!(parse_nvenc_intra_refresh(Some("true")));
 
-        assert_eq!(parse_nvenc_preset(None), ("p2", NV_ENC_PRESET_P2_GUID));
-        assert_eq!(parse_nvenc_preset(Some("P1")), ("p1", NV_ENC_PRESET_P1_GUID));
+        assert_eq!(parse_nvenc_preset(None), ("p1", NV_ENC_PRESET_P1_GUID));
+        assert_eq!(parse_nvenc_preset(Some("P2")), ("p2", NV_ENC_PRESET_P2_GUID));
         assert_eq!(parse_nvenc_preset(Some("p4")), ("p4", NV_ENC_PRESET_P4_GUID));
 
         assert_eq!(parse_nvenc_rc_mode(None), ("vbr", NV_ENC_PARAMS_RC_VBR));

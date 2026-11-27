@@ -78,6 +78,10 @@ pub struct DebugPeerInfo {
     pub queue_drops: u64,
     pub transport_drops: u64,
     pub awaiting_keyframe: bool,
+    pub fec_parity_pct: f32,
+    pub fec_recovered_frames: u64,
+    pub fec_erased_frames: u64,
+    pub cwnd_kb: u64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -874,11 +878,16 @@ mod tests {
                 queue_drops: 0,
                 transport_drops: 0,
                 awaiting_keyframe: false,
+                fec_parity_pct: 10.0,
+                fec_recovered_frames: 2,
+                fec_erased_frames: 0,
+                cwnd_kb: 512,
             }],
         );
         let stats_json = String::from_utf8(reg.host_stats_json()).unwrap();
         assert!(stats_json.contains("\"encoder_backend\":\"nvenc\""));
         assert!(stats_json.contains("\"vbv_kb\":512"));
+        assert!(stats_json.contains("\"cwnd_kb\":512"));
         assert!(!stats_json.contains("pairing"));
 
         reg.clear_host_broadcast(t0 + Duration::from_secs(4));

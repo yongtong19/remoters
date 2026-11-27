@@ -850,13 +850,17 @@ fn abr_backlog_threshold_bytes(target_bitrate_bps: u32, fps: u16) -> usize {
     )
 }
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct PeerTransportSnapshot {
     stats: TransportStats,
     min_rtt: Option<Duration>,
     datagram_backlog_bytes: usize,
     congestion_events: u64,
     dropped_frames: u64,
+    fec_parity_pct: f32,
+    fec_recovered_frames: u64,
+    fec_erased_frames: u64,
+    cwnd_kb: u64,
 }
 
 fn sample_quic_transport(video: &HostVideoSender) -> PeerTransportSnapshot {
@@ -866,6 +870,10 @@ fn sample_quic_transport(video: &HostVideoSender) -> PeerTransportSnapshot {
         datagram_backlog_bytes: video.datagram_backlog_bytes(),
         congestion_events: video.congestion_events(),
         dropped_frames: video.dropped_frames(),
+        fec_parity_pct: (video.fec_parity_ratio() * 1000.0).round() / 10.0,
+        fec_recovered_frames: video.fec_recovered_frames(),
+        fec_erased_frames: video.fec_erased_frames(),
+        cwnd_kb: video.congestion_window_bytes() / 1024,
     }
 }
 
@@ -1201,6 +1209,10 @@ impl ActiveBroadcast {
                 queue_drops: peer.queue_drops,
                 transport_drops: tx_drops,
                 awaiting_keyframe: peer.awaiting_keyframe,
+                fec_parity_pct: snap.fec_parity_pct,
+                fec_recovered_frames: snap.fec_recovered_frames,
+                fec_erased_frames: snap.fec_erased_frames,
+                cwnd_kb: snap.cwnd_kb,
             });
         }
 
@@ -2646,6 +2658,7 @@ mod tests {
             datagram_backlog_bytes: 0,
             congestion_events: 2,
             dropped_frames: 1,
+            ..Default::default()
         };
         let mut tracker = PeerTransportAbrState::from_initial(initial, t0);
 
@@ -2664,6 +2677,7 @@ mod tests {
             datagram_backlog_bytes: 120 * 1024,
             congestion_events: initial.congestion_events + 1,
             dropped_frames: initial.dropped_frames,
+            ..initial
         };
         tracker.observe(snap1, threshold, t1, &mut signal);
         assert!(!signal.is_congested());
