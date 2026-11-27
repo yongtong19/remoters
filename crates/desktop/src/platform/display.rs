@@ -535,6 +535,7 @@ unsafe extern "C" {
         width: u32,
         height: u32,
         fps: u32,
+        hidpi: bool,
         id: *mut u32,
     ) -> *mut c_void;
     #[cfg(target_os = "windows")]
@@ -652,6 +653,16 @@ impl Drop for VirtualDisplay {
     }
 }
 
+/// Returns the 2x HiDPI logical point dimensions for a virtual display pixel size
+/// when the target is high-DPI (`>= 2560x1440` with even dimensions), or `None` for 1x.
+pub fn macos_virtual_hidpi_logical_size(width: u32, height: u32) -> Option<(u32, u32)> {
+    if width >= 2560 && height >= 1440 && width.is_multiple_of(2) && height.is_multiple_of(2) {
+        Some((width / 2, height / 2))
+    } else {
+        None
+    }
+}
+
 #[cfg(target_os = "macos")]
 pub fn virtual_display_worker() -> Result<()> {
     let mut args = std::env::args().skip(2);
@@ -669,9 +680,11 @@ pub fn virtual_display_worker() -> Result<()> {
         },
         _ => anyhow::bail!("Expected --virtual-display-worker [<width> <height> <fps>]."),
     };
+    let hidpi = macos_virtual_hidpi_logical_size(spec.width, spec.height).is_some();
     let mut id = 0;
-    let display =
-        unsafe { remoters_virtual_display_create(spec.width, spec.height, spec.fps, &mut id) };
+    let display = unsafe {
+        remoters_virtual_display_create(spec.width, spec.height, spec.fps, hidpi, &mut id)
+    };
     let display = NonNull::new(display).context("macOS could not set the virtual display mode.")?;
     let result = (|| -> Result<()> {
         let mut output = std::io::stdout().lock();
@@ -939,5 +952,31 @@ mod tests {
             assert_eq!(adaptive.title().as_ref(), "匹配来宾 (自适应)");
             assert_eq!(host_default.title().as_ref(), "主机默认");
         });
+    }
+
+    #[test]
+    fn macos_virtual_hidpi_logical_size_selects_2x_for_high_dpi_modes() {
+        assert_eq!(
+            super::macos_virtual_hidpi_logical_size(3840, 2160),
+            Some((1920, 1080))
+        );
+        assert_eq!(
+            super::macos_virtual_hidpi_logical_size(3456, 2160),
+            Some((1728, 1080))
+        );
+        assert_eq!(
+            super::macos_virtual_hidpi_logical_size(3024, 1900),
+            Some((1512, 950))
+        );
+        assert_eq!(
+            super::macos_virtual_hidpi_logical_size(2560, 1600),
+            Some((1280, 800))
+        );
+        assert_eq!(
+            super::macos_virtual_hidpi_logical_size(2560, 1440),
+            Some((1280, 720))
+        );
+        assert_eq!(super::macos_virtual_hidpi_logical_size(1920, 1080), None);
+        assert_eq!(super::macos_virtual_hidpi_logical_size(2400, 1080), None);
     }
 }

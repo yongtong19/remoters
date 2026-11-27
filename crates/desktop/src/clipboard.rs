@@ -117,48 +117,189 @@ fn parse_clipboard_targets(targets: &str) -> Option<ClipboardTarget> {
     has_text.then_some(ClipboardTarget::Text)
 }
 
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct X11Env {
+    display: String,
+    xauthority: Option<PathBuf>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn discover_x11_env_from(
+    env_display: Option<&str>,
+    env_xauthority: Option<&str>,
+    xdg_runtime_dir: Option<&Path>,
+    home_dir: Option<&Path>,
+    uid: Option<u32>,
+    x11_socket_dir: Option<&Path>,
+) -> X11Env {
+    let display = env_display
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .or_else(|| discover_x11_display_from_sockets(x11_socket_dir))
+        .unwrap_or_else(|| ":0".to_owned());
+
+    let mut xauthority = env_xauthority
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+
+    if xauthority.is_none() {
+        let mut runtime_dirs: Vec<PathBuf> = Vec::new();
+        if let Some(dir) = xdg_runtime_dir.filter(|p| !p.as_os_str().is_empty()) {
+            runtime_dirs.push(dir.to_path_buf());
+        }
+        if let Some(uid) = uid {
+            let run_user = PathBuf::from(format!("/run/user/{uid}"));
+            if !runtime_dirs.iter().any(|existing| existing == &run_user) {
+                runtime_dirs.push(run_user);
+            }
+        }
+        xauthority = runtime_dirs
+            .iter()
+            .find_map(|dir| find_mutter_xwayland_auth(dir));
+    }
+
+    if xauthority.is_none()
+        && let Some(home) = home_dir
+    {
+        let candidate = home.join(".Xauthority");
+        if candidate.is_file() {
+            xauthority = Some(candidate);
+        }
+    }
+
+    X11Env {
+        display,
+        xauthority,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn discover_x11_display_from_sockets(socket_dir: Option<&Path>) -> Option<String> {
+    let dir = socket_dir?;
+    let mut numbers: Vec<u32> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            text.strip_prefix('X')?.parse::<u32>().ok()
+        })
+        .collect();
+    numbers.sort_unstable();
+    numbers.first().map(|n| format!(":{n}"))
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn find_mutter_xwayland_auth(dir: &Path) -> Option<PathBuf> {
+    let mut candidates: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|entry| entry.ok())
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            if !text.starts_with(".mutter-Xwaylandauth.") {
+                return None;
+            }
+            let path = entry.path();
+            if !path.is_file() {
+                return None;
+            }
+            let modified = entry
+                .metadata()
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+            Some((modified, path))
+        })
+        .collect();
+    candidates.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.into_iter().next().map(|(_, path)| path)
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::{
         io::Write,
+        os::unix::fs::MetadataExt,
+        path::Path,
         process::{Command, Stdio},
+        time::{Duration, Instant},
     };
 
     use remoters_core::session::{
         ClipboardData, ClipboardImageFormat, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
     };
 
-    use super::{ClipboardTarget, clipboard_image_mime, parse_clipboard_targets};
+    use super::{
+        ClipboardTarget, X11Env, clipboard_image_mime, discover_x11_env_from,
+        parse_clipboard_targets,
+    };
+
+    const WRITE_WAIT_TIMEOUT: Duration = Duration::from_millis(800);
 
     fn is_wayland() -> bool {
         std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
     }
 
-    fn has_x11() -> bool {
-        std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty())
+    fn current_uid() -> Option<u32> {
+        std::fs::metadata("/proc/self").ok().map(|meta| meta.uid())
     }
 
-    fn run_read(program: &str, args: &[&str], limit: usize) -> Option<Vec<u8>> {
-        let output = Command::new(program)
+    fn discover_x11_env() -> X11Env {
+        let env_display = std::env::var("DISPLAY").ok();
+        let env_xauth = std::env::var("XAUTHORITY").ok();
+        let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(std::path::PathBuf::from);
+        let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+        discover_x11_env_from(
+            env_display.as_deref(),
+            env_xauth.as_deref(),
+            xdg_runtime.as_deref(),
+            home.as_deref(),
+            current_uid(),
+            Some(Path::new("/tmp/.X11-unix")),
+        )
+    }
+
+    fn apply_x11_env(command: &mut Command, x11: Option<&X11Env>) {
+        if let Some(x11) = x11 {
+            command.env("DISPLAY", &x11.display);
+            if let Some(xauthority) = &x11.xauthority {
+                command.env("XAUTHORITY", xauthority);
+            }
+        }
+    }
+
+    fn run_read(
+        program: &str,
+        args: &[&str],
+        limit: usize,
+        x11: Option<&X11Env>,
+    ) -> Option<Vec<u8>> {
+        let mut command = Command::new(program);
+        command
             .args(args)
             .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .ok()?;
+            .stderr(Stdio::null());
+        apply_x11_env(&mut command, x11);
+        let output = command.output().ok()?;
         if !output.status.success() || output.stdout.is_empty() || output.stdout.len() > limit {
             return None;
         }
         Some(output.stdout)
     }
 
-    fn run_write(program: &str, args: &[&str], bytes: &[u8]) -> bool {
-        let Ok(mut child) = Command::new(program)
+    fn run_write(program: &str, args: &[&str], bytes: &[u8], x11: Option<&X11Env>) -> bool {
+        let mut command = Command::new(program);
+        command
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        else {
+            .stderr(Stdio::null());
+        apply_x11_env(&mut command, x11);
+        let Ok(mut child) = command.spawn() else {
             return false;
         };
         if let Some(mut stdin) = child.stdin.take() {
@@ -169,14 +310,35 @@ mod linux {
             }
             drop(stdin);
         }
-        child.wait().is_ok_and(|status| status.success())
+        let deadline = Instant::now() + WRITE_WAIT_TIMEOUT;
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return false;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+            }
+        }
     }
 
     pub fn read_system_clipboard() -> Option<ClipboardData> {
         if is_wayland() {
-            if let Some(targets_bytes) =
-                run_read("wl-paste", &["--list-types"], MAX_CLIPBOARD_TEXT_BYTES)
-            {
+            if let Some(targets_bytes) = run_read(
+                "wl-paste",
+                &["--list-types"],
+                MAX_CLIPBOARD_TEXT_BYTES,
+                None,
+            ) {
                 let targets = String::from_utf8_lossy(&targets_bytes);
                 match parse_clipboard_targets(&targets) {
                     Some(ClipboardTarget::PngImage) => {
@@ -184,6 +346,7 @@ mod linux {
                             "wl-paste",
                             &["--type", "image/png"],
                             MAX_CLIPBOARD_IMAGE_BYTES,
+                            None,
                         ) {
                             return Some(ClipboardData::Image {
                                 format: ClipboardImageFormat::Png,
@@ -196,9 +359,15 @@ mod linux {
                             "wl-paste",
                             &["--no-newline", "--type", "text/plain;charset=utf-8"],
                             MAX_CLIPBOARD_TEXT_BYTES,
+                            None,
                         )
                         .or_else(|| {
-                            run_read("wl-paste", &["--no-newline"], MAX_CLIPBOARD_TEXT_BYTES)
+                            run_read(
+                                "wl-paste",
+                                &["--no-newline"],
+                                MAX_CLIPBOARD_TEXT_BYTES,
+                                None,
+                            )
                         }) && let Ok(text) = String::from_utf8(bytes)
                             && !text.is_empty()
                         {
@@ -209,37 +378,39 @@ mod linux {
                 }
             }
         }
-        if has_x11() {
-            if let Some(targets_bytes) = run_read(
-                "xclip",
-                &["-o", "-selection", "clipboard", "-t", "TARGETS"],
-                MAX_CLIPBOARD_TEXT_BYTES,
-            ) {
-                let targets = String::from_utf8_lossy(&targets_bytes);
-                if parse_clipboard_targets(&targets) == Some(ClipboardTarget::PngImage)
-                    && let Some(bytes) = run_read(
-                        "xclip",
-                        &["-o", "-selection", "clipboard", "-t", "image/png"],
-                        MAX_CLIPBOARD_IMAGE_BYTES,
-                    )
-                {
-                    return Some(ClipboardData::Image {
-                        format: ClipboardImageFormat::Png,
-                        bytes,
-                    });
-                }
-            }
-            if let Some(bytes) = run_read(
-                "xclip",
-                &["-o", "-selection", "clipboard"],
-                MAX_CLIPBOARD_TEXT_BYTES,
-            )
-            .or_else(|| run_read("xsel", &["-ob"], MAX_CLIPBOARD_TEXT_BYTES))
-                && let Ok(text) = String::from_utf8(bytes)
-                && !text.is_empty()
+        let x11 = discover_x11_env();
+        if let Some(targets_bytes) = run_read(
+            "xclip",
+            &["-o", "-selection", "clipboard", "-t", "TARGETS"],
+            MAX_CLIPBOARD_TEXT_BYTES,
+            Some(&x11),
+        ) {
+            let targets = String::from_utf8_lossy(&targets_bytes);
+            if parse_clipboard_targets(&targets) == Some(ClipboardTarget::PngImage)
+                && let Some(bytes) = run_read(
+                    "xclip",
+                    &["-o", "-selection", "clipboard", "-t", "image/png"],
+                    MAX_CLIPBOARD_IMAGE_BYTES,
+                    Some(&x11),
+                )
             {
-                return Some(ClipboardData::Text(text));
+                return Some(ClipboardData::Image {
+                    format: ClipboardImageFormat::Png,
+                    bytes,
+                });
             }
+        }
+        if let Some(bytes) = run_read(
+            "xclip",
+            &["-o", "-selection", "clipboard"],
+            MAX_CLIPBOARD_TEXT_BYTES,
+            Some(&x11),
+        )
+        .or_else(|| run_read("xsel", &["-ob"], MAX_CLIPBOARD_TEXT_BYTES, Some(&x11)))
+            && let Ok(text) = String::from_utf8(bytes)
+            && !text.is_empty()
+        {
+            return Some(ClipboardData::Text(text));
         }
         None
     }
@@ -251,24 +422,24 @@ mod linux {
         };
         if is_wayland() {
             let ok = match data {
-                ClipboardData::Text(_) => run_write("wl-copy", &[], bytes),
-                ClipboardData::Image { .. } => run_write("wl-copy", &["--type", mime], bytes),
+                ClipboardData::Text(_) => run_write("wl-copy", &[], bytes, None),
+                ClipboardData::Image { .. } => run_write("wl-copy", &["--type", mime], bytes, None),
             };
             if ok {
                 return true;
             }
         }
-        if has_x11() {
-            let xclip_args: &[&str] = match data {
-                ClipboardData::Text(_) => &["-i", "-selection", "clipboard", "-t", "UTF8_STRING"],
-                ClipboardData::Image { .. } => &["-i", "-selection", "clipboard", "-t", mime],
-            };
-            if run_write("xclip", xclip_args, bytes) {
-                return true;
-            }
-            if matches!(data, ClipboardData::Text(_)) && run_write("xsel", &["-ib"], bytes) {
-                return true;
-            }
+        let x11 = discover_x11_env();
+        let xclip_args: &[&str] = match data {
+            ClipboardData::Text(_) => &["-i", "-selection", "clipboard", "-t", "UTF8_STRING"],
+            ClipboardData::Image { .. } => &["-i", "-selection", "clipboard", "-t", mime],
+        };
+        if run_write("xclip", xclip_args, bytes, Some(&x11)) {
+            return true;
+        }
+        if matches!(data, ClipboardData::Text(_)) && run_write("xsel", &["-ib"], bytes, Some(&x11))
+        {
+            return true;
         }
         false
     }
@@ -451,5 +622,61 @@ mod tests {
             clipboard_image_mime(ClipboardImageFormat::Webp),
             "image/webp"
         );
+    }
+
+    #[test]
+    fn discovers_x11_display_fallback_and_mutter_xwaylandauth() {
+        let base = std::env::temp_dir().join(format!(
+            "remoters-x11-env-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let runtime_dir = base.join("runtime");
+        let sockets_dir = base.join("sockets");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&sockets_dir).unwrap();
+        let xauth_file = runtime_dir.join(".mutter-Xwaylandauth.XYZ123");
+        std::fs::write(&xauth_file, b"auth").unwrap();
+        std::fs::write(sockets_dir.join("X1"), b"").unwrap();
+
+        // Discovers socket display and .mutter-Xwaylandauth.* when env vars are missing.
+        let discovered = discover_x11_env_from(
+            None,
+            None,
+            Some(&runtime_dir),
+            Some(&base),
+            None,
+            Some(&sockets_dir),
+        );
+        assert_eq!(discovered.display, ":1");
+        assert_eq!(discovered.xauthority.as_deref(), Some(xauth_file.as_path()));
+
+        // Falls back to :0 when neither DISPLAY nor socket files exist.
+        let fallback = discover_x11_env_from(
+            Some(""),
+            Some(""),
+            Some(&runtime_dir),
+            Some(&base),
+            None,
+            None,
+        );
+        assert_eq!(fallback.display, ":0");
+        assert_eq!(fallback.xauthority.as_deref(), Some(xauth_file.as_path()));
+
+        // Explicit env vars win over auto-discovery.
+        let explicit = discover_x11_env_from(
+            Some(":2"),
+            Some("/tmp/custom-auth"),
+            Some(&runtime_dir),
+            Some(&base),
+            None,
+            Some(&sockets_dir),
+        );
+        assert_eq!(explicit.display, ":2");
+        assert_eq!(explicit.xauthority, Some(PathBuf::from("/tmp/custom-auth")));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

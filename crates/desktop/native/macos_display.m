@@ -39,18 +39,34 @@
 - (CGDirectDisplayID)displayID;
 @end
 
-static BOOL activate_mode(CGDirectDisplayID display, uint32_t width, uint32_t height, uint32_t fps) {
+static BOOL activate_mode(
+    CGDirectDisplayID display,
+    uint32_t pixel_w,
+    uint32_t pixel_h,
+    uint32_t logical_w,
+    uint32_t logical_h,
+    uint32_t fps
+) {
+    CFDictionaryRef options = (__bridge CFDictionaryRef)@{
+        (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES
+    };
     for (int attempt = 0; attempt < 30; ++attempt) {
-        CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, NULL);
+        CFArrayRef modes = CGDisplayCopyAllDisplayModes(display, options);
         if (modes) {
             CGDisplayModeRef exact_match = NULL;
             CGDisplayModeRef fallback_match = NULL;
+            CGDisplayModeRef first_match = NULL;
             const CFIndex count = CFArrayGetCount(modes);
             for (CFIndex index = 0; index < count; ++index) {
                 CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, index);
-                if (CGDisplayModeGetPixelWidth(mode) != width ||
-                    CGDisplayModeGetPixelHeight(mode) != height) {
+                if (CGDisplayModeGetPixelWidth(mode) != pixel_w ||
+                    CGDisplayModeGetPixelHeight(mode) != pixel_h ||
+                    CGDisplayModeGetWidth(mode) != logical_w ||
+                    CGDisplayModeGetHeight(mode) != logical_h) {
                     continue;
+                }
+                if (!first_match) {
+                    first_match = mode;
                 }
                 const double rate = CGDisplayModeGetRefreshRate(mode);
                 if (rate >= (double)fps - 0.1) {
@@ -61,12 +77,23 @@ static BOOL activate_mode(CGDirectDisplayID display, uint32_t width, uint32_t he
                     fallback_match = mode;
                 }
             }
-            CGDisplayModeRef chosen = exact_match ? exact_match : fallback_match;
-            BOOL found = chosen && CGDisplaySetDisplayMode(display, chosen, NULL) == kCGErrorSuccess;
+            CGDisplayModeRef chosen =
+                exact_match ? exact_match : (fallback_match ? fallback_match : first_match);
+            BOOL applied = chosen && CGDisplaySetDisplayMode(display, chosen, NULL) == kCGErrorSuccess;
             CFRelease(modes);
-            if (found && CGDisplayIsActive(display) &&
-                CGDisplayPixelsWide(display) == width && CGDisplayPixelsHigh(display) == height) {
-                return YES;
+            if (applied && CGDisplayIsActive(display)) {
+                CGDisplayModeRef current = CGDisplayCopyDisplayMode(display);
+                if (current) {
+                    const BOOL ok =
+                        CGDisplayModeGetPixelWidth(current) == pixel_w &&
+                        CGDisplayModeGetPixelHeight(current) == pixel_h &&
+                        CGDisplayModeGetWidth(current) == logical_w &&
+                        CGDisplayModeGetHeight(current) == logical_h;
+                    CFRelease(current);
+                    if (ok) {
+                        return YES;
+                    }
+                }
             }
         }
         usleep(50000);
@@ -83,47 +110,134 @@ bool remoters_virtual_display_available(void) {
     }
 }
 
+static void *create_display_instance(
+    uint32_t max_pw,
+    uint32_t max_ph,
+    uint32_t target_pixel_w,
+    uint32_t target_pixel_h,
+    uint32_t target_logical_w,
+    uint32_t target_logical_h,
+    uint32_t fps,
+    bool hidpi,
+    bool include_4k_ladder,
+    uint32_t *display_id
+) {
+    Class descriptor_class = NSClassFromString(@"CGVirtualDisplayDescriptor");
+    Class display_class = NSClassFromString(@"CGVirtualDisplay");
+    Class mode_class = NSClassFromString(@"CGVirtualDisplayMode");
+    Class settings_class = NSClassFromString(@"CGVirtualDisplaySettings");
+    if (!descriptor_class || !display_class || !mode_class || !settings_class) return NULL;
+
+    NSObject<RemotersDisplayDescriptor> *descriptor = [[descriptor_class alloc] init];
+    [descriptor setName:@"Remote.rs Virtual Display"];
+    [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
+    [descriptor setMaxPixelsWide:max_pw];
+    [descriptor setMaxPixelsHigh:max_ph];
+    const double px_per_mm = hidpi ? 6.0 : 5.0;
+    [descriptor setSizeInMillimeters:CGSizeMake(target_pixel_w / px_per_mm, target_pixel_h / px_per_mm)];
+    const uint32_t serial = arc4random_uniform(UINT32_MAX - 1) + 1;
+    [descriptor setVendorID:0x5253];
+    [descriptor setProductID:1];
+    [descriptor setSerialNum:serial];
+    if ([descriptor respondsToSelector:@selector(setSerialNumber:)]) {
+        [descriptor setSerialNumber:serial];
+    }
+    [descriptor setWhitePoint:CGPointMake(0.3127, 0.3290)];
+    [descriptor setRedPrimary:CGPointMake(0.6400, 0.3300)];
+    [descriptor setGreenPrimary:CGPointMake(0.3000, 0.6000)];
+    [descriptor setBluePrimary:CGPointMake(0.1500, 0.0600)];
+
+    id<RemotersDisplay> display =
+        [(id<RemotersDisplay>)[display_class alloc] initWithDescriptor:descriptor];
+    NSMutableArray *modes = [NSMutableArray array];
+    id<RemotersDisplayMode> primary_mode = [(id<RemotersDisplayMode>)[mode_class alloc]
+        initWithWidth:target_logical_w
+               height:target_logical_h
+          refreshRate:fps];
+    if (primary_mode) {
+        [modes addObject:primary_mode];
+    }
+    if (hidpi) {
+        if (include_4k_ladder &&
+            target_pixel_w == 3840 &&
+            target_pixel_h == 2160 &&
+            max_pw >= 5120 &&
+            max_ph >= 2880) {
+            const uint32_t scaled_modes[3][2] = {
+                {2560, 1440},
+                {2304, 1296},
+                {1600, 900},
+            };
+            for (size_t i = 0; i < 3; ++i) {
+                id<RemotersDisplayMode> extra = [(id<RemotersDisplayMode>)[mode_class alloc]
+                    initWithWidth:scaled_modes[i][0]
+                           height:scaled_modes[i][1]
+                      refreshRate:fps];
+                if (extra) {
+                    [modes addObject:extra];
+                }
+            }
+        }
+        if (target_logical_w != target_pixel_w || target_logical_h != target_pixel_h) {
+            id<RemotersDisplayMode> native_1x = [(id<RemotersDisplayMode>)[mode_class alloc]
+                initWithWidth:target_pixel_w
+                       height:target_pixel_h
+                  refreshRate:fps];
+            if (native_1x) {
+                [modes addObject:native_1x];
+            }
+        }
+    }
+
+    NSObject<RemotersDisplaySettings> *settings = [[settings_class alloc] init];
+    if (!display || modes.count == 0 || !settings) return NULL;
+    [settings setHiDPI:(hidpi ? 1 : 0)];
+    [settings setModes:modes];
+    if (![display applySettings:settings]) return NULL;
+    const CGDirectDisplayID id = [display displayID];
+    if (!id || !activate_mode(
+                   id,
+                   target_pixel_w,
+                   target_pixel_h,
+                   target_logical_w,
+                   target_logical_h,
+                   fps
+               )) {
+        return NULL;
+    }
+    *display_id = id;
+    return (__bridge_retained void *)display;
+}
+
 void *remoters_virtual_display_create(
-    uint32_t width, uint32_t height, uint32_t fps, uint32_t *display_id) {
+    uint32_t width, uint32_t height, uint32_t fps, bool hidpi, uint32_t *display_id) {
     @autoreleasepool {
         @try {
-            Class descriptor_class = NSClassFromString(@"CGVirtualDisplayDescriptor");
-            Class display_class = NSClassFromString(@"CGVirtualDisplay");
-            Class mode_class = NSClassFromString(@"CGVirtualDisplayMode");
-            Class settings_class = NSClassFromString(@"CGVirtualDisplaySettings");
-            if (!descriptor_class || !display_class || !mode_class || !settings_class) return NULL;
-
-            NSObject<RemotersDisplayDescriptor> *descriptor = [[descriptor_class alloc] init];
-            [descriptor setName:@"Remoters Virtual Display"];
-            [descriptor setQueue:dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)];
-            [descriptor setMaxPixelsWide:width];
-            [descriptor setMaxPixelsHigh:height];
-            [descriptor setSizeInMillimeters:CGSizeMake(width / 5.0, height / 5.0)];
-            const uint32_t serial = arc4random_uniform(UINT32_MAX - 1) + 1;
-            [descriptor setVendorID:0x5253];
-            [descriptor setProductID:1];
-            [descriptor setSerialNum:serial];
-            if ([descriptor respondsToSelector:@selector(setSerialNumber:)]) {
-                [descriptor setSerialNumber:serial];
+            if (hidpi && (width % 2 == 0) && (height % 2 == 0) && width >= 4 && height >= 4) {
+                const uint32_t logical_w = width / 2;
+                const uint32_t logical_h = height / 2;
+                void *display = NULL;
+                if (width == 3840 && height == 2160) {
+                    display = create_display_instance(
+                        5120, 2880, 3840, 2160, 1920, 1080, fps, true, true, display_id
+                    );
+                    if (!display) {
+                        display = create_display_instance(
+                            3840, 2160, 3840, 2160, 1920, 1080, fps, true, false, display_id
+                        );
+                    }
+                } else {
+                    display = create_display_instance(
+                        width, height, width, height, logical_w, logical_h, fps, true, false, display_id
+                    );
+                }
+                if (display) {
+                    return display;
+                }
             }
-            [descriptor setWhitePoint:CGPointMake(0.3127, 0.3290)];
-            [descriptor setRedPrimary:CGPointMake(0.6400, 0.3300)];
-            [descriptor setGreenPrimary:CGPointMake(0.3000, 0.6000)];
-            [descriptor setBluePrimary:CGPointMake(0.1500, 0.0600)];
-
-            id<RemotersDisplay> display =
-                [(id<RemotersDisplay>)[display_class alloc] initWithDescriptor:descriptor];
-            id<RemotersDisplayMode> mode =
-                [(id<RemotersDisplayMode>)[mode_class alloc] initWithWidth:width height:height refreshRate:fps];
-            NSObject<RemotersDisplaySettings> *settings = [[settings_class alloc] init];
-            if (!display || !mode || !settings) return NULL;
-            [settings setHiDPI:0];
-            [settings setModes:@[mode]];
-            if (![display applySettings:settings]) return NULL;
-            const CGDirectDisplayID id = [display displayID];
-            if (!id || !activate_mode(id, width, height, fps)) return NULL;
-            *display_id = id;
-            return (__bridge_retained void *)display;
+            return create_display_instance(
+                width, height, width, height, width, height, fps, false, false, display_id
+            );
         } @catch (NSException *exception) {
             (void)exception;
             return NULL;

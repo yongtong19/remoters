@@ -1,6 +1,6 @@
 #[cfg(target_os = "linux")]
 use std::{
-    os::fd::{AsRawFd, OwnedFd, RawFd},
+    os::fd::OwnedFd,
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -193,33 +193,51 @@ enum PortalScrollAxis {
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, PartialEq)]
 enum PortalInputCommand {
-    PointerMotionAbsolute { x: f64, y: f64 },
-    PointerButton { button: i32, down: bool },
-    PointerScroll { axis: PortalScrollAxis, steps: i32 },
-    KeyboardKeycode { keycode: i32, down: bool },
+    PointerMotionAbsolute {
+        nx: f64,
+        ny: f64,
+        fallback_x: f64,
+        fallback_y: f64,
+    },
+    PointerButton {
+        button: i32,
+        down: bool,
+    },
+    PointerScroll {
+        axis: PortalScrollAxis,
+        steps: i32,
+    },
+    KeyboardKeycode {
+        keycode: i32,
+        down: bool,
+    },
 }
 
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum PortalCursorPreference {
+    Metadata,
     Hidden,
     Embedded,
 }
 
 /// Chooses the ScreenCast cursor mode for a Wayland session.
 ///
-/// Interactive remote-control sessions prefer `Hidden` (matching macOS and Windows)
-/// so the viewer renders a single zero-latency local cursor without a second cursor
-/// baked into the video stream. View-only sessions prefer `Embedded` so observers
-/// can see the host's pointer.
+/// Interactive remote-control sessions prefer `Metadata` so the compositor keeps the
+/// cursor out of the video frames while streaming live bitmap/hotspot updates via
+/// `SPA_META_Cursor` (with fallback to `Hidden`, then `Embedded`). View-only sessions
+/// prefer `Embedded` so observers can see the host's pointer.
 #[cfg(any(target_os = "linux", test))]
 pub(crate) fn select_cursor_preference(
     allow_input: bool,
+    supports_metadata: bool,
     supports_hidden: bool,
     supports_embedded: bool,
 ) -> PortalCursorPreference {
     if allow_input {
-        if supports_hidden {
+        if supports_metadata {
+            PortalCursorPreference::Metadata
+        } else if supports_hidden {
             PortalCursorPreference::Hidden
         } else if supports_embedded {
             PortalCursorPreference::Embedded
@@ -228,6 +246,8 @@ pub(crate) fn select_cursor_preference(
         }
     } else if supports_embedded {
         PortalCursorPreference::Embedded
+    } else if supports_metadata {
+        PortalCursorPreference::Metadata
     } else {
         PortalCursorPreference::Hidden
     }
@@ -242,14 +262,27 @@ fn coalesce_command(
     rx: &mut mpsc::UnboundedReceiver<PortalInputCommand>,
     deferred: &mut Option<PortalInputCommand>,
 ) -> PortalInputCommand {
-    let PortalInputCommand::PointerMotionAbsolute { mut x, mut y } = first else {
+    let PortalInputCommand::PointerMotionAbsolute {
+        mut nx,
+        mut ny,
+        mut fallback_x,
+        mut fallback_y,
+    } = first
+    else {
         return first;
     };
     while let Ok(next) = rx.try_recv() {
         match next {
-            PortalInputCommand::PointerMotionAbsolute { x: nx, y: ny } => {
-                x = nx;
-                y = ny;
+            PortalInputCommand::PointerMotionAbsolute {
+                nx: nnx,
+                ny: nny,
+                fallback_x: fx,
+                fallback_y: fy,
+            } => {
+                nx = nnx;
+                ny = nny;
+                fallback_x = fx;
+                fallback_y = fy;
             }
             other => {
                 *deferred = Some(other);
@@ -257,7 +290,12 @@ fn coalesce_command(
             }
         }
     }
-    PortalInputCommand::PointerMotionAbsolute { x, y }
+    PortalInputCommand::PointerMotionAbsolute {
+        nx,
+        ny,
+        fallback_x,
+        fallback_y,
+    }
 }
 
 /// Tracks active interactive Wayland sessions that had to fall back to
@@ -272,7 +310,8 @@ pub fn is_embedded_cursor_active() -> bool {
 
 #[cfg(target_os = "linux")]
 pub struct WaylandPortalSession {
-    pipewire_fd: OwnedFd,
+    pipewire_fd: Mutex<Option<OwnedFd>>,
+    open_pw_tx: mpsc::UnboundedSender<std::sync::mpsc::SyncSender<Result<OwnedFd>>>,
     node_id: u32,
     width: u32,
     height: u32,
@@ -297,6 +336,9 @@ impl WaylandPortalSession {
 impl Drop for WaylandPortalSession {
     fn drop(&mut self) {
         self.release_embedded_cursor_slot();
+        if let Ok(mut guard) = self.pipewire_fd.lock() {
+            let _ = guard.take();
+        }
         if let Some(tx) = self
             .shutdown_tx
             .lock()
@@ -354,17 +396,21 @@ impl WaylandPortalSession {
             .map(|modes| {
                 select_cursor_preference(
                     allow_input,
+                    modes.contains(CursorMode::Metadata),
                     modes.contains(CursorMode::Hidden),
                     modes.contains(CursorMode::Embedded),
                 )
             })
-            .unwrap_or_else(|| select_cursor_preference(allow_input, true, true));
+            .unwrap_or_else(|| select_cursor_preference(allow_input, true, true, true));
         let cursor_mode = match cursor_pref {
+            PortalCursorPreference::Metadata => CursorMode::Metadata,
             PortalCursorPreference::Hidden => CursorMode::Hidden,
             PortalCursorPreference::Embedded => CursorMode::Embedded,
         };
 
         let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+        let (open_pw_tx, mut open_pw_rx) =
+            mpsc::unbounded_channel::<std::sync::mpsc::SyncSender<Result<OwnedFd>>>();
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         let (closed_done_tx, closed_done) = watch::channel(false);
         let closed = Arc::new(Mutex::new(None));
@@ -415,19 +461,34 @@ impl WaylandPortalSession {
                 .size()
                 .map(|(w, h)| (u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0)))
                 .unwrap_or((0, 0));
+            let mapping_id = stream.mapping_id().map(str::to_owned);
             let pw_fd = screencast
                 .open_pipe_wire_remote(&session)
                 .await
                 .context("Failed to open PipeWire remote fd from portal.")?;
             let input_enabled = selected.devices().contains(DeviceType::Pointer)
                 || selected.devices().contains(DeviceType::Keyboard);
+            let eis_init = if input_enabled && crate::platform::wayland_ei::is_available() {
+                match remote.connect_to_eis(&session).await {
+                    Ok(eis_fd) => Some((eis_fd, mapping_id)),
+                    Err(err) => {
+                        eprintln!(
+                            "Wayland ConnectToEIS unavailable ({err}); falling back to D-Bus input."
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
 
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
             let worker_closed = closed.clone();
+            let open_pw_tx_ret = open_pw_tx.clone();
             std::thread::Builder::new()
                 .name("wayland-portal-input".into())
                 .spawn(move || {
-                    // Own `session` and `remote` inside an async thread so D-Bus keepalive & notify_* run cleanly.
+                    // Own `session`, `remote`, and `screencast` inside an async thread so D-Bus keepalive & notify_* run cleanly.
                     let Ok(rt) = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()
@@ -438,6 +499,17 @@ impl WaylandPortalSession {
                         let _ = closed_done_tx.send(true);
                         return;
                     };
+                    let mut ei = eis_init.and_then(|(eis_fd, map_id)| {
+                        match crate::platform::wayland_ei::EiClient::connect(eis_fd, map_id) {
+                            Ok(client) => Some(client),
+                            Err(err) => {
+                                eprintln!(
+                                    "Wayland EIS initialization failed ({err:#}); falling back to D-Bus input."
+                                );
+                                None
+                            }
+                        }
+                    });
                     let _ = ready_tx.send(Ok(()));
                     rt.block_on(async move {
                         let _session_guard = &session;
@@ -456,6 +528,8 @@ impl WaylandPortalSession {
                                 }
                             };
                             tokio::pin!(closed_future);
+                            let mut ei_poll = tokio::time::interval(Duration::from_millis(100));
+                            ei_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                             let mut deferred: Option<PortalInputCommand> = None;
                             loop {
                                 let cmd = if let Some(cmd) = deferred.take() {
@@ -472,54 +546,117 @@ impl WaylandPortalSession {
                                                 Some("Wayland RemoteDesktop session closed by compositor.".to_owned());
                                             break;
                                         }
+                                        Some(reply_tx) = open_pw_rx.recv() => {
+                                            let fd = screencast
+                                                .open_pipe_wire_remote(&session)
+                                                .await
+                                                .context("Failed to open fresh PipeWire remote fd from portal.");
+                                            let _ = reply_tx.send(fd);
+                                            continue;
+                                        }
+                                        _ = ei_poll.tick(), if ei.is_some() => {
+                                            if let Some(client) = ei.as_mut()
+                                                && !client.poll_events(0)
+                                            {
+                                                eprintln!("Wayland EIS disconnected; falling back to D-Bus input.");
+                                                ei = None;
+                                            }
+                                            continue;
+                                        }
                                         cmd = input_rx.recv() => cmd,
                                     }
                                 };
                                 let Some(cmd) = cmd else {
                                     break;
                                 };
+                                if let Some(client) = ei.as_mut()
+                                    && !client.poll_events(0)
+                                {
+                                    eprintln!("Wayland EIS disconnected; falling back to D-Bus input.");
+                                    ei = None;
+                                }
                                 match coalesce_command(cmd, &mut input_rx, &mut deferred) {
-                                    PortalInputCommand::PointerMotionAbsolute { x, y } => {
-                                        let _ = remote
-                                            .notify_pointer_motion_absolute(&session, node_id, x, y)
-                                            .await;
+                                    PortalInputCommand::PointerMotionAbsolute {
+                                        nx,
+                                        ny,
+                                        fallback_x,
+                                        fallback_y,
+                                    } => {
+                                        if let Some(client) = ei.as_mut() {
+                                            client.pointer_motion_normalized(nx, ny);
+                                        } else {
+                                            let _ = remote
+                                                .notify_pointer_motion_absolute(
+                                                    &session,
+                                                    node_id,
+                                                    fallback_x,
+                                                    fallback_y,
+                                                )
+                                                .await;
+                                        }
                                     }
                                     PortalInputCommand::PointerButton { button, down } => {
-                                        let state = if down {
-                                            KeyState::Pressed
+                                        if let Some(client) = ei.as_mut() {
+                                            if let Ok(btn) = u32::try_from(button) {
+                                                client.pointer_button(btn, down);
+                                            }
                                         } else {
-                                            KeyState::Released
-                                        };
-                                        let _ = remote
-                                            .notify_pointer_button(&session, button, state)
-                                            .await;
+                                            let state = if down {
+                                                KeyState::Pressed
+                                            } else {
+                                                KeyState::Released
+                                            };
+                                            let _ = remote
+                                                .notify_pointer_button(&session, button, state)
+                                                .await;
+                                        }
                                     }
                                     PortalInputCommand::PointerScroll { axis, steps } => {
-                                        let portal_axis = match axis {
-                                            PortalScrollAxis::Vertical => PortalAxis::Vertical,
-                                            PortalScrollAxis::Horizontal => PortalAxis::Horizontal,
-                                        };
-                                        let _ = remote
-                                            .notify_pointer_axis_discrete(
-                                                &session,
-                                                portal_axis,
-                                                steps,
-                                            )
-                                            .await;
+                                        if let Some(client) = ei.as_mut() {
+                                            match axis {
+                                                PortalScrollAxis::Vertical => {
+                                                    client.pointer_scroll_discrete(steps, 0);
+                                                }
+                                                PortalScrollAxis::Horizontal => {
+                                                    client.pointer_scroll_discrete(0, steps);
+                                                }
+                                            }
+                                        } else {
+                                            let portal_axis = match axis {
+                                                PortalScrollAxis::Vertical => PortalAxis::Vertical,
+                                                PortalScrollAxis::Horizontal => {
+                                                    PortalAxis::Horizontal
+                                                }
+                                            };
+                                            let _ = remote
+                                                .notify_pointer_axis_discrete(
+                                                    &session,
+                                                    portal_axis,
+                                                    steps,
+                                                )
+                                                .await;
+                                        }
                                     }
                                     PortalInputCommand::KeyboardKeycode { keycode, down } => {
-                                        let state = if down {
-                                            KeyState::Pressed
+                                        if let Some(client) = ei.as_mut() {
+                                            if let Ok(code) = u32::try_from(keycode) {
+                                                client.keyboard_key(code, down);
+                                            }
                                         } else {
-                                            KeyState::Released
-                                        };
-                                        let _ = remote
-                                            .notify_keyboard_keycode(&session, keycode, state)
-                                            .await;
+                                            let state = if down {
+                                                KeyState::Pressed
+                                            } else {
+                                                KeyState::Released
+                                            };
+                                            let _ = remote
+                                                .notify_keyboard_keycode(&session, keycode, state)
+                                                .await;
+                                        }
                                     }
                                 }
                             }
                         }
+                        drop(ei);
                         let _ = session.close().await;
                         {
                             let mut guard = worker_closed.lock().unwrap_or_else(|p| p.into_inner());
@@ -540,7 +677,8 @@ impl WaylandPortalSession {
             }
 
             return Ok(Self {
-                pipewire_fd: pw_fd,
+                pipewire_fd: Mutex::new(Some(pw_fd)),
+                open_pw_tx: open_pw_tx_ret,
                 node_id,
                 width,
                 height,
@@ -593,6 +731,7 @@ impl WaylandPortalSession {
             .context("Failed to open PipeWire remote fd from portal.")?;
 
         let worker_closed = closed.clone();
+        let open_pw_tx_ret = open_pw_tx.clone();
         std::thread::Builder::new()
             .name("wayland-screencast-keepalive".into())
             .spawn(move || {
@@ -620,11 +759,22 @@ impl WaylandPortalSession {
                             }
                         };
                         tokio::pin!(closed_future);
-                        tokio::select! {
-                            _ = &mut shutdown_rx => {}
-                            _ = &mut closed_future => {
-                                *worker_closed.lock().unwrap_or_else(|p| p.into_inner()) =
-                                    Some("Wayland ScreenCast session closed by compositor.".to_owned());
+                        loop {
+                            tokio::select! {
+                                biased;
+                                _ = &mut shutdown_rx => break,
+                                _ = &mut closed_future => {
+                                    *worker_closed.lock().unwrap_or_else(|p| p.into_inner()) =
+                                        Some("Wayland ScreenCast session closed by compositor.".to_owned());
+                                    break;
+                                }
+                                Some(reply_tx) = open_pw_rx.recv() => {
+                                    let fd = screencast
+                                        .open_pipe_wire_remote(&session)
+                                        .await
+                                        .context("Failed to open fresh PipeWire remote fd from portal.");
+                                    let _ = reply_tx.send(fd);
+                                }
                             }
                         }
                     }
@@ -640,7 +790,8 @@ impl WaylandPortalSession {
             })?;
 
         Ok(Self {
-            pipewire_fd: pw_fd,
+            pipewire_fd: Mutex::new(Some(pw_fd)),
+            open_pw_tx: open_pw_tx_ret,
             node_id,
             width,
             height,
@@ -655,6 +806,9 @@ impl WaylandPortalSession {
 
     pub async fn shutdown(&self) {
         self.release_embedded_cursor_slot();
+        if let Ok(mut guard) = self.pipewire_fd.lock() {
+            let _ = guard.take();
+        }
         if let Some(tx) = self
             .shutdown_tx
             .lock()
@@ -675,15 +829,21 @@ impl WaylandPortalSession {
         (self.width >= 2 && self.height >= 2).then_some((self.width, self.height))
     }
 
-    pub fn clone_pipewire_fd(&self) -> Result<OwnedFd> {
-        self.pipewire_fd
-            .try_clone()
-            .context("Failed to clone PipeWire portal file descriptor.")
-    }
-
-    #[allow(dead_code)]
-    pub fn pipewire_raw_fd(&self) -> RawFd {
-        self.pipewire_fd.as_raw_fd()
+    pub fn take_or_open_pipewire_fd(&self) -> Result<OwnedFd> {
+        if let Some(fd) = self
+            .pipewire_fd
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+        {
+            return Ok(fd);
+        }
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        self.open_pw_tx
+            .send(tx)
+            .map_err(|_| anyhow!("Wayland portal session is closed."))?;
+        rx.recv_timeout(Duration::from_secs(5))
+            .map_err(|_| anyhow!("Timed out reopening PipeWire remote fd from portal."))?
     }
 
     #[allow(dead_code)]
@@ -695,11 +855,16 @@ impl WaylandPortalSession {
         self.input_enabled
     }
 
-    pub fn pointer_motion_absolute(&self, x: f64, y: f64) {
+    pub fn pointer_motion_absolute(&self, nx: f64, ny: f64, fallback_x: f64, fallback_y: f64) {
         if self.input_enabled {
             let _ = self
                 .input_tx
-                .send(PortalInputCommand::PointerMotionAbsolute { x, y });
+                .send(PortalInputCommand::PointerMotionAbsolute {
+                    nx,
+                    ny,
+                    fallback_x,
+                    fallback_y,
+                });
         }
     }
 
@@ -782,45 +947,55 @@ mod tests {
 
     #[test]
     fn cursor_preference_avoids_double_cursor_on_interactive_sessions() {
-        // Interactive control prefers Hidden so only the viewer's local cursor is shown.
+        // Interactive control prefers Metadata (custom bitmap cursor sync without baked pointer).
         assert_eq!(
-            select_cursor_preference(true, true, true),
+            select_cursor_preference(true, true, true, true),
+            PortalCursorPreference::Metadata
+        );
+        // Falls back to Hidden when Metadata is unavailable.
+        assert_eq!(
+            select_cursor_preference(true, false, true, true),
             PortalCursorPreference::Hidden
         );
-        // Falls back to Embedded only when the compositor does not advertise Hidden.
+        // Falls back to Embedded only when neither Metadata nor Hidden is advertised.
         assert_eq!(
-            select_cursor_preference(true, false, true),
+            select_cursor_preference(true, false, false, true),
             PortalCursorPreference::Embedded
         );
         // View-only observers prefer Embedded so they can see the host cursor.
         assert_eq!(
-            select_cursor_preference(false, true, true),
+            select_cursor_preference(false, true, true, true),
             PortalCursorPreference::Embedded
         );
         assert_eq!(
-            select_cursor_preference(false, true, false),
+            select_cursor_preference(false, true, true, false),
+            PortalCursorPreference::Metadata
+        );
+        assert_eq!(
+            select_cursor_preference(false, false, true, false),
             PortalCursorPreference::Hidden
         );
     }
 
     #[test]
     fn coalesces_consecutive_pointer_motions_without_reordering_events() {
+        let motion = |x: f64, y: f64| PortalInputCommand::PointerMotionAbsolute {
+            nx: x / 100.0,
+            ny: y / 100.0,
+            fallback_x: x,
+            fallback_y: y,
+        };
         let (tx, mut rx) = mpsc::unbounded_channel();
-        tx.send(PortalInputCommand::PointerMotionAbsolute { x: 10.0, y: 20.0 })
-            .unwrap();
-        tx.send(PortalInputCommand::PointerMotionAbsolute { x: 30.0, y: 40.0 })
-            .unwrap();
-        tx.send(PortalInputCommand::PointerMotionAbsolute { x: 50.0, y: 60.0 })
-            .unwrap();
+        tx.send(motion(10.0, 20.0)).unwrap();
+        tx.send(motion(30.0, 40.0)).unwrap();
+        tx.send(motion(50.0, 60.0)).unwrap();
         tx.send(PortalInputCommand::PointerButton {
             button: 272,
             down: true,
         })
         .unwrap();
-        tx.send(PortalInputCommand::PointerMotionAbsolute { x: 70.0, y: 80.0 })
-            .unwrap();
-        tx.send(PortalInputCommand::PointerMotionAbsolute { x: 90.0, y: 100.0 })
-            .unwrap();
+        tx.send(motion(70.0, 80.0)).unwrap();
+        tx.send(motion(90.0, 100.0)).unwrap();
         tx.send(PortalInputCommand::PointerScroll {
             axis: PortalScrollAxis::Vertical,
             steps: -1,
@@ -855,12 +1030,12 @@ mod tests {
         assert_eq!(
             dispatched,
             vec![
-                PortalInputCommand::PointerMotionAbsolute { x: 50.0, y: 60.0 },
+                motion(50.0, 60.0),
                 PortalInputCommand::PointerButton {
                     button: 272,
                     down: true,
                 },
-                PortalInputCommand::PointerMotionAbsolute { x: 90.0, y: 100.0 },
+                motion(90.0, 100.0),
                 PortalInputCommand::PointerScroll {
                     axis: PortalScrollAxis::Vertical,
                     steps: -1,
@@ -886,8 +1061,10 @@ mod tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         for i in 0..500 {
             tx.send(PortalInputCommand::PointerMotionAbsolute {
-                x: f64::from(i),
-                y: f64::from(i) * 0.5,
+                nx: f64::from(i) / 500.0,
+                ny: f64::from(i) / 1000.0,
+                fallback_x: f64::from(i),
+                fallback_y: f64::from(i) * 0.5,
             })
             .unwrap();
         }
@@ -896,7 +1073,12 @@ mod tests {
         let coalesced = coalesce_command(first, &mut rx, &mut deferred);
         assert_eq!(
             coalesced,
-            PortalInputCommand::PointerMotionAbsolute { x: 499.0, y: 249.5 }
+            PortalInputCommand::PointerMotionAbsolute {
+                nx: 499.0 / 500.0,
+                ny: 499.0 / 1000.0,
+                fallback_x: 499.0,
+                fallback_y: 249.5,
+            }
         );
         assert_eq!(deferred, None);
         assert!(rx.try_recv().is_err());

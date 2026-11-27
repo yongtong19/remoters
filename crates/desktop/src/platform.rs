@@ -11,6 +11,8 @@ use enigo::Keyboard;
 use enigo::{Axis, Direction, Enigo, Mouse, Settings};
 pub mod display;
 pub mod linux;
+#[cfg(any(target_os = "linux", test))]
+mod wayland_ei;
 pub mod wayland_portal;
 
 #[cfg(target_os = "windows")]
@@ -158,8 +160,10 @@ impl NativeDesktop {
         let (origin_x, origin_y, w, h) = self.monitor_bounds()?;
         #[cfg(target_os = "linux")]
         if let Some(wayland) = &self.wayland {
-            let (x, y) = map_wayland_pointer(point, w, h);
-            wayland.pointer_motion_absolute(x, y);
+            let nx = f64::from(point.x) / 65535.0;
+            let ny = f64::from(point.y) / 65535.0;
+            let (fallback_x, fallback_y) = map_wayland_pointer(point, w, h);
+            wayland.pointer_motion_absolute(nx, ny, fallback_x, fallback_y);
             return Ok(());
         }
         if self.input.is_some() {
@@ -412,7 +416,7 @@ mod macos {
         let granted = unsafe { CGPreflightScreenCaptureAccess() || CGRequestScreenCaptureAccess() };
         ensure!(
             granted,
-            "Allow screen recording in System Settings, then reopen Remoters."
+            "Allow screen recording in System Settings, then reopen Remote.rs."
         );
         Ok(())
     }
@@ -528,6 +532,19 @@ mod tests {
     use remoters_core::Point;
 
     use super::{map_axis, map_wayland_pointer, resolve_wayland_pointer_dimensions};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_scan_codes_map_modifiers_and_clipboard_keys() {
+        use super::macos::scan_code;
+        assert_eq!(scan_code(0x5B), Some(55)); // Left Command
+        assert_eq!(scan_code(0x5C), Some(54)); // Right Command
+        assert_eq!(scan_code(0xA0), Some(56)); // Left Shift
+        assert_eq!(scan_code(0xA2), Some(59)); // Left Control
+        assert_eq!(scan_code(0xA4), Some(58)); // Left Option
+        assert_eq!(scan_code(0x43), Some(8)); // C
+        assert_eq!(scan_code(0x56), Some(9)); // V
+    }
 
     #[test]
     fn wayland_pointer_dimensions_prefer_portal_logical_stream_size() {

@@ -20,6 +20,7 @@ impl Desktop {
             return;
         }
         let Some((hash, data)) = clipboard::read_clipboard(cx) else {
+            self.last_clipboard_hash = None;
             return;
         };
         if self.last_clipboard_hash == Some(hash) {
