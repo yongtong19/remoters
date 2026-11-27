@@ -178,6 +178,9 @@ struct PendingEncode {
     // released while NVENC is asynchronously reading from it.
     _texture: ID3D11Texture2D,
     timestamp_100ns: i64,
+    nvenc_timestamp: u64,
+    force_keyframe: bool,
+    rfi_recovery: bool,
     signaled: bool,
 }
 
@@ -223,6 +226,7 @@ pub(super) struct NvencConfigSummary {
     pub ir_cnt: u32,
     pub p010: bool,
     pub async_encode: bool,
+    pub rfi_supported: bool,
 }
 
 pub(super) struct NvencEncoder {
@@ -246,6 +250,9 @@ pub(super) struct NvencEncoder {
     rc_mode: u32,
     vbv_override_kb: Option<u32>,
     config_summary: NvencConfigSummary,
+    rfi_tracker: RfiTracker,
+    next_rfi_seq: u64,
+    next_frame_is_rfi_recovery: bool,
     frame_idx: u32,
 }
 
@@ -428,6 +435,7 @@ fn build_nvenc_config(
     use_p010: bool,
     buffer_format: u32,
     intra_refresh: NvencIntraRefreshConfig,
+    rfi: NvencRfiConfig,
     caps_custom_vbv: bool,
     enable_async: bool,
 ) -> Result<(Box<NV_ENC_CONFIG>, NV_ENC_INITIALIZE_PARAMS)> {
@@ -484,6 +492,7 @@ fn build_nvenc_config(
             h264.flags |= H264_FLAG_REPEAT_SPSPPS;
             h264.flags &= !H264_FLAG_ENABLE_FILLER;
             apply_h264_intra_refresh(h264, intra_refresh);
+            apply_h264_rfi(h264, rfi);
             h264.h264VUIParameters.videoSignalTypePresentFlag = 1;
             h264.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
             h264.h264VUIParameters.videoFullRangeFlag = 1;
@@ -508,6 +517,7 @@ fn build_nvenc_config(
                 hevc.flags |= 2 << 11; // pixelBitDepthMinus8 = 2 (10-bit)
             }
             apply_hevc_intra_refresh(hevc, intra_refresh);
+            apply_hevc_rfi(hevc, rfi);
             hevc.hevcVUIParameters.videoSignalTypePresentFlag = 1;
             hevc.hevcVUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
             hevc.hevcVUIParameters.colourDescriptionPresentFlag = 1;
@@ -538,6 +548,7 @@ fn build_nvenc_config(
                 av1.flags |= (2 << 12) | (2 << 15);
             }
             apply_av1_intra_refresh(av1, intra_refresh);
+            apply_av1_rfi(av1, rfi);
             if use_p010 {
                 av1.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
                 av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_SMPTE2084;
@@ -583,6 +594,7 @@ struct InitializedSession {
     buffer_format: u32,
     supports_dyn_bitrate: bool,
     rc_mode: u32,
+    rfi_config: NvencRfiConfig,
     summary: NvencConfigSummary,
 }
 
@@ -604,6 +616,7 @@ fn initialize_session(
     initial_multipass_name: &'static str,
     initial_multipass: u32,
     want_intra_refresh: bool,
+    want_rfi: bool,
     enable_async: bool,
     log_enabled: bool,
 ) -> Result<InitializedSession> {
@@ -648,6 +661,14 @@ fn initialize_session(
         encode_guid,
         NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE,
     ) != 0;
+    let caps_rfi = query_cap(
+        &lib.fns,
+        lib.versions,
+        encoder,
+        encode_guid,
+        NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION,
+    ) != 0
+        && lib.fns.nvEncInvalidateRefFrames.is_some();
 
     let want_p010 = hdr && matches!(codec, Codec::Hevc | Codec::Av1);
     let use_p010 = want_p010
@@ -676,6 +697,7 @@ fn initialize_session(
         caps_single_slice_ir,
         fps,
     );
+    let mut rfi_config = NvencRfiConfig::resolve(want_rfi, caps_rfi, NVENC_RFI_MAX_REF_FRAMES);
     let vbv_bits = nvenc_effective_vbv_bits(bitrate, fps, vbv_override_kb);
     let init_fn = lib
         .fns
@@ -709,6 +731,7 @@ fn initialize_session(
         use_p010,
         buffer_format,
         intra_refresh,
+        rfi_config,
         caps_custom_vbv,
         enable_async,
     )?;
@@ -739,6 +762,7 @@ fn initialize_session(
             use_p010,
             buffer_format,
             intra_refresh,
+            rfi_config,
             caps_custom_vbv,
             enable_async,
         )?;
@@ -775,6 +799,41 @@ fn initialize_session(
             use_p010,
             buffer_format,
             intra_refresh,
+            rfi_config,
+            caps_custom_vbv,
+            enable_async,
+        )?;
+        encode_config = rebuilt.0;
+        init_params = rebuilt.1;
+        status = unsafe { init_fn(encoder, &mut init_params) };
+    }
+
+    if status != NV_ENC_SUCCESS && rfi_config.enabled {
+        if log_enabled {
+            eprintln!(
+                "[remoters:win] nvenc init failed with rfi max_ref_frames={} (status={status}); retrying with rfi=false",
+                rfi_config.max_ref_frames
+            );
+        }
+        rfi_config = NvencRfiConfig::default();
+        let rebuilt = build_nvenc_config(
+            lib,
+            encoder,
+            codec,
+            encode_guid,
+            preset_guid,
+            tuning_info,
+            width,
+            height,
+            fps,
+            bitrate,
+            vbv_bits,
+            rc_mode,
+            multipass,
+            use_p010,
+            buffer_format,
+            intra_refresh,
+            rfi_config,
             caps_custom_vbv,
             enable_async,
         )?;
@@ -853,11 +912,12 @@ fn initialize_session(
         ir_cnt: intra_refresh.count,
         p010: use_p010,
         async_encode: enable_async,
+        rfi_supported: rfi_config.enabled,
     };
 
     if log_enabled {
         eprintln!(
-            "[remoters:win] selected_encoder=nvenc api={} codec={codec:?} {}x{}@{}fps preset={} rc={} mp={} async={} p010={} vbv_kb={} ir={}({}/{}) dyn_br={}",
+            "[remoters:win] selected_encoder=nvenc api={} codec={codec:?} {}x{}@{}fps preset={} rc={} mp={} async={} rfi={}({}) p010={} vbv_kb={} ir={}({}/{}) dyn_br={}",
             summary.api_version,
             width,
             height,
@@ -866,6 +926,8 @@ fn initialize_session(
             summary.rc_mode,
             summary.multipass,
             summary.async_encode,
+            summary.rfi_supported,
+            rfi_config.max_ref_frames,
             summary.p010,
             summary.vbv_kb,
             summary.intra_refresh,
@@ -884,6 +946,7 @@ fn initialize_session(
         buffer_format,
         supports_dyn_bitrate,
         rc_mode,
+        rfi_config,
         summary,
     })
 }
@@ -911,6 +974,7 @@ impl NvencEncoder {
             log_enabled,
             env_nvenc_async(),
             env_nvenc_intra_refresh(),
+            env_nvenc_rfi(),
         )
     }
 
@@ -926,6 +990,7 @@ impl NvencEncoder {
         log_enabled: bool,
         want_async: bool,
         want_intra_refresh: bool,
+        want_rfi: bool,
     ) -> Result<Self> {
         let lib = NvencLibrary::load()?;
         let mut encoder = open_d3d11_session(&lib, device)?;
@@ -966,6 +1031,7 @@ impl NvencEncoder {
                 multipass_name,
                 multipass,
                 want_intra_refresh,
+                want_rfi,
                 true,
                 log_enabled,
             ) {
@@ -997,6 +1063,7 @@ impl NvencEncoder {
                         multipass_name,
                         multipass,
                         want_intra_refresh,
+                        want_rfi,
                         false,
                         log_enabled,
                     ) {
@@ -1028,6 +1095,7 @@ impl NvencEncoder {
                 multipass_name,
                 multipass,
                 want_intra_refresh,
+                want_rfi,
                 false,
                 log_enabled,
             ) {
@@ -1061,12 +1129,22 @@ impl NvencEncoder {
             rc_mode: session.rc_mode,
             vbv_override_kb,
             config_summary: session.summary,
+            rfi_tracker: RfiTracker::new(
+                session.rfi_config.enabled,
+                session.rfi_config.max_ref_frames,
+            ),
+            next_rfi_seq: 0,
+            next_frame_is_rfi_recovery: false,
             frame_idx: 0,
         })
     }
 
     pub(super) fn uses_p010(&self) -> bool {
         self.use_p010
+    }
+
+    pub(super) fn supports_rfi(&self) -> bool {
+        self.config_summary.rfi_supported
     }
 
     pub(super) fn is_async(&self) -> bool {
@@ -1122,6 +1200,12 @@ impl NvencEncoder {
         &self.config_summary
     }
 
+    /// Drains any in-flight async frames so NVENC's DPB is completely quiescent
+    /// before operations like `nvEncInvalidateRefFrames` or surface teardown.
+    pub(super) fn drain_all_pending(&mut self) {
+        self.drain_pending_discard();
+    }
+
     /// Drains and discards any in-flight async frames, waiting briefly for their
     /// completion events and unlocking/unmapping all resources cleanly.
     pub(super) fn drain_pending_discard(&mut self) {
@@ -1132,6 +1216,7 @@ impl NvencEncoder {
                 ready = unsafe { WaitForSingleObject(slot.event, ASYNC_DRAIN_DROP_TIMEOUT_MS) }
                     == WAIT_OBJECT_0;
             }
+            let mut pic_type = NV_ENC_PIC_TYPE_UNKNOWN;
             if ready
                 && !self.encoder.is_null()
                 && !slot.bitstream.is_null()
@@ -1140,12 +1225,16 @@ impl NvencEncoder {
                 let mut lock: NV_ENC_LOCK_BITSTREAM = unsafe { std::mem::zeroed() };
                 lock.version = self.lib.versions.lock_bitstream_ver;
                 lock.outputBitstream = slot.bitstream;
-                if unsafe { lock_fn(self.encoder, &mut lock) } == NV_ENC_SUCCESS
-                    && let Some(unlock_fn) = self.lib.fns.nvEncUnlockBitstream
-                {
-                    let _ = unsafe { unlock_fn(self.encoder, slot.bitstream) };
+                if unsafe { lock_fn(self.encoder, &mut lock) } == NV_ENC_SUCCESS {
+                    pic_type = lock.pictureType;
+                    if let Some(unlock_fn) = self.lib.fns.nvEncUnlockBitstream {
+                        let _ = unsafe { unlock_fn(self.encoder, slot.bitstream) };
+                    }
                 }
             }
+            let is_idr = front.force_keyframe || pic_type == NV_ENC_PIC_TYPE_IDR;
+            self.rfi_tracker
+                .record_unemitted_frame(front.nvenc_timestamp, is_idr);
             if !front.mapped_resource.is_null()
                 && !self.encoder.is_null()
                 && let Some(unmap_fn) = self.lib.fns.nvEncUnmapInputResource
@@ -1154,6 +1243,42 @@ impl NvencEncoder {
             }
             drop(front._texture);
         }
+    }
+
+    /// Invalidates all reference frames encoded after `last_good_seq` in NVENC's
+    /// DPB so the next encoded frame predicts strictly from `<= last_good_seq`
+    /// without forcing a bandwidth-heavy IDR keyframe.
+    ///
+    /// Drains any in-flight async encode first so the DPB state is completely
+    /// consistent before calling `nvEncInvalidateRefFrames`.
+    pub(super) fn invalidate_frames_after(&mut self, last_good_seq: u64) -> RfiOutcome {
+        if !self.rfi_tracker.is_enabled() {
+            return RfiOutcome::FallbackKeyframe;
+        }
+        let Some(invalidate_fn) = self.lib.fns.nvEncInvalidateRefFrames else {
+            return RfiOutcome::FallbackKeyframe;
+        };
+        if !self.pending.is_empty() {
+            self.drain_all_pending();
+        }
+        let encoder = self.encoder;
+        if encoder.is_null() {
+            return RfiOutcome::FallbackKeyframe;
+        }
+        let outcome = self
+            .rfi_tracker
+            .invalidate_after(last_good_seq, |ts| unsafe {
+                invalidate_fn(encoder, ts) == NV_ENC_SUCCESS
+            });
+        match outcome {
+            RfiOutcome::Invalidated { .. } => {
+                self.next_frame_is_rfi_recovery = true;
+            }
+            RfiOutcome::FallbackKeyframe => {
+                self.next_frame_is_rfi_recovery = false;
+            }
+        }
+        outcome
     }
 
     pub(super) fn clear_registered_surfaces(&mut self) {
@@ -1321,6 +1446,8 @@ impl NvencEncoder {
             .nvEncEncodePicture
             .context("NVENC missing nvEncEncodePicture.")?;
         let slot = &self.slots[slot_idx];
+        let nvenc_timestamp = timestamp_100ns.max(0) as u64;
+        let pending_rfi_recovery = !force_keyframe && self.next_frame_is_rfi_recovery;
         let mut pic: NV_ENC_PIC_PARAMS = unsafe { std::mem::zeroed() };
         pic.version = self.lib.versions.pic_params_ver;
         pic.inputWidth = self.width;
@@ -1332,7 +1459,7 @@ impl NvencEncoder {
             0
         };
         pic.frameIdx = self.frame_idx;
-        pic.inputTimeStamp = timestamp_100ns.max(0) as u64;
+        pic.inputTimeStamp = nvenc_timestamp;
         pic.inputDuration = duration_100ns.max(1) as u64;
         pic.inputBuffer = map.mappedResource;
         pic.outputBitstream = slot.bitstream;
@@ -1360,6 +1487,9 @@ impl NvencEncoder {
         }
         check_status(&self.lib.fns, self.encoder, status, "nvEncEncodePicture")?;
 
+        if force_keyframe || pending_rfi_recovery {
+            self.next_frame_is_rfi_recovery = false;
+        }
         let mapped_resource = unmap_guard.disarm();
         self.pending.push_back(PendingEncode {
             slot_idx,
@@ -1367,6 +1497,9 @@ impl NvencEncoder {
             raw_tex_ptr: texture.as_raw() as usize,
             _texture: texture.clone(),
             timestamp_100ns,
+            nvenc_timestamp,
+            force_keyframe,
+            rfi_recovery: pending_rfi_recovery,
             signaled: !self.async_mode,
         });
         self.next_slot = (self.next_slot + 1) % self.slots.len();
@@ -1441,6 +1574,18 @@ impl NvencEncoder {
             } else {
                 &[]
             };
+            let is_idr = front.force_keyframe || lock.pictureType == NV_ENC_PIC_TYPE_IDR;
+            let (seq, rfi_recovery) = if !slice.is_empty() {
+                let seq = self.next_rfi_seq;
+                self.next_rfi_seq = self.next_rfi_seq.wrapping_add(1);
+                self.rfi_tracker
+                    .record_frame(seq, front.nvenc_timestamp, is_idr);
+                (seq, front.rfi_recovery && !is_idr)
+            } else {
+                self.rfi_tracker
+                    .record_unemitted_frame(front.nvenc_timestamp, is_idr);
+                (self.next_rfi_seq, false)
+            };
             let out_time = i64::try_from(lock.outputTimeStamp).unwrap_or(front.timestamp_100ns);
             let info = NvencFrameInfo {
                 bytes: slice.len(),
@@ -1448,6 +1593,9 @@ impl NvencEncoder {
                 avg_qp: lock.frameAvgQP,
                 intra_mb: lock.intraMBCount,
                 inter_mb: lock.interMBCount,
+                seq,
+                nvenc_timestamp: front.nvenc_timestamp,
+                rfi_recovery,
             };
             on_packet(slice, out_time, info);
         }

@@ -36,6 +36,7 @@ use super::{
     },
     mft_encoder::{mft_max_bitrate, mft_vbv_buffer_bytes},
     nvenc::NvencEncoder,
+    nvenc_ffi::{NV_ENC_PIC_TYPE_P, RfiOutcome},
     pipeline::{STATIC_KEEPALIVE_INTERVAL, next_clamped_sample_time},
 };
 
@@ -830,6 +831,7 @@ fn nvenc_async_double_buffered_and_intra_refresh_probe() {
             true,
             true,
             true,
+            true,
         ) {
             Ok(mut enc) => {
                 let summary = enc.config_summary().clone();
@@ -931,6 +933,7 @@ fn nvenc_async_double_buffered_and_intra_refresh_probe() {
             false,
             false,
             false,
+            false,
         ) {
             Ok(mut enc) => {
                 assert!(!enc.is_async());
@@ -955,6 +958,214 @@ fn nvenc_async_double_buffered_and_intra_refresh_probe() {
             Err(err) => {
                 println!("NVENC sync fallback probe skipped for {codec:?}: {err:#}");
             }
+        }
+    }
+}
+
+#[test]
+fn nvenc_rfi_hardware_invalidation_probe() {
+    let Ok(gpu) = VideoDevice::new(None) else {
+        println!("Skipping NVENC RFI probe: no hardware D3D11 video device.");
+        return;
+    };
+    let (width, height, fps) = (1280u32, 720u32, 60u32);
+    let make_nv12 = || -> ID3D11Texture2D {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_NV12,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            ..Default::default()
+        };
+        let mut tex = None;
+        unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.unwrap();
+        tex.unwrap()
+    };
+    let tex0 = make_nv12();
+    let tex1 = make_nv12();
+    let step = 166_666i64;
+
+    for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+        match NvencEncoder::new_with_options(
+            &gpu.device,
+            codec,
+            false,
+            width,
+            height,
+            fps,
+            20_000_000,
+            true,
+            true,
+            false,
+            true,
+        ) {
+            Ok(mut enc) => {
+                assert_eq!(enc.supports_rfi(), enc.config_summary().rfi_supported);
+                if !enc.supports_rfi() {
+                    assert_eq!(enc.invalidate_frames_after(0), RfiOutcome::FallbackKeyframe);
+                    println!("NVENC RFI unsupported for {codec:?} on this GPU (clean fallback).");
+                    continue;
+                }
+
+                // Encode 4 baseline frames: seq 0 (IDR), seq 1..=3 (P).
+                for i in 0..4u64 {
+                    let tex = if i % 2 == 0 { &tex0 } else { &tex1 };
+                    let mut got = false;
+                    enc.encode_texture(
+                        tex,
+                        DXGI_FORMAT_NV12.0,
+                        i as i64 * step,
+                        step,
+                        i == 0,
+                        |bytes, _, info| {
+                            assert_eq!(info.seq, i);
+                            assert!(!info.rfi_recovery);
+                            let unit = AccessUnit::from_annex_b(codec, i, bytes.to_vec().into())
+                                .expect("NVENC baseline frame should parse cleanly");
+                            if i == 0 {
+                                assert!(unit.is_random_access());
+                            }
+                            got = true;
+                        },
+                    )
+                    .expect("NVENC baseline encode should succeed");
+                    assert!(got);
+                }
+
+                // Simulate loss of seq 2 and 3 (last_good_seq = 1) -> invalidate 2 frames.
+                assert_eq!(
+                    enc.invalidate_frames_after(1),
+                    RfiOutcome::Invalidated { count: 2 }
+                );
+
+                // Next frame (seq 4) must be a non-IDR recovery P-frame with rfi_recovery = true.
+                let mut got_recovery = false;
+                enc.encode_texture(
+                    &tex0,
+                    DXGI_FORMAT_NV12.0,
+                    4 * step,
+                    step,
+                    false,
+                    |bytes, _, info| {
+                        assert_eq!(info.seq, 4);
+                        let unit = AccessUnit::from_annex_b(codec, 4, bytes.to_vec().into())
+                            .expect("NVENC RFI recovery P-frame should parse cleanly");
+                        assert!(
+                            !unit.is_random_access(),
+                            "RFI recovery frame for {codec:?} should not be a full IDR"
+                        );
+                        assert_eq!(
+                            info.pic_type, NV_ENC_PIC_TYPE_P,
+                            "RFI recovery frame for {codec:?} should be a P-frame"
+                        );
+                        assert!(
+                            info.rfi_recovery,
+                            "expected rfi_recovery=true on recovery P-frame"
+                        );
+                        got_recovery = true;
+                    },
+                )
+                .expect("NVENC post-RFI recovery encode should succeed");
+                assert!(got_recovery);
+
+                // Following frame (seq 5) must clear rfi_recovery back to false.
+                let mut got_followup = false;
+                enc.encode_texture(
+                    &tex1,
+                    DXGI_FORMAT_NV12.0,
+                    5 * step,
+                    step,
+                    false,
+                    |bytes, _, info| {
+                        assert_eq!(info.seq, 5);
+                        assert!(!info.rfi_recovery);
+                        let _ = AccessUnit::from_annex_b(codec, 5, bytes.to_vec().into())
+                            .expect("NVENC follow-up P-frame should parse cleanly");
+                        got_followup = true;
+                    },
+                )
+                .expect("NVENC follow-up encode should succeed");
+                assert!(got_followup);
+
+                // Advance past the 6-frame DPB window -> old seq 1 must trigger FallbackKeyframe.
+                for i in 6..=10u64 {
+                    let tex = if i % 2 == 0 { &tex0 } else { &tex1 };
+                    enc.encode_texture(
+                        tex,
+                        DXGI_FORMAT_NV12.0,
+                        i as i64 * step,
+                        step,
+                        false,
+                        |_, _, _| {},
+                    )
+                    .expect("NVENC window-advance encode should succeed");
+                }
+                assert_eq!(enc.invalidate_frames_after(1), RfiOutcome::FallbackKeyframe);
+
+                // Verify async in-flight frame is drained cleanly before nvEncInvalidateRefFrames.
+                if enc.is_async() {
+                    assert!(
+                        enc.submit_texture(&tex1, DXGI_FORMAT_NV12.0, 11 * step, step, false)
+                            .expect("async submit before RFI should succeed")
+                    );
+                    assert_eq!(enc.in_flight_count(), 1);
+                    assert_eq!(
+                        enc.invalidate_frames_after(10),
+                        RfiOutcome::Invalidated { count: 1 }
+                    );
+                    assert_eq!(enc.in_flight_count(), 0);
+
+                    let mut got_async_recovery = false;
+                    enc.encode_texture(
+                        &tex0,
+                        DXGI_FORMAT_NV12.0,
+                        12 * step,
+                        step,
+                        false,
+                        |bytes, _, info| {
+                            let unit =
+                                AccessUnit::from_annex_b(codec, info.seq, bytes.to_vec().into())
+                                    .expect("post-async-drain RFI frame should parse cleanly");
+                            assert!(!unit.is_random_access());
+                            assert_eq!(info.pic_type, NV_ENC_PIC_TYPE_P);
+                            assert!(info.rfi_recovery);
+                            got_async_recovery = true;
+                        },
+                    )
+                    .expect("post-async-drain RFI encode should succeed");
+                    assert!(got_async_recovery);
+                }
+
+                println!("NVENC RFI hardware invalidation probe succeeded for {codec:?}.");
+            }
+            Err(err) => {
+                println!("NVENC RFI probe skipped for {codec:?}: {err:#}");
+            }
+        }
+
+        // Verify explicit RFI disable (want_rfi = false) reports rfi_supported=false and falls back.
+        if let Ok(mut enc) = NvencEncoder::new_with_options(
+            &gpu.device,
+            codec,
+            false,
+            width,
+            height,
+            fps,
+            20_000_000,
+            false,
+            false,
+            false,
+            false,
+        ) {
+            assert!(!enc.supports_rfi());
+            assert!(!enc.config_summary().rfi_supported);
+            assert_eq!(enc.invalidate_frames_after(0), RfiOutcome::FallbackKeyframe);
         }
     }
 }
