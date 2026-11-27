@@ -15,7 +15,7 @@ use remoters_core::{
     session::{
         AudioFrame, AuxSender, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, ClipboardData,
         CursorUpdate, HostInput, HostSession, HostVideoSender, PendingHostSession, ReceivedFile,
-        SessionHost, StreamPreference, TransportStats,
+        RecoveryRequest, SessionHost, StreamPreference, TransportStats,
         webrtc::{
             IncomingWebRtcOffer, PendingWebRtcPeer, WebRtcAuxSender, WebRtcHostSession,
             WebRtcOfferError, WebRtcOfferFormat, WebRtcOfferResponse,
@@ -55,6 +55,10 @@ const SLOW_PEER_CONGESTION_WINDOW: Duration = Duration::from_secs(2);
 /// within 75% of the 512 KiB QUIC datagram send buffer.
 const ABR_MIN_BACKLOG_THRESHOLD_BYTES: usize = 256 * 1024;
 const ABR_MAX_BACKLOG_THRESHOLD_BYTES: usize = 384 * 1024;
+/// Fast polling cadence for pending RFI recovery requests when the encoder
+/// supports NVENC RFI, ensuring recovery triggers within <= 1 frame even on
+/// static screens where keepalives only fire every 200 ms.
+const RFI_POLL_INTERVAL: Duration = Duration::from_millis(16);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
@@ -260,16 +264,18 @@ impl Host {
                                                 broadcast.controller_id = Some(peer_id);
                                             }
                                             let format = broadcast.format;
+                                            let supports_rfi = broadcast.supports_rfi();
                                             let tx = attached_tx.clone();
                                             tokio::spawn(async move {
                                                 let addr = pending.peer_address();
                                                 let receive_dir = (!peer_view_only)
                                                     .then(crate::clipboard::remote_receive_dir);
                                                 match pending
-                                                    .start_with_options(
+                                                    .start_with_rfi_options(
                                                         format,
                                                         Some(peer_view_only),
                                                         receive_dir,
+                                                        supports_rfi,
                                                     )
                                                     .await
                                                 {
@@ -350,8 +356,9 @@ impl Host {
                                                     }
                                                 }
                                                 HostInput::Keyframe => {
-                                                    broadcast.handle_peer_keyframe_request(
+                                                    broadcast.handle_peer_recovery_request(
                                                         peer_id,
+                                                        RecoveryRequest::Keyframe,
                                                         Instant::now(),
                                                     );
                                                 }
@@ -400,6 +407,13 @@ impl Host {
                                                     }
                                                 }
                                             }
+                                        }
+                                        PeerEvent::Recovery(peer_id, req) => {
+                                            broadcast.handle_peer_recovery_request(
+                                                peer_id,
+                                                req,
+                                                Instant::now(),
+                                            );
                                         }
                                         PeerEvent::Closed(peer_id, result) => {
                                             let Some((remaining, was_controller)) =
@@ -698,6 +712,7 @@ enum CaptureSource {
 
 enum PeerEvent {
     Input(u64, HostInput),
+    Recovery(u64, RecoveryRequest),
     Closed(u64, Result<()>),
 }
 
@@ -850,6 +865,55 @@ fn abr_backlog_threshold_bytes(target_bitrate_bps: u32, fps: u16) -> usize {
     )
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PeerRecoveryPlan {
+    Rfi { last_good_seq: u64 },
+    KeyframeFallback,
+}
+
+fn resolve_peer_recovery_plan(
+    req: RecoveryRequest,
+    peer_count: usize,
+    peer_awaiting_keyframe: bool,
+    encoder_supports_rfi: bool,
+) -> PeerRecoveryPlan {
+    match req {
+        RecoveryRequest::Keyframe => PeerRecoveryPlan::KeyframeFallback,
+        RecoveryRequest::InvalidateRefFrames { last_good_seq, .. } => {
+            if peer_count == 1 && !peer_awaiting_keyframe && encoder_supports_rfi {
+                PeerRecoveryPlan::Rfi { last_good_seq }
+            } else {
+                PeerRecoveryPlan::KeyframeFallback
+            }
+        }
+    }
+}
+
+async fn tick_optional(interval: &mut Option<Interval>) {
+    match interval.as_mut() {
+        Some(tick) => {
+            tick.tick().await;
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn forward_rfi_recovery(
+    video: &HostVideoSender,
+    peer_id: u64,
+    events_tx: &mpsc::Sender<PeerEvent>,
+) {
+    // Always drain `take_recovery_request()` so a previously recorded `Keyframe`
+    // does not block subsequent `RFI_REQUEST`s inside `HostTransportTelemetry`.
+    // `RecoveryRequest::Keyframe` is already delivered immediately via
+    // `HostInput::Keyframe` on `input_task`, so only forward RFI requests here.
+    if let Some(req) = video.take_recovery_request()
+        && matches!(req, RecoveryRequest::InvalidateRefFrames { .. })
+    {
+        let _ = events_tx.try_send(PeerEvent::Recovery(peer_id, req));
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct PeerTransportSnapshot {
     stats: TransportStats,
@@ -861,6 +925,11 @@ struct PeerTransportSnapshot {
     fec_recovered_frames: u64,
     fec_erased_frames: u64,
     cwnd_kb: u64,
+    udp_video_active: bool,
+    queuing_delay_ms: f32,
+    delay_congested: bool,
+    udp_video_packets_sent: u64,
+    quic_video_datagrams_sent: u64,
 }
 
 fn sample_quic_transport(video: &HostVideoSender) -> PeerTransportSnapshot {
@@ -874,6 +943,11 @@ fn sample_quic_transport(video: &HostVideoSender) -> PeerTransportSnapshot {
         fec_recovered_frames: video.fec_recovered_frames(),
         fec_erased_frames: video.fec_erased_frames(),
         cwnd_kb: video.congestion_window_bytes() / 1024,
+        udp_video_active: video.udp_video_active(),
+        queuing_delay_ms: video.queuing_delay_ms(),
+        delay_congested: video.delay_congested(),
+        udp_video_packets_sent: video.udp_video_packets_sent(),
+        quic_video_datagrams_sent: video.quic_video_datagrams_sent(),
     }
 }
 
@@ -924,12 +998,9 @@ impl PeerTransportAbrState {
             self.last_transport_min_rtt = Some(min_rtt);
             self.rtt_baseline.observe_min(min_rtt, now);
         }
-        if self
+        let rtt_inflated = self
             .rtt_baseline
-            .observe_is_inflated(snapshot.stats.rtt, now)
-        {
-            signal.rtt_inflated = true;
-        }
+            .observe_is_inflated(snapshot.stats.rtt, now);
         let tx_delta = self
             .last_sampled_tx_bytes
             .map_or(0, |prev_tx| snapshot.stats.tx_bytes.saturating_sub(prev_tx));
@@ -939,22 +1010,6 @@ impl PeerTransportAbrState {
             snapshot.stats.lost_packets.saturating_sub(prev_lost)
         });
         self.last_sampled_lost_packets = Some(snapshot.stats.lost_packets);
-
-        // Keep the worst-case peer's (lost, tx) pair so a healthy peer's traffic cannot
-        // dilute a congested peer's loss rate in multi-viewer sessions.
-        let prev_sent = (signal.tx_bytes_delta / 1200).max(1);
-        let peer_sent = (tx_delta / 1200).max(1);
-        let peer_rate_worse = u128::from(lost_delta) * u128::from(prev_sent)
-            > u128::from(signal.lost_packets_delta) * u128::from(peer_sent);
-        let peer_more_loss_at_tie = u128::from(lost_delta) * u128::from(prev_sent)
-            == u128::from(signal.lost_packets_delta) * u128::from(peer_sent)
-            && lost_delta > signal.lost_packets_delta;
-        if peer_rate_worse || peer_more_loss_at_tie {
-            signal.lost_packets_delta = lost_delta;
-            signal.tx_bytes_delta = tx_delta;
-        } else if signal.lost_packets_delta == 0 {
-            signal.tx_bytes_delta = signal.tx_bytes_delta.max(tx_delta);
-        }
 
         if let Some(prev_cong) = self.last_sampled_congestion_events {
             signal.congestion_events_delta = signal
@@ -984,8 +1039,43 @@ impl PeerTransportAbrState {
         }
         self.last_sampled_fec_recovered = Some(snapshot.fec_recovered_frames);
 
-        if snapshot.datagram_backlog_bytes > backlog_threshold_bytes {
-            signal.datagram_backlog_congested = true;
+        if snapshot.udp_video_active {
+            // Video flows over encrypted raw UDP: drive ABR from viewer GCC
+            // one-way queuing delay + FEC erasure signals + host frame drops
+            // without being fooled by QUIC control-path cwnd/backlog/RTT jitter.
+            signal.udp_video_active = true;
+            if snapshot.delay_congested {
+                signal.delay_congested = true;
+            }
+            if snapshot.queuing_delay_ms.is_finite() && snapshot.queuing_delay_ms > 0.0 {
+                signal.queuing_delay_ms = signal.queuing_delay_ms.max(snapshot.queuing_delay_ms);
+            }
+            if signal.lost_packets_delta == 0 {
+                signal.tx_bytes_delta = signal.tx_bytes_delta.max(tx_delta);
+            }
+        } else {
+            if rtt_inflated {
+                signal.rtt_inflated = true;
+            }
+            // Keep the worst-case peer's (lost, tx) pair so a healthy peer's traffic cannot
+            // dilute a congested peer's loss rate in multi-viewer sessions.
+            let prev_sent = (signal.tx_bytes_delta / 1200).max(1);
+            let peer_sent = (tx_delta / 1200).max(1);
+            let peer_rate_worse = u128::from(lost_delta) * u128::from(prev_sent)
+                > u128::from(signal.lost_packets_delta) * u128::from(peer_sent);
+            let peer_more_loss_at_tie = u128::from(lost_delta) * u128::from(prev_sent)
+                == u128::from(signal.lost_packets_delta) * u128::from(peer_sent)
+                && lost_delta > signal.lost_packets_delta;
+            if peer_rate_worse || peer_more_loss_at_tie {
+                signal.lost_packets_delta = lost_delta;
+                signal.tx_bytes_delta = tx_delta;
+            } else if signal.lost_packets_delta == 0 {
+                signal.tx_bytes_delta = signal.tx_bytes_delta.max(tx_delta);
+            }
+
+            if snapshot.datagram_backlog_bytes > backlog_threshold_bytes {
+                signal.datagram_backlog_congested = true;
+            }
         }
     }
 }
@@ -1131,6 +1221,51 @@ impl ActiveBroadcast {
         })
     }
 
+    fn supports_rfi(&self) -> bool {
+        self.media
+            .as_ref()
+            .is_some_and(|media| codec::encoder_supports_rfi(&media.encoder))
+    }
+
+    fn handle_peer_recovery_request(&mut self, peer_id: u64, req: RecoveryRequest, now: Instant) {
+        let peer_awaiting_keyframe = self
+            .peers
+            .get(&peer_id)
+            .is_some_and(|peer| peer.awaiting_keyframe);
+        match resolve_peer_recovery_plan(
+            req,
+            self.peers.len(),
+            peer_awaiting_keyframe,
+            self.supports_rfi(),
+        ) {
+            PeerRecoveryPlan::Rfi { last_good_seq } => {
+                if self
+                    .media
+                    .as_ref()
+                    .is_some_and(|media| codec::request_rfi_recovery(&media.encoder, last_good_seq))
+                {
+                    let first_lost_seq = match req {
+                        RecoveryRequest::InvalidateRefFrames { first_lost_seq, .. } => {
+                            first_lost_seq
+                        }
+                        RecoveryRequest::Keyframe => last_good_seq.saturating_add(1),
+                    };
+                    crate::debug::record_event(
+                        "rfi_trigger",
+                        format!(
+                            "peer_id={peer_id} last_good_seq={last_good_seq} first_lost_seq={first_lost_seq}"
+                        ),
+                    );
+                    return;
+                }
+                self.handle_peer_keyframe_request(peer_id, now);
+            }
+            PeerRecoveryPlan::KeyframeFallback => {
+                self.handle_peer_keyframe_request(peer_id, now);
+            }
+        }
+    }
+
     fn handle_peer_keyframe_request(&mut self, peer_id: u64, now: Instant) {
         let congested_minority = self.is_congested_minority_peer(peer_id, now);
         let needs_idr = self
@@ -1231,6 +1366,10 @@ impl ActiveBroadcast {
                 fec_recovered_frames: snap.fec_recovered_frames,
                 fec_erased_frames: snap.fec_erased_frames,
                 cwnd_kb: snap.cwnd_kb,
+                udp_video_active: snap.udp_video_active,
+                queuing_delay_ms: (snap.queuing_delay_ms * 100.0).round() / 100.0,
+                udp_video_packets_sent: snap.udp_video_packets_sent,
+                quic_video_datagrams_sent: snap.quic_video_datagrams_sent,
             });
         }
 
@@ -1240,9 +1379,12 @@ impl ActiveBroadcast {
             self.apply_target_bitrate(next_bps);
             if crate::metrics::enabled() {
                 eprintln!(
-                    "[remoters:abr] bitrate={:.2}Mbps cap={:.2}Mbps rtt_inflated={} lost_delta={} tx_bytes_delta={} cong_delta={} backlog={} drop_delta={} rtt={:.2}ms",
+                    "[remoters:abr] bitrate={:.2}Mbps cap={:.2}Mbps udp={} delay_cong={} q_ms={:.1} rtt_inflated={} lost_delta={} tx_bytes_delta={} cong_delta={} backlog={} drop_delta={} rtt={:.2}ms",
                     next_bps as f64 / 1_000_000.0,
                     self.abr.ceiling_bps() as f64 / 1_000_000.0,
+                    signal.udp_video_active,
+                    signal.delay_congested,
+                    signal.queuing_delay_ms,
                     signal.rtt_inflated,
                     signal.lost_packets_delta,
                     signal.tx_bytes_delta,
@@ -1297,10 +1439,17 @@ impl ActiveBroadcast {
                 let transport_abr =
                     PeerTransportAbrState::from_initial(initial_snapshot, Instant::now());
                 let (stats_tx, stats_rx) = watch::channel(Some(initial_snapshot));
+                let recovery_tx = self.peer_events_tx.clone();
+                let rfi_poll_enabled = video.supports_rfi();
                 let video_task = tokio::spawn(async move {
                     let mut outcome = Ok(());
                     let mut stats_tick = time::interval(ABR_POLL_INTERVAL);
                     stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    let mut rfi_tick = rfi_poll_enabled.then(|| {
+                        let mut tick = time::interval(RFI_POLL_INTERVAL);
+                        tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                        tick
+                    });
                     let mut bitrate_watch_open = true;
                     loop {
                         tokio::select! {
@@ -1320,6 +1469,7 @@ impl ActiveBroadcast {
                                 let Some(unit) = maybe_unit else {
                                     break;
                                 };
+                                forward_rfi_recovery(&video, peer_id, &recovery_tx);
                                 match video.send(&unit).await {
                                     Ok(_) => {}
                                     Err(error) => {
@@ -1327,9 +1477,14 @@ impl ActiveBroadcast {
                                         break;
                                     }
                                 }
+                                forward_rfi_recovery(&video, peer_id, &recovery_tx);
                                 let _ = stats_tx.send(Some(sample_quic_transport(&video)));
                             }
+                            _ = tick_optional(&mut rfi_tick), if rfi_tick.is_some() => {
+                                forward_rfi_recovery(&video, peer_id, &recovery_tx);
+                            }
                             _ = stats_tick.tick() => {
+                                forward_rfi_recovery(&video, peer_id, &recovery_tx);
                                 let _ = stats_tx.send(Some(sample_quic_transport(&video)));
                             }
                         }
@@ -2044,8 +2199,14 @@ async fn start_first_broadcast(
     let peer_view_only = !can_control;
     let receive_dir = (!peer_view_only).then(crate::clipboard::remote_receive_dir);
     let addr = pending.peer_address();
+    let supports_rfi = codec::encoder_supports_rfi(&prepared.encoder);
     let session = pending
-        .start_with_options(prepared.format, Some(peer_view_only), receive_dir)
+        .start_with_rfi_options(
+            prepared.format,
+            Some(peer_view_only),
+            receive_dir,
+            supports_rfi,
+        )
         .await?;
     finalize_broadcast(
         prepared,
@@ -2805,5 +2966,164 @@ mod tests {
         tracker.observe(snap6, threshold, t6, &mut signal);
         assert!(signal.rtt_inflated);
         assert_eq!(abr.update(signal, t6), Some(44_524_063));
+    }
+
+    #[test]
+    fn recovery_plan_routes_single_viewer_rfi_and_falls_back_cleanly() {
+        use remoters_core::session::RecoveryRequest;
+
+        use super::{PeerRecoveryPlan, resolve_peer_recovery_plan};
+
+        let rfi = RecoveryRequest::InvalidateRefFrames {
+            last_good_seq: 42,
+            first_lost_seq: 43,
+        };
+        assert_eq!(
+            resolve_peer_recovery_plan(rfi, 1, false, true),
+            PeerRecoveryPlan::Rfi { last_good_seq: 42 }
+        );
+        // Multi-viewer falls back to keyframe coalescer.
+        assert_eq!(
+            resolve_peer_recovery_plan(rfi, 2, false, true),
+            PeerRecoveryPlan::KeyframeFallback
+        );
+        // Non-RFI encoder (macOS / Linux / MFT) falls back to keyframe coalescer.
+        assert_eq!(
+            resolve_peer_recovery_plan(rfi, 1, false, false),
+            PeerRecoveryPlan::KeyframeFallback
+        );
+        // Peer awaiting IDR after fanout drop falls back to full keyframe.
+        assert_eq!(
+            resolve_peer_recovery_plan(rfi, 1, true, true),
+            PeerRecoveryPlan::KeyframeFallback
+        );
+        // Explicit keyframe request always keeps the keyframe coalescer.
+        assert_eq!(
+            resolve_peer_recovery_plan(RecoveryRequest::Keyframe, 1, false, true),
+            PeerRecoveryPlan::KeyframeFallback
+        );
+    }
+
+    #[test]
+    fn peer_transport_abr_raw_udp_uses_delay_gradient_and_ignores_quic_cwnd_noise() {
+        use std::time::{Duration, Instant};
+
+        use remoters_core::session::TransportStats;
+
+        use super::{PeerTransportAbrState, PeerTransportSnapshot, abr_backlog_threshold_bytes};
+        use crate::codec::{AbrController, AbrSignal};
+
+        let format = Format {
+            codec: Codec::Hevc,
+            width: 3840,
+            height: 2160,
+            frames_per_second: 120,
+            hdr: false,
+        };
+        let t0 = Instant::now();
+        let mut abr = AbrController::new(format, Some(80), t0);
+        let threshold = abr_backlog_threshold_bytes(abr.applied_bps(), format.frames_per_second);
+
+        let initial = PeerTransportSnapshot {
+            stats: TransportStats {
+                tx_bytes: 5_000_000,
+                rtt: Duration::from_millis(4),
+                lost_packets: 0,
+                ..Default::default()
+            },
+            min_rtt: Some(Duration::from_millis(3)),
+            udp_video_active: true,
+            queuing_delay_ms: 1.0,
+            delay_congested: false,
+            udp_video_packets_sent: 1000,
+            quic_video_datagrams_sent: 0,
+            ..Default::default()
+        };
+        let mut tracker = PeerTransportAbrState::from_initial(initial, t0);
+
+        // When raw UDP is active, noisy QUIC control RTT spikes, QUIC loss, and QUIC
+        // datagram backlog must NOT fool ABR while GCC queuing delay is clean.
+        let t1 = t0 + Duration::from_millis(200);
+        let mut signal = AbrSignal::default();
+        let snap1 = PeerTransportSnapshot {
+            stats: TransportStats {
+                tx_bytes: initial.stats.tx_bytes + 2_000_000,
+                rtt: Duration::from_millis(45), // noisy QUIC control RTT
+                lost_packets: 80,               // noisy QUIC control loss
+                ..Default::default()
+            },
+            datagram_backlog_bytes: threshold * 2,
+            congestion_events: 5,
+            udp_video_active: true,
+            queuing_delay_ms: 2.5,
+            delay_congested: false,
+            udp_video_packets_sent: 2500,
+            quic_video_datagrams_sent: 0,
+            ..initial
+        };
+        tracker.observe(snap1, threshold, t1, &mut signal);
+        assert!(signal.udp_video_active);
+        assert!(!signal.delay_congested);
+        assert!(!signal.rtt_inflated);
+        assert!(!signal.datagram_backlog_congested);
+        assert!(!signal.is_congested());
+        assert_eq!(abr.update(signal, t1), None);
+        assert_eq!(abr.applied_bps(), 80_000_000);
+
+        // Sustained GCC delay congestion (2 ticks) backs off ABR smoothly.
+        let t2 = t1 + Duration::from_millis(200);
+        let mut signal = AbrSignal::default();
+        let snap2 = PeerTransportSnapshot {
+            stats: TransportStats {
+                tx_bytes: snap1.stats.tx_bytes + 2_000_000,
+                rtt: Duration::from_millis(4),
+                lost_packets: snap1.stats.lost_packets,
+                ..Default::default()
+            },
+            udp_video_active: true,
+            queuing_delay_ms: 22.0,
+            delay_congested: true,
+            ..snap1
+        };
+        tracker.observe(snap2, threshold, t2, &mut signal);
+        assert!(signal.delay_congested);
+        assert_eq!(abr.update(signal, t2), None); // 1st tick held by hysteresis
+
+        let t3 = t2 + Duration::from_millis(200);
+        let mut signal = AbrSignal::default();
+        let snap3 = PeerTransportSnapshot {
+            stats: TransportStats {
+                tx_bytes: snap2.stats.tx_bytes + 2_000_000,
+                rtt: Duration::from_millis(4),
+                lost_packets: snap2.stats.lost_packets,
+                ..Default::default()
+            },
+            udp_video_active: true,
+            queuing_delay_ms: 24.0,
+            delay_congested: true,
+            ..snap2
+        };
+        tracker.observe(snap3, threshold, t3, &mut signal);
+        assert_eq!(abr.update(signal, t3), Some(68_000_000));
+
+        // FEC erasure (>= 2 unrecoverable frames) on raw UDP triggers immediate backoff.
+        let t4 = t3 + Duration::from_millis(250);
+        let mut signal = AbrSignal::default();
+        let snap4 = PeerTransportSnapshot {
+            stats: TransportStats {
+                tx_bytes: snap3.stats.tx_bytes + 1_500_000,
+                rtt: Duration::from_millis(4),
+                lost_packets: snap3.stats.lost_packets,
+                ..Default::default()
+            },
+            fec_erased_frames: snap3.fec_erased_frames + 2,
+            udp_video_active: true,
+            queuing_delay_ms: 3.0,
+            delay_congested: false,
+            ..snap3
+        };
+        tracker.observe(snap4, threshold, t4, &mut signal);
+        assert_eq!(signal.fec_erased_delta, 2);
+        assert_eq!(abr.update(signal, t4), Some(57_800_000));
     }
 }

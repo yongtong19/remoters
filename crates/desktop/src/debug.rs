@@ -82,6 +82,10 @@ pub struct DebugPeerInfo {
     pub fec_recovered_frames: u64,
     pub fec_erased_frames: u64,
     pub cwnd_kb: u64,
+    pub udp_video_active: bool,
+    pub queuing_delay_ms: f32,
+    pub udp_video_packets_sent: u64,
+    pub quic_video_datagrams_sent: u64,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
@@ -965,12 +969,20 @@ mod tests {
                 fec_recovered_frames: 2,
                 fec_erased_frames: 0,
                 cwnd_kb: 512,
+                udp_video_active: true,
+                queuing_delay_ms: 3.25,
+                udp_video_packets_sent: 4200,
+                quic_video_datagrams_sent: 0,
             }],
         );
         let stats_json = String::from_utf8(reg.host_stats_json()).unwrap();
         assert!(stats_json.contains("\"encoder_backend\":\"nvenc\""));
         assert!(stats_json.contains("\"vbv_kb\":512"));
         assert!(stats_json.contains("\"cwnd_kb\":512"));
+        assert!(stats_json.contains("\"udp_video_active\":true"));
+        assert!(stats_json.contains("\"queuing_delay_ms\":3.25"));
+        assert!(stats_json.contains("\"udp_video_packets_sent\":4200"));
+        assert!(stats_json.contains("\"quic_video_datagrams_sent\":0"));
         assert!(!stats_json.contains("pairing"));
 
         reg.clear_host_broadcast(t0 + Duration::from_secs(4));

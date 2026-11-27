@@ -1629,14 +1629,10 @@ fn capture(
     Ok(())
 }
 
-/// Wave 2 integration hook for forwarding NVENC RFI recovery P-frame metadata
-/// onto `remoters_core::video::AccessUnit`.
-///
-/// Once `udp-dataplane` lands `AccessUnit::with_rfi_recovery(bool)` in
-/// `crates/core`, replace the body below with `unit.with_rfi_recovery(rfi_recovery)`.
+/// Forwards NVENC RFI recovery P-frame metadata onto `remoters_core::video::AccessUnit`.
 #[inline]
-fn apply_rfi_recovery_flag(unit: AccessUnit, _rfi_recovery: bool) -> AccessUnit {
-    unit
+fn apply_rfi_recovery_flag(unit: AccessUnit, rfi_recovery: bool) -> AccessUnit {
+    unit.with_rfi_recovery(rfi_recovery)
 }
 
 struct EncodedOutput<'a> {

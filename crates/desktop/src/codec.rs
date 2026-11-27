@@ -64,6 +64,7 @@ const ABR_FEC_PROTECTED_LOSS_RATE_NUM: u64 = 10;
 const ABR_FEC_PROTECTED_LOSS_RATE_DEN: u64 = 100;
 const ABR_EST_PACKET_BYTES: u64 = 1200;
 const ABR_HEAVY_DROPS_THRESHOLD: u64 = 4;
+const ABR_SEVERE_QUEUING_DELAY_MS: f32 = 35.0;
 
 #[derive(Clone)]
 pub struct BitrateControl(Arc<AtomicU32>);
@@ -93,6 +94,39 @@ impl BitrateControl {
 /// platforms so QUIC viewers (`synchronized = false`) resynchronize in 1 RTT.
 pub fn request_loss_recovery(encoder: &Encoder) {
     encoder.keyframe_trigger().request();
+}
+
+/// Returns `true` when the active hardware encoder supports Reference Frame
+/// Invalidation (currently Windows NVENC with driver support).
+pub fn encoder_supports_rfi(encoder: &Encoder) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        encoder.supports_rfi()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = encoder;
+        false
+    }
+}
+
+/// Requests Reference Frame Invalidation (RFI) after `last_good_seq` on encoders
+/// that support it, returning `true` if dispatched to RFI or `false` if the caller
+/// should fall back to an IDR keyframe.
+pub fn request_rfi_recovery(encoder: &Encoder, last_good_seq: u64) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if encoder.supports_rfi() {
+            encoder.rfi_trigger().request_rfi(last_good_seq);
+            return true;
+        }
+        false
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (encoder, last_good_seq);
+        false
+    }
 }
 
 /// Two-window per-peer baseline minimum RTT tracker used by host ABR to detect
@@ -159,7 +193,7 @@ impl PeerRttBaseline {
 }
 
 /// Aggregated congestion signals sampled across active viewers for one ABR tick.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AbrSignal {
     pub rtt_inflated: bool,
     pub tx_bytes_delta: u64,
@@ -169,9 +203,18 @@ pub struct AbrSignal {
     pub datagram_backlog_congested: bool,
     pub fec_erased_delta: u64,
     pub fec_recovered_delta: u64,
+    pub udp_video_active: bool,
+    pub delay_congested: bool,
+    pub queuing_delay_ms: f32,
 }
 
 impl AbrSignal {
+    /// Returns `true` when raw UDP GCC delay-gradient feedback reports severe
+    /// sustained queuing delay (>= 35 ms), warranting immediate ABR backoff.
+    pub const fn is_delay_severely_congested(&self) -> bool {
+        self.delay_congested && self.queuing_delay_ms >= ABR_SEVERE_QUEUING_DELAY_MS
+    }
+
     /// Returns `true` when packet loss exceeds what 0-RTT adaptive FEC cleanly absorbs:
     /// - 2+ unrecoverable FEC erasures in a single tick immediately indicate true loss;
     /// - when FEC recovered every lost packet cleanly with no RTT inflation or send backlog,
@@ -187,6 +230,7 @@ impl AbrSignal {
             && self.fec_erased_delta == 0
             && !self.rtt_inflated
             && !self.datagram_backlog_congested
+            && !self.delay_congested
         {
             return self.lost_packets_delta >= ABR_FEC_PROTECTED_MIN_LOST_PACKETS
                 && self
@@ -200,9 +244,12 @@ impl AbrSignal {
     }
 
     /// Returns `true` for severe single-window congestion that warrants immediate backoff
-    /// without waiting for 2-tick hysteresis (>= 3% loss or >= 4 dropped frames in 200 ms).
+    /// without waiting for 2-tick hysteresis (>= 3% loss, >= 4 dropped frames in 200 ms,
+    /// or severe raw-UDP queuing delay >= 35 ms).
     pub const fn is_severely_congested(&self) -> bool {
-        self.is_loss_congested() || self.queue_drops_delta >= ABR_HEAVY_DROPS_THRESHOLD
+        self.is_loss_congested()
+            || self.queue_drops_delta >= ABR_HEAVY_DROPS_THRESHOLD
+            || self.is_delay_severely_congested()
     }
 
     /// Returns `true` when any ABR congestion signal (severe or soft) is present on this tick.
@@ -211,6 +258,7 @@ impl AbrSignal {
     /// increments it on isolated single-packet losses that FEC recovers in 0-RTT.
     pub const fn is_congested(&self) -> bool {
         self.rtt_inflated
+            || self.delay_congested
             || self.is_loss_congested()
             || self.queue_drops_delta > 0
             || self.datagram_backlog_congested
@@ -278,6 +326,7 @@ pub struct AbrController {
     consecutive_rtt_ticks: u8,
     consecutive_backlog_ticks: u8,
     consecutive_drop_ticks: u8,
+    consecutive_delay_ticks: u8,
 }
 
 impl AbrController {
@@ -302,6 +351,7 @@ impl AbrController {
             consecutive_rtt_ticks: 0,
             consecutive_backlog_ticks: 0,
             consecutive_drop_ticks: 0,
+            consecutive_delay_ticks: 0,
         }
     }
 
@@ -354,6 +404,7 @@ impl AbrController {
         self.consecutive_rtt_ticks = 0;
         self.consecutive_backlog_ticks = 0;
         self.consecutive_drop_ticks = 0;
+        self.consecutive_delay_ticks = 0;
         match mbps {
             Some(mbps) => {
                 let cap = u32::from(mbps.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS)) * 1_000_000;
@@ -419,11 +470,17 @@ impl AbrController {
         } else {
             0
         };
+        self.consecutive_delay_ticks = if signal.delay_congested {
+            self.consecutive_delay_ticks.saturating_add(1)
+        } else {
+            0
+        };
 
         let confirmed_congestion = signal.is_severely_congested()
             || self.consecutive_rtt_ticks >= ABR_HYSTERESIS_TICKS
             || self.consecutive_backlog_ticks >= ABR_HYSTERESIS_TICKS
-            || self.consecutive_drop_ticks >= ABR_HYSTERESIS_TICKS;
+            || self.consecutive_drop_ticks >= ABR_HYSTERESIS_TICKS
+            || self.consecutive_delay_ticks >= ABR_HYSTERESIS_TICKS;
 
         if confirmed_congestion {
             self.in_slow_start = false;
@@ -2060,5 +2117,103 @@ mod tests {
             super::host_latency_us_from_100ns(1_000_000, 1_005_000, 1_200),
             1_200
         );
+    }
+
+    #[test]
+    fn abr_raw_udp_delay_gradient_drives_smooth_backoff_and_recovery() {
+        use std::time::{Duration, Instant};
+
+        let uhd_120 = virtual_format_with(3840, 2160, 120, Codec::Hevc).unwrap();
+        let t0 = Instant::now();
+        let mut abr = super::AbrController::new(uhd_120, Some(80), t0);
+        assert_eq!(abr.applied_bps(), 80_000_000);
+
+        // Isolated single-tick soft delay congestion (12 ms queuing) holds steady via hysteresis.
+        let mut now = t0 + Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    udp_video_active: true,
+                    delay_congested: true,
+                    queuing_delay_ms: 12.0,
+                    ..Default::default()
+                },
+                now,
+            ),
+            None
+        );
+        // Clearing on the next tick resets hysteresis without dropping bitrate.
+        now += Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    udp_video_active: true,
+                    delay_congested: false,
+                    queuing_delay_ms: 2.0,
+                    ..Default::default()
+                },
+                now,
+            ),
+            None
+        );
+        assert_eq!(abr.applied_bps(), 80_000_000);
+
+        // Two consecutive ticks (400 ms) of soft delay congestion confirm congestion -> 0.85x backoff.
+        now += Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    udp_video_active: true,
+                    delay_congested: true,
+                    queuing_delay_ms: 22.0,
+                    ..Default::default()
+                },
+                now,
+            ),
+            None
+        );
+        now += Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    udp_video_active: true,
+                    delay_congested: true,
+                    queuing_delay_ms: 25.0,
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(68_000_000)
+        );
+
+        // Severe queuing spike (>= 35 ms) backs off immediately without waiting for hysteresis.
+        now += Duration::from_millis(250);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    udp_video_active: true,
+                    delay_congested: true,
+                    queuing_delay_ms: 40.0,
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(57_800_000)
+        );
+
+        // Once queuing clears, ABR recovers smoothly back to the 80 Mbps ceiling.
+        for _ in 0..35 {
+            now += Duration::from_millis(200);
+            let _ = abr.update(
+                super::AbrSignal {
+                    udp_video_active: true,
+                    delay_congested: false,
+                    queuing_delay_ms: 1.5,
+                    ..Default::default()
+                },
+                now,
+            );
+        }
+        assert_eq!(abr.applied_bps(), 80_000_000);
     }
 }

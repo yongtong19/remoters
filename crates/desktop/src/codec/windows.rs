@@ -20,4 +20,4 @@ pub use common::{
 };
 pub use mft_decoder::Decoder;
 #[allow(unused_imports)]
-pub use pipeline::{Encoder, KeyframeTrigger};
+pub use pipeline::{Encoder, KeyframeTrigger, RfiTrigger};

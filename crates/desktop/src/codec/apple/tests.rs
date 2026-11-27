@@ -347,6 +347,7 @@ fn hardware_decoder_decodes_h264_and_hevc_over_120_frames_with_zero_copy_and_asy
                 codec,
                 rtp_timestamp: index * 1_500,
                 host_latency_us: 0,
+                rfi_recovery: false,
                 bytes: Arc::from(bytes),
             });
         }
