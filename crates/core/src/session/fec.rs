@@ -110,7 +110,7 @@ fn gf_inv(a: u8) -> u8 {
     GF_EXP[255 - usize::from(GF_LOG[usize::from(a)])]
 }
 
-/// Lazily initialized 256x256 multiplication table for fast branchless slice operations.
+/// Lazily initialized 256x256 multiplication table for fast branchless scalar slice operations.
 fn mul_table() -> &'static [[u8; 256]; 256] {
     static TABLE: OnceLock<Box<[[u8; 256]; 256]>> = OnceLock::new();
     TABLE.get_or_init(|| {
@@ -126,23 +126,293 @@ fn mul_table() -> &'static [[u8; 256]; 256] {
     })
 }
 
-/// Computes `dst[i] ^= coeff * src[i]` across the slice in GF(2^8).
-#[inline]
-fn gf_mul_slice_xor(dst: &mut [u8], src: &[u8], coeff: u8) {
-    debug_assert_eq!(dst.len(), src.len());
-    if coeff == 0 {
-        return;
-    }
-    if coeff == 1 {
-        for (d, &s) in dst.iter_mut().zip(src) {
-            *d ^= s;
+/// Cache-line-friendly 4-bit split lookup tables for a single GF(2^8) coefficient:
+/// `lo[nibble] = coeff * nibble` and `hi[nibble] = coeff * (nibble << 4)`.
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", test))]
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+struct GfSplitRow {
+    lo: [u8; 16],
+    hi: [u8; 16],
+}
+
+/// Lazily initialized 4-bit split multiplication tables (8 KiB total) for SIMD nibble
+/// shuffle (`vqtbl1q_u8` / `_mm_shuffle_epi8` / `_mm256_shuffle_epi8`).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", test))]
+fn split_mul_tables() -> &'static [GfSplitRow; 256] {
+    static TABLES: OnceLock<Box<[GfSplitRow; 256]>> = OnceLock::new();
+    TABLES.get_or_init(|| {
+        let mut tables = Box::new(
+            [GfSplitRow {
+                lo: [0u8; 16],
+                hi: [0u8; 16],
+            }; 256],
+        );
+        for coeff in 1..256usize {
+            let c = coeff as u8;
+            let row = &mut tables[coeff];
+            for nibble in 1..16u8 {
+                row.lo[usize::from(nibble)] = gf_mul(c, nibble);
+                row.hi[usize::from(nibble)] = gf_mul(c, nibble << 4);
+            }
         }
-        return;
+        tables
+    })
+}
+
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64", test))]
+#[inline]
+fn gf_mul_slice_xor_split_scalar(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d ^= lo[usize::from(s & 0x0F)] ^ hi[usize::from(s >> 4)];
     }
+}
+
+#[inline]
+fn gf_mul_slice_xor_scalar(dst: &mut [u8], src: &[u8], coeff: u8) {
     let row = &mul_table()[usize::from(coeff)];
     for (d, &s) in dst.iter_mut().zip(src) {
         *d ^= row[usize::from(s)];
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn gf_mul_slice_xor_neon(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
+    use core::arch::aarch64::{
+        vandq_u8, vdupq_n_u8, veorq_u8, vld1q_u8, vqtbl1q_u8, vshrq_n_u8, vst1q_u8,
+    };
+
+    let len = dst.len().min(src.len());
+    let mut dst_ptr = dst.as_mut_ptr();
+    let mut src_ptr = src.as_ptr();
+    let mut rem = len;
+
+    // SAFETY: `lo` and `hi` are 16-byte arrays valid for 128-bit NEON loads.
+    let (lo_tbl, hi_tbl) = unsafe { (vld1q_u8(lo.as_ptr()), vld1q_u8(hi.as_ptr())) };
+    let mask_lo = vdupq_n_u8(0x0F);
+
+    while rem >= 32 {
+        // SAFETY: `rem >= 32` guarantees `src_ptr` and `dst_ptr` have >= 32 valid bytes.
+        let (s0, s1, d0, d1) = unsafe {
+            (
+                vld1q_u8(src_ptr),
+                vld1q_u8(src_ptr.add(16)),
+                vld1q_u8(dst_ptr),
+                vld1q_u8(dst_ptr.add(16)),
+            )
+        };
+
+        let p0_lo = vqtbl1q_u8(lo_tbl, vandq_u8(s0, mask_lo));
+        let p0_hi = vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(s0));
+        let p1_lo = vqtbl1q_u8(lo_tbl, vandq_u8(s1, mask_lo));
+        let p1_hi = vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(s1));
+
+        let out0 = veorq_u8(d0, veorq_u8(p0_lo, p0_hi));
+        let out1 = veorq_u8(d1, veorq_u8(p1_lo, p1_hi));
+
+        // SAFETY: `rem >= 32` guarantees `dst_ptr` has >= 32 valid writable bytes and
+        // advancing both pointers by 32 stays within or at one-past-end of their slices.
+        unsafe {
+            vst1q_u8(dst_ptr, out0);
+            vst1q_u8(dst_ptr.add(16), out1);
+            src_ptr = src_ptr.add(32);
+            dst_ptr = dst_ptr.add(32);
+        }
+        rem -= 32;
+    }
+
+    if rem >= 16 {
+        // SAFETY: `rem >= 16` guarantees `src_ptr` and `dst_ptr` have >= 16 valid bytes.
+        let (s0, d0) = unsafe { (vld1q_u8(src_ptr), vld1q_u8(dst_ptr)) };
+        let p0_lo = vqtbl1q_u8(lo_tbl, vandq_u8(s0, mask_lo));
+        let p0_hi = vqtbl1q_u8(hi_tbl, vshrq_n_u8::<4>(s0));
+        let out0 = veorq_u8(d0, veorq_u8(p0_lo, p0_hi));
+        // SAFETY: `rem >= 16` guarantees `dst_ptr` has >= 16 valid writable bytes.
+        unsafe {
+            vst1q_u8(dst_ptr, out0);
+        }
+        rem -= 16;
+    }
+
+    if rem > 0 {
+        let tail_start = len - rem;
+        gf_mul_slice_xor_split_scalar(&mut dst[tail_start..len], &src[tail_start..len], lo, hi);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn gf_mul_slice_xor_avx2(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
+    use core::arch::x86_64::{
+        __m128i, __m256i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8,
+        _mm_srli_epi16, _mm_storeu_si128, _mm_xor_si128, _mm256_and_si256,
+        _mm256_broadcastsi128_si256, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_shuffle_epi8,
+        _mm256_srli_epi16, _mm256_storeu_si256, _mm256_xor_si256,
+    };
+
+    let len = dst.len().min(src.len());
+    let mut dst_ptr = dst.as_mut_ptr();
+    let mut src_ptr = src.as_ptr();
+    let mut rem = len;
+
+    // SAFETY: `lo` and `hi` are 16-byte arrays valid for unaligned 128-bit loads.
+    let (lo_128, hi_128) = unsafe {
+        (
+            _mm_loadu_si128(lo.as_ptr().cast::<__m128i>()),
+            _mm_loadu_si128(hi.as_ptr().cast::<__m128i>()),
+        )
+    };
+    let lo_tbl = _mm256_broadcastsi128_si256(lo_128);
+    let hi_tbl = _mm256_broadcastsi128_si256(hi_128);
+    let mask_lo = _mm256_set1_epi8(0x0F);
+
+    while rem >= 32 {
+        // SAFETY: `rem >= 32` guarantees `src_ptr` and `dst_ptr` have >= 32 valid bytes.
+        let (s, d) = unsafe {
+            (
+                _mm256_loadu_si256(src_ptr.cast::<__m256i>()),
+                _mm256_loadu_si256(dst_ptr.cast::<__m256i>()),
+            )
+        };
+
+        let s_lo = _mm256_and_si256(s, mask_lo);
+        let s_hi = _mm256_and_si256(_mm256_srli_epi16::<4>(s), mask_lo);
+        let p_lo = _mm256_shuffle_epi8(lo_tbl, s_lo);
+        let p_hi = _mm256_shuffle_epi8(hi_tbl, s_hi);
+        let out = _mm256_xor_si256(d, _mm256_xor_si256(p_lo, p_hi));
+
+        // SAFETY: `rem >= 32` guarantees `dst_ptr` has >= 32 valid writable bytes and
+        // advancing both pointers by 32 stays within or at one-past-end of their slices.
+        unsafe {
+            _mm256_storeu_si256(dst_ptr.cast::<__m256i>(), out);
+            src_ptr = src_ptr.add(32);
+            dst_ptr = dst_ptr.add(32);
+        }
+        rem -= 32;
+    }
+
+    if rem >= 16 {
+        let mask_lo_128 = _mm_set1_epi8(0x0F);
+        // SAFETY: `rem >= 16` guarantees `src_ptr` and `dst_ptr` have >= 16 valid bytes.
+        let (s, d) = unsafe {
+            (
+                _mm_loadu_si128(src_ptr.cast::<__m128i>()),
+                _mm_loadu_si128(dst_ptr.cast::<__m128i>()),
+            )
+        };
+        let s_lo = _mm_and_si128(s, mask_lo_128);
+        let s_hi = _mm_and_si128(_mm_srli_epi16::<4>(s), mask_lo_128);
+        let p_lo = _mm_shuffle_epi8(lo_128, s_lo);
+        let p_hi = _mm_shuffle_epi8(hi_128, s_hi);
+        let out = _mm_xor_si128(d, _mm_xor_si128(p_lo, p_hi));
+        // SAFETY: `rem >= 16` guarantees `dst_ptr` has >= 16 valid writable bytes.
+        unsafe {
+            _mm_storeu_si128(dst_ptr.cast::<__m128i>(), out);
+        }
+        rem -= 16;
+    }
+
+    if rem > 0 {
+        let tail_start = len - rem;
+        gf_mul_slice_xor_split_scalar(&mut dst[tail_start..len], &src[tail_start..len], lo, hi);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn gf_mul_slice_xor_ssse3(dst: &mut [u8], src: &[u8], lo: &[u8; 16], hi: &[u8; 16]) {
+    use core::arch::x86_64::{
+        __m128i, _mm_and_si128, _mm_loadu_si128, _mm_set1_epi8, _mm_shuffle_epi8, _mm_srli_epi16,
+        _mm_storeu_si128, _mm_xor_si128,
+    };
+
+    let len = dst.len().min(src.len());
+    let mut dst_ptr = dst.as_mut_ptr();
+    let mut src_ptr = src.as_ptr();
+    let mut rem = len;
+
+    // SAFETY: `lo` and `hi` are 16-byte arrays valid for unaligned 128-bit loads.
+    let (lo_tbl, hi_tbl) = unsafe {
+        (
+            _mm_loadu_si128(lo.as_ptr().cast::<__m128i>()),
+            _mm_loadu_si128(hi.as_ptr().cast::<__m128i>()),
+        )
+    };
+    let mask_lo = _mm_set1_epi8(0x0F);
+
+    while rem >= 16 {
+        // SAFETY: `rem >= 16` guarantees `src_ptr` and `dst_ptr` have >= 16 valid bytes.
+        let (s, d) = unsafe {
+            (
+                _mm_loadu_si128(src_ptr.cast::<__m128i>()),
+                _mm_loadu_si128(dst_ptr.cast::<__m128i>()),
+            )
+        };
+        let s_lo = _mm_and_si128(s, mask_lo);
+        let s_hi = _mm_and_si128(_mm_srli_epi16::<4>(s), mask_lo);
+        let p_lo = _mm_shuffle_epi8(lo_tbl, s_lo);
+        let p_hi = _mm_shuffle_epi8(hi_tbl, s_hi);
+        let out = _mm_xor_si128(d, _mm_xor_si128(p_lo, p_hi));
+
+        // SAFETY: `rem >= 16` guarantees `dst_ptr` has >= 16 valid writable bytes and
+        // advancing both pointers by 16 stays within or at one-past-end of their slices.
+        unsafe {
+            _mm_storeu_si128(dst_ptr.cast::<__m128i>(), out);
+            src_ptr = src_ptr.add(16);
+            dst_ptr = dst_ptr.add(16);
+        }
+        rem -= 16;
+    }
+
+    if rem > 0 {
+        let tail_start = len - rem;
+        gf_mul_slice_xor_split_scalar(&mut dst[tail_start..len], &src[tail_start..len], lo, hi);
+    }
+}
+
+/// Computes `dst[i] ^= coeff * src[i]` across the slice in GF(2^8).
+#[inline]
+fn gf_mul_slice_xor(dst: &mut [u8], src: &[u8], coeff: u8) {
+    debug_assert_eq!(dst.len(), src.len());
+    let len = dst.len().min(src.len());
+    if coeff == 0 || len == 0 {
+        return;
+    }
+    if coeff == 1 {
+        for (d, &s) in dst[..len].iter_mut().zip(&src[..len]) {
+            *d ^= s;
+        }
+        return;
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        if len >= 16 && std::arch::is_aarch64_feature_detected!("neon") {
+            let row = &split_mul_tables()[usize::from(coeff)];
+            // SAFETY: NEON support verified above; `dst` and `src` are valid non-overlapping slices.
+            unsafe { gf_mul_slice_xor_neon(&mut dst[..len], &src[..len], &row.lo, &row.hi) };
+            return;
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        if len >= 32 && std::arch::is_x86_feature_detected!("avx2") {
+            let row = &split_mul_tables()[usize::from(coeff)];
+            // SAFETY: AVX2 support verified at runtime via `is_x86_feature_detected!`.
+            unsafe { gf_mul_slice_xor_avx2(&mut dst[..len], &src[..len], &row.lo, &row.hi) };
+            return;
+        }
+        if len >= 16 && std::arch::is_x86_feature_detected!("ssse3") {
+            let row = &split_mul_tables()[usize::from(coeff)];
+            // SAFETY: SSSE3 support verified at runtime via `is_x86_feature_detected!`.
+            unsafe { gf_mul_slice_xor_ssse3(&mut dst[..len], &src[..len], &row.lo, &row.hi) };
+            return;
+        }
+    }
+
+    gf_mul_slice_xor_scalar(&mut dst[..len], &src[..len], coeff);
 }
 
 /// Cauchy parity matrix entry `P[parity_idx][data_idx] = 1 / ((k + parity_idx) ^ data_idx)`.
@@ -1530,5 +1800,120 @@ mod tests {
         t += Duration::from_millis(100);
         ctrl.record_viewer_feedback(1, 0, 4, 40, t); // 10% shard loss -> target ~25%
         assert!(ctrl.parity_ratio() >= 0.24 && ctrl.parity_ratio() <= MAX_PARITY_RATIO);
+    }
+
+    #[test]
+    fn gf_mul_slice_xor_matches_naive_scalar_all_coeffs_lengths_and_unaligned() {
+        const LENGTHS: &[usize] = &[0, 1, 2, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 1200, 1397];
+        const CANARY_BEFORE: u8 = 0xA5;
+        const CANARY_AFTER: u8 = 0x5A;
+
+        // 1. Exhaustively verify split tables match `gf_mul` for all 256x256 inputs.
+        let split_tables = split_mul_tables();
+        for coeff in 0..=255u8 {
+            let row = &split_tables[usize::from(coeff)];
+            for val in 0..=255u8 {
+                let split = row.lo[usize::from(val & 0x0F)] ^ row.hi[usize::from(val >> 4)];
+                assert_eq!(
+                    split,
+                    gf_mul(coeff, val),
+                    "split table mismatch for coeff={coeff}, val={val}"
+                );
+            }
+        }
+
+        // 2. Exhaustive bit-for-bit equivalence across all 256 coefficients, diverse lengths,
+        //    both aligned and unaligned sub-slices (`&buf[1..]`), with non-zero initial `dst`
+        //    and canary guard bytes.
+        let max_len = *LENGTHS.iter().max().unwrap();
+        let base_src = synthetic_payload(max_len + 4, 41);
+        let base_dst = synthetic_payload(max_len + 4, 83);
+
+        for &len in LENGTHS {
+            for &offset in &[0usize, 1usize] {
+                let src = &base_src[offset..offset + len];
+                let init_dst = &base_dst[offset..offset + len];
+
+                for coeff in 0..=255u8 {
+                    let mut expected = init_dst.to_vec();
+                    for (d, &s) in expected.iter_mut().zip(src) {
+                        *d ^= gf_mul(coeff, s);
+                    }
+
+                    // Surround the target sub-slice with canary bytes to verify no OOB writes.
+                    let mut actual_buf = vec![CANARY_BEFORE; offset + len + 2];
+                    actual_buf[offset..offset + len].copy_from_slice(init_dst);
+                    actual_buf[offset + len] = CANARY_AFTER;
+
+                    gf_mul_slice_xor(&mut actual_buf[offset..offset + len], src, coeff);
+
+                    assert_eq!(
+                        &actual_buf[offset..offset + len],
+                        expected.as_slice(),
+                        "gf_mul_slice_xor mismatch: coeff={coeff}, len={len}, offset={offset}"
+                    );
+                    if offset > 0 {
+                        assert_eq!(actual_buf[offset - 1], CANARY_BEFORE);
+                    }
+                    assert_eq!(actual_buf[offset + len], CANARY_AFTER);
+                }
+            }
+        }
+
+        // 3. Directly exercise architecture-specific SIMD kernels across all lengths
+        //    (including `< 16` tails) and unaligned offsets.
+        for &len in LENGTHS {
+            let src = &base_src[1..1 + len];
+            let init_dst = &base_dst[1..1 + len];
+            for coeff in [0u8, 1, 2, 7, 17, 127, 128, 255] {
+                let mut expected = init_dst.to_vec();
+                for (d, &s) in expected.iter_mut().zip(src) {
+                    *d ^= gf_mul(coeff, s);
+                }
+                let row = &split_tables[usize::from(coeff)];
+
+                #[cfg(target_arch = "aarch64")]
+                if std::arch::is_aarch64_feature_detected!("neon") {
+                    let mut actual = vec![CANARY_BEFORE; len + 2];
+                    actual[1..1 + len].copy_from_slice(init_dst);
+                    actual[1 + len] = CANARY_AFTER;
+                    // SAFETY: NEON support verified above.
+                    unsafe {
+                        gf_mul_slice_xor_neon(&mut actual[1..1 + len], src, &row.lo, &row.hi);
+                    }
+                    assert_eq!(&actual[1..1 + len], expected.as_slice());
+                    assert_eq!(actual[0], CANARY_BEFORE);
+                    assert_eq!(actual[1 + len], CANARY_AFTER);
+                }
+
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("avx2") {
+                    let mut actual = vec![CANARY_BEFORE; len + 2];
+                    actual[1..1 + len].copy_from_slice(init_dst);
+                    actual[1 + len] = CANARY_AFTER;
+                    // SAFETY: AVX2 support verified above.
+                    unsafe {
+                        gf_mul_slice_xor_avx2(&mut actual[1..1 + len], src, &row.lo, &row.hi);
+                    }
+                    assert_eq!(&actual[1..1 + len], expected.as_slice());
+                    assert_eq!(actual[0], CANARY_BEFORE);
+                    assert_eq!(actual[1 + len], CANARY_AFTER);
+                }
+
+                #[cfg(target_arch = "x86_64")]
+                if std::arch::is_x86_feature_detected!("ssse3") {
+                    let mut actual = vec![CANARY_BEFORE; len + 2];
+                    actual[1..1 + len].copy_from_slice(init_dst);
+                    actual[1 + len] = CANARY_AFTER;
+                    // SAFETY: SSSE3 support verified above.
+                    unsafe {
+                        gf_mul_slice_xor_ssse3(&mut actual[1..1 + len], src, &row.lo, &row.hi);
+                    }
+                    assert_eq!(&actual[1..1 + len], expected.as_slice());
+                    assert_eq!(actual[0], CANARY_BEFORE);
+                    assert_eq!(actual[1 + len], CANARY_AFTER);
+                }
+            }
+        }
     }
 }
