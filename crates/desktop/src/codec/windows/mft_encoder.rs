@@ -41,17 +41,16 @@ use super::common::{
     MF_VIDEO_TRANSFER_MATRIX_BT2020_10, VideoDevice, enumerate_mfts, pack_u64,
 };
 
-/// Tightened strict 2-frame MFT VBV buffer in bytes (`bitrate` is bits/sec).
+/// Multi-frame MFT VBV buffer in bytes (`bitrate` is bits/sec): 5 frames clamped to `64..=512 KiB`.
 pub(super) fn mft_vbv_buffer_bytes(bitrate: u32, fps: u32) -> u32 {
     let fps = u64::from(fps.max(1));
-    let bytes = (u64::from(bitrate) / fps) * 2 / 8;
-    (bytes as u32).clamp(48 * 1024, 384 * 1024)
+    let bytes = (u64::from(bitrate) / fps) * 5 / 8;
+    (bytes as u32).clamp(64 * 1024, 512 * 1024)
 }
 
-/// Tightened MFT peak bitrate (1.2x mean bitrate) to prevent burst explosions
-/// when motion resumes after a static desktop period.
+/// MFT peak bitrate (1.5x mean bitrate, capped at 150 Mbps) to preserve sharp UI edges on sudden changes.
 pub(super) fn mft_max_bitrate(bitrate: u32) -> u32 {
-    bitrate.saturating_add(bitrate / 5)
+    (u64::from(bitrate).saturating_mul(3) / 2).min(150_000_000) as u32
 }
 
 pub(super) struct EventQueueState {

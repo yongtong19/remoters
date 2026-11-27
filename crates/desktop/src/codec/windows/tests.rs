@@ -40,18 +40,19 @@ use super::{
 };
 
 #[test]
-fn mft_vbv_and_max_bitrate_stay_tight() {
-    // 20 Mbps @ 60 fps => (20M / 60) * 2 / 8 = 83,333 bytes (vs old 625 KB 250ms VBV)
-    assert_eq!(mft_vbv_buffer_bytes(20_000_000, 60), 83_333);
-    // 50 Mbps @ 60 fps => 208,333 bytes
-    assert_eq!(mft_vbv_buffer_bytes(50_000_000, 60), 208_333);
-    // Floor clamp at 48 KiB
-    assert_eq!(mft_vbv_buffer_bytes(5_000_000, 120), 48 * 1024);
-    // Ceiling clamp at 384 KiB
-    assert_eq!(mft_vbv_buffer_bytes(150_000_000, 60), 384 * 1024);
-    // Peak ratio tightened from 1.5x to 1.2x
-    assert_eq!(mft_max_bitrate(20_000_000), 24_000_000);
-    assert_eq!(mft_max_bitrate(50_000_000), 60_000_000);
+fn mft_vbv_and_max_bitrate_headroom() {
+    // 20 Mbps @ 60 fps => (20M / 60) * 5 / 8 = 208,333 bytes
+    assert_eq!(mft_vbv_buffer_bytes(20_000_000, 60), 208_333);
+    // 50 Mbps @ 60 fps => 520,833 -> clamped to 512 KiB
+    assert_eq!(mft_vbv_buffer_bytes(50_000_000, 60), 512 * 1024);
+    // Floor clamp at 64 KiB
+    assert_eq!(mft_vbv_buffer_bytes(5_000_000, 120), 64 * 1024);
+    // Ceiling clamp at 512 KiB
+    assert_eq!(mft_vbv_buffer_bytes(150_000_000, 60), 512 * 1024);
+    // Peak ratio 1.5x (capped at 150 Mbps)
+    assert_eq!(mft_max_bitrate(20_000_000), 30_000_000);
+    assert_eq!(mft_max_bitrate(50_000_000), 75_000_000);
+    assert_eq!(mft_max_bitrate(120_000_000), 150_000_000);
     assert_eq!(STATIC_KEEPALIVE_INTERVAL, Duration::from_millis(200));
 }
 
@@ -108,7 +109,7 @@ fn nvenc_direct_hardware_encode_probe() {
         ) {
             Ok(mut enc) => {
                 let mut got_idr = false;
-                enc.encode_texture(&tex, DXGI_FORMAT_NV12.0, 0, 166_666, true, |bytes, _| {
+                enc.encode_texture(&tex, DXGI_FORMAT_NV12.0, 0, 166_666, true, |bytes, _, _| {
                     let unit = AccessUnit::from_annex_b(codec, 0, bytes.to_vec().into())
                         .expect("NVENC IDR access unit should parse cleanly");
                     assert!(
@@ -128,7 +129,7 @@ fn nvenc_direct_hardware_encode_probe() {
                     166_666,
                     166_666,
                     false,
-                    |bytes, _| {
+                    |bytes, _, _| {
                         let _ = AccessUnit::from_annex_b(codec, 1, bytes.to_vec().into())
                             .expect("NVENC P-frame access unit should parse cleanly");
                         got_p = true;
@@ -521,7 +522,7 @@ fn nvenc_direct_hardware_encode_supports_non_16_9_mobile_resolutions() {
             ) {
                 Ok(mut enc) => {
                     let mut got_idr = false;
-                    enc.encode_texture(&nv12, DXGI_FORMAT_NV12.0, 0, 166_666, true, |bytes, _| {
+                    enc.encode_texture(&nv12, DXGI_FORMAT_NV12.0, 0, 166_666, true, |bytes, _, _| {
                         let unit = AccessUnit::from_annex_b(codec, 0, bytes.to_vec().into())
                             .expect("non-16:9 NVENC IDR access unit should parse cleanly");
                         assert!(unit.is_random_access());
@@ -746,7 +747,7 @@ fn nvenc_hdr_p010_encode_probe() {
             Ok(mut enc) => {
                 assert!(enc.uses_p010(), "expected P010 enabled for HDR {codec:?}");
                 let mut got_idr = false;
-                enc.encode_texture(&tex, DXGI_FORMAT_P010.0, 0, 166_666, true, |bytes, _| {
+                enc.encode_texture(&tex, DXGI_FORMAT_P010.0, 0, 166_666, true, |bytes, _, _| {
                     let unit = AccessUnit::from_annex_b(codec, 0, bytes.to_vec().into())
                         .expect("NVENC HDR P010 IDR access unit should parse cleanly");
                     assert!(unit.is_random_access());
@@ -762,7 +763,7 @@ fn nvenc_hdr_p010_encode_probe() {
                     166_666,
                     166_666,
                     false,
-                    |bytes, _| {
+                    |bytes, _, _| {
                         let _ = AccessUnit::from_annex_b(codec, 1, bytes.to_vec().into())
                             .expect("NVENC HDR P010 P-frame access unit should parse cleanly");
                         got_p = true;

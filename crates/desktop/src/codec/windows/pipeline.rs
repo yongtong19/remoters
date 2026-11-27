@@ -61,7 +61,7 @@ use super::{
     d3d_convert::SurfaceConverter,
     mft_encoder::{MftBackend, apply_bitrate_settings, set_codec_u32},
     nvenc::NvencEncoder,
-    nvenc_ffi::{WinEncoderPreference, env_encoder_preference},
+    nvenc_ffi::{NvencFrameInfo, WinEncoderPreference, env_encoder_preference},
 };
 
 /// Idle interval for static-screen keepalive P-frames (~5 fps) so encoder VBV,
@@ -790,14 +790,16 @@ impl NativeEncoder {
                 self.active_bitrate = target_bitrate;
             }
             let force_keyframe = self.keyframe;
+            let mut last_info = NvencFrameInfo::default();
             nv.encode_texture(
                 &tex,
                 dxgi_fmt,
                 frame.time,
                 duration,
                 force_keyframe,
-                |slice, out_time| {
+                |slice, out_time, info| {
                     encode_elapsed = submit_at.elapsed();
+                    last_info = info;
                     let encode_us = encode_elapsed.as_micros().min(u128::from(u32::MAX)) as u32;
                     let host_latency_us = host_latency_us_from_100ns(
                         query_qpc_100ns(),
@@ -810,6 +812,7 @@ impl NativeEncoder {
                     }
                 },
             )?;
+            let _ = last_info;
         }
 
         self.keyframe = false;

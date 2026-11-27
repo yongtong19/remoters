@@ -113,6 +113,16 @@ impl NvencApiVersions {
 // Encoder Selection & Rate-Control Helpers
 // ---------------------------------------------------------------------------
 
+/// Per-frame encoded output telemetry captured from `NV_ENC_LOCK_BITSTREAM`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NvencFrameInfo {
+    pub bytes: usize,
+    pub pic_type: u32,
+    pub avg_qp: u32,
+    pub intra_mb: u32,
+    pub inter_mb: u32,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WinEncoderPreference {
     Auto,
@@ -133,15 +143,102 @@ pub fn env_encoder_preference() -> WinEncoderPreference {
     parse_encoder_preference(val.as_deref())
 }
 
-/// Sunshine-grade Single-Frame VBV in bits: `(bitrate / fps) * 1.25`.
-/// Keeps per-frame burst size tightly bounded even after static desktop periods.
-pub fn nvenc_single_frame_vbv_bits(bitrate: u32, fps: u32) -> u32 {
+pub fn parse_nvenc_intra_refresh(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|v| matches!(v, "1" | "true" | "TRUE" | "yes" | "on"))
+}
+
+pub fn env_nvenc_intra_refresh() -> bool {
+    let val = std::env::var("REMOTERS_NVENC_INTRA_REFRESH").ok();
+    parse_nvenc_intra_refresh(val.as_deref())
+}
+
+pub fn parse_nvenc_preset(value: Option<&str>) -> (&'static str, NvGuid) {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("p1") => ("p1", NV_ENC_PRESET_P1_GUID),
+        Some(v) if v.eq_ignore_ascii_case("p4") => ("p4", NV_ENC_PRESET_P4_GUID),
+        _ => ("p2", NV_ENC_PRESET_P2_GUID),
+    }
+}
+
+pub fn env_nvenc_preset() -> (&'static str, NvGuid) {
+    let val = std::env::var("REMOTERS_NVENC_PRESET").ok();
+    parse_nvenc_preset(val.as_deref())
+}
+
+pub fn parse_nvenc_rc_mode(value: Option<&str>) -> (&'static str, u32) {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("cbr") => ("cbr", NV_ENC_PARAMS_RC_CBR),
+        _ => ("vbr", NV_ENC_PARAMS_RC_VBR),
+    }
+}
+
+pub fn env_nvenc_rc_mode() -> (&'static str, u32) {
+    let val = std::env::var("REMOTERS_NVENC_RC").ok();
+    parse_nvenc_rc_mode(val.as_deref())
+}
+
+pub fn parse_nvenc_multipass(value: Option<&str>) -> (&'static str, u32) {
+    match value.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("disabled") => {
+            ("off", NV_ENC_MULTI_PASS_DISABLED)
+        }
+        Some(v) if v.eq_ignore_ascii_case("full") => ("full", NV_ENC_TWO_PASS_FULL_RESOLUTION),
+        _ => ("quarter", NV_ENC_TWO_PASS_QUARTER_RESOLUTION),
+    }
+}
+
+pub fn env_nvenc_multipass() -> (&'static str, u32) {
+    let val = std::env::var("REMOTERS_NVENC_MULTIPASS").ok();
+    parse_nvenc_multipass(val.as_deref())
+}
+
+pub fn parse_nvenc_vbv_kb(value: Option<&str>) -> Option<u32> {
+    value
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|kb| kb.clamp(64, 1024))
+}
+
+pub fn env_nvenc_vbv_kb() -> Option<u32> {
+    let val = std::env::var("REMOTERS_NVENC_VBV_KB").ok();
+    parse_nvenc_vbv_kb(val.as_deref())
+}
+
+/// Multi-frame VBV buffer in bits: `max(bitrate / 12, 5 * frame_bits)` clamped to
+/// `64 KiB..=512 KiB` (`524_288..=4_194_304` bits).
+///
+/// Gives NVENC ~5–7 frames of burst headroom for sudden popups, scene cuts, and IDR
+/// frames without starving macroblocks, while staying well within the 4-block FEC
+/// datagram envelope (~750 KiB).
+pub fn nvenc_vbv_buffer_bits(bitrate: u32, fps: u32) -> u32 {
     let fps = u64::from(fps.max(1));
-    let frame_bits = u64::from(bitrate) / fps;
-    let vbv = frame_bits.saturating_mul(5) / 4;
-    let min_vbv = 64 * 1024u64;
-    let max_vbv = u64::from(bitrate).max(min_vbv);
-    vbv.clamp(min_vbv, max_vbv) as u32
+    let br = u64::from(bitrate);
+    let frame_bits = br / fps;
+    let target = (br / 12).max(frame_bits.saturating_mul(5));
+    let min_vbv = 64 * 1024 * 8u64;
+    let max_vbv = 512 * 1024 * 8u64;
+    target.clamp(min_vbv, max_vbv) as u32
+}
+
+pub fn nvenc_effective_vbv_bits(bitrate: u32, fps: u32, override_kb: Option<u32>) -> u32 {
+    match override_kb {
+        Some(kb) => kb.clamp(64, 1024).saturating_mul(1024 * 8),
+        None => nvenc_vbv_buffer_bits(bitrate, fps),
+    }
+}
+
+/// Peak bitrate ceiling for NVENC rate control: 1.5x average bitrate (capped at
+/// 150 Mbps) in VBR mode so transient popups and motion spikes keep crisp edges,
+/// or 1.0x in strict CBR mode.
+pub fn nvenc_max_bitrate(bitrate: u32, rc_mode: u32) -> u32 {
+    if rc_mode == NV_ENC_PARAMS_RC_VBR {
+        (u64::from(bitrate).saturating_mul(3) / 2).min(150_000_000) as u32
+    } else {
+        bitrate
+    }
 }
 
 /// Computes periodic intra-refresh `(period_frames, count_frames)` for the
@@ -276,13 +373,17 @@ pub const NV_ENC_BUFFER_FORMAT_ARGB: u32 = 0x0100_0000;
 pub const NV_ENC_BUFFER_FORMAT_ABGR10: u32 = 0x2000_0000;
 
 // NV_ENC_TUNING_INFO
+pub const NV_ENC_TUNING_INFO_LOW_LATENCY: u32 = 2;
 pub const NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY: u32 = 3;
 
 // NV_ENC_PARAMS_RC_MODE
+pub const NV_ENC_PARAMS_RC_VBR: u32 = 1;
 pub const NV_ENC_PARAMS_RC_CBR: u32 = 2;
 
 // NV_ENC_MULTI_PASS
 pub const NV_ENC_MULTI_PASS_DISABLED: u32 = 0;
+pub const NV_ENC_TWO_PASS_QUARTER_RESOLUTION: u32 = 1;
+pub const NV_ENC_TWO_PASS_FULL_RESOLUTION: u32 = 2;
 
 // NV_ENC_PARAMS_FRAME_FIELD_MODE
 pub const NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME: u32 = 1;
@@ -1024,14 +1125,40 @@ mod tests {
     }
 
     #[test]
-    fn single_frame_vbv_and_intra_refresh_calculations() {
-        let vbv_4k60 = nvenc_single_frame_vbv_bits(50_000_000, 60);
-        assert_eq!(vbv_4k60, (50_000_000u64 / 60 * 5 / 4) as u32);
+    fn vbv_buffer_multipass_and_intra_refresh_calculations() {
+        // 4K 120 Hz @ 72.5 Mbps -> 5 * (72.5M / 120) < bitrate/12 (~6.04 Mb = 737 KiB) -> clamped to 512 KiB
+        assert_eq!(nvenc_vbv_buffer_bits(72_500_000, 120), 512 * 1024 * 8);
+        // 4K 60 Hz @ 50 Mbps -> max(50M/12, 5*50M/60) = 4,166,666 bits (~509 KiB < 512 KiB ceiling)
+        assert_eq!(
+            nvenc_vbv_buffer_bits(50_000_000, 60),
+            (50_000_000u64 * 5 / 60) as u32
+        );
+        // 1080p 60 Hz @ 20 Mbps -> max(20M/12, 5*20M/60) = 1,666,666 bits (~203 KiB)
+        assert_eq!(
+            nvenc_vbv_buffer_bits(20_000_000, 60),
+            (20_000_000u64 * 5 / 60) as u32
+        );
+        // Low bitrate floor clamps to 64 KiB
+        assert_eq!(nvenc_vbv_buffer_bits(5_000_000, 120), 64 * 1024 * 8);
 
-        let vbv_1080p60 = nvenc_single_frame_vbv_bits(20_000_000, 60);
-        assert_eq!(vbv_1080p60, (20_000_000u64 / 60 * 5 / 4) as u32);
+        // VBV override clamp (64..=1024 KiB)
+        assert_eq!(
+            nvenc_effective_vbv_bits(50_000_000, 60, Some(32)),
+            64 * 1024 * 8
+        );
+        assert_eq!(
+            nvenc_effective_vbv_bits(50_000_000, 60, Some(768)),
+            768 * 1024 * 8
+        );
+        assert_eq!(
+            nvenc_effective_vbv_bits(50_000_000, 60, Some(4096)),
+            1024 * 1024 * 8
+        );
 
-        assert_eq!(nvenc_single_frame_vbv_bits(1_000_000, 120), 64 * 1024);
+        // VBR 1.5x peak ceiling (capped at 150 Mbps) vs CBR 1.0x
+        assert_eq!(nvenc_max_bitrate(72_500_000, NV_ENC_PARAMS_RC_VBR), 108_750_000);
+        assert_eq!(nvenc_max_bitrate(120_000_000, NV_ENC_PARAMS_RC_VBR), 150_000_000);
+        assert_eq!(nvenc_max_bitrate(72_500_000, NV_ENC_PARAMS_RC_CBR), 72_500_000);
 
         let (p60, c60) = nvenc_intra_refresh_params(60);
         assert_eq!((p60, c60), (240, 30));
@@ -1039,6 +1166,42 @@ mod tests {
         assert_eq!((p120, c120), (480, 60));
         assert!(c60 > 0 && c60 < p60);
         assert!(c120 > 0 && c120 < p120);
+    }
+
+    #[test]
+    fn nvenc_env_parsers_default_cleanly_and_accept_overrides() {
+        assert!(!parse_nvenc_intra_refresh(None));
+        assert!(!parse_nvenc_intra_refresh(Some("0")));
+        assert!(parse_nvenc_intra_refresh(Some("1")));
+        assert!(parse_nvenc_intra_refresh(Some("true")));
+
+        assert_eq!(parse_nvenc_preset(None), ("p2", NV_ENC_PRESET_P2_GUID));
+        assert_eq!(parse_nvenc_preset(Some("P1")), ("p1", NV_ENC_PRESET_P1_GUID));
+        assert_eq!(parse_nvenc_preset(Some("p4")), ("p4", NV_ENC_PRESET_P4_GUID));
+
+        assert_eq!(parse_nvenc_rc_mode(None), ("vbr", NV_ENC_PARAMS_RC_VBR));
+        assert_eq!(
+            parse_nvenc_rc_mode(Some("CBR")),
+            ("cbr", NV_ENC_PARAMS_RC_CBR)
+        );
+
+        assert_eq!(
+            parse_nvenc_multipass(None),
+            ("quarter", NV_ENC_TWO_PASS_QUARTER_RESOLUTION)
+        );
+        assert_eq!(
+            parse_nvenc_multipass(Some("off")),
+            ("off", NV_ENC_MULTI_PASS_DISABLED)
+        );
+        assert_eq!(
+            parse_nvenc_multipass(Some("full")),
+            ("full", NV_ENC_TWO_PASS_FULL_RESOLUTION)
+        );
+
+        assert_eq!(parse_nvenc_vbv_kb(None), None);
+        assert_eq!(parse_nvenc_vbv_kb(Some("abc")), None);
+        assert_eq!(parse_nvenc_vbv_kb(Some("512")), Some(512));
+        assert_eq!(parse_nvenc_vbv_kb(Some("16")), Some(64));
     }
 
     #[test]
