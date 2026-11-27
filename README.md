@@ -1,55 +1,100 @@
-# Remoters
+# Remote.rs
 
-Mac 和 Windows 共用一套 Rust 桌面客户端。两端都有 **Connect**（主控）和 **Share**（被控）入口，可在同一局域网内通过 IPv4 直连。
+Rust 编写的跨平台低延迟远程桌面系统（仓库与核心 crate 名为 `remoters`）。桌面端在 macOS、Windows 和 Ubuntu 共用同一套 Rust + GPUI 客户端，同时提供 **共享**（被控）和 **连接**（主控）能力；另提供 Android 客户端、Web PWA 浏览器主控端，以及可选的自托管账号与信令服务。
 
 ## 使用方式
 
-1. 在被控电脑打开 **Share**，选择与主控电脑同网的 IPv4 地址和要共享的显示器，点 **Start sharing**。勾选 **View only** 可只共享画面。
-2. 在主控电脑打开 **Connect**，填入被控端显示的地址和配对码，点 **Connect**。默认端口为 `47821`。
-3. 点击会话顶部的 **Session** 展开悬浮菜单。要发送鼠标和键盘输入，点击 **Take control**。按 `Ctrl + Alt/Option + Esc` 或移出窗口焦点即可释放输入。
-4. 被控端点击 **Stop sharing** 可结束共享。配对码在每次重新开始共享时更新。
+### 局域网 / VPN 直连
 
-macOS 14 或更新版本作为被控端时，需要在系统设置中允许屏幕录制。启用键鼠控制还需要辅助功能权限。两台设备都需要保持登录。连接超时时，检查被控端防火墙是否允许 Remoters 接收局域网 UDP 流量。桌面端的配对、画面和输入共用选定的 UDP 端口（默认 47821）。
+1. 在被控电脑打开 **共享**，选择与主控端互通的本地或 VPN IPv4 地址、端口（默认 `47821`）以及要共享的显示器，按需开启 **仅观看** 或 **隐私屏保**，点击 **开始共享**。
+2. 在主控电脑打开 **连接**，填入被控端地址（如 `192.168.1.20:47821`）和配对码，或在左侧 **附近设备** 中直接选择局域网广播发现的设备，点击 **连接**。
+3. 进入会话后，点击画面右上角的 **控制** 胶囊展开控制中心：点击 **接管控制** 发送键盘和鼠标输入；按 `Ctrl + Alt/Option + Esc` 或移出窗口焦点即可释放输入；按 `Ctrl + Alt/Option + H` 可隐藏或恢复控制中心。
+4. 被控端点击 **停止共享** 即可结束会话。每次重新开始共享都会生成新的临时 TLS 身份和配对码。
 
-两端需要系统提供的 H.264 硬件编解码。Windows 被控端使用 Windows Graphics Capture，需要 Windows 10 1903 或更新版本。
+### 账号同步与浏览器访问
 
-已有的物理和虚拟显示器都会出现在 **Display** 列表中。选择 **New virtual display · 4K** 可创建 3840 × 2160、60 Hz 的虚拟屏，停止共享时移除。macOS 创建虚拟屏依赖 CoreGraphics 的非公开接口。Windows 创建虚拟屏需要已安装、协议兼容的 [SudoVDA](https://github.com/SudoMaker/SudoVDA) 驱动，显示模式需为扩展。如果已经有其他驱动创建的虚拟屏，可以直接选择该屏。
+- **账号同步**：部署并登录 `remoters-server` 后，名下在线设备的共享地址与配对状态会同步到 **我的设备**，可直接一键发起连接。
+- **Web PWA 主控**：桌面端在开启 QUIC 共享的同时，默认会在 `port + 1`（如 `47822`）启动轻量 HTTP/1.1 信令与静态 PWA 服务（仅支持 SDR 下的 H.264 / HEVC）。
+
+## 主要功能
+
+- **多会话与多主控**：主控端支持多标签页同时连接多台主机（1 对 N）；被控端支持多设备同时观看（N 对 1），可在 **同时操作** 与 **单主控** 模式间切换。
+- **硬件编解码与动态切换**：支持 H.264、HEVC 与 AV1（依据两端硬件能力自动协商，支持 10-bit HDR10），支持 30–120 FPS（最高 3840 × 2160）；默认 60 FPS 档位对应 20 / 35 / 50 Mbps，也可手动指定 5–150 Mbps，并支持在会话中实时切换分辨率、最大帧率与码率。
+- **虚拟显示器与自适应分辨率**：可选 **匹配来宾（自适应）** 或固定预设分辨率，停止共享后自动清理或恢复。macOS 通过 CoreGraphics 非公开接口创建 HiDPI 虚拟屏；Windows 需安装协议兼容的 [SudoVDA](https://github.com/SudoMaker/SudoVDA) 驱动；Linux 支持动态切换主显示器模式。
+- **隐私屏保**：启用后在远程来宾连接期间自动黑屏保护本机物理显示器（支持 Windows、macOS、Linux），断开后恢复。
+- **外设与协同**：支持双向剪贴板同步（文本与图片）、文件拖拽发送至主机下载目录、系统音频转发、手柄转发，以及 **本地** / **远程原生**（同步主机自定义光标位图）两种光标模式。
+- **传输与界面**：QUIC 传输集成 GF(2^8) 前向纠错（FEC）与拥塞控制，提供 **低延迟** 与 **平滑** 两种帧同步策略；界面支持 6 种语言（EN / 中文 / ES / FR / JA / KO）及浅色 / 深色主题切换。
+
+## 平台要求
+
+- **macOS 14+**：基于 ScreenCaptureKit 与 VideoToolbox。作为被控端需在系统设置中授予「屏幕录制」和「辅助功能」权限，且两端设备需保持登录状态。
+- **Windows 10 1903+**：基于 DXGI Desktop Duplication / Windows Graphics Capture 与 Media Foundation / NVENC。创建虚拟显示器需安装 [SudoVDA](https://github.com/SudoMaker/SudoVDA) 驱动。
+- **Ubuntu 22.04 / 24.04**：支持 X11 与 Wayland（GPUI Vulkan 渲染、PipeWire / Portal / `xcap` 采集、`libei` / `enigo` 输入、`ffmpeg` 软硬件编解码含 NVENC/CUVID、PipeWire/PulseAudio 音频、`/dev/uinput` 手柄），依赖与权限配置见 [packaging/linux/README.md](packaging/linux/README.md)。
+- **Android 8.0+（API 26）**：主控端支持 `arm64-v8a` 与 `armeabi-v7a`，支持触摸/鼠标模式切换与 PC 虚拟键盘浮层。
+- **网络与防火墙**：桌面端配对、画面、键鼠、音频与辅助通道共用选定的 UDP 端口（默认 `47821`），WebRTC 本地信令使用 `port + 1`。连接超时请检查被控端防火墙是否放行局域网 UDP 流量。
 
 ## 当前实现
 
-| 部分 | 代码与职责 |
+| 模块 | 职责与说明 |
 | --- | --- |
-| `crates/core/src/network` | 地址校验、证书指纹和随机配对口令，以及供 WebRTC 使用的 HTTPS 信令。 |
-| `crates/core/src/session/quic.rs` | 桌面直连使用 Quinn。视频每帧一个单向流，关键输入走可靠流，鼠标移动走数据报。 |
-| `crates/core/src/webrtc` | 保留 str0m 视频轨和 DataChannel，供后续浏览器主控接入。 |
-| `crates/core/src/video` | 编码格式、Annex B 码流和访问单元。 |
-| `crates/desktop` | Rust + GPUI。Mac、Windows 共用同一个 UI 和主控/被控逻辑。 |
-| 平台适配 | macOS 用 ScreenCaptureKit 和 VideoToolbox，Windows 用 Windows Graphics Capture 和 Media Foundation。画面通过 Metal 或 D3D11 交给 GPUI。键鼠通过系统输入接口注入。 |
+| `crates/core` | 共享核心：局域网广播发现与地址校验（`network`）、基于 Quinn 的 QUIC 会话及 GF(2^8) FEC / 拥塞控制（`session`）、str0m WebRTC 媒体轨与 DataChannel（`webrtc`）、Annex B / AV1 OBU 码流解析（`video`）、账号与控制协议定义（`account`、`protocol`）。 |
+| `crates/desktop` | Rust + GPUI 桌面客户端（macOS / Windows / Linux）：主控与被控界面、平台采集与编解码、虚拟屏、隐私屏保、音频/剪贴板/手柄/文件传输，以及内置 WebRTC HTTP 信令服务（`webrtc_http`）。 |
+| `crates/server` | `remoters-server` 账号与设备目录服务及 WebRTC 信令代理，支持 SQLite 与 PostgreSQL，默认监听 `127.0.0.1:8787`、数据文件 `./remoters-server.db`，并内嵌 Web PWA 静态资源。 |
+| `crates/android-ffi` & `android` | JNI 桥接库（`libremoters_android_ffi.so`）与 Kotlin + Jetpack Compose Android 主控客户端（`com.remoters.android`）。 |
+| `web` | 基于 React 19 + TypeScript + Vite 的浏览器端 WebRTC PWA 客户端。 |
 
-每次共享使用临时 TLS 身份。配对码包含证书 SHA‑256 指纹和随机口令。主控验证被控端持有对应证书的私钥，然后通过加密连接发送口令。只有认证成功后才会打开桌面会话。
-
-桌面会话使用 H.264，在 4K 范围内保留所选显示器的原生像素尺寸，更大的屏幕按比例缩放。两端均使用原生硬件编码，目标帧率为 60 FPS，默认码率目标随分辨率分为 12、24、45 Mbps。静态桌面只在画面有变化或恢复关键帧时发送。每次会话共享一个显示器，需要两端使用支持 QUIC 的 Remoters 版本。系统保留快捷键、锁屏和系统安全桌面取决于操作系统权限。
+每次共享使用临时 TLS 身份，配对码包含证书 SHA‑256 指纹和随机口令。主控端验证被控端持有对应私钥后，再通过加密通道校验口令，认证通过才会建立桌面会话。静态画面仅在屏幕变化或需要恢复关键帧时编码发送。
 
 ## 构建
 
-Windows 或 macOS 使用 Rust 1.92 或更新版本。Windows 需要 MSVC C++ 构建工具和带有 C++/WinRT 标头和 FXC 的 Windows SDK。若 SDK 装在其他目录，构建前将 `GPUI_FXC_PATH` 指向 x64 的 `fxc.exe`。macOS 需要 Xcode 的 Swift 工具链和 macOS SDK。
+桌面端和服务端需要 Rust **1.100** 或更新版本。Windows 需要 MSVC C++ 构建工具及包含 C++/WinRT 头文件和 `fxc.exe` 的 Windows SDK（若 SDK 不在默认目录，构建前将 `GPUI_FXC_PATH` 指向 x64 的 `fxc.exe`）。macOS 需要 Xcode 的 Swift 工具链和 macOS SDK。Ubuntu 依赖安装见 [packaging/linux/README.md](packaging/linux/README.md)。
+
+### 桌面端（`remoters`）
 
 ```sh
 cargo test --workspace --locked
 cargo build --release --locked -p remoters
 ```
 
-Windows 的程序在 `target/release/remoters.exe`。在 macOS 上可将构建结果打包为本地签名的应用，以便授予系统权限。
+- **Windows**：构建产物位于 `target/release/remoters.exe`。
+- **Ubuntu**：可直接使用 `./packaging/linux/ubuntu-build.sh` 构建。
+- **macOS 打包**：本地开发推荐使用 `scripts/package-macos-app.sh`，它会创建持久化的本地自签名证书并输出 `Remote.rs.app`，避免每次重编后重新授予屏幕录制和辅助功能权限；CI 打包使用轻量的 `packaging/macos.sh`：
 
 ```sh
-bash packaging/macos.sh
-open target/release/Remoters.app
+bash scripts/package-macos-app.sh
 ```
 
-提交和拉取请求会自动构建 [Windows x64](https://github.com/yongtong19/remoters/actions/workflows/desktop.yml)。日常在本机验证 Mac。需要 Apple Silicon 构建产物时，可手动运行 [macOS 工作流](https://github.com/yongtong19/remoters/actions/workflows/macos.yml)。
+### 账号与信令服务端（`remoters-server`）
+
+```sh
+cargo run --release --locked -p remoters-server -- --bind 127.0.0.1:8787 --db ./remoters-server.db
+```
+
+可通过 `--bind`（或 `REMOTERS_SERVER_BIND`）设置监听地址，通过 `--db`（或 `REMOTERS_DATABASE_URL`）指定 SQLite 路径、`:memory:` 或 `postgres://...` 连接串。仓库根目录亦提供 `Dockerfile` 用于容器化部署。
+
+### Web PWA（`web`）
+
+桌面端和服务端编译时会直接内嵌 `web/dist/` 中的静态文件。修改前端后需重新构建：
+
+```sh
+cd web
+npm ci
+npm run build   # 本地调试可运行 npm run dev
+```
+
+### Android 客户端（`android`）
+
+需要 Android SDK（`compileSdk 36`、`minSdk 26`）、NDK `27.3.13750724` 以及 `cargo-ndk`：
+
+```sh
+cargo ndk -t arm64-v8a -t armeabi-v7a -o android/app/src/main/jniLibs build --release -p remoters-android-ffi
+cd android && ./gradlew assembleDebug
+```
+
+### CI
+
+提交和拉取请求会自动构建 [Windows x64](https://github.com/yongtong19/remoters/actions/workflows/desktop.yml)。日常在本机验证 Mac；需要 Apple Silicon 构建产物时，可手动运行 [macOS 工作流](https://github.com/yongtong19/remoters/actions/workflows/macos.yml)。
 
 ## 后续阶段
 
-1. **Ubuntu**。复用桌面 UI 和会话，分别适配 X11 和 Wayland 的屏幕采集与输入授权。
-2. **Android 主控**。复用 Rust 核心，优先复用界面，按需适配触摸和 Android 生命周期。
-3. **跨网连接**。新增独立的公网连接协调服务，交换打洞候选地址。直连失败时使用中转，桌面和输入数据仍由端到端会话加密。局域网直连路径继续独立运行。
+- **跨网连接**：在现有的账号目录与局域网 WebRTC 信令代理基础上，补充公网 NAT 打洞（ICE / STUN 候选地址交换）与中转（Relay）能力，直连失败时自动回退中转，会话内容继续保持端到端加密；局域网直连路径保持独立运行。
