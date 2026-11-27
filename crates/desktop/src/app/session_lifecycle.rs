@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     net::{Ipv4Addr, SocketAddrV4},
     sync::{Arc, mpsc::channel},
     thread,
@@ -44,6 +45,66 @@ use super::{
 };
 
 const RECONNECT_SETTLE_DELAY: Duration = Duration::from_millis(220);
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(350);
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HousekeepingDecision {
+    RunNow,
+    Defer { schedule_after: Option<Duration> },
+}
+
+struct HousekeepingGate {
+    last_run: Option<Instant>,
+    deferred_scheduled: bool,
+}
+
+impl HousekeepingGate {
+    const fn new() -> Self {
+        Self {
+            last_run: None,
+            deferred_scheduled: false,
+        }
+    }
+
+    fn decide(&mut self, now: Instant, has_live_session: bool) -> HousekeepingDecision {
+        if !has_live_session {
+            self.last_run = Some(now);
+            self.deferred_scheduled = false;
+            return HousekeepingDecision::RunNow;
+        }
+        match self.last_run {
+            Some(prev) => {
+                let elapsed = now.saturating_duration_since(prev);
+                if elapsed >= HOUSEKEEPING_INTERVAL {
+                    self.last_run = Some(now);
+                    self.deferred_scheduled = false;
+                    HousekeepingDecision::RunNow
+                } else {
+                    let schedule_after = if self.deferred_scheduled {
+                        None
+                    } else {
+                        self.deferred_scheduled = true;
+                        Some(HOUSEKEEPING_INTERVAL.saturating_sub(elapsed))
+                    };
+                    HousekeepingDecision::Defer { schedule_after }
+                }
+            }
+            None => {
+                self.last_run = Some(now);
+                self.deferred_scheduled = false;
+                HousekeepingDecision::RunNow
+            }
+        }
+    }
+
+    fn mark_timer_fired(&mut self) {
+        self.deferred_scheduled = false;
+    }
+}
+
+thread_local! {
+    static HOUSEKEEPING_GATE: RefCell<HousekeepingGate> = const { RefCell::new(HousekeepingGate::new()) };
+}
 
 impl Desktop {
     #[allow(clippy::too_many_arguments)]
@@ -733,6 +794,7 @@ impl Desktop {
     pub(crate) fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
         let mut viewer_clipboard = None;
+        let mut viewer_became_ready = false;
         let mut clear_code_input = false;
         let mut focus_remote = false;
         let mut mute_dirty = false;
@@ -761,6 +823,7 @@ impl Desktop {
                         }
                         if is_active {
                             self.last_clipboard_hash = None;
+                            viewer_became_ready = can_control;
                         }
                         clear_code_input = true;
                         changed = true;
@@ -899,13 +962,6 @@ impl Desktop {
             self.last_clipboard_hash = Some(clipboard::write_clipboard(cx, data));
             changed = true;
         }
-        if self
-            .active_session()
-            .is_some_and(|tab| tab.closed_notice.is_none() && tab.viewer.can_control)
-            && self.last_clipboard_hash.is_none()
-        {
-            self.sync_clipboard(cx);
-        }
 
         let mut host_clipboard = None;
         let mut seed_host_clipboard = false;
@@ -958,16 +1014,47 @@ impl Desktop {
         } else if seed_host_clipboard {
             self.last_clipboard_hash = clipboard::read_clipboard(cx).map(|(hash, _)| hash);
         }
-        if self.active_tab == ActiveTab::Home && self.idle() && self.sync_discovered() {
-            changed = true;
-        }
-        let (account_changed, account_notice) = self.account.poll(window, cx);
-        if account_changed {
-            changed = true;
-        }
-        if let Some(notice) = account_notice {
-            self.status = Some(notice);
-            changed = true;
+
+        // Decouple chrome/account/discovery/clipboard housekeeping from 60-120 fps video
+        // frame wakeups while guaranteeing deferred events are drained within ~350 ms.
+        let has_live_session = self.sessions.iter().any(|tab| tab.closed_notice.is_none());
+        let decision = HOUSEKEEPING_GATE
+            .with(|gate| gate.borrow_mut().decide(Instant::now(), has_live_session));
+        match decision {
+            HousekeepingDecision::RunNow => {
+                if self
+                    .active_session()
+                    .is_some_and(|tab| tab.closed_notice.is_none() && tab.viewer.can_control)
+                    && self.last_clipboard_hash.is_none()
+                {
+                    self.sync_clipboard(cx);
+                }
+                if self.active_tab == ActiveTab::Home && self.idle() && self.sync_discovered() {
+                    changed = true;
+                }
+                let (account_changed, account_notice) = self.account.poll(window, cx);
+                if account_changed {
+                    changed = true;
+                }
+                if let Some(notice) = account_notice {
+                    self.status = Some(notice);
+                    changed = true;
+                }
+            }
+            HousekeepingDecision::Defer { schedule_after } => {
+                if viewer_became_ready && self.last_clipboard_hash.is_none() {
+                    self.sync_clipboard(cx);
+                }
+                if let Some(delay) = schedule_after {
+                    let wake = self.wake.clone();
+                    cx.spawn(async move |_, cx| {
+                        cx.background_executor().timer(delay).await;
+                        HOUSEKEEPING_GATE.with(|gate| gate.borrow_mut().mark_timer_fired());
+                        wake.notify_one();
+                    })
+                    .detach();
+                }
+            }
         }
         if changed {
             cx.notify();
@@ -1071,5 +1158,65 @@ fn release_custom_cursor(cursor: CustomCursorRender, window: &mut Window, cx: &m
         CustomCursorRender::Fallback { image, .. } => {
             let _ = window.drop_image(image);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{HOUSEKEEPING_INTERVAL, HousekeepingDecision, HousekeepingGate};
+
+    #[test]
+    fn housekeeping_gate_throttles_live_video_wakeups_and_coalesces_deferred_timer() {
+        let mut gate = HousekeepingGate::new();
+        let t0 = Instant::now();
+
+        // First wakeup runs immediately.
+        assert_eq!(gate.decide(t0, true), HousekeepingDecision::RunNow);
+
+        // Subsequent 120 fps wakeups defer and schedule only a single coalesced timer.
+        assert_eq!(
+            gate.decide(t0 + Duration::from_millis(8), true),
+            HousekeepingDecision::Defer {
+                schedule_after: Some(HOUSEKEEPING_INTERVAL - Duration::from_millis(8)),
+            }
+        );
+        for frame in 2..=40u64 {
+            assert_eq!(
+                gate.decide(t0 + Duration::from_millis(frame * 8), true),
+                HousekeepingDecision::Defer {
+                    schedule_after: None,
+                }
+            );
+        }
+
+        // Once ~350ms elapses, housekeeping runs again and resets the window.
+        assert_eq!(
+            gate.decide(t0 + HOUSEKEEPING_INTERVAL, true),
+            HousekeepingDecision::RunNow
+        );
+
+        // If a deferred timer wakes slightly early, clearing it allows rescheduling.
+        let t1 = t0 + HOUSEKEEPING_INTERVAL;
+        assert_eq!(
+            gate.decide(t1 + Duration::from_millis(10), true),
+            HousekeepingDecision::Defer {
+                schedule_after: Some(HOUSEKEEPING_INTERVAL - Duration::from_millis(10)),
+            }
+        );
+        gate.mark_timer_fired();
+        assert_eq!(
+            gate.decide(t1 + HOUSEKEEPING_INTERVAL - Duration::from_millis(2), true),
+            HousekeepingDecision::Defer {
+                schedule_after: Some(Duration::from_millis(2)),
+            }
+        );
+
+        // Without any live session (idle Home), housekeeping runs immediately without throttling.
+        assert_eq!(
+            gate.decide(t1 + HOUSEKEEPING_INTERVAL - Duration::from_millis(1), false),
+            HousekeepingDecision::RunNow
+        );
     }
 }
