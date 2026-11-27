@@ -47,6 +47,12 @@ const ABR_RECOVERY_RATE_PER_SEC: f64 = 0.20;
 const ABR_RECOVERY_MIN_ADDITIVE_BPS_PER_SEC: f64 = 2_000_000.0;
 const ABR_MIN_APPLY_STEP_BPS: u32 = 5_000_000;
 const ABR_RECOVERY_APPLY_INTERVAL: Duration = Duration::from_secs(1);
+const ABR_SLOW_START_TRIGGER_BPS: u32 = 35_000_000;
+const ABR_SLOW_START_INITIAL_CAP_BPS: u32 = 30_000_000;
+const ABR_SLOW_START_HOLD: Duration = Duration::from_millis(400);
+const ABR_SLOW_START_APPLY_INTERVAL: Duration = Duration::from_millis(400);
+const ABR_SLOW_START_RATE_PER_SEC: f64 = 0.45;
+const ABR_SLOW_START_MIN_ADDITIVE_BPS_PER_SEC: f64 = 12_500_000.0;
 const ABR_RTT_INFLATION_MIN: Duration = Duration::from_millis(25);
 const ABR_MIN_RTT_WINDOW: Duration = Duration::from_secs(15);
 const ABR_HYSTERESIS_TICKS: u8 = 2;
@@ -225,12 +231,37 @@ pub fn abr_floor_bitrate(format: Format) -> u32 {
     }
 }
 
+/// Conservative initial bitrate used by host ABR before steady-state convergence.
+///
+/// Manual overrides start immediately at the requested cap. High-target Auto streams
+/// (`> 35 Mbps`, such as 4K@60/120 Hz) begin at a conservative 30 Mbps probe rate
+/// (clamped to at least the resolution floor) so the first-second IDR/frame burst does
+/// not overload Wi-Fi queues before QUIC pacing and cwnd stabilize.
+pub fn abr_initial_bitrate(format: Format, manual_override_mbps: Option<u16>) -> u32 {
+    let auto_target_bps = target_bitrate(format).clamp(MIN_BITRATE_BPS, MAX_BITRATE_BPS);
+    if let Some(mbps) = manual_override_mbps {
+        return u32::from(mbps.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS)) * 1_000_000;
+    }
+    let floor_bps = abr_floor_bitrate(format).min(auto_target_bps);
+    if auto_target_bps > ABR_SLOW_START_TRIGGER_BPS {
+        auto_target_bps
+            .min(ABR_SLOW_START_INITIAL_CAP_BPS)
+            .max(floor_bps)
+    } else {
+        auto_target_bps
+    }
+}
+
 /// Host-side Adaptive Bitrate controller.
 ///
-/// Ignores isolated Wi-Fi packet loss absorbed by 0-RTT FEC and single-tick jitter/keyframe
-/// bursts via 2-tick (400 ms) hysteresis, backs off smoothly (`0.85x` per cooldown) on
-/// sustained congestion or severe loss/drop spikes down to a resolution-aware floor, and
-/// recovers responsively (`max(+20%/s, +2 Mbps/s)` after a 1.5 s stability hold).
+/// High-target Auto streams start with a conservative slow-start probe (30 Mbps) and
+/// ramp smoothly up to the format ceiling (`max(+45%/s, +12.5 Mbps/s)` every 400 ms
+/// after a 400 ms initial hold), exiting slow-start immediately upon reaching ceiling
+/// or on the first confirmed congestion event. Steady-state ABR ignores isolated Wi-Fi
+/// packet loss absorbed by 0-RTT FEC and single-tick jitter/keyframe bursts via 2-tick
+/// (400 ms) hysteresis, backs off smoothly (`0.85x` per cooldown) on sustained congestion
+/// or severe loss/drop spikes down to a resolution-aware floor, and recovers responsively
+/// (`max(+20%/s, +2 Mbps/s)` after a 1.5 s stability hold).
 #[derive(Clone, Debug)]
 pub struct AbrController {
     floor_bps: u32,
@@ -238,6 +269,8 @@ pub struct AbrController {
     manual_cap_bps: Option<u32>,
     current_bps: f64,
     applied_bps: u32,
+    in_slow_start: bool,
+    slow_start_started_at: Instant,
     last_tick_at: Instant,
     last_backoff_at: Option<Instant>,
     last_congestion_at: Option<Instant>,
@@ -252,13 +285,16 @@ impl AbrController {
         let auto_target_bps = target_bitrate(format).clamp(MIN_BITRATE_BPS, MAX_BITRATE_BPS);
         let manual_cap_bps = manual_override_mbps
             .map(|m| u32::from(m.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS)) * 1_000_000);
-        let initial_bps = manual_cap_bps.unwrap_or(auto_target_bps);
+        let initial_bps = abr_initial_bitrate(format, manual_override_mbps);
+        let in_slow_start = manual_cap_bps.is_none() && initial_bps < auto_target_bps;
         Self {
             floor_bps: abr_floor_bitrate(format),
             auto_target_bps,
             manual_cap_bps,
             current_bps: f64::from(initial_bps),
             applied_bps: initial_bps,
+            in_slow_start,
+            slow_start_started_at: now,
             last_tick_at: now,
             last_backoff_at: None,
             last_congestion_at: None,
@@ -286,6 +322,11 @@ impl AbrController {
         self.current_bps.round() as u32
     }
 
+    #[cfg(test)]
+    pub fn in_slow_start(&self) -> bool {
+        self.in_slow_start
+    }
+
     pub fn applied_bps(&self) -> u32 {
         self.applied_bps
     }
@@ -303,6 +344,11 @@ impl AbrController {
     /// ceiling, or clears it (`None`) to return to the format auto target.
     /// Returns the immediate bitrate (bps) to push to `BitrateControl`.
     pub fn set_manual_override(&mut self, mbps: Option<u16>, now: Instant) -> u32 {
+        if mbps.is_none() && self.manual_cap_bps.is_none() {
+            // Already in Auto mode: keep current rate and slow-start state intact
+            // so redundant Auto requests neither collapse nor bypass slow-start.
+            return self.applied_bps;
+        }
         self.last_tick_at = now;
         self.last_recovery_apply_at = None;
         self.consecutive_rtt_ticks = 0;
@@ -312,6 +358,7 @@ impl AbrController {
             Some(mbps) => {
                 let cap = u32::from(mbps.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS)) * 1_000_000;
                 self.manual_cap_bps = Some(cap);
+                self.in_slow_start = false;
                 self.current_bps = f64::from(cap);
                 self.applied_bps = cap;
                 self.last_congestion_at = None;
@@ -325,14 +372,26 @@ impl AbrController {
                 let recently_congested = self
                     .last_congestion_at
                     .is_some_and(|t| now.saturating_duration_since(t) < ABR_RECOVERY_HOLD);
-                let next = if recently_congested {
-                    (self.current_bps.round() as u32).clamp(floor, ceiling)
-                } else {
+                let prev = (self.current_bps.round() as u32).clamp(floor, ceiling);
+                if prev >= ceiling {
+                    // Already running cleanly at/above Auto ceiling: switch straight to
+                    // ceiling without triggering a slow-start drop.
+                    self.in_slow_start = false;
+                    self.current_bps = f64::from(ceiling);
+                    self.applied_bps = ceiling;
                     ceiling
-                };
-                self.current_bps = f64::from(next);
-                self.applied_bps = next;
-                next
+                } else {
+                    // Returning from a lower manual cap or backed-off rate: hold the proven
+                    // rate (>= floor) and probe up smoothly if clean, or recover via steady
+                    // ABR after the stability hold if recently congested.
+                    self.in_slow_start = !recently_congested;
+                    if self.in_slow_start {
+                        self.slow_start_started_at = now;
+                    }
+                    self.current_bps = f64::from(prev);
+                    self.applied_bps = prev;
+                    prev
+                }
             }
         }
     }
@@ -367,6 +426,7 @@ impl AbrController {
             || self.consecutive_drop_ticks >= ABR_HYSTERESIS_TICKS;
 
         if confirmed_congestion {
+            self.in_slow_start = false;
             self.last_congestion_at = Some(now);
             let cooldown_elapsed = self
                 .last_backoff_at
@@ -397,7 +457,11 @@ impl AbrController {
             return None;
         }
 
-        if self
+        if self.in_slow_start {
+            if now.saturating_duration_since(self.slow_start_started_at) < ABR_SLOW_START_HOLD {
+                return None;
+            }
+        } else if self
             .last_congestion_at
             .is_some_and(|t| now.saturating_duration_since(t) < ABR_RECOVERY_HOLD)
         {
@@ -407,10 +471,23 @@ impl AbrController {
         if ((self.current_bps.round() as u32) < ceiling || self.applied_bps < ceiling)
             && !dt.is_zero()
         {
+            let (rate_per_sec, min_add_bps_per_sec, apply_interval) = if self.in_slow_start {
+                (
+                    ABR_SLOW_START_RATE_PER_SEC,
+                    ABR_SLOW_START_MIN_ADDITIVE_BPS_PER_SEC,
+                    ABR_SLOW_START_APPLY_INTERVAL,
+                )
+            } else {
+                (
+                    ABR_RECOVERY_RATE_PER_SEC,
+                    ABR_RECOVERY_MIN_ADDITIVE_BPS_PER_SEC,
+                    ABR_RECOVERY_APPLY_INTERVAL,
+                )
+            };
             if (self.current_bps.round() as u32) < ceiling {
                 let dt_secs = dt.as_secs_f64();
-                let mult_next = self.current_bps * (1.0 + ABR_RECOVERY_RATE_PER_SEC * dt_secs);
-                let add_next = self.current_bps + ABR_RECOVERY_MIN_ADDITIVE_BPS_PER_SEC * dt_secs;
+                let mult_next = self.current_bps * (1.0 + rate_per_sec * dt_secs);
+                let add_next = self.current_bps + min_add_bps_per_sec * dt_secs;
                 self.current_bps = mult_next.max(add_next).min(f64::from(ceiling));
             }
             let candidate = (self.current_bps.round() as u32).clamp(floor, ceiling);
@@ -419,12 +496,17 @@ impl AbrController {
                     >= Self::min_apply_step_bps(self.applied_bps);
             let interval_elapsed = self
                 .last_recovery_apply_at
-                .is_none_or(|t| now.saturating_duration_since(t) >= ABR_RECOVERY_APPLY_INTERVAL);
+                .is_none_or(|t| now.saturating_duration_since(t) >= apply_interval);
             if candidate != self.applied_bps && step_met && interval_elapsed {
                 self.applied_bps = candidate;
                 self.last_recovery_apply_at = Some(now);
+                if candidate >= ceiling {
+                    self.in_slow_start = false;
+                }
                 return Some(candidate);
             }
+        } else if self.in_slow_start && self.applied_bps >= ceiling {
+            self.in_slow_start = false;
         }
         None
     }
@@ -1157,11 +1239,21 @@ mod tests {
         use std::time::{Duration, Instant};
 
         let format = virtual_format_with(3840, 2160, 60, Codec::Hevc).unwrap(); // 50 Mbps target, 15 Mbps floor
-        let t0 = Instant::now();
-        let mut abr = super::AbrController::new(format, None, t0);
+        let t_start = Instant::now();
+        let mut abr = super::AbrController::new(format, None, t_start);
         assert_eq!(abr.ceiling_bps(), 50_000_000);
         assert_eq!(abr.floor_bps(), 15_000_000);
+        assert_eq!(abr.applied_bps(), 30_000_000);
+        assert!(abr.in_slow_start());
+
+        // Clean warm-up completes slow-start probe to the 50 Mbps ceiling.
+        let mut t0 = t_start;
+        for _ in 0..10 {
+            t0 += Duration::from_millis(200);
+            let _ = abr.update(super::AbrSignal::default(), t0);
+        }
         assert_eq!(abr.applied_bps(), 50_000_000);
+        assert!(!abr.in_slow_start());
 
         // Severe loss (>= 5 packets AND >= 3% loss rate) triggers immediate 0.85x backoff (50 -> 42.5 Mbps).
         let t1 = t0 + Duration::from_millis(200);
@@ -1458,24 +1550,30 @@ mod tests {
         let mut abr = super::AbrController::new(format, None, t0);
 
         // Standalone QUIC congestion_events_delta (fired on isolated single-packet losses)
-        // must never trigger ABR backoff.
+        // must never trigger ABR backoff or block slow-start convergence to 50 Mbps.
         let mut now = t0;
+        let mut prev_bps = abr.applied_bps();
+        assert_eq!(prev_bps, 30_000_000);
         for _ in 0..10 {
             now += Duration::from_millis(200);
-            assert_eq!(
-                abr.update(
-                    super::AbrSignal {
-                        congestion_events_delta: 3,
-                        tx_bytes_delta: 1_250_000,
-                        lost_packets_delta: 2, // ~0.2% loss, handled by FEC
-                        ..Default::default()
-                    },
-                    now,
-                ),
-                None
-            );
+            if let Some(next_bps) = abr.update(
+                super::AbrSignal {
+                    congestion_events_delta: 3,
+                    tx_bytes_delta: 1_250_000,
+                    lost_packets_delta: 2, // ~0.2% loss, handled by FEC
+                    ..Default::default()
+                },
+                now,
+            ) {
+                assert!(
+                    next_bps > prev_bps,
+                    "standalone congestion_events must never drop bitrate: {prev_bps} -> {next_bps}"
+                );
+                prev_bps = next_bps;
+            }
         }
         assert_eq!(abr.applied_bps(), 50_000_000);
+        assert!(!abr.in_slow_start());
 
         // Isolated 1-tick datagram backlog spike followed by clean tick is ignored by hysteresis.
         now += Duration::from_millis(200);
@@ -1550,6 +1648,10 @@ mod tests {
         // - Periodic 120 KB keyframe bursts (well under the 256 KiB ABR backlog threshold)
         // - Rare isolated 1–2 frame hiccup (every 20 ticks, never consecutive)
         let mut now = t0;
+        assert_eq!(abr.applied_bps(), 30_000_000);
+        assert!(abr.in_slow_start());
+        let mut prev_bps = abr.applied_bps();
+        let mut reached_full_at: Option<Duration> = None;
         for tick in 0..300u64 {
             now += Duration::from_millis(200);
             let tx_bytes_delta = if tick % 10 == 0 {
@@ -1588,12 +1690,31 @@ mod tests {
                 ..Default::default()
             };
             let update = abr.update(signal, now);
-            assert_eq!(
-                update, None,
-                "ABR must not drop bitrate on healthy 4K 120 Hz Wi-Fi LAN (tick={tick}, signal={signal:?})"
-            );
-            assert_eq!(abr.applied_bps(), 72_500_000);
+            if reached_full_at.is_some() {
+                assert_eq!(
+                    update, None,
+                    "ABR must not drop bitrate on healthy 4K 120 Hz Wi-Fi LAN (tick={tick}, signal={signal:?})"
+                );
+                assert_eq!(abr.applied_bps(), 72_500_000);
+            } else if let Some(next_bps) = update {
+                assert!(
+                    next_bps > prev_bps,
+                    "ABR must only probe upward during healthy slow-start (tick={tick}: {prev_bps} -> {next_bps})"
+                );
+                prev_bps = next_bps;
+                if next_bps == 72_500_000 {
+                    reached_full_at = Some(now.duration_since(t0));
+                    assert!(!abr.in_slow_start());
+                }
+            }
         }
+        let converged_in =
+            reached_full_at.expect("4K 120 Hz Wi-Fi LAN should ramp to 72.5 Mbps cleanly");
+        assert!(
+            converged_in <= Duration::from_secs(4),
+            "expected slow-start convergence within 4 s on healthy Wi-Fi LAN, got {converged_in:?}"
+        );
+        assert_eq!(abr.applied_bps(), 72_500_000);
     }
 
     #[test]
@@ -1612,7 +1733,8 @@ mod tests {
         let mut abr = super::AbrController::new(uhd_120, None, t0);
         let mut rtt_baseline = super::PeerRttBaseline::default();
         rtt_baseline.observe_min(Duration::from_millis(3), t0);
-        assert_eq!(abr.applied_bps(), 72_500_000);
+        assert_eq!(abr.applied_bps(), 30_000_000);
+        assert!(abr.in_slow_start());
 
         // Phase 1: Sustained real congestion (5%+ loss, +40 ms RTT inflation, and heavy drops)
         // drives 4K 120 Hz smoothly down to its 15 Mbps resolution-aware floor.
@@ -1718,6 +1840,212 @@ mod tests {
             applies <= 10,
             "expected <= 10 encoder reconfigs across 15 -> 72.5 Mbps recovery, got {applies}"
         );
+    }
+
+    #[test]
+    fn abr_auto_4k_120hz_slow_start_probes_conservatively_and_ramps_to_ceiling() {
+        use std::time::{Duration, Instant};
+
+        let uhd_120 = virtual_format_with(3840, 2160, 120, Codec::Hevc).unwrap();
+        let uhd_60 = virtual_format_with(3840, 2160, 60, Codec::Hevc).unwrap();
+        let qhd_60 = virtual_format_with(2560, 1440, 60, Codec::Hevc).unwrap();
+        let fhd_60 = virtual_format_with(1920, 1080, 60, Codec::Hevc).unwrap();
+
+        let t0 = Instant::now();
+        // Lower-target formats (<= 35 Mbps) start directly at target without slow-start.
+        let fhd_abr = super::AbrController::new(fhd_60, None, t0);
+        assert_eq!(fhd_abr.applied_bps(), 20_000_000);
+        assert!(!fhd_abr.in_slow_start());
+        let qhd_abr = super::AbrController::new(qhd_60, None, t0);
+        assert_eq!(qhd_abr.applied_bps(), 35_000_000);
+        assert!(!qhd_abr.in_slow_start());
+
+        // 4K@60 (50 Mbps) starts conservatively at 30 Mbps in slow-start.
+        let uhd60_abr = super::AbrController::new(uhd_60, None, t0);
+        assert_eq!(uhd60_abr.applied_bps(), 30_000_000);
+        assert!(uhd60_abr.in_slow_start());
+
+        // 4K@120 (72.5 Mbps) starts at 30 Mbps in slow-start, holds for 400 ms, then ramps
+        // smoothly to 72.5 Mbps within ~2–4 s and exits slow-start cleanly.
+        let mut abr = super::AbrController::new(uhd_120, None, t0);
+        assert_eq!(abr.ceiling_bps(), 72_500_000);
+        assert_eq!(abr.floor_bps(), 15_000_000);
+        assert_eq!(abr.applied_bps(), 30_000_000);
+        assert!(abr.in_slow_start());
+
+        // Initial 200 ms tick is inside the 400 ms slow-start hold.
+        let mut now = t0 + Duration::from_millis(200);
+        assert_eq!(abr.update(super::AbrSignal::default(), now), None);
+        assert_eq!(abr.applied_bps(), 30_000_000);
+        assert!(abr.in_slow_start());
+
+        let mut prev_applied = abr.applied_bps();
+        let mut last_apply_at: Option<Instant> = None;
+        let mut reached_at: Option<Duration> = None;
+        for _ in 0..25 {
+            now += Duration::from_millis(200);
+            if let Some(next_bps) = abr.update(super::AbrSignal::default(), now) {
+                assert!(
+                    next_bps > prev_applied,
+                    "slow-start must ramp strictly upward: {prev_applied} -> {next_bps}"
+                );
+                let min_step = 5_000_000u32.max(prev_applied / 10);
+                assert!(
+                    next_bps == 72_500_000 || next_bps.abs_diff(prev_applied) >= min_step,
+                    "slow-start step too small: {prev_applied} -> {next_bps}"
+                );
+                if let Some(prev_at) = last_apply_at {
+                    assert!(
+                        now.duration_since(prev_at) >= Duration::from_millis(400),
+                        "slow-start applies must be >= 400 ms apart, got {:?}",
+                        now.duration_since(prev_at)
+                    );
+                }
+                prev_applied = next_bps;
+                last_apply_at = Some(now);
+                if next_bps == 72_500_000 {
+                    reached_at = Some(now.duration_since(t0));
+                    break;
+                }
+            }
+        }
+        let elapsed = reached_at.expect("4K@120 slow-start must reach 72.5 Mbps on a clean link");
+        assert!(
+            elapsed >= Duration::from_secs(2) && elapsed <= Duration::from_secs(4),
+            "expected 30 -> 72.5 Mbps slow-start in 2–4 s, got {elapsed:?}"
+        );
+        assert!(!abr.in_slow_start());
+        assert_eq!(abr.applied_bps(), 72_500_000);
+
+        // Further clean ticks remain locked at ceiling.
+        now += Duration::from_millis(200);
+        assert_eq!(abr.update(super::AbrSignal::default(), now), None);
+        assert_eq!(abr.applied_bps(), 72_500_000);
+    }
+
+    #[test]
+    fn abr_slow_start_exits_immediately_on_first_congestion_and_uses_steady_state() {
+        use std::time::{Duration, Instant};
+
+        let uhd_120 = virtual_format_with(3840, 2160, 120, Codec::Hevc).unwrap();
+        let t0 = Instant::now();
+        let mut abr = super::AbrController::new(uhd_120, None, t0);
+        assert!(abr.in_slow_start());
+
+        // Ramp partway through slow-start (~1.0 s -> ~42 Mbps).
+        let mut now = t0;
+        for _ in 0..5 {
+            now += Duration::from_millis(200);
+            let _ = abr.update(super::AbrSignal::default(), now);
+        }
+        assert!(abr.in_slow_start());
+        let pre_congestion = abr.applied_bps();
+        assert!(
+            pre_congestion > 35_000_000 && pre_congestion < 60_000_000,
+            "expected mid-probe bitrate, got {pre_congestion}"
+        );
+
+        // First confirmed congestion (2 unrecoverable FEC erasures) exits slow-start immediately
+        // and applies 0.85x backoff into steady-state ABR.
+        now += Duration::from_millis(200);
+        let backed_off = abr
+            .update(
+                super::AbrSignal {
+                    tx_bytes_delta: 1_200_000,
+                    lost_packets_delta: 10,
+                    fec_erased_delta: 2,
+                    ..Default::default()
+                },
+                now,
+            )
+            .expect("first congestion mid-probe should back off immediately");
+        assert!(!abr.in_slow_start());
+        assert!(backed_off < pre_congestion);
+
+        // Must obey steady-state 1.5 s recovery hold (not 400 ms slow-start hold).
+        let congestion_at = now;
+        for _ in 0..7 {
+            now += Duration::from_millis(200);
+            assert_eq!(abr.update(super::AbrSignal::default(), now), None);
+        }
+        assert_eq!(abr.applied_bps(), backed_off);
+        assert!(!abr.in_slow_start());
+
+        // After the 1.5 s hold, recovery proceeds at steady-state cadence (>= 1.0 s between applies).
+        now = congestion_at + Duration::from_millis(1_600);
+        let mut last_apply_at: Option<Instant> = None;
+        for _ in 0..45 {
+            if let Some(next_bps) = abr.update(super::AbrSignal::default(), now) {
+                assert!(!abr.in_slow_start());
+                if let Some(prev_at) = last_apply_at {
+                    assert!(
+                        now.duration_since(prev_at) >= Duration::from_secs(1),
+                        "steady-state recovery must wait >= 1.0 s between applies, got {:?}",
+                        now.duration_since(prev_at)
+                    );
+                }
+                last_apply_at = Some(now);
+                if next_bps == 72_500_000 {
+                    break;
+                }
+            }
+            now += Duration::from_millis(200);
+        }
+        assert_eq!(abr.applied_bps(), 72_500_000);
+    }
+
+    #[test]
+    fn abr_manual_override_transitions_stay_sane_with_slow_start() {
+        use std::time::{Duration, Instant};
+
+        let uhd_120 = virtual_format_with(3840, 2160, 120, Codec::Hevc).unwrap();
+        let t0 = Instant::now();
+
+        // Manual override starts immediately at the exact manual Mbps without slow-start.
+        let mut manual = super::AbrController::new(uhd_120, Some(80), t0);
+        assert_eq!(manual.applied_bps(), 80_000_000);
+        assert_eq!(manual.ceiling_bps(), 80_000_000);
+        assert!(!manual.in_slow_start());
+
+        // Switching from high manual (80 Mbps) to Auto (72.5 Mbps) drops cleanly to ceiling
+        // without collapsing to slow-start.
+        let t1 = t0 + Duration::from_millis(200);
+        assert_eq!(manual.set_manual_override(None, t1), 72_500_000);
+        assert_eq!(manual.applied_bps(), 72_500_000);
+        assert!(!manual.in_slow_start());
+
+        // Redundant set_manual_override(None) while already running cleanly in Auto stays at 72.5 Mbps.
+        let t2 = t1 + Duration::from_millis(200);
+        assert_eq!(manual.set_manual_override(None, t2), 72_500_000);
+        assert!(!manual.in_slow_start());
+
+        // Switching from a low manual cap (20 Mbps) to Auto on a clean link holds 20 Mbps
+        // and probes smoothly up to 72.5 Mbps instead of bursting immediately.
+        let mut from_low = super::AbrController::new(uhd_120, Some(20), t0);
+        assert_eq!(from_low.applied_bps(), 20_000_000);
+        assert!(!from_low.in_slow_start());
+        assert_eq!(from_low.set_manual_override(None, t1), 20_000_000);
+        assert!(from_low.in_slow_start());
+        let mut now = t1;
+        for _ in 0..25 {
+            now += Duration::from_millis(200);
+            let _ = from_low.update(super::AbrSignal::default(), now);
+        }
+        assert_eq!(from_low.applied_bps(), 72_500_000);
+        assert!(!from_low.in_slow_start());
+
+        // Redundant set_manual_override(None) during active slow-start preserves slow-start progress.
+        let mut probing = super::AbrController::new(uhd_120, None, t0);
+        let mut p_now = t0;
+        for _ in 0..3 {
+            p_now += Duration::from_millis(200);
+            let _ = probing.update(super::AbrSignal::default(), p_now);
+        }
+        let mid_probe = probing.applied_bps();
+        assert!(mid_probe > 30_000_000 && mid_probe < 72_500_000);
+        assert!(probing.in_slow_start());
+        assert_eq!(probing.set_manual_override(None, p_now), mid_probe);
+        assert!(probing.in_slow_start());
     }
 
     #[test]

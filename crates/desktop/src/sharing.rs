@@ -1970,6 +1970,7 @@ fn finalize_broadcast(
     let mut abr_tick = time::interval(ABR_POLL_INTERVAL);
     abr_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let abr = AbrController::new(format, initial_bitrate_mbps, Instant::now());
+    encoder.bitrate_control().set_bps(Some(abr.applied_bps()));
     let (pacer_bitrate_tx, _) = watch::channel(u64::from(abr.applied_bps()));
     crate::debug::set_host_broadcast_started(
         format,
@@ -2115,6 +2116,11 @@ fn try_start_encoder(
 ) -> Result<(Format, Encoder)> {
     let mut last_error = None;
     for candidate in encoder_candidates(format, pref.supported_codecs, pref.hdr) {
+        let start_bitrate_mbps = pref.target_bitrate_mbps.or_else(|| {
+            let initial_bps = codec::abr_initial_bitrate(candidate, None);
+            (initial_bps < codec::target_bitrate(candidate))
+                .then(|| ((initial_bps + 500_000) / 1_000_000) as u16)
+        });
         let attempt = match capture_source {
             CaptureSource::Monitor(monitor) => {
                 #[cfg(target_os = "macos")]
@@ -2123,17 +2129,17 @@ fn try_start_encoder(
                         candidate,
                         monitor,
                         Some(audio_tx.clone()),
-                        pref.target_bitrate_mbps,
+                        start_bitrate_mbps,
                     )
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    Encoder::start_with_bitrate(candidate, monitor, pref.target_bitrate_mbps)
+                    Encoder::start_with_bitrate(candidate, monitor, start_bitrate_mbps)
                 }
             }
             #[cfg(target_os = "linux")]
             CaptureSource::Wayland(portal) => {
-                Encoder::start_wayland(candidate, portal.clone(), pref.target_bitrate_mbps)
+                Encoder::start_wayland(candidate, portal.clone(), start_bitrate_mbps)
             }
         };
         match attempt {
@@ -2660,8 +2666,17 @@ mod tests {
             frames_per_second: 120,
             hdr: false,
         };
-        let t0 = Instant::now();
-        let mut abr = AbrController::new(format, None, t0);
+        let t_start = Instant::now();
+        let mut abr = AbrController::new(format, None, t_start);
+        assert_eq!(abr.applied_bps(), 30_000_000);
+        // Complete clean slow-start probe to reach steady-state 72.5 Mbps before testing
+        // steady-state transport congestion backoff.
+        let mut t0 = t_start;
+        for _ in 0..15 {
+            t0 += Duration::from_millis(200);
+            let _ = abr.update(AbrSignal::default(), t0);
+        }
+        assert_eq!(abr.applied_bps(), 72_500_000);
         let threshold = abr_backlog_threshold_bytes(abr.applied_bps(), format.frames_per_second);
         assert_eq!(threshold, 256 * 1024);
 
