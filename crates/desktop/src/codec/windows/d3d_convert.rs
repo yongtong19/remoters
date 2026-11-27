@@ -21,10 +21,12 @@ use windows::Win32::{
             D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11Buffer, ID3D11DeviceContext, ID3D11PixelShader,
             ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView,
             ID3D11VertexShader, ID3D11VideoContext1, ID3D11VideoProcessor,
-            ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorOutputView,
+            ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorEnumerator1,
+            ID3D11VideoProcessorOutputView,
         },
         Dxgi::Common::{
-            DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+            DXGI_COLOR_SPACE_TYPE, DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12,
+            DXGI_SAMPLE_DESC,
         },
     },
 };
@@ -64,7 +66,8 @@ unsafe extern "system" {
 const HDR_CONVERTER_HLSL: &str = r#"
 cbuffer CropRect : register(b0) {
     float2 uv_scale;
-    float2 _pad;
+    uint input_is_srgb;
+    uint _pad;
 };
 struct VSOut {
     float4 pos : SV_POSITION;
@@ -87,6 +90,11 @@ static const float3x3 REC709_TO_BT2020 = float3x3(
     0.016391, 0.055702, 0.927907
 );
 
+float3 srgb_to_linear(float3 c) {
+    c = saturate(c);
+    return (c <= 0.04045) ? (c / 12.92) : pow((c + 0.055) / 1.055, 2.4);
+}
+
 float3 linear_to_pq(float3 nits) {
     float3 y = saturate(nits / 10000.0);
     const float m1 = 0.1593017578125;
@@ -98,8 +106,10 @@ float3 linear_to_pq(float3 nits) {
     return pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), m2);
 }
 
-float3 scrgb_to_bt2020_pq(float3 scrgb) {
-    float3 lin709 = scrgb * 80.0;
+float3 source_to_bt2020_pq(float3 src) {
+    float3 lin709 = (input_is_srgb != 0u)
+        ? (srgb_to_linear(src) * 203.0)
+        : (max(0.0, src) * 80.0);
     float3 lin2020 = max(0.0, mul(REC709_TO_BT2020, lin709));
     return linear_to_pq(lin2020);
 }
@@ -115,12 +125,12 @@ float3 pq_to_ycbcr_bt2020_studio(float3 rgb) {
 }
 
 float ps_y(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    float3 pq = scrgb_to_bt2020_pq(SrcTex.SampleLevel(LinearSamp, uv, 0).rgb);
+    float3 pq = source_to_bt2020_pq(SrcTex.SampleLevel(LinearSamp, uv, 0).rgb);
     return pq_to_ycbcr_bt2020_studio(pq).x;
 }
 
 float2 ps_uv(float4 pos : SV_POSITION, float2 uv : TEXCOORD0) : SV_TARGET {
-    float3 pq = scrgb_to_bt2020_pq(SrcTex.SampleLevel(LinearSamp, uv, 0).rgb);
+    float3 pq = source_to_bt2020_pq(SrcTex.SampleLevel(LinearSamp, uv, 0).rgb);
     return pq_to_ycbcr_bt2020_studio(pq).yz;
 }
 
@@ -250,6 +260,13 @@ pub(super) fn compute_video_processor_rects(
     (source_rect, dest_rect, dest_rect)
 }
 
+#[repr(C)]
+struct CropRectConstants {
+    uv_scale: [f32; 2],
+    input_is_srgb: u32,
+    _pad: u32,
+}
+
 pub(super) struct Fp16ShaderConverter {
     vs: ID3D11VertexShader,
     ps_y: ID3D11PixelShader,
@@ -370,13 +387,28 @@ impl Fp16ShaderConverter {
     ) {
         let (uv_x, uv_y) =
             compute_fp16_uv_scale(source.Width, source.Height, source_width, source_height);
-        let constants = [uv_x, uv_y, 0.0f32, 0.0f32];
+        let constants = CropRectConstants {
+            uv_scale: [uv_x, uv_y],
+            input_is_srgb: u32::from(source.Format != DXGI_FORMAT_R16G16B16A16_FLOAT),
+            _pad: 0,
+        };
         unsafe {
-            context.UpdateSubresource(&self.cbuf, 0, None, constants.as_ptr().cast(), 0, 0);
+            context.UpdateSubresource(
+                &self.cbuf,
+                0,
+                None,
+                (&constants as *const CropRectConstants).cast(),
+                0,
+                0,
+            );
             context.IASetInputLayout(None);
             context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.RSSetState(None);
+            context.OMSetBlendState(None, None, 0xffff_ffff);
+            context.OMSetDepthStencilState(None, 0);
             context.VSSetShader(&self.vs, None);
             context.VSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+            context.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
             context.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             context.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
         }
@@ -526,7 +558,22 @@ pub(super) fn video_processor_supports_input(
         .is_ok_and(|flags| (flags & D3D11_VIDEO_PROCESSOR_FORMAT_SUPPORT_INPUT) != 0)
 }
 
-/// Manages the D3D11 VideoProcessor, FP16 HDR shader converter, and 4-slot
+#[allow(dead_code)]
+pub(super) fn video_processor_supports_conversion(
+    enumerator: &ID3D11VideoProcessorEnumerator,
+    in_fmt: DXGI_FORMAT,
+    in_cs: DXGI_COLOR_SPACE_TYPE,
+    out_fmt: DXGI_FORMAT,
+    out_cs: DXGI_COLOR_SPACE_TYPE,
+) -> bool {
+    let Ok(enum1) = enumerator.cast::<ID3D11VideoProcessorEnumerator1>() else {
+        return false;
+    };
+    unsafe { enum1.CheckVideoProcessorFormatConversion(in_fmt, in_cs, out_fmt, out_cs) }
+        .is_ok_and(|supported| supported.as_bool())
+}
+
+/// Manages the D3D11 VideoProcessor, HLSL HDR shader converter, and 4-slot
 /// NV12/P010 encoder surface pool.
 pub(super) struct SurfaceConverter {
     pub(super) surface_pool: Vec<EncodedSurfaceSlot>,
@@ -535,7 +582,7 @@ pub(super) struct SurfaceConverter {
     processor: Option<ID3D11VideoProcessor>,
     enumerator: Option<ID3D11VideoProcessorEnumerator>,
     fp16_converter: Option<Fp16ShaderConverter>,
-    fp16_uses_shader: bool,
+    uses_shader: bool,
     input_width: u32,
     input_height: u32,
     input_format: DXGI_FORMAT,
@@ -553,7 +600,7 @@ impl SurfaceConverter {
             processor: None,
             enumerator: None,
             fp16_converter: None,
-            fp16_uses_shader: false,
+            uses_shader: false,
             input_width: 0,
             input_height: 0,
             input_format: DXGI_FORMAT::default(),
@@ -567,7 +614,7 @@ impl SurfaceConverter {
         self.surface_pool.clear();
         self.last_surface_idx = None;
         self.fp16_converter = None;
-        self.fp16_uses_shader = false;
+        self.uses_shader = false;
         self.processor = None;
         self.enumerator = None;
     }
@@ -658,7 +705,7 @@ impl SurfaceConverter {
             self.last_surface_idx = None;
             self.enumerator = None;
             self.processor = None;
-            self.fp16_uses_shader = false;
+            self.uses_shader = false;
             let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
                 InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
                 InputWidth: source.Width,
@@ -670,8 +717,15 @@ impl SurfaceConverter {
             };
             let mut enumerator = unsafe { gpu.video.CreateVideoProcessorEnumerator(&content) }?;
             let vp_supports_source = video_processor_supports_input(&enumerator, source.Format);
-            if !vp_supports_source && source.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
-                self.fp16_uses_shader = true;
+            let is_rgb_source = source.Format == DXGI_FORMAT_R16G16B16A16_FLOAT
+                || source.Format == DXGI_FORMAT_B8G8R8A8_UNORM
+                || source.Format == DXGI_FORMAT_R10G10B10A2_UNORM;
+            if self.use_p010 && is_rgb_source {
+                // D3D11 VideoProcessorBlt does not reliably convert RGB -> BT.2020 PQ P010
+                // across drivers (RTX 50-series reports unsupported and writes raw R/G/B into Y/Cb/Cr).
+                self.uses_shader = true;
+            } else if !vp_supports_source && source.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                self.uses_shader = true;
                 // When tone-mapping FP16 scRGB -> SDR BGRA at output dimensions before
                 // NV12 conversion, match the VideoProcessor's InputWidth/InputHeight to
                 // the intermediate BGRA texture so D3D11 never sees a size mismatch.
@@ -702,55 +756,49 @@ impl SurfaceConverter {
         let idx = self.surface_index;
         self.surface_index = (self.surface_index + 1) % self.surface_pool.len();
 
-        if self.fp16_uses_shader {
+        if self.uses_shader {
             if self.fp16_converter.is_none() {
                 self.fp16_converter = Some(Fp16ShaderConverter::new(&gpu.device)?);
             }
             if self.use_p010 {
                 let slot = &self.surface_pool[idx];
-                let rtv_y = slot
-                    .rtv_y
-                    .as_ref()
-                    .context("Missing P010 Y RTV for FP16 HDR shader conversion.")?;
-                let rtv_uv = slot
-                    .rtv_uv
-                    .as_ref()
-                    .context("Missing P010 UV RTV for FP16 HDR shader conversion.")?;
-                self.fp16_converter.as_mut().unwrap().convert_to_p010(
+                if let (Some(rtv_y), Some(rtv_uv)) = (&slot.rtv_y, &slot.rtv_uv) {
+                    self.fp16_converter.as_mut().unwrap().convert_to_p010(
+                        &gpu.device,
+                        &gpu.context,
+                        picture,
+                        &source,
+                        source_width,
+                        source_height,
+                        rtv_y,
+                        rtv_uv,
+                        self.output_width,
+                        self.output_height,
+                    )?;
+                    return Ok(idx);
+                }
+            } else {
+                let bgra = self.fp16_converter.as_mut().unwrap().convert_to_bgra(
                     &gpu.device,
                     &gpu.context,
                     picture,
                     &source,
                     source_width,
                     source_height,
-                    rtv_y,
-                    rtv_uv,
                     self.output_width,
                     self.output_height,
                 )?;
-                return Ok(idx);
+                return self.convert_with_video_processor(
+                    gpu,
+                    idx,
+                    &bgra,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    self.output_width,
+                    self.output_height,
+                    self.output_width as i32,
+                    self.output_height as i32,
+                );
             }
-
-            let bgra = self.fp16_converter.as_mut().unwrap().convert_to_bgra(
-                &gpu.device,
-                &gpu.context,
-                picture,
-                &source,
-                source_width,
-                source_height,
-                self.output_width,
-                self.output_height,
-            )?;
-            return self.convert_with_video_processor(
-                gpu,
-                idx,
-                &bgra,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                self.output_width,
-                self.output_height,
-                self.output_width as i32,
-                self.output_height as i32,
-            );
         }
 
         self.convert_with_video_processor(

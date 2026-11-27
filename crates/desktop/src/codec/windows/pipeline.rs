@@ -405,8 +405,7 @@ fn try_init_dda(
         let _ = unsafe { dxgi.SetGPUThreadPriority(7) };
     }
 
-    let duplication = unsafe { output1.DuplicateOutput(&cap_device) }
-        .context("Could not initialize DXGI Desktop Duplication.")?;
+    let duplication = super::capture_dda::duplicate_output(&output1, &cap_device, hdr)?;
     let desc = unsafe { output1.GetDesc() }?;
     let dw = u32::try_from(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left)?;
     let dh = u32::try_from(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top)?;
@@ -450,6 +449,7 @@ fn try_init_dda(
         duplication,
         (dw, dh),
         initial_format,
+        hdr,
         wake.clone(),
     )?;
     let nudge_pos = (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top);

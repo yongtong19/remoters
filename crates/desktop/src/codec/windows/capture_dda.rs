@@ -19,10 +19,10 @@ use windows::Win32::{
             D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX, D3D11_TEXTURE2D_DESC, ID3D11DeviceContext,
         },
         Dxgi::{
-            Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC},
+            Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC},
             DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_INVALID_CALL, DXGI_ERROR_WAIT_TIMEOUT,
-            DXGI_OUTDUPL_FRAME_INFO, IDXGIKeyedMutex, IDXGIOutput1, IDXGIOutputDuplication,
-            IDXGIResource,
+            DXGI_OUTDUPL_FRAME_INFO, IDXGIKeyedMutex, IDXGIOutput1, IDXGIOutput5,
+            IDXGIOutputDuplication, IDXGIResource,
         },
     },
     System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST},
@@ -32,9 +32,29 @@ use windows_core::Interface;
 use super::{
     capture::{AcquiredInput, InputLease},
     common::{
-        CaptureWake, ComThreadGuard, enable_per_monitor_dpi_v2, qpc_to_100ns, query_qpc_100ns,
+        CaptureWake, ComThreadGuard, DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        enable_per_monitor_dpi_v2, qpc_to_100ns, query_qpc_100ns,
     },
 };
+
+pub(super) fn duplicate_output(
+    output1: &IDXGIOutput1,
+    device: &ID3D11Device,
+    hdr: bool,
+) -> Result<IDXGIOutputDuplication> {
+    if hdr && let Ok(output5) = output1.cast::<IDXGIOutput5>() {
+        let supported = [
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            DXGI_FORMAT_B8G8R8A8_UNORM,
+        ];
+        if let Ok(dupl) = unsafe { output5.DuplicateOutput1(device, 0, &supported) } {
+            return Ok(dupl);
+        }
+    }
+    unsafe { output1.DuplicateOutput(device) }
+        .context("Could not initialize DXGI Desktop Duplication.")
+}
 
 struct SharedSlot {
     capture_tex: ID3D11Texture2D,
@@ -147,6 +167,7 @@ impl DdaCapture {
         duplication: IDXGIOutputDuplication,
         desktop_size: (u32, u32),
         initial_format: DXGI_FORMAT,
+        hdr: bool,
         wake: Arc<CaptureWake>,
     ) -> Result<Self> {
         let slots = create_shared_ring(
@@ -182,6 +203,7 @@ impl DdaCapture {
                     encode_device,
                     output1,
                     duplication,
+                    hdr,
                     worker_state,
                     worker_stop,
                     wake,
@@ -275,6 +297,7 @@ fn dda_worker(
     encode_device: ID3D11Device,
     output1: IDXGIOutput1,
     mut duplication: IDXGIOutputDuplication,
+    hdr: bool,
     state: Arc<Mutex<DdaState>>,
     stop: Arc<AtomicBool>,
     wake: Arc<CaptureWake>,
@@ -318,6 +341,12 @@ fn dda_worker(
                         let tex: ID3D11Texture2D = resource.cast()?;
                         let mut desc = D3D11_TEXTURE2D_DESC::default();
                         unsafe { tex.GetDesc(&mut desc) };
+                        if !has_desktop_yet && log_enabled {
+                            eprintln!(
+                                "[remoters:win] dda_first_frame fmt={} size={}x{} frames={}",
+                                desc.Format.0, desc.Width, desc.Height, info.AccumulatedFrames
+                            );
+                        }
                         let (write_idx, target_tex, cap_mutex, key, ring_gen) = {
                             let mut guard = state.lock().unwrap();
                             if guard.slot_size != (desc.Width, desc.Height)
@@ -400,7 +429,7 @@ fn dda_worker(
                         return;
                     }
                     thread::sleep(Duration::from_millis(20));
-                    if let Ok(next) = unsafe { output1.DuplicateOutput(&capture_device) } {
+                    if let Ok(next) = duplicate_output(&output1, &capture_device, hdr) {
                         rebuilt = Some(next);
                         break;
                     }

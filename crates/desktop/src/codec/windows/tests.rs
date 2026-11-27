@@ -537,3 +537,246 @@ fn nvenc_direct_hardware_encode_supports_non_16_9_mobile_resolutions() {
         }
     }
 }
+
+#[test]
+fn surface_converter_hdr_p010_preserves_neutral_chroma_and_luma() {
+    let Ok(gpu) = VideoDevice::new(None) else {
+        println!("Skipping HDR P010 SurfaceConverter test: no hardware D3D11 video device.");
+        return;
+    };
+
+    let (w, h) = (128u32, 128u32);
+    let mut converter = SurfaceConverter::new(w, h, true);
+    let staging_desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_P010,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_STAGING,
+        CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+        ..Default::default()
+    };
+    let mut staging = None;
+    unsafe {
+        gpu.device
+            .CreateTexture2D(&staging_desc, None, Some(&mut staging))
+    }
+    .unwrap();
+    let staging = staging.unwrap();
+
+    let read_p010_center = |tex: &ID3D11Texture2D| -> (u16, u16, u16) {
+        unsafe {
+            gpu.context.CopyResource(&staging, tex);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            gpu.context
+                .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                .expect("Map P010 staging texture should succeed");
+            let pitch = mapped.RowPitch as usize;
+            let bytes =
+                std::slice::from_raw_parts(mapped.pData.cast::<u8>(), pitch * (h as usize * 3 / 2));
+            let y_row = (h as usize / 2) * pitch;
+            let y_col = (w as usize / 2) * 2;
+            let y16 = u16::from_le_bytes([bytes[y_row + y_col], bytes[y_row + y_col + 1]]);
+            let uv_row = (h as usize + h as usize / 4) * pitch;
+            let uv_col = (w as usize / 4) * 4;
+            let cb16 = u16::from_le_bytes([bytes[uv_row + uv_col], bytes[uv_row + uv_col + 1]]);
+            let cr16 = u16::from_le_bytes([bytes[uv_row + uv_col + 2], bytes[uv_row + uv_col + 3]]);
+            gpu.context.Unmap(&staging, 0);
+            (y16 >> 6, cb16 >> 6, cr16 >> 6)
+        }
+    };
+
+    let bgra_desc = D3D11_TEXTURE2D_DESC {
+        Width: w,
+        Height: h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        ..Default::default()
+    };
+
+    let mut gray_y = Vec::new();
+    for (name, (r, g, b)) in [
+        ("dark_gray", (20u8, 20u8, 20u8)),
+        ("mid_gray", (128u8, 128u8, 128u8)),
+        ("white", (255u8, 255u8, 255u8)),
+    ] {
+        let pixels = [b, g, r, 255u8].repeat((w * h) as usize);
+        let init = D3D11_SUBRESOURCE_DATA {
+            pSysMem: pixels.as_ptr().cast(),
+            SysMemPitch: w * 4,
+            SysMemSlicePitch: 0,
+        };
+        let mut src_tex = None;
+        unsafe {
+            gpu.device
+                .CreateTexture2D(&bgra_desc, Some(&init), Some(&mut src_tex))
+        }
+        .unwrap();
+        let src_tex = src_tex.unwrap();
+        let idx = converter
+            .convert(&gpu, &src_tex, w as i32, h as i32, || {})
+            .expect("BGRA8 -> P010 HDR conversion should succeed");
+        let (y10, cb10, cr10) = read_p010_center(&converter.texture(idx));
+        assert!(
+            cb10.abs_diff(512) <= 2 && cr10.abs_diff(512) <= 2,
+            "{name}: expected neutral Cb/Cr ~512, got Y={y10} Cb={cb10} Cr={cr10}"
+        );
+        gray_y.push(y10);
+    }
+    assert!(
+        gray_y[0] < gray_y[1] && gray_y[1] < gray_y[2],
+        "expected monotonic luma across dark/mid/white grays, got {gray_y:?}"
+    );
+    assert!(
+        gray_y[2].abs_diff(573) <= 6,
+        "expected 203-nit white Y10 ~573, got {}",
+        gray_y[2]
+    );
+
+    // Pure red BGRA8 must produce high Cr and low Cb (not zeroed or swapped).
+    let red_pixels = [0u8, 0u8, 255u8, 255u8].repeat((w * h) as usize);
+    let red_init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: red_pixels.as_ptr().cast(),
+        SysMemPitch: w * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut red_tex = None;
+    unsafe {
+        gpu.device
+            .CreateTexture2D(&bgra_desc, Some(&red_init), Some(&mut red_tex))
+    }
+    .unwrap();
+    let idx = converter
+        .convert(&gpu, &red_tex.unwrap(), w as i32, h as i32, || {})
+        .expect("BGRA8 red -> P010 HDR conversion should succeed");
+    let (ry, rcb, rcr) = read_p010_center(&converter.texture(idx));
+    assert!(
+        rcr > 590 && rcb < 450 && (370..=415).contains(&ry),
+        "red: expected Y~392, Cr>590 and Cb<450, got Y={ry} Cb={rcb} Cr={rcr}"
+    );
+
+    // scRGB FP16 white at ~203 nits (2.5375 -> f16 0x4113) must also map to Y~573, Cb/Cr~512.
+    let fp16_desc = D3D11_TEXTURE2D_DESC {
+        Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+        ..bgra_desc
+    };
+    let f16_203_nits = 0x4113u16.to_le_bytes();
+    let f16_one = 0x3c00u16.to_le_bytes();
+    let fp16_pixel = [
+        f16_203_nits[0],
+        f16_203_nits[1],
+        f16_203_nits[0],
+        f16_203_nits[1],
+        f16_203_nits[0],
+        f16_203_nits[1],
+        f16_one[0],
+        f16_one[1],
+    ];
+    let fp16_pixels = fp16_pixel.repeat((w * h) as usize);
+    let fp16_init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: fp16_pixels.as_ptr().cast(),
+        SysMemPitch: w * 8,
+        SysMemSlicePitch: 0,
+    };
+    let mut fp16_tex = None;
+    unsafe {
+        gpu.device
+            .CreateTexture2D(&fp16_desc, Some(&fp16_init), Some(&mut fp16_tex))
+    }
+    .unwrap();
+    let idx = converter
+        .convert(&gpu, &fp16_tex.unwrap(), w as i32, h as i32, || {})
+        .expect("FP16 scRGB -> P010 HDR conversion should succeed");
+    let (fy, fcb, fcr) = read_p010_center(&converter.texture(idx));
+    assert!(
+        fy.abs_diff(573) <= 6 && fcb.abs_diff(512) <= 2 && fcr.abs_diff(512) <= 2,
+        "FP16 203-nit white: expected Y~573 Cb/Cr~512, got Y={fy} Cb={fcb} Cr={fcr}"
+    );
+    println!(
+        "HDR P010 SurfaceConverter verified: BGRA Y={gray_y:?}, red=({ry},{rcb},{rcr}), FP16=({fy},{fcb},{fcr})"
+    );
+}
+
+#[test]
+fn nvenc_hdr_p010_encode_probe() {
+    let Ok(gpu) = VideoDevice::new(None) else {
+        println!("Skipping NVENC HDR P010 probe: no hardware D3D11 video device.");
+        return;
+    };
+    let (width, height, fps) = (1280u32, 720u32, 60u32);
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_P010,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+        ..Default::default()
+    };
+    let mut tex = None;
+    unsafe { gpu.device.CreateTexture2D(&desc, None, Some(&mut tex)) }.unwrap();
+    let tex = tex.unwrap();
+
+    for codec in [Codec::Hevc, Codec::Av1] {
+        match NvencEncoder::new(
+            &gpu.device,
+            codec,
+            true,
+            width,
+            height,
+            fps,
+            20_000_000,
+            true,
+        ) {
+            Ok(mut enc) => {
+                assert!(enc.uses_p010(), "expected P010 enabled for HDR {codec:?}");
+                let mut got_idr = false;
+                enc.encode_texture(&tex, DXGI_FORMAT_P010.0, 0, 166_666, true, |bytes, _| {
+                    let unit = AccessUnit::from_annex_b(codec, 0, bytes.to_vec().into())
+                        .expect("NVENC HDR P010 IDR access unit should parse cleanly");
+                    assert!(unit.is_random_access());
+                    got_idr = true;
+                })
+                .expect("NVENC HDR P010 encode(IDR) should succeed");
+                assert!(got_idr, "expected HDR P010 IDR output bytes for {codec:?}");
+
+                let mut got_p = false;
+                enc.encode_texture(
+                    &tex,
+                    DXGI_FORMAT_P010.0,
+                    166_666,
+                    166_666,
+                    false,
+                    |bytes, _| {
+                        let _ = AccessUnit::from_annex_b(codec, 1, bytes.to_vec().into())
+                            .expect("NVENC HDR P010 P-frame access unit should parse cleanly");
+                        got_p = true;
+                    },
+                )
+                .expect("NVENC HDR P010 encode(P) should succeed");
+                assert!(
+                    got_p,
+                    "expected HDR P010 P-frame output bytes for {codec:?}"
+                );
+            }
+            Err(err) => {
+                println!("NVENC HDR P010 probe skipped for {codec:?}: {err:#}");
+            }
+        }
+    }
+}
