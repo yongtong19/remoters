@@ -16,24 +16,44 @@ use bytes::{BufMut, Bytes, BytesMut};
 
 use crate::video::MAX_ACCESS_UNIT;
 
-/// Distinct 1-byte magic prefix marking host->viewer FEC video datagrams.
+/// Distinct 1-byte magic prefix marking single-block host->viewer FEC video datagrams.
 ///
 /// Host->viewer currently carries no other datagrams; viewer->host input datagrams are
 /// strictly in the opposite direction and remain untouched.
 pub const FEC_VIDEO_MAGIC: u8 = 0xFE;
 
-/// Wire header size for every FEC video datagram:
+/// Distinct 1-byte magic prefix marking multi-block host->viewer FEC video datagrams.
+///
+/// Large keyframes that exceed a single GF(2^8) block are split into balanced blocks so
+/// they remain on 0-RTT QUIC datagrams instead of falling back to HoL-blocking uni streams.
+pub const FEC_VIDEO_MAGIC_V2: u8 = 0xFD;
+
+/// Wire header size for every single-block FEC video datagram:
 /// `[magic: 1][sequence: 8][timestamp: 8][host_latency_us: 4][frame_len: 4][k: 1][m: 1][idx: 1]`
 pub const FEC_HEADER_SIZE: usize = 28;
+
+/// Wire header size for every multi-block FEC video datagram:
+/// `[magic: 1][sequence: 8][timestamp: 8][host_latency_us: 4][frame_len: 4][blocks: 1][block_idx: 1][k: 1][m: 1][idx: 1]`
+pub const FEC_V2_HEADER_SIZE: usize = 30;
 
 /// Minimum useful payload bytes per datagram shard before falling back to uni-streams.
 pub const MIN_SHARD_PAYLOAD: usize = 64;
 
-/// Maximum data shards per FEC-encoded video frame (~190-200 KiB at typical QUIC MTU).
+/// Maximum data shards per FEC block (~190-200 KiB at typical QUIC MTU).
 pub const MAX_DATA_SHARDS: usize = 180;
 
 /// Maximum total shards (`k + m`) representable with distinct GF(2^8) Cauchy coordinates.
 pub const MAX_TOTAL_SHARDS: usize = 255;
+
+/// Maximum number of FEC blocks for a single multi-block frame (~750 KiB at 1200 B MTU).
+pub const MAX_FEC_BLOCKS: usize = 4;
+
+/// Adaptive FEC parity ratio bounds (5% to 50%).
+pub const MIN_PARITY_RATIO: f32 = 0.05;
+pub const DEFAULT_PARITY_RATIO: f32 = 0.10;
+#[cfg(test)]
+pub const LEGACY_PARITY_RATIO: f32 = 0.20;
+pub const MAX_PARITY_RATIO: f32 = 0.50;
 
 /// Maximum concurrent incomplete FEC frames buffered on the viewer.
 const MAX_INCOMPLETE_FRAMES: usize = 16;
@@ -185,35 +205,196 @@ fn invert_matrix(mut mat: Vec<Vec<u8>>) -> Result<Vec<Vec<u8>>> {
 // Systematic Reed-Solomon shard encoding & erasure decoding
 // ---------------------------------------------------------------------------
 
-/// Computes the number of parity shards (~20% overhead, minimum 2) for `data_shards`.
-pub fn parity_shard_count(data_shards: usize) -> usize {
+#[inline]
+fn parity_ratio_bps(parity_ratio: f32) -> usize {
+    let clamped = parity_ratio.clamp(MIN_PARITY_RATIO, MAX_PARITY_RATIO);
+    (clamped * 10_000.0).round() as usize
+}
+
+/// Computes the number of parity shards for `data_shards` using an explicit `parity_ratio`
+/// clamped to `[MIN_PARITY_RATIO, MAX_PARITY_RATIO]` (5%–50%).
+///
+/// Uses a minimum of 1 parity shard (avoiding 200% overhead on 1-shard frames while still
+/// recovering single-packet loss in 0-RTT).
+pub fn parity_shard_count_for_ratio(data_shards: usize, parity_ratio: f32) -> usize {
     if data_shards == 0 || data_shards >= MAX_TOTAL_SHARDS {
         return 0;
     }
-    let target = data_shards.div_ceil(5).max(2);
-    target.min(MAX_TOTAL_SHARDS - data_shards)
+    let bps = parity_ratio_bps(parity_ratio);
+    let target = data_shards.saturating_mul(bps).div_ceil(10_000);
+    target.max(1).min(MAX_TOTAL_SHARDS - data_shards)
 }
 
-/// Returns whether a frame of `frame_len` bytes fits within FEC datagram limits for
-/// `max_datagram_size`.
-pub fn can_encode_frame(frame_len: usize, max_datagram_size: usize) -> bool {
+/// Computes the default number of parity shards (~20% overhead, minimum 1) for `data_shards`.
+#[cfg(test)]
+pub fn parity_shard_count(data_shards: usize) -> usize {
+    parity_shard_count_for_ratio(data_shards, LEGACY_PARITY_RATIO)
+}
+
+/// Maximum data shards per FEC block that still allows the full `parity_ratio` within
+/// `MAX_TOTAL_SHARDS`.
+fn max_data_shards_for_ratio(parity_ratio: f32) -> usize {
+    let bps = parity_ratio_bps(parity_ratio);
+    let by_ratio = (MAX_TOTAL_SHARDS * 10_000) / (10_000 + bps);
+    by_ratio.clamp(1, MAX_DATA_SHARDS)
+}
+
+/// Deterministic balanced byte partition `[start, end)` of `frame_len` across `block_count`
+/// FEC blocks. Every block differs in length by at most 1 byte.
+#[inline]
+fn block_byte_range(frame_len: usize, block_count: usize, block_idx: usize) -> (usize, usize) {
+    let base = frame_len / block_count;
+    let rem = frame_len % block_count;
+    let start = block_idx * base + block_idx.min(rem);
+    let len = base + usize::from(block_idx < rem);
+    (start, start + len)
+}
+
+/// Adaptive FEC parity-ratio controller reacting to viewer recovery/erasure feedback and
+/// QUIC packet-loss observations within `[MIN_PARITY_RATIO, MAX_PARITY_RATIO]` (5%–50%).
+#[derive(Clone, Debug)]
+pub struct AdaptiveFecController {
+    ratio: f32,
+    last_decay: Instant,
+    clean_samples_since_loss: u32,
+    last_lost_packets: u64,
+    last_sent_datagrams: u64,
+}
+
+impl AdaptiveFecController {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            ratio: DEFAULT_PARITY_RATIO,
+            last_decay: now,
+            clean_samples_since_loss: 0,
+            last_lost_packets: 0,
+            last_sent_datagrams: 0,
+        }
+    }
+
+    pub fn parity_ratio(&self) -> f32 {
+        self.ratio
+    }
+
+    /// Incorporates viewer-reported FEC recovery and erasure deltas.
+    pub fn record_viewer_feedback(
+        &mut self,
+        recovered_frames: u16,
+        erased_frames: u16,
+        recovered_shards: u16,
+        total_data_shards: u16,
+        now: Instant,
+    ) {
+        if erased_frames > 0 {
+            let bump = 0.12 * f32::from(erased_frames.min(3));
+            self.ratio = (self.ratio + bump)
+                .max(self.ratio * 1.5)
+                .clamp(MIN_PARITY_RATIO, MAX_PARITY_RATIO);
+            self.clean_samples_since_loss = 0;
+            self.last_decay = now;
+            return;
+        }
+        if recovered_shards > 0 {
+            let denom = f32::from(total_data_shards.max(recovered_shards).max(1));
+            let loss_rate = f32::from(recovered_shards) / denom;
+            let target =
+                (loss_rate * 2.0 + MIN_PARITY_RATIO).clamp(MIN_PARITY_RATIO, MAX_PARITY_RATIO);
+            if target > self.ratio {
+                self.ratio = target;
+            }
+            self.clean_samples_since_loss = 0;
+            self.last_decay = now;
+            return;
+        }
+        if recovered_frames > 0 {
+            self.ratio = (self.ratio + 0.05).clamp(MIN_PARITY_RATIO, MAX_PARITY_RATIO);
+            self.clean_samples_since_loss = 0;
+            self.last_decay = now;
+        }
+    }
+
+    /// Bumps parity ratio when the viewer requests a recovery keyframe.
+    pub fn record_keyframe_request(&mut self, now: Instant) {
+        self.ratio = (self.ratio + 0.08).clamp(MIN_PARITY_RATIO, MAX_PARITY_RATIO);
+        self.clean_samples_since_loss = 0;
+        self.last_decay = now;
+    }
+
+    /// Observes cumulative QUIC datagrams sent and packets lost; ramps up quickly on loss
+    /// and decays smoothly back toward 5% during clean intervals.
+    pub fn observe_transport_sample(
+        &mut self,
+        sent_datagrams: u64,
+        lost_packets: u64,
+        now: Instant,
+    ) {
+        let delta_sent = sent_datagrams.saturating_sub(self.last_sent_datagrams);
+        let delta_lost = lost_packets.saturating_sub(self.last_lost_packets);
+        self.last_sent_datagrams = sent_datagrams;
+        self.last_lost_packets = lost_packets;
+
+        if delta_lost > 0 && delta_sent > 0 {
+            let loss_rate = (delta_lost as f32) / (delta_sent.max(delta_lost) as f32);
+            let target =
+                (loss_rate * 2.0 + MIN_PARITY_RATIO).clamp(MIN_PARITY_RATIO, MAX_PARITY_RATIO);
+            if target > self.ratio {
+                self.ratio = target;
+            }
+            self.clean_samples_since_loss = 0;
+            self.last_decay = now;
+            return;
+        }
+
+        self.clean_samples_since_loss = self.clean_samples_since_loss.saturating_add(1);
+        if self.clean_samples_since_loss >= 30
+            && now.saturating_duration_since(self.last_decay) >= Duration::from_millis(500)
+        {
+            self.ratio = (self.ratio - 0.02).max(MIN_PARITY_RATIO);
+            self.last_decay = now;
+            self.clean_samples_since_loss = 0;
+        }
+    }
+}
+
+/// Returns whether a frame of `frame_len` bytes fits within single- or multi-block FEC
+/// datagram limits for `max_datagram_size` and `parity_ratio`.
+pub fn can_encode_frame_with_ratio(
+    frame_len: usize,
+    max_datagram_size: usize,
+    parity_ratio: f32,
+) -> bool {
     if frame_len == 0 || frame_len > MAX_ACCESS_UNIT {
         return false;
     }
-    let max_payload = max_datagram_size.saturating_sub(FEC_HEADER_SIZE);
-    if max_payload < MIN_SHARD_PAYLOAD {
+    let max_k = max_data_shards_for_ratio(parity_ratio);
+    let max_payload_v1 = max_datagram_size.saturating_sub(FEC_HEADER_SIZE);
+    if max_payload_v1 < MIN_SHARD_PAYLOAD {
         return false;
     }
-    let data_shards = frame_len.div_ceil(max_payload);
-    let parity_shards = parity_shard_count(data_shards);
-    data_shards >= 1
-        && data_shards <= MAX_DATA_SHARDS
-        && parity_shards >= 1
-        && data_shards + parity_shards <= MAX_TOTAL_SHARDS
+    let single_k = frame_len.div_ceil(max_payload_v1);
+    if single_k <= max_k {
+        let m = parity_shard_count_for_ratio(single_k, parity_ratio);
+        return m >= 1 && single_k + m <= MAX_TOTAL_SHARDS;
+    }
+    let max_payload_v2 = max_datagram_size.saturating_sub(FEC_V2_HEADER_SIZE);
+    if max_payload_v2 < MIN_SHARD_PAYLOAD {
+        return false;
+    }
+    let total_shards = frame_len.div_ceil(max_payload_v2);
+    let blocks = total_shards.div_ceil(max_k);
+    blocks >= 2 && blocks <= MAX_FEC_BLOCKS
+}
+
+/// Returns whether a frame of `frame_len` bytes fits within FEC datagram limits for
+/// `max_datagram_size` using the default 20% parity ratio.
+#[cfg(test)]
+pub fn can_encode_frame(frame_len: usize, max_datagram_size: usize) -> bool {
+    can_encode_frame_with_ratio(frame_len, max_datagram_size, LEGACY_PARITY_RATIO)
 }
 
 /// Encodes `data_shards` equal-length slices into `parity_shards` systematic Cauchy
 /// parity shards.
+#[cfg(test)]
 pub fn encode_parity_shards(data_shards: &[&[u8]], parity_shards: usize) -> Result<Vec<Vec<u8>>> {
     let k = data_shards.len();
     ensure!(
@@ -340,11 +521,242 @@ pub struct FecFrame {
     pub bytes: Vec<u8>,
 }
 
-/// Encodes a video frame into `k + m` self-describing QUIC datagrams (each prefixed with
-/// [`FEC_VIDEO_MAGIC`]).
+/// Cumulative reassembler telemetry reported by [`FecReassembler::stats`].
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct FecReassemblerStats {
+    pub completed_frames: u64,
+    pub recovered_frames: u64,
+    pub erased_frames: u64,
+    pub recovered_shards: u64,
+    pub completed_data_shards: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FecBlockPlan {
+    block_idx: usize,
+    byte_start: usize,
+    byte_end: usize,
+    k: usize,
+    m: usize,
+    shard_size: usize,
+}
+
+/// Two-phase streaming FEC encoder that emits all systematic data shards immediately
+/// (before any GF(2^8) parity arithmetic runs) and computes parity shards lazily one at a
+/// time. Large keyframes automatically split into balanced multi-block FEC groups
+/// (`FEC_VIDEO_MAGIC_V2`) so they remain on 0-RTT QUIC datagrams.
+#[derive(Debug)]
+pub struct FecFrameEncoder<'a> {
+    sequence: u64,
+    timestamp: u64,
+    host_latency_us: u32,
+    frame_len: u32,
+    payload: &'a [u8],
+    blocks: Vec<FecBlockPlan>,
+}
+
+impl<'a> FecFrameEncoder<'a> {
+    /// Plans single- or multi-block FEC encoding for `payload` under `max_datagram_size`
+    /// and `parity_ratio`. Returns `Ok(None)` if the frame exceeds datagram FEC limits.
+    pub fn new(
+        sequence: u64,
+        timestamp: u64,
+        host_latency_us: u32,
+        payload: &'a [u8],
+        max_datagram_size: usize,
+        parity_ratio: f32,
+    ) -> Result<Option<Self>> {
+        if !can_encode_frame_with_ratio(payload.len(), max_datagram_size, parity_ratio) {
+            return Ok(None);
+        }
+        let frame_len = u32::try_from(payload.len())?;
+        let max_k = max_data_shards_for_ratio(parity_ratio);
+        let max_payload_v1 = max_datagram_size - FEC_HEADER_SIZE;
+        let single_k = payload.len().div_ceil(max_payload_v1);
+
+        let blocks = if single_k <= max_k {
+            let m = parity_shard_count_for_ratio(single_k, parity_ratio);
+            let shard_size = payload.len().div_ceil(single_k);
+            vec![FecBlockPlan {
+                block_idx: 0,
+                byte_start: 0,
+                byte_end: payload.len(),
+                k: single_k,
+                m,
+                shard_size,
+            }]
+        } else {
+            let max_payload_v2 = max_datagram_size - FEC_V2_HEADER_SIZE;
+            let total_shards = payload.len().div_ceil(max_payload_v2);
+            let block_count = total_shards.div_ceil(max_k);
+            if block_count < 2 || block_count > MAX_FEC_BLOCKS {
+                return Ok(None);
+            }
+            let mut plans = Vec::with_capacity(block_count);
+            for block_idx in 0..block_count {
+                let (byte_start, byte_end) =
+                    block_byte_range(payload.len(), block_count, block_idx);
+                let block_len = byte_end - byte_start;
+                let k = block_len.div_ceil(max_payload_v2);
+                let m = parity_shard_count_for_ratio(k, parity_ratio);
+                if k == 0 || k > MAX_DATA_SHARDS || m == 0 || k + m > MAX_TOTAL_SHARDS {
+                    return Ok(None);
+                }
+                let shard_size = block_len.div_ceil(k);
+                plans.push(FecBlockPlan {
+                    block_idx,
+                    byte_start,
+                    byte_end,
+                    k,
+                    m,
+                    shard_size,
+                });
+            }
+            plans
+        };
+
+        Ok(Some(Self {
+            sequence,
+            timestamp,
+            host_latency_us,
+            frame_len,
+            payload,
+            blocks,
+        }))
+    }
+
+    #[cfg(test)]
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    #[cfg(test)]
+    pub fn total_data_shards(&self) -> usize {
+        self.blocks.iter().map(|b| b.k).sum()
+    }
+
+    #[cfg(test)]
+    pub fn total_parity_shards(&self) -> usize {
+        self.blocks.iter().map(|b| b.m).sum()
+    }
+
+    fn write_header(&self, buf: &mut BytesMut, block: FecBlockPlan, shard_idx: usize) {
+        if self.blocks.len() == 1 {
+            buf.put_u8(FEC_VIDEO_MAGIC);
+            buf.put_u64(self.sequence);
+            buf.put_u64(self.timestamp);
+            buf.put_u32(self.host_latency_us);
+            buf.put_u32(self.frame_len);
+            buf.put_u8(block.k as u8);
+            buf.put_u8(block.m as u8);
+            buf.put_u8(shard_idx as u8);
+        } else {
+            buf.put_u8(FEC_VIDEO_MAGIC_V2);
+            buf.put_u64(self.sequence);
+            buf.put_u64(self.timestamp);
+            buf.put_u32(self.host_latency_us);
+            buf.put_u32(self.frame_len);
+            buf.put_u8(self.blocks.len() as u8);
+            buf.put_u8(block.block_idx as u8);
+            buf.put_u8(block.k as u8);
+            buf.put_u8(block.m as u8);
+            buf.put_u8(shard_idx as u8);
+        }
+    }
+
+    fn header_size(&self) -> usize {
+        if self.blocks.len() == 1 {
+            FEC_HEADER_SIZE
+        } else {
+            FEC_V2_HEADER_SIZE
+        }
+    }
+
+    /// Emits all systematic data shards across all blocks with zero GF(2^8) computation.
+    pub fn data_shards(&self) -> impl Iterator<Item = Bytes> + '_ {
+        let header_size = self.header_size();
+        self.blocks.iter().copied().flat_map(move |block| {
+            let block_bytes = &self.payload[block.byte_start..block.byte_end];
+            (0..block.k).map(move |d_idx| {
+                let mut buf = BytesMut::with_capacity(header_size + block.shard_size);
+                self.write_header(&mut buf, block, d_idx);
+                let start = d_idx * block.shard_size;
+                if start < block_bytes.len() {
+                    let end = (start + block.shard_size).min(block_bytes.len());
+                    let slice = &block_bytes[start..end];
+                    buf.put_slice(slice);
+                    if slice.len() < block.shard_size {
+                        buf.put_bytes(0, block.shard_size - slice.len());
+                    }
+                } else {
+                    buf.put_bytes(0, block.shard_size);
+                }
+                buf.freeze()
+            })
+        })
+    }
+
+    /// Lazily computes and emits one Cauchy RS parity shard at a time across all blocks.
+    pub fn parity_shards(&self) -> impl Iterator<Item = Bytes> + '_ {
+        let header_size = self.header_size();
+        self.blocks.iter().copied().flat_map(move |block| {
+            let block_bytes = &self.payload[block.byte_start..block.byte_end];
+            (0..block.m).map(move |p_idx| {
+                let mut parity = vec![0u8; block.shard_size];
+                for d_idx in 0..block.k {
+                    let start = d_idx * block.shard_size;
+                    if start >= block_bytes.len() {
+                        break;
+                    }
+                    let end = (start + block.shard_size).min(block_bytes.len());
+                    let slice = &block_bytes[start..end];
+                    let coeff = cauchy_coeff(block.k, p_idx, d_idx);
+                    gf_mul_slice_xor(&mut parity[..slice.len()], slice, coeff);
+                }
+                let mut buf = BytesMut::with_capacity(header_size + block.shard_size);
+                self.write_header(&mut buf, block, block.k + p_idx);
+                buf.put_slice(&parity);
+                buf.freeze()
+            })
+        })
+    }
+}
+
+/// Encodes a video frame into self-describing QUIC datagrams using an explicit parity
+/// ratio (clamped to 5%–50%).
+#[cfg(test)]
+pub fn encode_frame_datagrams_with_ratio(
+    sequence: u64,
+    timestamp: u64,
+    host_latency_us: u32,
+    payload: &[u8],
+    max_datagram_size: usize,
+    parity_ratio: f32,
+) -> Result<Option<Vec<Bytes>>> {
+    let Some(encoder) = FecFrameEncoder::new(
+        sequence,
+        timestamp,
+        host_latency_us,
+        payload,
+        max_datagram_size,
+        parity_ratio,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut packets =
+        Vec::with_capacity(encoder.total_data_shards() + encoder.total_parity_shards());
+    packets.extend(encoder.data_shards());
+    packets.extend(encoder.parity_shards());
+    Ok(Some(packets))
+}
+
+/// Encodes a video frame into `k + m` self-describing QUIC datagrams using the default
+/// 20% parity ratio.
 ///
 /// Returns `Ok(None)` if the frame does not fit within FEC datagram limits for
 /// `max_datagram_size` (caller should fall back to a unidirectional QUIC stream).
+#[cfg(test)]
 pub fn encode_frame_datagrams(
     sequence: u64,
     timestamp: u64,
@@ -352,71 +764,24 @@ pub fn encode_frame_datagrams(
     payload: &[u8],
     max_datagram_size: usize,
 ) -> Result<Option<Vec<Bytes>>> {
-    if !can_encode_frame(payload.len(), max_datagram_size) {
-        return Ok(None);
-    }
-    let frame_len = u32::try_from(payload.len())?;
-    let max_payload = max_datagram_size - FEC_HEADER_SIZE;
-    let k = payload.len().div_ceil(max_payload);
-    let m = parity_shard_count(k);
-    let shard_size = payload.len().div_ceil(k);
+    encode_frame_datagrams_with_ratio(
+        sequence,
+        timestamp,
+        host_latency_us,
+        payload,
+        max_datagram_size,
+        LEGACY_PARITY_RATIO,
+    )
+}
 
-    // Prepare k equal-sized data shards (only the trailing partial/empty shard needs padding).
-    let full_shards = payload.len() / shard_size;
-    let partial_start = full_shards * shard_size;
-    let mut padded_partial: Vec<u8> = Vec::new();
-    if partial_start < payload.len() {
-        padded_partial.reserve(shard_size);
-        padded_partial.extend_from_slice(&payload[partial_start..]);
-        padded_partial.resize(shard_size, 0);
-    }
-    let zero_shard: Vec<u8> = if full_shards + usize::from(!padded_partial.is_empty()) < k {
-        vec![0u8; shard_size]
-    } else {
-        Vec::new()
-    };
-
-    let mut data_slices: Vec<&[u8]> = Vec::with_capacity(k);
-    for idx in 0..k {
-        let slice = if idx < full_shards {
-            let start = idx * shard_size;
-            &payload[start..start + shard_size]
-        } else if idx == full_shards && !padded_partial.is_empty() {
-            &padded_partial[..]
-        } else {
-            &zero_shard[..]
-        };
-        data_slices.push(slice);
-    }
-
-    let parity = encode_parity_shards(&data_slices, m)?;
-
-    let write_header = |buf: &mut BytesMut, shard_idx: usize| {
-        buf.put_u8(FEC_VIDEO_MAGIC);
-        buf.put_u64(sequence);
-        buf.put_u64(timestamp);
-        buf.put_u32(host_latency_us);
-        buf.put_u32(frame_len);
-        buf.put_u8(k as u8);
-        buf.put_u8(m as u8);
-        buf.put_u8(shard_idx as u8);
-    };
-
-    let mut packets = Vec::with_capacity(k + m);
-    for (idx, slice) in data_slices.iter().enumerate() {
-        let mut buf = BytesMut::with_capacity(FEC_HEADER_SIZE + shard_size);
-        write_header(&mut buf, idx);
-        buf.put_slice(slice);
-        packets.push(buf.freeze());
-    }
-    for (p_idx, p_bytes) in parity.iter().enumerate() {
-        let mut buf = BytesMut::with_capacity(FEC_HEADER_SIZE + shard_size);
-        write_header(&mut buf, k + p_idx);
-        buf.put_slice(p_bytes);
-        packets.push(buf.freeze());
-    }
-
-    Ok(Some(packets))
+#[derive(Debug)]
+struct IncompleteBlock {
+    block_len: usize,
+    data_shards: usize,
+    parity_shards: usize,
+    shard_size: usize,
+    received_count: usize,
+    shards: Vec<Option<Vec<u8>>>,
 }
 
 #[derive(Debug)]
@@ -424,12 +789,14 @@ struct IncompleteFrame {
     timestamp: u64,
     host_latency_us: u32,
     frame_len: usize,
-    data_shards: usize,
-    parity_shards: usize,
-    shard_size: usize,
+    block_count: usize,
     first_seen: Instant,
-    received_count: usize,
-    shards: Vec<Option<Vec<u8>>>,
+    last_seen: Instant,
+    blocks: Vec<Option<IncompleteBlock>>,
+    reconstructed_blocks: Vec<Option<Vec<u8>>>,
+    completed_blocks: usize,
+    recovered_shards: usize,
+    total_data_shards: usize,
 }
 
 /// Outcome of feeding one incoming datagram into [`FecReassembler`].
@@ -443,12 +810,13 @@ pub enum PushOutcome {
     Completed(FecFrame),
 }
 
-/// Stateful viewer-side reassembler for FEC-protected video datagrams.
+/// Stateful viewer-side reassembler for single- and multi-block FEC-protected video datagrams.
 #[derive(Debug)]
 pub struct FecReassembler {
     incomplete: BTreeMap<u64, IncompleteFrame>,
     completed: BTreeSet<u64>,
     timeout: Duration,
+    stats: FecReassemblerStats,
 }
 
 impl Default for FecReassembler {
@@ -463,7 +831,12 @@ impl FecReassembler {
             incomplete: BTreeMap::new(),
             completed: BTreeSet::new(),
             timeout,
+            stats: FecReassemblerStats::default(),
         }
+    }
+
+    pub fn stats(&self) -> FecReassemblerStats {
+        self.stats
     }
 
     /// Marks `sequence` as already delivered/assembled (e.g. arrived via uni-stream) so
@@ -480,25 +853,46 @@ impl FecReassembler {
         self.completed.retain(|&seq| seq > previous);
     }
 
+    fn frame_expiry(&self, frame: &IncompleteFrame) -> Instant {
+        if frame.block_count <= 1 {
+            frame.first_seen + self.timeout
+        } else {
+            let idle_deadline = frame.last_seen + self.timeout;
+            let hard_deadline =
+                frame.first_seen + self.timeout.saturating_mul(frame.block_count.min(4) as u32);
+            idle_deadline.min(hard_deadline)
+        }
+    }
+
     /// Earliest instant at which an incomplete buffered frame will expire.
     pub fn next_expiry(&self) -> Option<Instant> {
         self.incomplete
             .values()
-            .map(|frame| frame.first_seen + self.timeout)
+            .map(|frame| self.frame_expiry(frame))
             .min()
     }
 
-    /// Expires incomplete frames older than `self.timeout`, returning how many
+    /// Expires incomplete frames older than their expiry deadline, returning how many
     /// genuinely unrecoverable frames were dropped.
     pub fn expire(&mut self, now: Instant) -> usize {
         let mut dropped = 0usize;
+        let timeout = self.timeout;
         self.incomplete.retain(|_, frame| {
-            let keep = now.saturating_duration_since(frame.first_seen) < self.timeout;
+            let expiry = if frame.block_count <= 1 {
+                frame.first_seen + timeout
+            } else {
+                let idle_deadline = frame.last_seen + timeout;
+                let hard_deadline =
+                    frame.first_seen + timeout.saturating_mul(frame.block_count.min(4) as u32);
+                idle_deadline.min(hard_deadline)
+            };
+            let keep = now < expiry;
             if !keep {
                 dropped += 1;
             }
             keep
         });
+        self.stats.erased_frames = self.stats.erased_frames.saturating_add(dropped as u64);
         dropped
     }
 
@@ -512,9 +906,26 @@ impl FecReassembler {
         now: Instant,
         delivered_up_to: Option<u64>,
     ) -> Result<(PushOutcome, bool)> {
-        if datagram.len() <= FEC_HEADER_SIZE || datagram[0] != FEC_VIDEO_MAGIC {
-            return Ok((PushOutcome::Ignored, false));
-        }
+        let (header_size, block_count, block_idx, data_shards, parity_shards, shard_idx) =
+            match datagram.first().copied() {
+                Some(FEC_VIDEO_MAGIC) if datagram.len() > FEC_HEADER_SIZE => (
+                    FEC_HEADER_SIZE,
+                    1usize,
+                    0usize,
+                    usize::from(datagram[25]),
+                    usize::from(datagram[26]),
+                    usize::from(datagram[27]),
+                ),
+                Some(FEC_VIDEO_MAGIC_V2) if datagram.len() > FEC_V2_HEADER_SIZE => (
+                    FEC_V2_HEADER_SIZE,
+                    usize::from(datagram[25]),
+                    usize::from(datagram[26]),
+                    usize::from(datagram[27]),
+                    usize::from(datagram[28]),
+                    usize::from(datagram[29]),
+                ),
+                _ => return Ok((PushOutcome::Ignored, false)),
+            };
 
         let sequence = u64::from_be_bytes(datagram[1..9].try_into()?);
         if delivered_up_to.is_some_and(|prev| sequence <= prev)
@@ -526,11 +937,15 @@ impl FecReassembler {
         let timestamp = u64::from_be_bytes(datagram[9..17].try_into()?);
         let host_latency_us = u32::from_be_bytes(datagram[17..21].try_into()?);
         let frame_len = u32::from_be_bytes(datagram[21..25].try_into()?) as usize;
-        let data_shards = usize::from(datagram[25]);
-        let parity_shards = usize::from(datagram[26]);
-        let shard_idx = usize::from(datagram[27]);
 
-        if frame_len == 0
+        let valid_block_header = if header_size == FEC_HEADER_SIZE {
+            block_count == 1 && block_idx == 0
+        } else {
+            (2..=MAX_FEC_BLOCKS).contains(&block_count) && block_idx < block_count
+        };
+
+        if !valid_block_header
+            || frame_len == 0
             || frame_len > MAX_ACCESS_UNIT
             || !(1..=MAX_DATA_SHARDS).contains(&data_shards)
             || parity_shards == 0
@@ -540,22 +955,28 @@ impl FecReassembler {
             return Ok((PushOutcome::Ignored, false));
         }
 
-        let shard_size = frame_len.div_ceil(data_shards);
-        let payload = &datagram[FEC_HEADER_SIZE..];
+        let (block_start, block_end) = block_byte_range(frame_len, block_count, block_idx);
+        let block_len = block_end - block_start;
+        if block_len == 0 {
+            return Ok((PushOutcome::Ignored, false));
+        }
+        let shard_size = block_len.div_ceil(data_shards);
+        let payload = &datagram[header_size..];
         if payload.len() != shard_size {
             return Ok((PushOutcome::Ignored, false));
         }
 
         let mut evicted_unrecoverable = false;
         if !self.incomplete.contains_key(&sequence) {
-            if self.incomplete.len() >= MAX_INCOMPLETE_FRAMES {
-                if let Some((&oldest_seq, _)) = self.incomplete.first_key_value() {
-                    if sequence < oldest_seq {
-                        return Ok((PushOutcome::Ignored, false));
-                    }
-                    self.incomplete.pop_first();
-                    evicted_unrecoverable = true;
+            if self.incomplete.len() >= MAX_INCOMPLETE_FRAMES
+                && let Some((&oldest_seq, _)) = self.incomplete.first_key_value()
+            {
+                if sequence < oldest_seq {
+                    return Ok((PushOutcome::Ignored, false));
                 }
+                self.incomplete.pop_first();
+                evicted_unrecoverable = true;
+                self.stats.erased_frames = self.stats.erased_frames.saturating_add(1);
             }
             self.incomplete.insert(
                 sequence,
@@ -563,12 +984,14 @@ impl FecReassembler {
                     timestamp,
                     host_latency_us,
                     frame_len,
-                    data_shards,
-                    parity_shards,
-                    shard_size,
+                    block_count,
                     first_seen: now,
-                    received_count: 0,
-                    shards: vec![None; data_shards + parity_shards],
+                    last_seen: now,
+                    blocks: (0..block_count).map(|_| None).collect(),
+                    reconstructed_blocks: (0..block_count).map(|_| None).collect(),
+                    completed_blocks: 0,
+                    recovered_shards: 0,
+                    total_data_shards: 0,
                 },
             );
         }
@@ -580,44 +1003,113 @@ impl FecReassembler {
         if entry.timestamp != timestamp
             || entry.host_latency_us != host_latency_us
             || entry.frame_len != frame_len
-            || entry.data_shards != data_shards
-            || entry.parity_shards != parity_shards
-            || entry.shard_size != shard_size
+            || entry.block_count != block_count
         {
             return Ok((PushOutcome::Ignored, evicted_unrecoverable));
         }
 
-        if entry.shards[shard_idx].is_some() {
+        if entry.reconstructed_blocks[block_idx].is_some() {
             return Ok((PushOutcome::Ignored, evicted_unrecoverable));
         }
 
-        entry.shards[shard_idx] = Some(payload.to_vec());
-        entry.received_count += 1;
+        let block = entry.blocks[block_idx].get_or_insert_with(|| IncompleteBlock {
+            block_len,
+            data_shards,
+            parity_shards,
+            shard_size,
+            received_count: 0,
+            shards: vec![None; data_shards + parity_shards],
+        });
+        if block.data_shards != data_shards
+            || block.parity_shards != parity_shards
+            || block.shard_size != shard_size
+        {
+            return Ok((PushOutcome::Ignored, evicted_unrecoverable));
+        }
 
-        if entry.received_count < entry.data_shards {
+        if block.shards[shard_idx].is_some() {
+            return Ok((PushOutcome::Ignored, evicted_unrecoverable));
+        }
+
+        if now > entry.last_seen {
+            entry.last_seen = now;
+        }
+        block.shards[shard_idx] = Some(payload.to_vec());
+        block.received_count += 1;
+
+        if block.received_count < block.data_shards {
             return Ok((PushOutcome::Buffered, evicted_unrecoverable));
         }
 
-        // We have at least k shards: reconstruct in 0-RTT!
-        let mut frame = self
+        // This block has >= k shards: reconstruct it in 0-RTT!
+        let mut completed_block = entry.blocks[block_idx]
+            .take()
+            .expect("incomplete block present");
+        let missing_data = (0..completed_block.data_shards)
+            .filter(|&i| completed_block.shards[i].is_none())
+            .count();
+        if let Err(err) = reconstruct_data_shards(
+            completed_block.data_shards,
+            completed_block.parity_shards,
+            completed_block.shard_size,
+            &mut completed_block.shards,
+        ) {
+            bail!("Failed to RS-decode frame {sequence} block {block_idx}: {err}");
+        }
+
+        let mut block_out = Vec::with_capacity(completed_block.block_len);
+        for slot in completed_block
+            .shards
+            .into_iter()
+            .take(completed_block.data_shards)
+        {
+            let shard = slot.expect("all data shards present after RS decode");
+            let remaining = completed_block.block_len - block_out.len();
+            let take = remaining.min(shard.len());
+            block_out.extend_from_slice(&shard[..take]);
+        }
+
+        entry.recovered_shards = entry.recovered_shards.saturating_add(missing_data);
+        entry.total_data_shards = entry
+            .total_data_shards
+            .saturating_add(completed_block.data_shards);
+        entry.reconstructed_blocks[block_idx] = Some(block_out);
+        entry.completed_blocks += 1;
+
+        if entry.completed_blocks < entry.block_count {
+            return Ok((PushOutcome::Buffered, evicted_unrecoverable));
+        }
+
+        let frame = self
             .incomplete
             .remove(&sequence)
             .expect("incomplete frame present");
-        if let Err(err) = reconstruct_data_shards(
-            frame.data_shards,
-            frame.parity_shards,
-            frame.shard_size,
-            &mut frame.shards,
-        ) {
-            bail!("Failed to RS-decode frame {sequence}: {err}");
-        }
+        let out = if frame.block_count == 1 {
+            frame
+                .reconstructed_blocks
+                .into_iter()
+                .next()
+                .flatten()
+                .expect("single reconstructed block present")
+        } else {
+            let mut assembled = Vec::with_capacity(frame.frame_len);
+            for block_bytes in frame.reconstructed_blocks {
+                assembled.extend_from_slice(&block_bytes.expect("all blocks reconstructed"));
+            }
+            assembled
+        };
 
-        let mut out = Vec::with_capacity(frame.frame_len);
-        for slot in frame.shards.into_iter().take(frame.data_shards) {
-            let shard = slot.expect("all data shards present after RS decode");
-            let remaining = frame.frame_len - out.len();
-            let take = remaining.min(shard.len());
-            out.extend_from_slice(&shard[..take]);
+        self.stats.completed_frames = self.stats.completed_frames.saturating_add(1);
+        self.stats.completed_data_shards = self
+            .stats
+            .completed_data_shards
+            .saturating_add(frame.total_data_shards as u64);
+        if frame.recovered_shards > 0 {
+            self.stats.recovered_frames = self.stats.recovered_frames.saturating_add(1);
+            self.stats.recovered_shards = self
+                .stats
+                .recovered_shards
+                .saturating_add(frame.recovered_shards as u64);
         }
 
         self.record_completed(sequence);
@@ -696,7 +1188,10 @@ mod tests {
             let k = packets[0][25] as usize;
             let m = packets[0][26] as usize;
             assert_eq!(packets.len(), k + m);
-            assert!(m >= 2);
+            assert!(m >= 1);
+            if k == 1 {
+                assert_eq!(m, 1, "1-shard frames must not incur 200% parity overhead");
+            }
             for pkt in &packets {
                 assert!(pkt.len() <= mtu);
                 assert_eq!(pkt[0], FEC_VIDEO_MAGIC);
@@ -799,18 +1294,19 @@ mod tests {
             assert_eq!(completed.unwrap().bytes, payload);
         }
 
-        // 4. Tiny 1-shard frame surviving loss of its ONLY data shard + 1 parity shard!
+        // 4. Tiny 1-shard frame uses 1 parity shard (avoiding 200% overhead) and still
+        //    recovers loss of its only data shard in 0-RTT!
         {
             let tiny = b"tiny1".to_vec();
             let tiny_pkts = encode_frame_datagrams(99, 1, 2, &tiny, mtu)
                 .unwrap()
                 .unwrap();
             assert_eq!(tiny_pkts[0][25], 1);
-            assert_eq!(tiny_pkts[0][26], 2);
+            assert_eq!(tiny_pkts[0][26], 1);
             let mut reassembler = FecReassembler::default();
-            // Drop data shard 0 AND parity shard 1; recover from parity shard 2 alone!
+            // Drop data shard 0; recover from parity shard 1 alone!
             let (outcome, _) = reassembler
-                .push_datagram(&tiny_pkts[2], Instant::now(), None)
+                .push_datagram(&tiny_pkts[1], Instant::now(), None)
                 .unwrap();
             assert_eq!(
                 outcome,
@@ -821,14 +1317,31 @@ mod tests {
                     bytes: tiny,
                 })
             );
+            assert_eq!(reassembler.stats().recovered_frames, 1);
+            assert_eq!(reassembler.stats().recovered_shards, 1);
         }
     }
 
     #[test]
     fn fec_expires_unrecoverable_frame_and_rejects_oversized_for_fallback() {
         let mtu = 1200;
-        // Oversized 300 KiB frame returns Ok(None) so caller falls back to uni-stream.
-        let oversized = synthetic_payload(300 * 1024, 3);
+        // Truly oversized 900 KiB frame exceeds MAX_FEC_BLOCKS and returns Ok(None) for uni-stream fallback.
+        assert!(can_encode_frame(300 * 1024, mtu));
+        assert!(!can_encode_frame(900 * 1024, mtu));
+        let raw_a = [1u8, 2, 3, 4];
+        let raw_b = [5u8, 6, 7, 8];
+        let parity_ab = encode_parity_shards(&[&raw_a, &raw_b], 1).unwrap();
+        let mut raw_slots = vec![None, Some(raw_b.to_vec()), Some(parity_ab[0].clone())];
+        reconstruct_data_shards(2, 1, 4, &mut raw_slots).unwrap();
+        assert_eq!(raw_slots[0].as_deref(), Some(raw_a.as_slice()));
+
+        let large_idr = synthetic_payload(300 * 1024, 3);
+        let encoder = FecFrameEncoder::new(1, 0, 0, &large_idr, mtu, DEFAULT_PARITY_RATIO)
+            .unwrap()
+            .expect("300 KiB keyframe should encode via multi-block FEC");
+        assert!(encoder.block_count() >= 2);
+
+        let oversized = synthetic_payload(900 * 1024, 4);
         assert!(
             encode_frame_datagrams(1, 0, 0, &oversized, mtu)
                 .unwrap()
@@ -849,6 +1362,139 @@ mod tests {
         }
         assert_eq!(reassembler.expire(t0 + Duration::from_millis(30)), 0);
         assert_eq!(reassembler.expire(t0 + Duration::from_millis(60)), 1);
+        assert_eq!(reassembler.stats().erased_frames, 1);
         assert!(reassembler.next_expiry().is_none());
+    }
+
+    #[test]
+    fn fec_streaming_encoder_emits_systematic_data_before_parity() {
+        let mtu = 1200;
+        let payload = synthetic_payload(50_000, 13);
+        let encoder = FecFrameEncoder::new(7, 90_000, 500, &payload, mtu, 0.25)
+            .unwrap()
+            .unwrap();
+        assert_eq!(encoder.block_count(), 1);
+        let data: Vec<Bytes> = encoder.data_shards().collect();
+        let parity: Vec<Bytes> = encoder.parity_shards().collect();
+        let k = data.len();
+        let m = parity.len();
+        assert_eq!(k, encoder.total_data_shards());
+        assert_eq!(m, encoder.total_parity_shards());
+        for (idx, pkt) in data.iter().enumerate() {
+            assert_eq!(pkt[0], FEC_VIDEO_MAGIC);
+            assert_eq!(pkt[27] as usize, idx);
+        }
+        for (p_idx, pkt) in parity.iter().enumerate() {
+            assert_eq!(pkt[0], FEC_VIDEO_MAGIC);
+            assert_eq!(pkt[27] as usize, k + p_idx);
+        }
+        // Receiving only the systematic data shards reconstructs with zero RS recovery.
+        let mut reassembler = FecReassembler::default();
+        let now = Instant::now();
+        let mut completed = None;
+        for pkt in &data {
+            if let (PushOutcome::Completed(frame), _) =
+                reassembler.push_datagram(pkt, now, None).unwrap()
+            {
+                completed = Some(frame);
+            }
+        }
+        assert_eq!(completed.unwrap().bytes, payload);
+        assert_eq!(reassembler.stats().completed_frames, 1);
+        assert_eq!(reassembler.stats().recovered_frames, 0);
+    }
+
+    #[test]
+    fn fec_multiblock_round_trip_and_cross_block_erasure_recovery() {
+        let mtu = 1200;
+        let payload = synthetic_payload(450 * 1024, 29);
+        let encoder = FecFrameEncoder::new(88, 180_000, 1_500, &payload, mtu, 0.25)
+            .unwrap()
+            .expect("450 KiB keyframe fits in multi-block FEC");
+        let blocks = encoder.block_count();
+        assert!(blocks >= 3 && blocks <= MAX_FEC_BLOCKS);
+
+        let all_packets: Vec<Bytes> = encoder
+            .data_shards()
+            .chain(encoder.parity_shards())
+            .collect();
+        for pkt in &all_packets {
+            assert_eq!(pkt[0], FEC_VIDEO_MAGIC_V2);
+            assert!(pkt.len() <= mtu);
+            assert_eq!(pkt[25] as usize, blocks);
+        }
+
+        // Drop up to m data shards in EVERY block and deliver out of order.
+        let mut kept = Vec::new();
+        for pkt in &all_packets {
+            let m = pkt[28] as usize;
+            let idx = pkt[29] as usize;
+            if idx < m {
+                continue;
+            }
+            kept.push(pkt.clone());
+        }
+        kept.reverse();
+
+        let mut reassembler = FecReassembler::default();
+        let now = Instant::now();
+        let mut completed = None;
+        for pkt in &kept {
+            let (outcome, evicted) = reassembler.push_datagram(pkt, now, None).unwrap();
+            assert!(!evicted);
+            if let PushOutcome::Completed(frame) = outcome {
+                assert!(completed.is_none());
+                completed = Some(frame);
+            }
+        }
+        let frame =
+            completed.expect("multi-block frame must reconstruct after max losses per block");
+        assert_eq!(frame.sequence, 88);
+        assert_eq!(frame.timestamp, 180_000);
+        assert_eq!(frame.host_latency_us, 1_500);
+        assert_eq!(frame.bytes, payload);
+        assert_eq!(reassembler.stats().completed_frames, 1);
+        assert_eq!(reassembler.stats().recovered_frames, 1);
+        assert!(reassembler.stats().recovered_shards >= blocks as u64);
+        assert!(reassembler.next_expiry().is_none());
+    }
+
+    #[test]
+    fn adaptive_fec_controller_ramps_on_loss_and_decays_when_clean() {
+        let t0 = Instant::now();
+        let mut ctrl = AdaptiveFecController::new(t0);
+        assert!((ctrl.parity_ratio() - DEFAULT_PARITY_RATIO).abs() < 1e-6);
+
+        // 1-shard frame never exceeds 1 parity shard across the entire 5%..=50% range.
+        for ratio in [MIN_PARITY_RATIO, 0.10, 0.25, MAX_PARITY_RATIO] {
+            assert_eq!(parity_shard_count_for_ratio(1, ratio), 1);
+        }
+        assert_eq!(parity_shard_count_for_ratio(20, MIN_PARITY_RATIO), 1);
+        assert_eq!(parity_shard_count_for_ratio(20, MAX_PARITY_RATIO), 10);
+
+        // Unrecoverable erasure ramps parity aggressively and clamps at 50%.
+        ctrl.record_viewer_feedback(0, 1, 0, 20, t0 + Duration::from_millis(50));
+        assert!(ctrl.parity_ratio() >= 0.20);
+        for step in 1..=5u64 {
+            ctrl.record_viewer_feedback(0, 2, 0, 20, t0 + Duration::from_millis(100 * step));
+        }
+        assert!((ctrl.parity_ratio() - MAX_PARITY_RATIO).abs() < 1e-6);
+
+        // Sustained clean intervals decay smoothly down to the 5% floor.
+        let mut t = t0 + Duration::from_secs(2);
+        let mut sent = 100u64;
+        for _ in 0..40 {
+            for _ in 0..30 {
+                sent += 10;
+                t += Duration::from_millis(20);
+                ctrl.observe_transport_sample(sent, 0, t);
+            }
+        }
+        assert!((ctrl.parity_ratio() - MIN_PARITY_RATIO).abs() < 1e-6);
+
+        // Recovered shards bump ratio above 2x measured loss rate.
+        t += Duration::from_millis(100);
+        ctrl.record_viewer_feedback(1, 0, 4, 40, t); // 10% shard loss -> target ~25%
+        assert!(ctrl.parity_ratio() >= 0.24 && ctrl.parity_ratio() <= MAX_PARITY_RATIO);
     }
 }
