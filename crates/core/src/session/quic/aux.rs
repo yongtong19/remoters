@@ -29,6 +29,7 @@ const AUX_CLIPBOARD: u8 = 1;
 const AUX_FILE: u8 = 2;
 const AUX_CURSOR: u8 = 3;
 pub(super) const AUX_AUDIO: u8 = 4;
+const AUX_CURSOR_MODE: u8 = 5;
 const AUX_FILE_CHUNK_SIZE: usize = 128 * 1024;
 
 #[derive(Clone)]
@@ -57,6 +58,18 @@ impl AuxSender {
             .as_ref()
             .context("Audio frames can only be sent from the host.")?;
         audio.push(frame)
+    }
+
+    pub async fn send_cursor_mode(&self, embedded: bool) -> Result<()> {
+        let (mut send, mut recv) = self.connection.open_bi().await?;
+        send.set_priority(4)?;
+        send.write_all(&[AUX_CURSOR_MODE, u8::from(embedded)])
+            .await?;
+        send.finish()?;
+        let mut ack = [0u8; 1];
+        timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
+        ensure!(ack[0] == 0, "Remote host cursor mode update was rejected.");
+        Ok(())
     }
 
     pub async fn send_clipboard(&self, data: &ClipboardData) -> Result<()> {
@@ -489,6 +502,19 @@ async fn handle_aux_stream(
                 }
             } else {
                 Err(anyhow::anyhow!("No destination folder configured."))
+            }
+        }
+        AUX_CURSOR_MODE => {
+            if !allow_incoming {
+                Err(anyhow::anyhow!("Incoming cursor mode updates disabled."))
+            } else {
+                let mut flag = [0u8; 1];
+                recv.read_exact(&mut flag).await?;
+                ensure!(flag[0] <= 1, "Invalid host cursor mode flag: {}.", flag[0]);
+                tx.send(SessionAuxiliary::HostCursorEmbedded(flag[0] == 1))
+                    .await
+                    .context("Auxiliary receiver closed.")?;
+                Ok(())
             }
         }
         _ => Err(anyhow::anyhow!("Unknown auxiliary stream type.")),

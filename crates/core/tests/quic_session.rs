@@ -958,3 +958,71 @@ async fn quic_negotiates_av1_hdr10_and_delivers_obu_frames() -> Result<()> {
     })
     .await?
 }
+
+#[tokio::test]
+async fn quic_delivers_live_cursor_mode_and_custom_cursor_updates() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, FORMAT, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+        assert!(receiver.can_control());
+
+        receiver.aux_sender().send_cursor_mode(true).await?;
+        assert!(matches!(
+            sender.next_input().await?,
+            Some(HostInput::HostCursorEmbedded(true))
+        ));
+        receiver.aux_sender().send_cursor_mode(false).await?;
+        assert!(matches!(
+            sender.next_input().await?,
+            Some(HostInput::HostCursorEmbedded(false))
+        ));
+
+        let mut custom_rx = receiver
+            .take_aux_receiver()
+            .expect("viewer should receive aux cursor updates");
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 128, //
+            0, 0, 255, 255, 255, 255, 255, 64,
+        ];
+        let image = remoters_core::session::CursorImage::new(2, 2, 1, 1, rgba)?;
+        let update = remoters_core::session::CursorUpdate::with_custom(
+            remoters_core::session::CursorShape::Crosshair,
+            image,
+        )?;
+        sender.send_cursor(update.clone())?;
+        match custom_rx.recv().await {
+            Some(remoters_core::session::SessionAuxiliary::Cursor(actual)) => {
+                assert_eq!(actual, update);
+            }
+            other => anyhow::bail!("Expected Cursor auxiliary update, got {other:?}"),
+        }
+
+        // View-only sessions reject incoming HostCursorEmbedded changes cleanly.
+        let ro_host = SessionHost::bind("127.0.0.1:0".parse()?, FORMAT, true)?;
+        let ro_addr = ro_host.address()?;
+        let ro_ticket = Pairing::parse(&ro_host.pairing_code())?;
+        let (mut ro_sender, ro_receiver) =
+            tokio::try_join!(ro_host.accept(), ViewerSession::connect(ro_addr, ro_ticket))?;
+        assert!(
+            ro_receiver
+                .aux_sender()
+                .send_cursor_mode(true)
+                .await
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_millis(80), ro_sender.next_input())
+                .await
+                .is_err()
+        );
+
+        ro_receiver.disconnect().await;
+        receiver.disconnect().await;
+        assert!(sender.next_input().await?.is_none());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

@@ -370,6 +370,7 @@ pub enum SessionAuxiliary {
     Clipboard(ClipboardData),
     FileReceived(ReceivedFile),
     Cursor(CursorUpdate),
+    HostCursorEmbedded(bool),
 }
 
 pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {

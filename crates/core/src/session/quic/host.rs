@@ -280,6 +280,7 @@ pub enum HostInput {
     Bitrate(Option<u16>),
     Clipboard(ClipboardData),
     FileReceived(ReceivedFile),
+    HostCursorEmbedded(bool),
 }
 
 enum ControlInput {
@@ -479,6 +480,9 @@ impl HostInputReceiver {
                             }
                             SessionAuxiliary::FileReceived(file) => {
                                 return Ok(Some(HostInput::FileReceived(file)));
+                            }
+                            SessionAuxiliary::HostCursorEmbedded(embedded) => {
+                                return Ok(Some(HostInput::HostCursorEmbedded(embedded)));
                             }
                             SessionAuxiliary::Cursor(_) => continue,
                         }
