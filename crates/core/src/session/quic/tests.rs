@@ -1098,3 +1098,250 @@ async fn quic_host_input_loop_stays_nonblocking_under_move_flood() -> Result<()>
     })
     .await?
 }
+
+#[tokio::test]
+async fn quic_loss_recovery_requires_idr_and_resyncs_promptly() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 3840,
+            height: 2160,
+            frames_per_second: 120,
+            hdr: false,
+        };
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, format, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+        let video_conn = sender.video.connection.clone();
+        let max_dgram = video_conn.max_datagram_size().expect("datagrams enabled");
+
+        let send_raw = |seq: u64, payload: &[u8]| -> Result<()> {
+            let pkts = fec::encode_frame_datagrams(
+                seq,
+                90_000 + seq * 750,
+                500,
+                payload,
+                max_dgram,
+            )?
+            .expect("frame fits in FEC datagrams");
+            for pkt in pkts {
+                video_conn.send_datagram(pkt)?;
+            }
+            Ok(())
+        };
+
+        // Seq 0 (IDR) and Seq 1 (P): clean initial sync.
+        let f0 = synthetic_h264_frame(true, 16_000, 1);
+        let f1 = synthetic_h264_frame(false, 8_000, 2);
+        send_raw(0, &f0)?;
+        send_raw(1, &f1)?;
+        assert_eq!(&*receiver.recv().await?.expect("seq 0 IDR").bytes, f0.as_slice());
+        assert_eq!(&*receiver.recv().await?.expect("seq 1 P").bytes, f1.as_slice());
+
+        // Skip seq 2 completely and transmit seq 3 (P) -> viewer hits reorder timeout,
+        // enters desync (`synchronized = false`), discards seq 3, and requests Keyframe.
+        let f3 = synthetic_h264_frame(false, 8_000, 4);
+        send_raw(3, &f3)?;
+        assert!(
+            matches!(
+                timeout(Duration::from_millis(400), sender.next_input()).await?,
+                Ok(Some(HostInput::Keyframe))
+            ),
+            "viewer must request a keyframe on sequence gap"
+        );
+
+        // Transmit another non-IDR P-frame (seq 4): viewer keeps discarding non-IDR frames
+        // until an IDR arrives (confirming soft non-IDR recovery causes freeze).
+        let f4 = synthetic_h264_frame(false, 8_000, 5);
+        send_raw(4, &f4)?;
+        assert!(
+            timeout(Duration::from_millis(40), receiver.recv())
+                .await
+                .is_err(),
+            "desynchronized viewer must not emit non-IDR frames"
+        );
+
+        // Transmit an immediate IDR (seq 5) followed by P (seq 6): viewer resyncs promptly.
+        let resync_start = std::time::Instant::now();
+        let f5_idr = synthetic_h264_frame(true, 24_000, 6);
+        let f6 = synthetic_h264_frame(false, 8_000, 7);
+        send_raw(5, &f5_idr)?;
+        send_raw(6, &f6)?;
+
+        let got_idr = timeout(Duration::from_millis(200), receiver.recv())
+            .await
+            .expect("IDR resync timed out")?
+            .expect("resynced IDR frame");
+        assert!(
+            resync_start.elapsed() < Duration::from_millis(200),
+            "IDR recovery took too long: {:?}",
+            resync_start.elapsed()
+        );
+        assert_eq!(&*got_idr.bytes, f5_idr.as_slice());
+        let got_p = timeout(Duration::from_millis(200), receiver.recv())
+            .await
+            .expect("post-IDR P-frame timed out")?
+            .expect("post-IDR P-frame");
+        assert_eq!(&*got_p.bytes, f6.as_slice());
+
+        receiver.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn quic_high_rate_4k_frames_and_concurrent_input_latency_slo() -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 3840,
+            height: 2160,
+            frames_per_second: 120,
+            hdr: false,
+        };
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, format, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+        let (mut video_tx, mut input_rx) = sender.split();
+        video_tx.set_target_bitrate_bps(72_500_000);
+
+        const FRAME_COUNT: u64 = 60;
+        const INPUT_COUNT: usize = 100;
+        let units: Vec<AccessUnit> = (0..FRAME_COUNT)
+            .map(|seq| {
+                let idr = seq == 0 || seq == 30;
+                let size = if idr { 250_000 } else { 48_000 };
+                let payload = synthetic_h264_frame(idr, size, seq as u8);
+                AccessUnit::from_annex_b(Codec::H264, seq, payload.into())
+                    .unwrap()
+                    .with_rtp_timestamp(seq * 750)
+                    .with_host_latency_us(1_000)
+            })
+            .collect();
+
+        let sent_times = std::sync::Arc::new(std::sync::Mutex::new(vec![None; INPUT_COUNT]));
+        let sent_times_tx = sent_times.clone();
+        let input_conn = receiver.connection.clone();
+
+        let video_send_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_micros(8_333));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            for unit in &units {
+                ticker.tick().await;
+                if !video_tx.send(unit).await? {
+                    anyhow::bail!("unexpected drop on seq {}", unit.sequence);
+                }
+            }
+            Ok::<_, anyhow::Error>(video_tx)
+        });
+
+        let video_recv_task = tokio::spawn(async move {
+            let mut arrivals = Vec::with_capacity(FRAME_COUNT as usize);
+            for seq in 0..FRAME_COUNT {
+                let frame = timeout(Duration::from_secs(2), receiver.recv())
+                    .await
+                    .unwrap_or_else(|_| panic!("timed out waiting for frame {seq}"))?
+                    .unwrap_or_else(|| panic!("stream ended early at frame {seq}"));
+                assert_eq!(
+                    frame.rtp_timestamp,
+                    seq * 750,
+                    "unexpected frame gap at expected seq {seq} (got seq {}): rx_fec_erased={}, rx_fec_recov={}, rx_lost={}",
+                    frame.rtp_timestamp / 750,
+                    receiver.fec_erased_frames(),
+                    receiver.fec_recovered_frames(),
+                    receiver.transport_stats().lost_packets,
+                );
+                arrivals.push(std::time::Instant::now());
+            }
+            Ok::<_, anyhow::Error>((receiver, arrivals))
+        });
+
+        let input_send_task = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_millis(5));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            for i in 0..INPUT_COUNT {
+                ticker.tick().await;
+                let input_body = crate::Input::Move(crate::Point {
+                    x: i as u16,
+                    y: i as u16,
+                })
+                .encode();
+                let mut packet = Vec::with_capacity(16 + input_body.len());
+                packet.extend_from_slice(&0u64.to_be_bytes());
+                packet.extend_from_slice(&((i + 1) as u64).to_be_bytes());
+                packet.extend_from_slice(&input_body);
+                sent_times_tx.lock().unwrap()[i] = Some(std::time::Instant::now());
+                input_conn.send_datagram(packet.into())?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let input_recv_task = tokio::spawn(async move {
+            let mut latencies_us = Vec::with_capacity(INPUT_COUNT);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while latencies_us.len() < INPUT_COUNT && tokio::time::Instant::now() < deadline {
+                match timeout(Duration::from_millis(120), input_rx.next_input()).await {
+                    Ok(Ok(Some(HostInput::Remote(crate::Input::Move(pt))))) => {
+                        let idx = usize::from(pt.x);
+                        if idx < INPUT_COUNT
+                            && let Some(sent_at) = sent_times.lock().unwrap()[idx]
+                        {
+                            latencies_us.push(sent_at.elapsed().as_micros() as u64);
+                        }
+                    }
+                    Ok(Ok(Some(_))) => {}
+                    Ok(Ok(None)) => break,
+                    Ok(Err(e)) => return Err(e),
+                    Err(_) => break,
+                }
+            }
+            Ok::<_, anyhow::Error>(latencies_us)
+        });
+
+        let (send_res, recv_res, input_send_res, input_recv_res) =
+            tokio::try_join!(video_send_task, video_recv_task, input_send_task, input_recv_task)?;
+        let video_tx = send_res?;
+        let (receiver, arrivals) = recv_res?;
+        input_send_res?;
+        let mut latencies_us = input_recv_res?;
+
+        assert_eq!(
+            video_tx.dropped_frames(),
+            0,
+            "4K 120 Hz stream should not drop frames"
+        );
+        let max_gap = arrivals
+            .windows(2)
+            .map(|w| w[1].duration_since(w[0]))
+            .max()
+            .unwrap_or_default();
+        assert!(
+            max_gap < Duration::from_millis(150),
+            "max inter-frame delivery gap {max_gap:?} exceeded 150 ms SLO"
+        );
+        assert!(
+            latencies_us.len() >= 95,
+            "expected >= 95 delivered move inputs, got {}",
+            latencies_us.len()
+        );
+        latencies_us.sort_unstable();
+        let p95_idx = (latencies_us.len() * 95)
+            .div_ceil(100)
+            .saturating_sub(1)
+            .min(latencies_us.len() - 1);
+        let p95_latency = Duration::from_micros(latencies_us[p95_idx]);
+        assert!(
+            p95_latency < Duration::from_millis(50),
+            "input delivery p95 latency {p95_latency:?} exceeded 50 ms SLO"
+        );
+
+        receiver.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
