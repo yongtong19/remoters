@@ -309,22 +309,24 @@ impl<T> DecodeQueue<T> {
         flushed
     }
 
-    fn pop_blocking(&self, mode: &AtomicU8) -> Option<T> {
+    fn pop_blocking(&self, mode: &AtomicU8) -> Option<(T, usize)> {
         let mut inner = self.inner.lock().unwrap();
         loop {
             if !inner.frames.is_empty() {
+                let mut flushed = 0;
                 let pacing = FramePacingMode::from_u8(mode.load(Ordering::Acquire));
                 if pacing == FramePacingMode::LowestLatency
                     && inner.frames.len() > 1
                     && let Some(latest_kf) = inner.frames.iter().rposition(|(_, kf)| *kf)
                     && latest_kf > 0
                 {
+                    flushed = latest_kf;
                     inner.frames.drain(..latest_kf);
                 }
                 let (item, _) = inner.frames.pop_front().unwrap();
                 drop(inner);
                 self.space.notify_one();
-                return Some(item);
+                return Some((item, flushed));
             }
             if inner.closed {
                 return None;
@@ -379,35 +381,40 @@ impl<T> FramePacer<T> {
         Some(last + step)
     }
 
-    fn push(&mut self, frame: T, mode: FramePacingMode, now: Instant) -> Option<T> {
+    fn push(&mut self, frame: T, mode: FramePacingMode, now: Instant) -> (Option<T>, usize) {
         match mode {
             FramePacingMode::LowestLatency => {
+                let dropped = self.queue.len();
                 self.queue.clear();
                 self.last_release = Some(now);
-                Some(frame)
+                (Some(frame), dropped)
             }
             FramePacingMode::Balanced => {
+                let mut dropped = 0;
                 if self.queue.len() >= BALANCED_PACING_CAPACITY {
                     self.queue.pop_front();
+                    dropped += 1;
                 }
                 self.queue.push_back(frame);
-                self.poll_due(mode, now)
+                let (ready, poll_dropped) = self.poll_due(mode, now);
+                (ready, dropped + poll_dropped)
             }
         }
     }
 
-    fn poll_due(&mut self, mode: FramePacingMode, now: Instant) -> Option<T> {
+    fn poll_due(&mut self, mode: FramePacingMode, now: Instant) -> (Option<T>, usize) {
         if self.queue.is_empty() {
-            return None;
+            return (None, 0);
         }
         match mode {
             FramePacingMode::LowestLatency => {
                 let latest = self.queue.pop_back();
+                let dropped = self.queue.len();
                 self.queue.clear();
                 if latest.is_some() {
                     self.last_release = Some(now);
                 }
-                latest
+                (latest, dropped)
             }
             FramePacingMode::Balanced => {
                 let due = match self.next_deadline() {
@@ -415,9 +422,11 @@ impl<T> FramePacer<T> {
                     Some(deadline) => now >= deadline,
                 };
                 if !due {
-                    return None;
+                    return (None, 0);
                 }
-                let frame = self.queue.pop_front()?;
+                let Some(frame) = self.queue.pop_front() else {
+                    return (None, 0);
+                };
                 self.last_release = Some(match self.last_release {
                     Some(prev) => {
                         let nominal = prev + self.cadence;
@@ -431,7 +440,7 @@ impl<T> FramePacer<T> {
                     }
                     None => now,
                 });
-                Some(frame)
+                (Some(frame), 0)
             }
         }
     }
@@ -470,7 +479,13 @@ fn is_random_access_frame(codec: Codec, bytes: &[u8]) -> bool {
     }
 }
 
-type PresentedFrame = (VideoFrame, Instant, Instant, u32);
+struct PresentedFrame {
+    frame: VideoFrame,
+    received_at: Instant,
+    decode_queue_wait: Duration,
+    decoded_at: Instant,
+    host_latency_us: u32,
+}
 
 pub struct Connection {
     sink: CommandSender,
@@ -630,17 +645,21 @@ impl Connection {
     }
 
     pub fn take_frame(&self) -> Option<VideoFrame> {
-        let (frame, received_at, decoded_at, host_latency_us) =
-            self.latest.lock().unwrap().take()?;
+        let presented = self.latest.lock().unwrap().take()?;
+        let now = Instant::now();
+        let ui_handoff_wait = now.saturating_duration_since(presented.decoded_at);
+        let queue_handoff_wait = presented.decode_queue_wait.saturating_add(ui_handoff_wait);
+        let viewer_elapsed = now.saturating_duration_since(presented.received_at);
         let rtt = Duration::from_micros(self.rtt_us.load(Ordering::Relaxed));
         self.stats
             .lock()
             .unwrap()
-            .record_present(decoded_at.elapsed(), rtt);
+            .record_present(ui_handoff_wait, rtt);
+        self.telemetry.record_queue_wait(queue_handoff_wait);
         self.telemetry
-            .record_e2e(host_latency_us, rtt, received_at.elapsed());
+            .record_e2e(presented.host_latency_us, rtt, viewer_elapsed);
         self.telemetry.record_present();
-        Some(frame)
+        Some(presented.frame)
     }
 
     pub fn telemetry(&self) -> SessionTelemetry {
@@ -717,20 +736,29 @@ async fn run(
         let pacing_notify = pacing_notify.clone();
         let pacer_slot = slot.clone();
         let pacer_wake = wake.clone();
+        let pacer_telemetry = telemetry.clone();
+        let pacer_stats = stats.clone();
         tokio::spawn(async move {
             loop {
                 let notified = pacing_notify.notified();
                 tokio::pin!(notified);
                 notified.as_mut().enable();
-                let (due_frame, next_deadline) = {
+                let (due_frame, dropped, next_deadline) = {
                     let mode = FramePacingMode::from_u8(pacing_mode.load(Ordering::Acquire));
                     let mut guard = pacer.lock().unwrap();
-                    let frame = guard.poll_due(mode, Instant::now());
+                    let (frame, dropped) = guard.poll_due(mode, Instant::now());
                     let next = guard.next_deadline();
-                    (frame, next)
+                    (frame, dropped, next)
                 };
+                if dropped > 0 {
+                    pacer_telemetry.record_pacer_drop(dropped as u64);
+                    pacer_stats.lock().unwrap().record_drop(dropped as u64);
+                }
                 if let Some(frame) = due_frame {
-                    *pacer_slot.lock().unwrap() = Some(frame);
+                    if pacer_slot.lock().unwrap().replace(frame).is_some() {
+                        pacer_telemetry.record_slot_overwrite();
+                        pacer_stats.lock().unwrap().record_drop(1);
+                    }
                     pacer_wake.notify_one();
                     continue;
                 }
@@ -752,7 +780,7 @@ async fn run(
     let decoder_queue = decode_queue.clone();
     let decode_slot = slot;
     let decode_wake = wake.clone();
-    let decode_stats = stats;
+    let decode_stats = stats.clone();
     let decode_telemetry = telemetry.clone();
     let decode_pacing = frame_pacing.clone();
     let decode_pacer = pacer;
@@ -768,19 +796,43 @@ async fn run(
                 let mut decoder = Decoder::with_format(device, format);
                 #[cfg(target_os = "linux")]
                 let mut decoder = Decoder::with_format(format);
-                while let Some((frame, received_at)) = decoder_queue.pop_blocking(&decode_pacing) {
+                while let Some(((frame, received_at), flushed)) =
+                    decoder_queue.pop_blocking(&decode_pacing)
+                {
+                    if flushed > 0 {
+                        decode_telemetry.record_decode_queue_drop(flushed as u64);
+                        decode_stats.lock().unwrap().record_drop(flushed as u64);
+                    }
                     let host_latency_us = frame.host_latency_us;
                     let started = Instant::now();
+                    let decode_queue_wait = started.saturating_duration_since(received_at);
                     let decoded = decoder.decode(&frame)?;
                     let elapsed = started.elapsed();
                     decode_telemetry.record_decode(elapsed);
                     if let Some(frame) = decoded {
                         let now = Instant::now();
-                        let presented = (frame, received_at, now, host_latency_us);
+                        let presented = PresentedFrame {
+                            frame,
+                            received_at,
+                            decode_queue_wait,
+                            decoded_at: now,
+                            host_latency_us,
+                        };
                         let mode = FramePacingMode::from_u8(decode_pacing.load(Ordering::Acquire));
-                        let ready_now = decode_pacer.lock().unwrap().push(presented, mode, now);
+                        let (ready_now, pacer_dropped) =
+                            decode_pacer.lock().unwrap().push(presented, mode, now);
+                        if pacer_dropped > 0 {
+                            decode_telemetry.record_pacer_drop(pacer_dropped as u64);
+                            decode_stats
+                                .lock()
+                                .unwrap()
+                                .record_drop(pacer_dropped as u64);
+                        }
                         if let Some(frame) = ready_now {
-                            *decode_slot.lock().unwrap() = Some(frame);
+                            if decode_slot.lock().unwrap().replace(frame).is_some() {
+                                decode_telemetry.record_slot_overwrite();
+                                decode_stats.lock().unwrap().record_drop(1);
+                            }
                             decode_wake.notify_one();
                         } else {
                             decode_pacing_notify.notify_one();
@@ -921,7 +973,12 @@ async fn run(
                         telemetry.record_video_frame(frame.bytes.len());
                         let random_access = is_random_access_frame(frame.codec, &frame.bytes);
                         let mode = FramePacingMode::from_u8(frame_pacing.load(Ordering::Acquire));
-                        decode_queue.push((frame, Instant::now()), random_access, mode);
+                        let flushed =
+                            decode_queue.push((frame, Instant::now()), random_access, mode);
+                        if flushed > 0 {
+                            telemetry.record_decode_queue_drop(flushed as u64);
+                            stats.lock().unwrap().record_drop(flushed as u64);
+                        }
                     }
                     Ok(None) => break Ok(()),
                     Err(error) => break Err(error),
@@ -1098,7 +1155,12 @@ mod tests {
         // Keyframe arrival flushes both obsolete P-frames immediately.
         assert_eq!(queue.push(3u32, true, FramePacingMode::LowestLatency), 2);
         assert!(queue.has_space());
-        assert_eq!(queue.pop_blocking(&mode_atomic), Some(3));
+        assert_eq!(queue.pop_blocking(&mode_atomic), Some((3, 0)));
+
+        // Switching from Balanced to LowestLatency before pop reports drained frames too.
+        assert_eq!(queue.push(4u32, false, FramePacingMode::Balanced), 0);
+        assert_eq!(queue.push(5u32, true, FramePacingMode::Balanced), 0);
+        assert_eq!(queue.pop_blocking(&mode_atomic), Some((5, 1)));
     }
 
     #[test]
@@ -1109,7 +1171,7 @@ mod tests {
         // LowestLatency always presents immediately and discards stale buffered frames.
         assert_eq!(
             pacer.push(1u32, FramePacingMode::LowestLatency, t0),
-            Some(1)
+            (Some(1), 0)
         );
         assert_eq!(
             pacer.push(
@@ -1117,14 +1179,14 @@ mod tests {
                 FramePacingMode::LowestLatency,
                 t0 + Duration::from_millis(2)
             ),
-            Some(2)
+            (Some(2), 0)
         );
 
         // Balanced mode absorbs a tight jitter burst and paces on ~16.67ms cadence.
         let mut balanced = FramePacer::new(60);
         assert_eq!(
             balanced.push(10u32, FramePacingMode::Balanced, t0),
-            Some(10)
+            (Some(10), 0)
         );
         // Second frame arrives only 2ms later -> held until ~16.67ms.
         assert_eq!(
@@ -1133,18 +1195,18 @@ mod tests {
                 FramePacingMode::Balanced,
                 t0 + Duration::from_millis(2)
             ),
-            None
+            (None, 0)
         );
         assert_eq!(
             balanced.poll_due(FramePacingMode::Balanced, t0 + Duration::from_millis(10)),
-            None
+            (None, 0)
         );
         assert_eq!(
             balanced.poll_due(FramePacingMode::Balanced, t0 + Duration::from_millis(17)),
-            Some(11)
+            (Some(11), 0)
         );
 
-        // Burst of 3 frames stays bounded at 2 frames, evicting oldest.
+        // Burst of 3 frames stays bounded at 2 frames, evicting oldest (1 drop).
         let base = t0 + Duration::from_millis(17);
         assert_eq!(
             balanced.push(
@@ -1152,7 +1214,7 @@ mod tests {
                 FramePacingMode::Balanced,
                 base + Duration::from_millis(1)
             ),
-            None
+            (None, 0)
         );
         assert_eq!(
             balanced.push(
@@ -1160,7 +1222,7 @@ mod tests {
                 FramePacingMode::Balanced,
                 base + Duration::from_millis(2)
             ),
-            None
+            (None, 0)
         );
         assert_eq!(
             balanced.push(
@@ -1168,22 +1230,22 @@ mod tests {
                 FramePacingMode::Balanced,
                 base + Duration::from_millis(3)
             ),
-            None
+            (None, 1)
         );
-        // Switching to LowestLatency flushes directly to latest (14).
+        // Switching to LowestLatency flushes directly to latest (14), dropping 13.
         assert_eq!(
             balanced.poll_due(
                 FramePacingMode::LowestLatency,
                 base + Duration::from_millis(4)
             ),
-            Some(14)
+            (Some(14), 1)
         );
         assert_eq!(
             balanced.poll_due(
                 FramePacingMode::LowestLatency,
                 base + Duration::from_millis(5)
             ),
-            None
+            (None, 0)
         );
     }
 

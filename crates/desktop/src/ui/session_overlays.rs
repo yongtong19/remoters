@@ -36,7 +36,11 @@ pub(super) fn stats_inset(stats: &SessionTelemetry, hud: SessionHudPalette) -> D
             ),
             hud,
         ))
-        .child(stats_row(s.e2e_latency, format_latency(stats.e2e_ms), hud))
+        .child(stats_row(
+            s.e2e_latency,
+            format_latency_with_p95(stats.e2e_ms, stats.e2e_p95_ms),
+            hud,
+        ))
         .child(stats_row(
             s.encode_decode,
             format!(
@@ -47,10 +51,16 @@ pub(super) fn stats_inset(stats: &SessionTelemetry, hud: SessionHudPalette) -> D
             hud,
         ))
         .child(stats_row(
+            "Queue / Jitter",
+            format_queue_jitter(stats.queue_ms, stats.jitter_ms),
+            hud,
+        ))
+        .child(stats_row(
             s.rtt_loss,
             i18n::fmt_rtt_loss(&format_latency(stats.rtt_ms), stats.lost_packets),
             hud,
         ))
+        .child(stats_row("Drops", format_frame_drops(stats), hud))
 }
 
 pub(super) fn quality_inset(
@@ -437,7 +447,7 @@ fn resolution_pill_row(
 pub(super) fn stats_hud(stats: &SessionTelemetry, hud: SessionHudPalette) -> Div {
     let s = i18n::tr();
     div()
-        .w(px(228.))
+        .w(px(252.))
         .cursor(CursorStyle::Arrow)
         .flex()
         .flex_col()
@@ -451,21 +461,30 @@ pub(super) fn stats_hud(stats: &SessionTelemetry, hud: SessionHudPalette) -> Div
         .bg(rgba(hud.pill_bg))
         .child(
             div()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
+                .gap_2()
                 .text_size(px(11.))
                 .child(
                     div()
+                        .flex_none()
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(rgb(hud.ink))
                         .child(s.live_stats),
                 )
-                .child(div().text_color(rgba(hud.subtle)).child(if stats.hdr {
-                    format!("{} · HDR · {}×{}", stats.codec, stats.width, stats.height)
-                } else {
-                    format!("{} · {}×{}", stats.codec, stats.width, stats.height)
-                })),
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(rgba(hud.subtle))
+                        .child(if stats.hdr {
+                            format!("{} · HDR · {}×{}", stats.codec, stats.width, stats.height)
+                        } else {
+                            format!("{} · {}×{}", stats.codec, stats.width, stats.height)
+                        }),
+                ),
         )
         .child(stats_row(
             s.frame_rate,
@@ -482,7 +501,11 @@ pub(super) fn stats_hud(stats: &SessionTelemetry, hud: SessionHudPalette) -> Div
             ),
             hud,
         ))
-        .child(stats_row(s.e2e_latency, format_latency(stats.e2e_ms), hud))
+        .child(stats_row(
+            s.e2e_latency,
+            format_latency_with_p95(stats.e2e_ms, stats.e2e_p95_ms),
+            hud,
+        ))
         .child(stats_row(
             s.encode_decode,
             format!(
@@ -493,25 +516,125 @@ pub(super) fn stats_hud(stats: &SessionTelemetry, hud: SessionHudPalette) -> Div
             hud,
         ))
         .child(stats_row(
+            "Queue / Jitter",
+            format_queue_jitter(stats.queue_ms, stats.jitter_ms),
+            hud,
+        ))
+        .child(stats_row(
             s.rtt_loss,
             i18n::fmt_rtt_loss(&format_latency(stats.rtt_ms), stats.lost_packets),
             hud,
         ))
+        .child(stats_row("Drops", format_frame_drops(stats), hud))
+}
+
+fn format_ms_compact(ms: f64) -> String {
+    if !ms.is_finite() || ms <= 0.0 {
+        return "—".into();
+    }
+    if ms < 1.0 {
+        "<1".into()
+    } else {
+        format!("{ms:.1}")
+    }
+}
+
+fn format_latency_with_p95(avg_ms: f64, p95_ms: f64) -> String {
+    if !avg_ms.is_finite() || avg_ms <= 0.0 {
+        return "—".into();
+    }
+    if !p95_ms.is_finite() || p95_ms <= 0.0 {
+        return format_latency(avg_ms);
+    }
+    format!(
+        "{} · p95 {} ms",
+        format_ms_compact(avg_ms),
+        format_ms_compact(p95_ms)
+    )
+}
+
+fn format_queue_jitter(queue_ms: f64, jitter_ms: f64) -> String {
+    let has_queue = queue_ms.is_finite() && queue_ms > 0.0;
+    let has_jitter = jitter_ms.is_finite() && jitter_ms > 0.0;
+    if !has_queue && !has_jitter {
+        return "—".into();
+    }
+    let queue_text = if has_queue {
+        format_latency(queue_ms)
+    } else {
+        "—".into()
+    };
+    let jitter_text = if jitter_ms.is_finite() && jitter_ms >= 0.0 {
+        format!("±{jitter_ms:.1} ms")
+    } else {
+        "—".into()
+    };
+    format!("{queue_text} · {jitter_text}")
+}
+
+fn format_frame_drops(stats: &SessionTelemetry) -> String {
+    let total = stats.total_dropped_frames();
+    if total == 0 {
+        "0".into()
+    } else {
+        format!(
+            "{total} (Q{} P{} S{})",
+            stats.dropped_decode_queue, stats.dropped_pacer, stats.dropped_slot_overwrite
+        )
+    }
 }
 
 fn stats_row(label: &str, value: String, hud: SessionHudPalette) -> Div {
     div()
+        .min_w_0()
         .flex()
         .items_center()
         .justify_between()
         .gap_2()
         .text_size(px(11.))
-        .child(div().text_color(rgba(hud.muted)).child(label.to_string()))
         .child(
             div()
+                .flex_none()
+                .text_color(rgba(hud.muted))
+                .child(label.to_string()),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
                 .font_weight(FontWeight::MEDIUM)
                 .font_family("monospace")
                 .text_color(rgb(hud.ink))
                 .child(value),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::metrics::SessionTelemetry;
+
+    use super::{format_frame_drops, format_latency_with_p95, format_queue_jitter};
+
+    #[test]
+    fn stats_hud_formatters_render_p95_jitter_and_drops_compactly() {
+        assert_eq!(format_latency_with_p95(0.0, 0.0), "—");
+        assert_eq!(format_latency_with_p95(8.5, 0.0), "8.5 ms");
+        assert_eq!(format_latency_with_p95(8.5, 11.2), "8.5 · p95 11.2 ms");
+        assert_eq!(format_latency_with_p95(0.4, 2.3), "<1 · p95 2.3 ms");
+
+        assert_eq!(format_queue_jitter(0.0, 0.0), "—");
+        assert_eq!(format_queue_jitter(1.2, 0.4), "1.2 ms · ±0.4 ms");
+        assert_eq!(format_queue_jitter(0.3, 0.0), "< 1 ms · ±0.0 ms");
+
+        let zero = SessionTelemetry::default();
+        assert_eq!(format_frame_drops(&zero), "0");
+
+        let dropped = SessionTelemetry {
+            dropped_decode_queue: 2,
+            dropped_pacer: 1,
+            dropped_slot_overwrite: 3,
+            ..SessionTelemetry::default()
+        };
+        assert_eq!(format_frame_drops(&dropped), "6 (Q2 P1 S3)");
+    }
 }
