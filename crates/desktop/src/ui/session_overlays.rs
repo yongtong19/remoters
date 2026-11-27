@@ -7,27 +7,26 @@ use crate::{
 };
 
 use super::{
-    theme::{SESSION_ACCENT, SESSION_INK, bitrate_options, fps_options, frame_pacing_options},
+    theme::{SessionHudPalette, bitrate_options, fps_options, frame_pacing_options},
     widgets::{format_bitrate_choice, quality_mode_label, segmented_control_themed},
 };
 
-pub(super) fn stats_inset(stats: &SessionTelemetry) -> Div {
+pub(super) fn stats_inset(stats: &SessionTelemetry, hud: SessionHudPalette) -> Div {
     let s = i18n::tr();
     div()
-        .mx(px(6.))
-        .my(px(3.))
-        .px(px(10.))
-        .py(px(8.))
-        .rounded(px(6.))
-        .bg(rgba(0xFFFFFF0A))
-        .border_1()
-        .border_color(rgba(0xFFFFFF18))
+        .px(px(8.))
+        .pt(px(2.))
+        .pb(px(5.))
         .flex()
         .flex_col()
-        .gap(px(5.))
-        .child(stats_row(s.codec, quality_mode_label(stats)))
-        .child(stats_row(s.frame_rate, format!("{:.1} fps", stats.fps)))
-        .child(stats_row(s.bitrate, format_bitrate(stats.video_bps)))
+        .gap(px(4.))
+        .child(stats_row(s.codec, quality_mode_label(stats), hud))
+        .child(stats_row(
+            s.frame_rate,
+            format!("{:.1} fps", stats.fps),
+            hud,
+        ))
+        .child(stats_row(s.bitrate, format_bitrate(stats.video_bps), hud))
         .child(stats_row(
             s.network,
             format!(
@@ -35,8 +34,9 @@ pub(super) fn stats_inset(stats: &SessionTelemetry) -> Div {
                 format_byte_rate(stats.net_rx_bytes_per_sec),
                 format_byte_rate(stats.net_tx_bytes_per_sec)
             ),
+            hud,
         ))
-        .child(stats_row(s.e2e_latency, format_latency(stats.e2e_ms)))
+        .child(stats_row(s.e2e_latency, format_latency(stats.e2e_ms), hud))
         .child(stats_row(
             s.encode_decode,
             format!(
@@ -44,14 +44,20 @@ pub(super) fn stats_inset(stats: &SessionTelemetry) -> Div {
                 format_latency(stats.encode_ms),
                 format_latency(stats.decode_ms)
             ),
+            hud,
         ))
         .child(stats_row(
             s.rtt_loss,
             i18n::fmt_rtt_loss(&format_latency(stats.rtt_ms), stats.lost_packets),
+            hud,
         ))
 }
 
-pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
+pub(super) fn quality_inset(
+    viewer: &Viewer,
+    hud: SessionHudPalette,
+    cx: &mut Context<Desktop>,
+) -> Div {
     let s = i18n::tr();
     let fps_choices = fps_options();
     let bitrates = bitrate_options();
@@ -93,14 +99,9 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
         ),
     ];
     div()
-        .mx(px(6.))
-        .my(px(3.))
-        .px(px(10.))
-        .py(px(8.))
-        .rounded(px(6.))
-        .bg(rgba(0xFFFFFF0A))
-        .border_1()
-        .border_color(rgba(0xFFFFFF18))
+        .px(px(8.))
+        .pt(px(2.))
+        .pb(px(6.))
         .flex()
         .flex_col()
         .gap(px(7.))
@@ -111,11 +112,11 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                 .items_center()
                 .justify_between()
                 .gap_2()
-                .text_xs()
+                .text_size(px(11.))
                 .child(
                     div()
                         .flex_none()
-                        .text_color(rgba(0xFFFFFF99))
+                        .text_color(rgba(hud.muted))
                         .child(s.stream),
                 )
                 .child(
@@ -124,7 +125,7 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family("monospace")
-                        .text_color(rgb(SESSION_INK))
+                        .text_color(rgb(hud.ink))
                         .truncate()
                         .child(quality_mode_label(&viewer.telemetry)),
                 ),
@@ -144,8 +145,8 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                         .child(
                             div()
                                 .flex_none()
-                                .text_xs()
-                                .text_color(rgba(0xFFFFFF99))
+                                .text_size(px(11.))
+                                .text_color(rgba(hud.muted))
                                 .child(s.resolution),
                         )
                         .child(
@@ -153,7 +154,7 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                                 .min_w_0()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0x7FA1FF))
+                                .text_color(rgb(hud.ink))
                                 .truncate()
                                 .child(format_resolution_choice(viewer.resolution)),
                         ),
@@ -163,9 +164,11 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                         .w_full()
                         .p(px(2.))
                         .rounded(px(6.))
-                        .bg(rgba(0x0A0C10B0))
-                        .border_1()
-                        .border_color(rgba(0xFFFFFF18))
+                        .bg(if hud.is_dark {
+                            rgba(hud.track_bg)
+                        } else {
+                            rgb(hud.base.surface)
+                        })
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -174,18 +177,21 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                             s.match_this_display,
                             ViewerResolution::MatchLocal,
                             viewer.resolution,
+                            hud,
                             cx,
                         ))
                         .child(resolution_pill_row(
                             "session-res-row1",
                             &fixed_row_1,
                             viewer.resolution,
+                            hud,
                             cx,
                         ))
                         .child(resolution_pill_row(
                             "session-res-row2",
                             &fixed_row_2,
                             viewer.resolution,
+                            hud,
                             cx,
                         ))
                         .child(resolution_pill(
@@ -193,6 +199,7 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                             s.host_default,
                             ViewerResolution::HostDefault,
                             viewer.resolution,
+                            hud,
                             cx,
                         )),
                 ),
@@ -210,15 +217,15 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(rgba(0xFFFFFF99))
+                                .text_size(px(11.))
+                                .text_color(rgba(hud.muted))
                                 .child(s.max_fps),
                         )
                         .child(
                             div()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0x7FA1FF))
+                                .text_color(rgb(hud.ink))
                                 .child(format_fps_choice(viewer.fps_cap)),
                         ),
                 )
@@ -227,7 +234,7 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                     &fps_choices,
                     viewer.fps_cap,
                     true,
-                    true,
+                    hud.is_dark,
                     |desktop, next, window, cx| {
                         desktop.set_active_fps_cap(next, window, cx);
                     },
@@ -247,15 +254,15 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(rgba(0xFFFFFF99))
+                                .text_size(px(11.))
+                                .text_color(rgba(hud.muted))
                                 .child(s.bitrate),
                         )
                         .child(
                             div()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0x7FA1FF))
+                                .text_color(rgb(hud.ink))
                                 .child(format_bitrate_choice(viewer.active_bitrate_mbps)),
                         ),
                 )
@@ -264,7 +271,7 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                     &bitrates,
                     viewer.active_bitrate_mbps,
                     true,
-                    true,
+                    hud.is_dark,
                     |desktop, next, window, cx| {
                         desktop.set_active_bitrate_mbps(next, window, cx);
                     },
@@ -284,15 +291,15 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                         .gap_2()
                         .child(
                             div()
-                                .text_xs()
-                                .text_color(rgba(0xFFFFFF99))
+                                .text_size(px(11.))
+                                .text_color(rgba(hud.muted))
                                 .child(s.frame_pacing),
                         )
                         .child(
                             div()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(0x7FA1FF))
+                                .text_color(rgb(hud.ink))
                                 .child(i18n::frame_pacing_label(viewer.frame_pacing)),
                         ),
                 )
@@ -301,7 +308,7 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                     &pacings,
                     viewer.frame_pacing,
                     true,
-                    true,
+                    hud.is_dark,
                     |desktop, next, window, cx| {
                         desktop.set_frame_pacing(next, window, cx);
                     },
@@ -331,6 +338,7 @@ fn resolution_pill(
     label: &'static str,
     value: ViewerResolution,
     selected: ViewerResolution,
+    hud: SessionHudPalette,
     cx: &mut Context<Desktop>,
 ) -> gpui::Stateful<Div> {
     let active = value == selected;
@@ -347,24 +355,25 @@ fn resolution_pill(
         .justify_center()
         .text_size(px(11.))
         .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
             FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
         })
         .text_color(if active {
-            rgb(SESSION_INK)
+            rgb(hud.ink)
         } else {
-            rgba(0xFFFFFF99)
+            rgba(hud.muted)
         })
         .when(active, |el| {
-            el.bg(rgb(SESSION_ACCENT))
-                .border_1()
-                .border_color(rgb(SESSION_ACCENT))
+            el.bg(rgb(if hud.is_dark {
+                hud.accent
+            } else {
+                hud.base.canvas
+            }))
+            .shadow_xs()
         })
         .when(!active, |el| {
-            el.border_1()
-                .border_color(rgba(0x00000000))
-                .hover(|style| style.text_color(rgb(SESSION_INK)))
+            el.hover(move |style| style.text_color(rgb(hud.ink)))
         })
         .on_click(cx.listener(move |desktop, _, window, cx| {
             desktop.set_active_resolution(value, window, cx);
@@ -376,6 +385,7 @@ fn resolution_pill_row(
     id_prefix: &'static str,
     options: &[(&'static str, ViewerResolution); 2],
     selected: ViewerResolution,
+    hud: SessionHudPalette,
     cx: &mut Context<Desktop>,
 ) -> Div {
     let mut row = div().w_full().flex().items_center().gap(px(2.));
@@ -395,24 +405,25 @@ fn resolution_pill_row(
                 .justify_center()
                 .text_size(px(11.))
                 .font_weight(if active {
-                    FontWeight::SEMIBOLD
-                } else {
                     FontWeight::MEDIUM
+                } else {
+                    FontWeight::NORMAL
                 })
                 .text_color(if active {
-                    rgb(SESSION_INK)
+                    rgb(hud.ink)
                 } else {
-                    rgba(0xFFFFFF99)
+                    rgba(hud.muted)
                 })
                 .when(active, |el| {
-                    el.bg(rgb(SESSION_ACCENT))
-                        .border_1()
-                        .border_color(rgb(SESSION_ACCENT))
+                    el.bg(rgb(if hud.is_dark {
+                        hud.accent
+                    } else {
+                        hud.base.canvas
+                    }))
+                    .shadow_xs()
                 })
                 .when(!active, |el| {
-                    el.border_1()
-                        .border_color(rgba(0x00000000))
-                        .hover(|style| style.text_color(rgb(SESSION_INK)))
+                    el.hover(move |style| style.text_color(rgb(hud.ink)))
                 })
                 .on_click(cx.listener(move |desktop, _, window, cx| {
                     desktop.set_active_resolution(value, window, cx);
@@ -423,10 +434,10 @@ fn resolution_pill_row(
     row
 }
 
-pub(super) fn stats_hud(stats: &SessionTelemetry) -> Div {
+pub(super) fn stats_hud(stats: &SessionTelemetry, hud: SessionHudPalette) -> Div {
     let s = i18n::tr();
     div()
-        .w(px(236.))
+        .w(px(228.))
         .cursor(CursorStyle::Arrow)
         .flex()
         .flex_col()
@@ -436,28 +447,32 @@ pub(super) fn stats_hud(stats: &SessionTelemetry) -> Div {
         .rounded(px(8.))
         .shadow_lg()
         .border_1()
-        .border_color(rgba(0xFFFFFF22))
-        .bg(rgba(0x141922E0))
+        .border_color(rgba(hud.border))
+        .bg(rgba(hud.pill_bg))
         .child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_xs()
+                .text_size(px(11.))
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(SESSION_INK))
+                        .text_color(rgb(hud.ink))
                         .child(s.live_stats),
                 )
-                .child(div().text_color(rgba(0xFFFFFF88)).child(if stats.hdr {
+                .child(div().text_color(rgba(hud.subtle)).child(if stats.hdr {
                     format!("{} · HDR · {}×{}", stats.codec, stats.width, stats.height)
                 } else {
                     format!("{} · {}×{}", stats.codec, stats.width, stats.height)
                 })),
         )
-        .child(stats_row(s.frame_rate, format!("{:.1} fps", stats.fps)))
-        .child(stats_row(s.bitrate, format_bitrate(stats.video_bps)))
+        .child(stats_row(
+            s.frame_rate,
+            format!("{:.1} fps", stats.fps),
+            hud,
+        ))
+        .child(stats_row(s.bitrate, format_bitrate(stats.video_bps), hud))
         .child(stats_row(
             s.network,
             format!(
@@ -465,8 +480,9 @@ pub(super) fn stats_hud(stats: &SessionTelemetry) -> Div {
                 format_byte_rate(stats.net_rx_bytes_per_sec),
                 format_byte_rate(stats.net_tx_bytes_per_sec)
             ),
+            hud,
         ))
-        .child(stats_row(s.e2e_latency, format_latency(stats.e2e_ms)))
+        .child(stats_row(s.e2e_latency, format_latency(stats.e2e_ms), hud))
         .child(stats_row(
             s.encode_decode,
             format!(
@@ -474,26 +490,28 @@ pub(super) fn stats_hud(stats: &SessionTelemetry) -> Div {
                 format_latency(stats.encode_ms),
                 format_latency(stats.decode_ms)
             ),
+            hud,
         ))
         .child(stats_row(
             s.rtt_loss,
             i18n::fmt_rtt_loss(&format_latency(stats.rtt_ms), stats.lost_packets),
+            hud,
         ))
 }
 
-fn stats_row(label: &str, value: String) -> Div {
+fn stats_row(label: &str, value: String, hud: SessionHudPalette) -> Div {
     div()
         .flex()
         .items_center()
         .justify_between()
         .gap_2()
-        .text_xs()
-        .child(div().text_color(rgba(0xFFFFFF99)).child(label.to_string()))
+        .text_size(px(11.))
+        .child(div().text_color(rgba(hud.muted)).child(label.to_string()))
         .child(
             div()
                 .font_weight(FontWeight::MEDIUM)
                 .font_family("monospace")
-                .text_color(rgb(SESSION_INK))
+                .text_color(rgb(hud.ink))
                 .child(value),
         )
 }

@@ -10,6 +10,8 @@ pub(super) const STRINGS: Strings = Strings {
     language: "言語",
     lang_short: "日本語",
     lang_switch_tooltip: "言語を切り替え",
+    switch_to_dark: "ダークモードに切り替え",
+    switch_to_light: "ライトモードに切り替え",
 
     // Sidebar & workspace header
     my_devices: "マイデバイス",

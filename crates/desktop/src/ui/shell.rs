@@ -15,7 +15,8 @@ use crate::{
 };
 
 use super::theme::{
-    Palette, SESSION_DANGER, SESSION_INK, SESSION_ONLINE, TITLEBAR_H, refresh_icon,
+    self, Palette, SESSION_DANGER, SESSION_INK, SESSION_ONLINE, SessionHudPalette, TITLEBAR_H,
+    ThemePreference, refresh_icon,
 };
 
 const CONNECTING_AMBER: u32 = 0xD97706;
@@ -83,6 +84,7 @@ impl Desktop {
             }))
             .child(Icon::new(IconName::Plus).size(px(13.)));
 
+        let theme_switcher = self.theme_switcher(p, cx);
         let lang_switcher = self.language_switcher(p, cx);
 
         let brand_slot = div()
@@ -155,8 +157,47 @@ impl Desktop {
                     .pr_3()
                     .flex()
                     .items_center()
+                    .gap(px(4.))
+                    .child(theme_switcher)
                     .child(lang_switcher),
             )
+    }
+
+    fn theme_switcher(&self, p: Palette, cx: &mut Context<Self>) -> Button {
+        let t = i18n::tr();
+        let is_dark = p.is_dark();
+        Button::new("theme-switcher")
+            .ghost()
+            .small()
+            .h(px(24.))
+            .w(px(26.))
+            .px(px(0.))
+            .rounded(px(6.))
+            .icon(
+                Icon::new(if is_dark {
+                    IconName::Sun
+                } else {
+                    IconName::Moon
+                })
+                .size(px(13.))
+                .text_color(rgb(p.muted)),
+            )
+            .tooltip(if is_dark {
+                t.switch_to_light
+            } else {
+                t.switch_to_dark
+            })
+            .on_click(cx.listener(|desktop, _, window, cx| {
+                cx.stop_propagation();
+                desktop.locale_menu_open = false;
+                let next = if theme::palette(window).is_dark() {
+                    ThemePreference::Light
+                } else {
+                    ThemePreference::Dark
+                };
+                theme::set_theme_preference(next, Some(window), cx);
+                cx.notify();
+            }))
     }
 
     fn language_switcher(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -302,12 +343,14 @@ impl Desktop {
         self.session_tab_pill_inner(tab, Some(p), cx)
     }
 
-    pub(super) fn session_tab_pill_dark_hud(
+    pub(super) fn session_tab_pill_hud(
         &self,
         tab: &SessionTab,
+        hud: SessionHudPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.session_tab_pill_inner(tab, None, cx)
+        let palette = (!hud.is_dark).then_some(hud.base);
+        self.session_tab_pill_inner(tab, palette, cx)
     }
 
     fn session_tab_pill_inner(

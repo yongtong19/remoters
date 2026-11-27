@@ -10,6 +10,8 @@ pub(super) const STRINGS: Strings = Strings {
     language: "Idioma",
     lang_short: "ES",
     lang_switch_tooltip: "Cambiar idioma",
+    switch_to_dark: "Cambiar a modo oscuro",
+    switch_to_light: "Cambiar a modo claro",
 
     // Sidebar & workspace header
     my_devices: "Mis dispositivos",

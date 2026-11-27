@@ -70,7 +70,6 @@ impl Desktop {
         connection.set_frame_pacing(frame_pacing);
         connection.set_audio_muted(audio_muted);
         Ok(Viewer {
-            address: reconnect.address,
             connection,
             can_control: false,
             auto_control_armed: true,
@@ -94,7 +93,7 @@ impl Desktop {
             session_menu_open: false,
             stats_section_open: true,
             stats_hud_open: false,
-            menu_pos: None,
+            menu_dock: None,
             menu_drag: None,
             pill_hovered: false,
             pill_active_at: Instant::now(),
@@ -219,7 +218,7 @@ impl Desktop {
         let stats_hud_open = self.sessions[index].viewer.stats_hud_open;
         let quality_expanded = self.sessions[index].viewer.quality_expanded;
         let sessions_expanded = self.sessions[index].viewer.sessions_expanded;
-        let menu_pos = self.sessions[index].viewer.menu_pos;
+        let menu_dock = self.sessions[index].viewer.menu_dock;
         let paused_by_user = self.sessions[index].viewer.paused_by_user;
         let host_cursor_mode = self.sessions[index].viewer.host_cursor_mode;
         let control_bar_hidden = self.sessions[index].viewer.control_bar_hidden;
@@ -263,7 +262,7 @@ impl Desktop {
                 viewer.stats_hud_open = stats_hud_open;
                 viewer.quality_expanded = quality_expanded;
                 viewer.sessions_expanded = sessions_expanded;
-                viewer.menu_pos = menu_pos;
+                viewer.menu_dock = menu_dock;
                 viewer.control_bar_hidden = control_bar_hidden;
                 viewer.pill_active_at = pill_active_at;
                 self.sessions.insert(

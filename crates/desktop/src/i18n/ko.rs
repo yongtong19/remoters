@@ -10,6 +10,8 @@ pub(super) const STRINGS: Strings = Strings {
     language: "언어",
     lang_short: "한국어",
     lang_switch_tooltip: "언어 변경",
+    switch_to_dark: "다크 모드로 전환",
+    switch_to_light: "라이트 모드로 전환",
 
     // Sidebar & workspace header
     my_devices: "내 기기",

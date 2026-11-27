@@ -13,8 +13,9 @@ use crate::{ActiveTab, Desktop, SessionTab, i18n};
 use super::{
     session_overlays::stats_hud,
     theme::{
-        CONTROL_MARGIN, FULLSCREEN_BAR_H, PILL_H, PILL_W, SESSION_ACCENT, SESSION_BACKGROUND,
-        SESSION_DANGER, SESSION_INK, SESSION_SUBTLE, TITLEBAR_H,
+        CONTROL_MARGIN, FULLSCREEN_BAR_H, PILL_H, PILL_W, Palette, SESSION_ACCENT,
+        SESSION_BACKGROUND, SESSION_DANGER, SESSION_INK, SESSION_SUBTLE, SessionHudPalette,
+        TITLEBAR_H,
     },
     widgets::monitor_mark,
 };
@@ -33,15 +34,21 @@ impl Desktop {
         tab: &SessionTab,
         window: &Window,
         fullscreen: bool,
+        p: Palette,
         cx: &mut Context<Self>,
     ) -> gpui::Stateful<Div> {
+        let hud = SessionHudPalette::from_palette(p);
         let viewer = &tab.viewer;
         let viewport = window.viewport_size();
         let panel_w = f32::from(viewport.width).max(320.0);
         let panel_h =
             (f32::from(viewport.height) - if fullscreen { 0.0 } else { TITLEBAR_H }).max(240.0);
         let layout = layout_control_pill(
-            viewer.menu_pos,
+            viewer.menu_dock,
+            viewer
+                .menu_drag
+                .filter(|drag| drag.moved)
+                .map(|drag| drag.current_pos),
             panel_w,
             panel_h,
             viewer.sessions_expanded,
@@ -78,12 +85,12 @@ impl Desktop {
                             viewer.session_menu_open = false;
                         }
                         if drag.moved {
-                            viewer.menu_pos = Some(clamp_control_pos(
+                            drag.current_pos = clamp_control_pos(
                                 drag.origin_start.0 + dx,
                                 drag.origin_start.1 + dy,
                                 panel_w,
                                 panel_h,
-                            ));
+                            );
                         }
                         viewer.pill_active_at = std::time::Instant::now();
                         viewer.pill_dimmed = false;
@@ -197,14 +204,16 @@ impl Desktop {
                             .top(px(10.))
                             .when(hud_on_right, |el| el.right(px(14.)))
                             .when(!hud_on_right, |el| el.left(px(14.)))
-                            .child(stats_hud(&viewer.telemetry)),
+                            .child(stats_hud(&viewer.telemetry, hud)),
                     )
                 },
             )
             .when(tab.closed_notice.is_none(), |panel| {
-                panel.child(self.session_menu(viewer, fullscreen, layout, panel_w, panel_h, cx))
+                panel.child(self.session_menu(viewer, fullscreen, layout, panel_h, hud, cx))
             })
-            .when(fullscreen, |panel| panel.child(self.fullscreen_top_bar(cx)))
+            .when(fullscreen, |panel| {
+                panel.child(self.fullscreen_top_bar(hud, cx))
+            })
             .when_some(
                 viewer.transfer_notice.as_ref(),
                 |panel, (message, error, _, _)| {
@@ -226,12 +235,20 @@ impl Desktop {
                                     .shadow_md()
                                     .border_1()
                                     .border_color(rgba(if *error {
-                                        0xC92A2A66
+                                        hud.toast_err_border
                                     } else {
-                                        0xFFFFFF22
+                                        hud.border
                                     }))
-                                    .bg(rgba(if *error { 0x2A1215E8 } else { 0x141922E0 }))
-                                    .text_color(rgb(if *error { 0xFCA5A5 } else { 0xF8F9FB }))
+                                    .bg(rgba(if *error {
+                                        hud.toast_err_bg
+                                    } else {
+                                        hud.pill_bg
+                                    }))
+                                    .text_color(rgb(if *error {
+                                        hud.toast_err_ink
+                                    } else {
+                                        hud.ink
+                                    }))
                                     .child(message.clone()),
                             ),
                     )
@@ -239,7 +256,7 @@ impl Desktop {
             )
     }
 
-    fn fullscreen_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn fullscreen_top_bar(&self, hud: SessionHudPalette, cx: &mut Context<Self>) -> AnyElement {
         if !self.fullscreen_bar_revealed {
             return div()
                 .id("fullscreen-top-edge-strip")
@@ -256,7 +273,7 @@ impl Desktop {
                         .w(px(56.))
                         .h(px(3.))
                         .rounded_full()
-                        .bg(rgba(0xFFFFFF4D)),
+                        .bg(rgba(hud.fs_strip)),
                 )
                 .into_any_element();
         }
@@ -265,7 +282,7 @@ impl Desktop {
         let session_tabs: Vec<AnyElement> = self
             .sessions
             .iter()
-            .map(|tab| self.session_tab_pill_dark_hud(tab, cx))
+            .map(|tab| self.session_tab_pill_hud(tab, hud, cx))
             .collect();
 
         div()
@@ -279,9 +296,9 @@ impl Desktop {
             .h(px(FULLSCREEN_BAR_H))
             .px(px(10.))
             .rounded(px(8.))
-            .bg(rgba(0x141922E0))
+            .bg(rgba(hud.pill_bg))
             .border_1()
-            .border_color(rgba(0xFFFFFF22))
+            .border_color(rgba(hud.border))
             .shadow_lg()
             .flex()
             .items_center()
@@ -312,14 +329,14 @@ impl Desktop {
                             } else {
                                 FontWeight::MEDIUM
                             })
-                            .text_color(rgb(SESSION_INK))
+                            .text_color(rgb(if home_active { hud.accent_ink } else { hud.ink }))
                             .when(home_active, |el| {
-                                el.bg(rgb(SESSION_ACCENT))
-                                    .hover(|style| style.bg(rgb(SESSION_ACCENT)))
+                                el.bg(rgb(hud.accent))
+                                    .hover(move |style| style.bg(rgb(hud.accent)))
                             })
                             .when(!home_active, |el| {
-                                el.bg(rgba(0xFFFFFF12))
-                                    .hover(|style| style.bg(rgba(0xFFFFFF22)))
+                                el.bg(rgba(hud.fs_btn_bg))
+                                    .hover(move |style| style.bg(rgba(hud.fs_btn_hover)))
                             })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
@@ -330,7 +347,11 @@ impl Desktop {
                             .child(
                                 Icon::new(IconName::LayoutDashboard)
                                     .size(px(13.))
-                                    .text_color(rgb(SESSION_INK)),
+                                    .text_color(rgb(if home_active {
+                                        hud.accent_ink
+                                    } else {
+                                        hud.ink
+                                    })),
                             )
                             .child(t.home_tab),
                     )
@@ -345,8 +366,10 @@ impl Desktop {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(rgba(0xFFFFFFCC))
-                            .hover(|style| style.bg(rgba(0xFFFFFF1F)).text_color(rgb(SESSION_INK)))
+                            .text_color(rgba(hud.muted))
+                            .hover(move |style| {
+                                style.bg(rgba(hud.fs_btn_hover)).text_color(rgb(hud.ink))
+                            })
                             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
@@ -364,16 +387,16 @@ impl Desktop {
                     .cursor_pointer()
                     .rounded(px(6.))
                     .px(px(9.))
-                    .bg(rgba(0xFFFFFF14))
-                    .hover(|style| style.bg(rgba(0xFFFFFF24)))
+                    .bg(rgba(hud.fs_btn_bg))
+                    .hover(move |style| style.bg(rgba(hud.fs_btn_hover)))
                     .border_1()
-                    .border_color(rgba(0xFFFFFF22))
+                    .border_color(rgba(hud.border))
                     .flex()
                     .items_center()
                     .gap(px(5.))
                     .text_xs()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(SESSION_INK))
+                    .text_color(rgb(hud.ink))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -388,7 +411,7 @@ impl Desktop {
                     .child(
                         Icon::new(IconName::Minimize)
                             .size(px(12.))
-                            .text_color(rgb(SESSION_INK)),
+                            .text_color(rgb(hud.ink)),
                     )
                     .child(t.exit_fullscreen),
             )
@@ -404,7 +427,19 @@ impl Desktop {
         };
         viewer.pill_active_at = std::time::Instant::now();
         viewer.pill_dimmed = false;
-        if !drag.moved {
+        if drag.moved {
+            let viewport = window.viewport_size();
+            let fullscreen = window.is_fullscreen();
+            let panel_w = f32::from(viewport.width).max(320.0);
+            let panel_h =
+                (f32::from(viewport.height) - if fullscreen { 0.0 } else { TITLEBAR_H }).max(240.0);
+            viewer.menu_dock = Some(snap_control_dock(
+                drag.current_pos.0,
+                drag.current_pos.1,
+                panel_w,
+                panel_h,
+            ));
+        } else {
             viewer.session_menu_open = !viewer.session_menu_open;
             if viewer.session_menu_open {
                 viewer.telemetry = viewer.connection.telemetry();
@@ -609,24 +644,41 @@ fn clamp_control_pos(x: f32, y: f32, panel_w: f32, panel_h: f32) -> (f32, f32) {
     )
 }
 
+fn snap_control_dock(x: f32, y: f32, panel_w: f32, panel_h: f32) -> crate::ControlDock {
+    let (cx, cy) = clamp_control_pos(x, y, panel_w, panel_h);
+    crate::ControlDock {
+        right: cx + PILL_W / 2.0 >= panel_w / 2.0,
+        y: cy,
+    }
+}
+
 fn layout_control_pill(
-    pos: Option<(f32, f32)>,
+    dock: Option<crate::ControlDock>,
+    drag_pos: Option<(f32, f32)>,
     panel_w: f32,
     panel_h: f32,
     sessions_open: bool,
     stats_open: bool,
     quality_open: bool,
 ) -> ControlLayout {
-    let default = (
-        (panel_w - PILL_W - 14.0).max(CONTROL_MARGIN),
-        CONTROL_MARGIN,
-    );
-    let (pill_x, pill_y) = match pos {
-        Some((x, y)) => clamp_control_pos(x, y, panel_w, panel_h),
-        None => default,
+    let (pill_x, pill_y, align_right) = if let Some((x, y)) = drag_pos {
+        let (cx, cy) = clamp_control_pos(x, y, panel_w, panel_h);
+        (cx, cy, cx + PILL_W / 2.0 >= panel_w / 2.0)
+    } else {
+        let dock = dock.unwrap_or(crate::ControlDock {
+            right: true,
+            y: CONTROL_MARGIN,
+        });
+        let max_y = (panel_h - PILL_H - CONTROL_MARGIN).max(CONTROL_MARGIN);
+        let pill_y = dock.y.clamp(CONTROL_MARGIN, max_y);
+        let pill_x = if dock.right {
+            (panel_w - PILL_W - CONTROL_MARGIN).max(CONTROL_MARGIN)
+        } else {
+            CONTROL_MARGIN
+        };
+        (pill_x, pill_y, dock.right)
     };
-    let align_right = pill_x + PILL_W / 2.0 >= panel_w / 2.0;
-    let estimated_menu_h = 320.0
+    let estimated_menu_h = 260.0
         + if sessions_open { 140.0 } else { 0.0 }
         + if stats_open { 160.0 } else { 0.0 }
         + if quality_open { 340.0 } else { 0.0 };
@@ -718,7 +770,7 @@ mod tests {
 
     use super::{
         CONTROL_MARGIN, PILL_H, PILL_W, clamp_control_pos, cursor_style_for,
-        effective_cursor_style, layout_control_pill,
+        effective_cursor_style, layout_control_pill, snap_control_dock,
     };
 
     #[test]
@@ -790,24 +842,57 @@ mod tests {
 
     #[test]
     fn control_pill_layout_defaults_clamps_and_flips_by_quadrant() {
-        let def = layout_control_pill(None, 1110.0, 665.0, false, true, false);
-        assert!((def.pill_x - (1110.0 - PILL_W - 14.0)).abs() < 0.01);
+        let def = layout_control_pill(None, None, 1110.0, 665.0, false, true, false);
+        assert!((def.pill_x - (1110.0 - PILL_W - CONTROL_MARGIN)).abs() < 0.01);
         assert_eq!(def.pill_y, CONTROL_MARGIN);
         assert!(def.align_right);
         assert!(!def.open_above);
+
+        let right_dock = crate::ControlDock {
+            right: true,
+            y: 120.0,
+        };
+        let resized =
+            layout_control_pill(Some(right_dock), None, 1600.0, 900.0, false, false, false);
+        assert!((resized.pill_x - (1600.0 - PILL_W - CONTROL_MARGIN)).abs() < 0.01);
+        assert_eq!(resized.pill_y, 120.0);
+        assert!(resized.align_right);
+
+        assert_eq!(
+            snap_control_dock(120.0, 2000.0, 1110.0, 665.0),
+            crate::ControlDock {
+                right: false,
+                y: 665.0 - PILL_H - CONTROL_MARGIN,
+            }
+        );
+        assert_eq!(
+            snap_control_dock(900.0, -40.0, 1110.0, 665.0),
+            crate::ControlDock {
+                right: true,
+                y: CONTROL_MARGIN,
+            }
+        );
 
         let clamped = clamp_control_pos(-50.0, 2000.0, 1110.0, 665.0);
         assert_eq!(clamped.0, CONTROL_MARGIN);
         assert!((clamped.1 - (665.0 - PILL_H - CONTROL_MARGIN)).abs() < 0.01);
 
-        let left_bottom = layout_control_pill(Some((24.0, 600.0)), 1110.0, 665.0, true, true, true);
+        let left_bottom =
+            layout_control_pill(None, Some((24.0, 600.0)), 1110.0, 665.0, true, true, true);
         assert!(!left_bottom.align_right);
         assert!(left_bottom.open_above);
 
         let expanded_sessions =
-            layout_control_pill(Some((24.0, 385.0)), 1110.0, 760.0, true, false, false);
-        let collapsed_sessions =
-            layout_control_pill(Some((24.0, 385.0)), 1110.0, 760.0, false, false, false);
+            layout_control_pill(None, Some((24.0, 445.0)), 1110.0, 760.0, true, false, false);
+        let collapsed_sessions = layout_control_pill(
+            None,
+            Some((24.0, 445.0)),
+            1110.0,
+            760.0,
+            false,
+            false,
+            false,
+        );
         assert!(expanded_sessions.open_above);
         assert!(!collapsed_sessions.open_above);
     }

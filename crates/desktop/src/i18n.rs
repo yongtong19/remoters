@@ -117,6 +117,8 @@ pub struct Strings {
     pub language: &'static str,
     pub lang_short: &'static str,
     pub lang_switch_tooltip: &'static str,
+    pub switch_to_dark: &'static str,
+    pub switch_to_light: &'static str,
 
     // Sidebar & workspace header
     pub my_devices: &'static str,
@@ -547,8 +549,12 @@ fn detect_locale_from_sources(
     os_fallback.and_then(Locale::parse).unwrap_or(Locale::En)
 }
 
+pub(crate) fn app_config_dir() -> Option<PathBuf> {
+    config_base_dir().map(|dir| dir.join("remoters"))
+}
+
 fn locale_config_path() -> Option<PathBuf> {
-    config_base_dir().map(|dir| dir.join("remoters").join("locale"))
+    app_config_dir().map(|dir| dir.join("locale"))
 }
 
 fn config_base_dir() -> Option<PathBuf> {
@@ -661,6 +667,8 @@ mod tests {
             language,
             lang_short,
             lang_switch_tooltip,
+            switch_to_dark,
+            switch_to_light,
             my_devices,
             refresh_my_devices,
             sign_in_to_sync,
@@ -829,6 +837,8 @@ mod tests {
             language,
             lang_short,
             lang_switch_tooltip,
+            switch_to_dark,
+            switch_to_light,
             my_devices,
             refresh_my_devices,
             sign_in_to_sync,

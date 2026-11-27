@@ -8,23 +8,21 @@ use crate::{ActiveTab, Desktop, SessionTabStatus, Viewer, i18n, metrics::format_
 use super::{
     session::ControlLayout,
     session_overlays::{quality_inset, stats_inset},
-    theme::{
-        CONTROL_MARGIN, PILL_H, PILL_W, SESSION_ACCENT, SESSION_DANGER, SESSION_INK,
-        SESSION_ONLINE, SESSION_SUBTLE,
-    },
+    theme::{CONTROL_MARGIN, PILL_DOCKED_W, PILL_H, PILL_W, SessionHudPalette},
     widgets::quality_summary_label,
 };
 
 const CONNECTING_AMBER: u32 = 0xD97706;
 
 impl Desktop {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn session_menu(
         &self,
         viewer: &Viewer,
         fullscreen: bool,
         layout: ControlLayout,
-        panel_w: f32,
         panel_h: f32,
+        hud: SessionHudPalette,
         cx: &mut Context<Self>,
     ) -> Div {
         let t = i18n::tr();
@@ -34,19 +32,31 @@ impl Desktop {
             let hovered = viewer.pill_hovered;
             return div()
                 .absolute()
-                .top(px(CONTROL_MARGIN))
-                .right(px(0.))
+                .top(px(layout.pill_y))
+                .when(layout.align_right, |el| el.right(px(0.)))
+                .when(!layout.align_right, |el| el.left(px(0.)))
                 .cursor(CursorStyle::Arrow)
                 .occlude()
                 .child(
                     div()
                         .id("control-bar-restore-trigger")
                         .cursor_pointer()
-                        .rounded_l_full()
-                        .border_1()
-                        .border_r_0()
-                        .border_color(rgba(if hovered { 0xFFFFFF38 } else { 0xFFFFFF22 }))
-                        .bg(rgba(if hovered { 0x141922F2 } else { 0x141922A6 }))
+                        .when(layout.align_right, |el| {
+                            el.rounded_l_full().border_1().border_r_0()
+                        })
+                        .when(!layout.align_right, |el| {
+                            el.rounded_r_full().border_1().border_l_0()
+                        })
+                        .border_color(rgba(if hovered {
+                            hud.border_hover
+                        } else {
+                            hud.border
+                        }))
+                        .bg(rgba(if hovered {
+                            hud.restore_hover_bg
+                        } else {
+                            hud.restore_idle_bg
+                        }))
                         .shadow_md()
                         .pl(px(if hovered { 10. } else { 7. }))
                         .pr(px(if hovered { 10. } else { 6. }))
@@ -82,61 +92,82 @@ impl Desktop {
                         .child(
                             Icon::new(IconName::Settings2)
                                 .size(px(12.))
-                                .text_color(rgb(SESSION_INK)),
+                                .text_color(rgb(hud.ink)),
                         )
                         .when(hovered, |el| {
                             el.child(
                                 div()
                                     .text_xs()
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(rgb(SESSION_INK))
+                                    .text_color(rgb(hud.ink))
                                     .child(t.show_control_bar),
                             )
                         }),
                 );
         }
 
-        let mode = if viewer.controlling {
-            t.session_controlling
-        } else if !ready {
-            t.session_connecting
-        } else if viewer.can_control {
-            t.session_viewing
-        } else {
-            t.view_only
-        };
         let open = viewer.session_menu_open;
-        let dot_color = if viewer.controlling {
-            SESSION_ONLINE
-        } else if !ready {
-            CONNECTING_AMBER
-        } else {
-            SESSION_SUBTLE
-        };
-        let dimmed = !open
+        let dragging_moved = viewer.menu_drag.is_some_and(|drag| drag.moved);
+        let tucked = !open
             && !viewer.pill_hovered
             && viewer.menu_drag.is_none()
             && (viewer.pill_dimmed
                 || viewer.pill_active_at.elapsed() >= std::time::Duration::from_millis(2500));
 
+        let pill_button = if tucked {
+            div()
+                .w(px(PILL_DOCKED_W))
+                .h(px(PILL_H))
+                .when(layout.align_right, |el| {
+                    el.rounded_l_full().border_1().border_r_0()
+                })
+                .when(!layout.align_right, |el| {
+                    el.rounded_r_full().border_1().border_l_0()
+                })
+                .bg(rgba(hud.pill_bg))
+                .border_color(rgba(hud.border))
+                .shadow_md()
+                .opacity(0.55)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::Settings2)
+                        .size(px(12.))
+                        .text_color(rgb(hud.ink)),
+                )
+        } else {
+            div()
+                .w(px(PILL_W))
+                .h(px(PILL_H))
+                .rounded_full()
+                .bg(rgba(hud.pill_bg))
+                .hover(move |style| style.bg(rgba(hud.pill_hover)))
+                .border_1()
+                .border_color(rgba(hud.border))
+                .shadow_md()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    Icon::new(IconName::Settings2)
+                        .size(px(14.))
+                        .text_color(rgb(hud.ink)),
+                )
+        };
+
         let toggle = div()
             .id("session-menu-toggle")
             .occlude()
             .cursor_pointer()
-            .w(px(PILL_W))
-            .h(px(PILL_H))
-            .rounded_full()
-            .px(px(8.))
-            .bg(rgba(0x141922E0))
-            .hover(|style| style.bg(rgba(0x1E2532F2)))
-            .border_1()
-            .border_color(rgba(0xFFFFFF22))
-            .shadow_md()
             .flex()
             .items_center()
-            .justify_center()
-            .gap(px(5.))
-            .when(dimmed, |el| el.opacity(0.28))
+            .when(!tucked && !dragging_moved && layout.align_right, |el| {
+                el.pr(px(CONTROL_MARGIN)).justify_end()
+            })
+            .when(!tucked && !dragging_moved && !layout.align_right, |el| {
+                el.pl(px(CONTROL_MARGIN)).justify_start()
+            })
             .on_hover(cx.listener(|desktop, is_hovered, _, cx| {
                 if let Some(viewer) = desktop.active_viewer_mut() {
                     viewer.pill_hovered = *is_hovered;
@@ -157,46 +188,36 @@ impl Desktop {
                                 f32::from(event.position.y),
                             ),
                             origin_start: (layout.pill_x, layout.pill_y),
+                            current_pos: (layout.pill_x, layout.pill_y),
                             moved: false,
                         });
                     }
                     cx.stop_propagation();
                 }),
             )
-            .child(
-                Icon::new(IconName::Settings2)
-                    .size(px(13.))
-                    .text_color(rgb(SESSION_INK)),
-            )
-            .child(div().size(px(6.)).rounded_full().bg(rgb(dot_color)))
-            .child(
-                Icon::new(if open {
-                    IconName::ChevronUp
-                } else {
-                    IconName::ChevronDown
-                })
-                .size(px(11.))
-                .text_color(rgba(0xFFFFFF99)),
-            );
+            .child(pill_button);
 
         let container = div()
             .absolute()
             .cursor(CursorStyle::Arrow)
             .gap(px(6.))
-            .when(layout.align_right, |el| {
-                el.right(px((panel_w - layout.pill_x - PILL_W).max(CONTROL_MARGIN)))
-                    .items_end()
-            })
-            .when(!layout.align_right, |el| {
-                el.left(px(layout.pill_x)).items_start()
-            })
-            .when(layout.open_above, |el| {
-                el.bottom(px((panel_h - layout.pill_y - PILL_H).max(CONTROL_MARGIN)))
+            .when(dragging_moved, |el| {
+                el.left(px(layout.pill_x))
+                    .top(px(layout.pill_y))
                     .flex()
-                    .flex_col_reverse()
+                    .flex_col()
             })
-            .when(!layout.open_above, |el| {
-                el.top(px(layout.pill_y)).flex().flex_col()
+            .when(!dragging_moved, |el| {
+                el.when(layout.align_right, |el| el.right(px(0.)).items_end())
+                    .when(!layout.align_right, |el| el.left(px(0.)).items_start())
+                    .when(layout.open_above, |el| {
+                        el.bottom(px((panel_h - layout.pill_y - PILL_H).max(CONTROL_MARGIN)))
+                            .flex()
+                            .flex_col_reverse()
+                    })
+                    .when(!layout.open_above, |el| {
+                        el.top(px(layout.pill_y)).flex().flex_col()
+                    })
             });
 
         if !open {
@@ -239,70 +260,20 @@ impl Desktop {
         let menu = div()
             .id("session-control-menu")
             .occlude()
-            .w(px(296.))
+            .w(px(264.))
             .max_h(px(max_menu_h))
             .overflow_y_scroll()
+            .when(layout.align_right, |el| el.mr(px(CONTROL_MARGIN)))
+            .when(!layout.align_right, |el| el.ml(px(CONTROL_MARGIN)))
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .p(px(6.))
+            .gap(px(1.))
+            .p(px(5.))
             .rounded(px(10.))
             .shadow_lg()
-            .bg(rgba(0x141922ED))
+            .bg(rgba(hud.menu_bg))
             .border_1()
-            .border_color(rgba(0xFFFFFF22))
-            .child(
-                div()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().size(px(7.)).rounded_full().bg(rgb(
-                                        if viewer.controlling {
-                                            SESSION_ONLINE
-                                        } else {
-                                            SESSION_SUBTLE
-                                        },
-                                    )))
-                                    .child(
-                                        div()
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(SESSION_INK))
-                                            .child(mode),
-                                    ),
-                            )
-                            .children(viewer.frame.as_ref().map(|frame| {
-                                div()
-                                    .flex_none()
-                                    .font_family("monospace")
-                                    .text_color(rgba(0xFFFFFF88))
-                                    .child(format!("{}×{}", frame.width, frame.height))
-                            })),
-                    )
-                    .child(
-                        div()
-                            .pl(px(15.))
-                            .text_size(px(11.))
-                            .font_family("monospace")
-                            .text_color(rgba(0xFFFFFF99))
-                            .truncate()
-                            .child(viewer.address.to_string()),
-                    ),
-            )
-            .child(menu_divider())
+            .border_color(rgba(hud.border))
             .when(ready && viewer.can_control, |menu| {
                 menu.child(
                     menu_row(
@@ -315,10 +286,11 @@ impl Desktop {
                         },
                         false,
                         div()
-                            .text_xs()
+                            .text_size(px(11.))
                             .font_family("monospace")
-                            .text_color(rgba(0xFFFFFF73))
+                            .text_color(rgba(hud.shortcut))
                             .child(shortcut),
+                        hud,
                     )
                     .on_click(cx.listener(|desktop, _, window, cx| {
                         let was_controlling = desktop.is_controlling();
@@ -362,11 +334,11 @@ impl Desktop {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .text_xs()
-                            .text_color(rgba(0xFFFFFF88))
+                            .text_size(px(11.))
+                            .text_color(rgba(hud.subtle))
                             .child(
                                 div()
-                                    .max_w(px(126.))
+                                    .max_w(px(116.))
                                     .truncate()
                                     .child(current_session_title),
                             )
@@ -376,9 +348,10 @@ impl Desktop {
                                 } else {
                                     IconName::ChevronRight
                                 })
-                                .size(px(12.))
-                                .text_color(rgba(0xFFFFFF88)),
+                                .size(px(11.))
+                                .text_color(rgba(hud.subtle)),
                             ),
+                        hud,
                     )
                     .on_click(cx.listener(|desktop, _, _, cx| {
                         if let Some(viewer) = desktop.active_viewer_mut() {
@@ -393,14 +366,14 @@ impl Desktop {
                 rows.push(
                     div()
                         .id("switch-session-home")
-                        .h(px(30.))
-                        .px(px(10.))
-                        .rounded(px(6.))
+                        .h(px(26.))
+                        .px(px(8.))
+                        .rounded(px(5.))
                         .cursor_pointer()
-                        .hover(|style| style.bg(rgba(0xFFFFFF14)))
+                        .hover(move |style| style.bg(rgba(hud.row_hover)))
                         .flex()
                         .items_center()
-                        .gap(px(10.))
+                        .gap(px(8.))
                         .on_click(cx.listener(|desktop, _, window, cx| {
                             if let Some(viewer) = desktop.active_viewer_mut() {
                                 viewer.session_menu_open = false;
@@ -410,14 +383,14 @@ impl Desktop {
                         }))
                         .child(
                             Icon::new(IconName::LayoutDashboard)
-                                .size(px(14.))
-                                .text_color(rgb(SESSION_INK)),
+                                .size(px(12.))
+                                .text_color(rgba(hud.muted)),
                         )
                         .child(
                             div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(SESSION_INK))
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(rgb(hud.ink))
                                 .child(t.home_tab),
                         )
                         .into_any_element(),
@@ -427,17 +400,17 @@ impl Desktop {
                     let is_current = self.active_tab == ActiveTab::Session(tab_id);
                     let status_color = match tab.status() {
                         SessionTabStatus::Connecting => CONNECTING_AMBER,
-                        SessionTabStatus::Live => SESSION_ONLINE,
-                        SessionTabStatus::Closed => SESSION_DANGER,
+                        SessionTabStatus::Live => hud.online,
+                        SessionTabStatus::Closed => hud.danger,
                     };
                     rows.push(
                         div()
                             .id(("switch-session-item", index))
-                            .h(px(30.))
-                            .px(px(10.))
-                            .rounded(px(6.))
+                            .h(px(26.))
+                            .px(px(8.))
+                            .rounded(px(5.))
                             .cursor_pointer()
-                            .hover(|style| style.bg(rgba(0xFFFFFF14)))
+                            .hover(move |style| style.bg(rgba(hud.row_hover)))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -455,11 +428,11 @@ impl Desktop {
                                     .flex_1()
                                     .flex()
                                     .items_center()
-                                    .gap(px(10.))
+                                    .gap(px(8.))
                                     .child(
                                         div()
-                                            .size(px(7.))
-                                            .mx(px(4.))
+                                            .size(px(6.))
+                                            .mx(px(3.))
                                             .flex_none()
                                             .rounded_full()
                                             .bg(rgb(status_color)),
@@ -468,31 +441,22 @@ impl Desktop {
                                         div()
                                             .min_w_0()
                                             .flex_1()
-                                            .text_size(px(13.))
+                                            .text_size(px(12.))
                                             .font_weight(if is_current {
-                                                FontWeight::SEMIBOLD
-                                            } else {
                                                 FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
                                             })
-                                            .text_color(rgb(SESSION_INK))
+                                            .text_color(rgb(hud.ink))
                                             .truncate()
                                             .child(tab.title.clone()),
                                     ),
                             )
                             .when(is_current, |row| {
                                 row.child(
-                                    div()
-                                        .size(px(18.))
-                                        .rounded(px(4.))
-                                        .bg(rgb(SESSION_ACCENT))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            Icon::new(IconName::Check)
-                                                .size(px(11.))
-                                                .text_color(rgb(SESSION_INK)),
-                                        ),
+                                    Icon::new(IconName::Check)
+                                        .size(px(12.))
+                                        .text_color(rgb(hud.ink)),
                                 )
                             })
                             .into_any_element(),
@@ -500,16 +464,13 @@ impl Desktop {
                 }
                 menu.child(
                     div()
-                        .mx(px(6.))
-                        .my(px(3.))
-                        .p(px(4.))
-                        .rounded(px(6.))
-                        .bg(rgba(0xFFFFFF0A))
-                        .border_1()
-                        .border_color(rgba(0xFFFFFF18))
+                        .pl(px(12.))
+                        .pr(px(2.))
+                        .pt(px(1.))
+                        .pb(px(3.))
                         .flex()
                         .flex_col()
-                        .gap(px(2.))
+                        .gap(px(1.))
                         .children(rows),
                 )
             })
@@ -524,8 +485,8 @@ impl Desktop {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .text_xs()
-                            .text_color(rgba(0xFFFFFF88))
+                            .text_size(px(11.))
+                            .text_color(rgba(hud.subtle))
                             .child(stats_summary)
                             .child(
                                 Icon::new(if viewer.stats_section_open {
@@ -533,9 +494,10 @@ impl Desktop {
                                 } else {
                                     IconName::ChevronRight
                                 })
-                                .size(px(12.))
-                                .text_color(rgba(0xFFFFFF88)),
+                                .size(px(11.))
+                                .text_color(rgba(hud.subtle)),
                             ),
+                        hud,
                     )
                     .on_click(cx.listener(|desktop, _, _, cx| {
                         if let Some(viewer) = desktop.active_viewer_mut() {
@@ -549,7 +511,7 @@ impl Desktop {
                 )
             })
             .when(ready && viewer.stats_section_open, |menu| {
-                menu.child(stats_inset(&viewer.telemetry))
+                menu.child(stats_inset(&viewer.telemetry, hud))
             })
             .when(ready, |menu| {
                 menu.child(
@@ -562,8 +524,8 @@ impl Desktop {
                             .flex()
                             .items_center()
                             .gap_1()
-                            .text_xs()
-                            .text_color(rgba(0xFFFFFF88))
+                            .text_size(px(11.))
+                            .text_color(rgba(hud.subtle))
                             .child(quality_summary)
                             .child(
                                 Icon::new(if viewer.quality_expanded {
@@ -571,9 +533,10 @@ impl Desktop {
                                 } else {
                                     IconName::ChevronRight
                                 })
-                                .size(px(12.))
-                                .text_color(rgba(0xFFFFFF88)),
+                                .size(px(11.))
+                                .text_color(rgba(hud.subtle)),
                             ),
+                        hud,
                     )
                     .on_click(cx.listener(|desktop, _, _, cx| {
                         if let Some(viewer) = desktop.active_viewer_mut() {
@@ -587,7 +550,7 @@ impl Desktop {
                 )
             })
             .when(ready && viewer.quality_expanded, |menu| {
-                menu.child(quality_inset(viewer, cx))
+                menu.child(quality_inset(viewer, hud, cx))
             })
             .when(ready, |menu| {
                 let host_native = viewer.host_cursor_mode;
@@ -599,24 +562,25 @@ impl Desktop {
                         false,
                         div()
                             .px(px(6.))
-                            .py(px(2.))
+                            .py(px(1.))
                             .rounded(px(4.))
-                            .bg(if host_native {
-                                rgba(0x3B82F633)
+                            .bg(rgba(if host_native {
+                                hud.badge_active_bg
                             } else {
-                                rgba(0xFFFFFF12)
-                            })
-                            .text_xs()
+                                hud.badge_bg
+                            }))
+                            .text_size(px(11.))
                             .text_color(if host_native {
-                                rgb(SESSION_INK)
+                                rgb(hud.badge_active_ink)
                             } else {
-                                rgba(0xFFFFFFAA)
+                                rgba(hud.muted)
                             })
                             .child(if host_native {
                                 t.cursor_mode_host
                             } else {
                                 t.cursor_mode_local
                             }),
+                        hud,
                     )
                     .on_click(cx.listener(|desktop, _, window, cx| {
                         let mut refocus = false;
@@ -647,20 +611,12 @@ impl Desktop {
                         false,
                         div().when(viewer.stats_hud_open, |slot| {
                             slot.child(
-                                div()
-                                    .size(px(18.))
-                                    .rounded(px(4.))
-                                    .bg(rgb(SESSION_ACCENT))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(
-                                        Icon::new(IconName::Check)
-                                            .size(px(11.))
-                                            .text_color(rgb(SESSION_INK)),
-                                    ),
+                                Icon::new(IconName::Check)
+                                    .size(px(12.))
+                                    .text_color(rgb(hud.ink)),
                             )
                         }),
+                        hud,
                     )
                     .on_click(cx.listener(|desktop, _, window, cx| {
                         let mut refocus = false;
@@ -679,7 +635,7 @@ impl Desktop {
                 )
             })
             .when(ready && connected_gamepads > 0, |menu| {
-                menu.child(gamepad_status_row(connected_gamepads))
+                menu.child(gamepad_status_row(connected_gamepads, hud))
             })
             .when(ready, |menu| {
                 menu.child(
@@ -693,8 +649,14 @@ impl Desktop {
                         },
                         false,
                         div().when(viewer.audio_muted, |slot| {
-                            slot.child(div().text_xs().text_color(rgba(0xFFFFFF88)).child(t.muted))
+                            slot.child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgba(hud.subtle))
+                                    .child(t.muted),
+                            )
                         }),
+                        hud,
                     )
                     .on_click(cx.listener(|desktop, _, window, cx| {
                         let mut refocus = false;
@@ -711,7 +673,7 @@ impl Desktop {
                 )
             })
             .when(ready, |menu| {
-                menu.child(menu_divider()).child(
+                menu.child(menu_divider(hud)).child(
                     menu_row(
                         "session-fullscreen",
                         if fullscreen {
@@ -726,6 +688,7 @@ impl Desktop {
                         },
                         false,
                         div(),
+                        hud,
                     )
                     .on_click(cx.listener(|desktop, _, window, cx| {
                         let mut refocus = false;
@@ -745,7 +708,7 @@ impl Desktop {
                     })),
                 )
             })
-            .child(menu_divider())
+            .child(menu_divider(hud))
             .child(
                 menu_row(
                     "session-hide-control-bar",
@@ -753,10 +716,11 @@ impl Desktop {
                     t.hide_control_bar,
                     false,
                     div()
-                        .text_xs()
+                        .text_size(px(11.))
                         .font_family("monospace")
-                        .text_color(rgba(0xFFFFFF73))
+                        .text_color(rgba(hud.shortcut))
                         .child(hide_bar_shortcut),
+                    hud,
                 )
                 .on_click(cx.listener(|desktop, _, window, cx| {
                     let mut refocus = false;
@@ -773,7 +737,7 @@ impl Desktop {
                     cx.notify();
                 })),
             )
-            .child(menu_divider())
+            .child(menu_divider(hud))
             .child(
                 menu_row(
                     "disconnect",
@@ -781,6 +745,7 @@ impl Desktop {
                     if ready { t.disconnect } else { t.cancel },
                     true,
                     div(),
+                    hud,
                 )
                 .on_click(cx.listener(|desktop, _, window, cx| {
                     desktop.close_active_session_tab(window, cx);
@@ -807,14 +772,14 @@ impl Desktop {
     }
 }
 
-fn menu_divider() -> Div {
-    div().h(px(1.)).mx(px(8.)).my(px(4.)).bg(rgba(0xFFFFFF1A))
+fn menu_divider(hud: SessionHudPalette) -> Div {
+    div().h(px(1.)).mx(px(6.)).my(px(3.)).bg(rgba(hud.divider))
 }
 
-fn gamepad_status_row(count: u8) -> Div {
+fn gamepad_status_row(count: u8, hud: SessionHudPalette) -> Div {
     div()
-        .h(px(30.))
-        .px(px(10.))
+        .h(px(26.))
+        .px(px(8.))
         .flex()
         .items_center()
         .justify_between()
@@ -823,27 +788,27 @@ fn gamepad_status_row(count: u8) -> Div {
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(8.))
                 .child(
                     div()
-                        .size(px(7.))
-                        .mx(px(4.))
+                        .size(px(6.))
+                        .mx(px(3.))
                         .rounded_full()
-                        .bg(rgb(SESSION_ONLINE)),
+                        .bg(rgb(hud.online)),
                 )
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(SESSION_INK))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::NORMAL)
+                        .text_color(rgb(hud.ink))
                         .child(i18n::tr().gamepad),
                 ),
         )
         .child(
             div()
-                .text_xs()
+                .text_size(px(11.))
                 .font_family("monospace")
-                .text_color(rgba(0xFFFFFF99))
+                .text_color(rgba(hud.muted))
                 .child(i18n::fmt_gamepads_connected(count)),
         )
 }
@@ -854,15 +819,21 @@ fn menu_row(
     label: &str,
     destructive: bool,
     trailing: impl IntoElement,
+    hud: SessionHudPalette,
 ) -> gpui::Stateful<Div> {
-    let tint = if destructive { 0xF87171 } else { SESSION_INK };
+    let tint = if destructive { hud.danger } else { hud.ink };
+    let hover_bg = if destructive {
+        hud.danger_hover
+    } else {
+        hud.row_hover
+    };
     div()
         .id(id)
-        .h(px(34.))
-        .px(px(10.))
+        .h(px(28.))
+        .px(px(8.))
         .rounded(px(6.))
         .cursor_pointer()
-        .hover(move |style| style.bg(rgba(if destructive { 0xC92A2A24 } else { 0xFFFFFF14 })))
+        .hover(move |style| style.bg(rgba(hover_bg)))
         .flex()
         .items_center()
         .justify_between()
@@ -871,12 +842,12 @@ fn menu_row(
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.))
-                .child(Icon::new(icon).size(px(15.)).text_color(rgb(tint)))
+                .gap(px(8.))
+                .child(Icon::new(icon).size(px(13.)).text_color(rgb(tint)))
                 .child(
                     div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::NORMAL)
                         .text_color(rgb(tint))
                         .child(label.to_string()),
                 ),

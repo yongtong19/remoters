@@ -87,7 +87,6 @@ pub(crate) struct CustomCursorRender {
 }
 
 pub(crate) struct Viewer {
-    pub(crate) address: SocketAddrV4,
     pub(crate) connection: viewer::Connection,
     pub(crate) can_control: bool,
     pub(crate) auto_control_armed: bool,
@@ -111,7 +110,7 @@ pub(crate) struct Viewer {
     pub(crate) session_menu_open: bool,
     pub(crate) stats_section_open: bool,
     pub(crate) stats_hud_open: bool,
-    pub(crate) menu_pos: Option<(f32, f32)>,
+    pub(crate) menu_dock: Option<ControlDock>,
     pub(crate) menu_drag: Option<MenuDrag>,
     pub(crate) pill_hovered: bool,
     pub(crate) pill_active_at: Instant,
@@ -140,10 +139,17 @@ impl SessionTab {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ControlDock {
+    pub(crate) right: bool,
+    pub(crate) y: f32,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct MenuDrag {
     pub(crate) pointer_start: (f32, f32),
     pub(crate) origin_start: (f32, f32),
+    pub(crate) current_pos: (f32, f32),
     pub(crate) moved: bool,
 }
 

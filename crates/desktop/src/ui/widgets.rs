@@ -2,7 +2,7 @@ use gpui::{Context, Div, FontWeight, Window, div, prelude::*, px, rgb, rgba};
 
 use crate::{Desktop, metrics::SessionTelemetry};
 
-use super::theme::{Palette, SESSION_ACCENT, SESSION_INK};
+use super::theme::{Palette, SESSION_INK};
 
 impl Desktop {
     pub(crate) fn notice(&self, p: Palette) -> Option<Div> {
@@ -94,12 +94,13 @@ fn segmented_control_inner<T: Copy + Eq + 'static>(
         .rounded(px(8.))
         .bg(match palette {
             Some(p) => rgb(p.surface).into(),
-            None => rgba(0x0A0C10B0),
+            None => rgba(0x0B0B0BB8),
         })
-        .border_1()
-        .border_color(match palette {
-            Some(p) => rgb(p.border).into(),
-            None => rgba(0xFFFFFF18),
+        .when(!compact, |el| {
+            el.border_1().border_color(match palette {
+                Some(p) => rgb(p.border).into(),
+                None => rgba(0xFFFFFF18),
+            })
         })
         .flex()
         .items_center()
@@ -128,7 +129,13 @@ fn segmented_control_inner<T: Copy + Eq + 'static>(
             .justify_center()
             .text_size(px(if compact { 11. } else { 12. }))
             .font_weight(if active {
-                FontWeight::SEMIBOLD
+                if compact {
+                    FontWeight::MEDIUM
+                } else {
+                    FontWeight::SEMIBOLD
+                }
+            } else if compact {
+                FontWeight::NORMAL
             } else {
                 FontWeight::MEDIUM
             })
@@ -143,25 +150,24 @@ fn segmented_control_inner<T: Copy + Eq + 'static>(
                 }
             })
             .when(active, |el| match palette {
+                Some(p) if compact => el.bg(rgb(p.canvas)).shadow_xs(),
                 Some(p) => el
                     .bg(rgb(p.canvas))
                     .border_1()
                     .border_color(rgb(p.border))
                     .shadow_xs(),
-                None => el
-                    .bg(rgb(SESSION_ACCENT))
-                    .border_1()
-                    .border_color(rgb(SESSION_ACCENT)),
+                None => el.bg(rgb(0x2E2E2E)).shadow_xs(),
             })
             .when(!active, |el| {
-                el.border_1()
-                    .border_color(rgba(0x00000000))
-                    .hover(move |style| {
-                        style.text_color(match palette {
-                            Some(p) => rgb(p.ink),
-                            None => rgb(SESSION_INK),
-                        })
+                el.when(!compact, |btn| {
+                    btn.border_1().border_color(rgba(0x00000000))
+                })
+                .hover(move |style| {
+                    style.text_color(match palette {
+                        Some(p) => rgb(p.ink),
+                        None => rgb(SESSION_INK),
                     })
+                })
             })
             .on_click(cx.listener(move |desktop, _, window, cx| {
                 callback(desktop, value, window, cx);

@@ -10,6 +10,8 @@ pub(super) const STRINGS: Strings = Strings {
     language: "语言",
     lang_short: "中文",
     lang_switch_tooltip: "切换语言",
+    switch_to_dark: "切换到深色模式",
+    switch_to_light: "切换到浅色模式",
 
     // Sidebar & workspace header
     my_devices: "我的设备",

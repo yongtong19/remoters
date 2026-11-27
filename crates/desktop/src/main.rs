@@ -20,7 +20,9 @@ mod ui;
 mod viewer;
 mod webrtc_http;
 
-pub(crate) use app::{ActiveTab, Desktop, MenuDrag, Role, SessionTab, SessionTabStatus, Viewer};
+pub(crate) use app::{
+    ActiveTab, ControlDock, Desktop, MenuDrag, Role, SessionTab, SessionTabStatus, Viewer,
+};
 
 fn main() {
     #[cfg(target_os = "macos")]

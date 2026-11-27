@@ -14,7 +14,11 @@ use crate::{Desktop, Role};
 #[allow(unused_imports)]
 pub(crate) use session::cursor_style_for;
 pub(crate) use theme::Palette;
-pub use theme::{REFRESH_CW_SVG, REFRESH_ICON_PATH, configure_theme, refresh_icon, sync_theme};
+#[allow(unused_imports)]
+pub use theme::{
+    REFRESH_CW_SVG, REFRESH_ICON_PATH, ThemePreference, configure_theme, refresh_icon,
+    set_theme_preference, sync_theme, theme_preference,
+};
 #[allow(unused_imports)]
 pub(crate) use widgets::{field, muted};
 #[allow(unused_imports)]
@@ -40,7 +44,7 @@ impl Render for Desktop {
             });
 
         if let Some(tab) = active_session {
-            return root.child(self.session_panel(tab, window, fullscreen, cx));
+            return root.child(self.session_panel(tab, window, fullscreen, p, cx));
         }
 
         let padding = if narrow { 20. } else { 32. };
