@@ -16,7 +16,8 @@ use windows::Win32::{
             D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC,
             D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
             D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11VideoContext1,
-            ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
+            ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator, ID3D11VideoProcessorInputView,
+            ID3D11VideoProcessorOutputView,
         },
         Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
     },
@@ -46,7 +47,25 @@ use super::common::{
     unpack_u64,
 };
 
+const OUTPUT_RING_SIZE: usize = 4;
+const MAX_CACHED_INPUT_VIEWS: usize = 32;
+
+struct DecodedOutputSlot {
+    texture: ID3D11Texture2D,
+    output_view: ID3D11VideoProcessorOutputView,
+}
+
+struct CachedInputView {
+    resource: ID3D11Texture2D,
+    array_slice: u32,
+    mip_slice: u32,
+    view: ID3D11VideoProcessorInputView,
+}
+
 struct NativeDecoder {
+    output_ring: Vec<DecodedOutputSlot>,
+    output_ring_index: usize,
+    input_views: Vec<CachedInputView>,
     processor: Option<ID3D11VideoProcessor>,
     enumerator: Option<ID3D11VideoProcessorEnumerator>,
     upload_surface: Option<(ID3D11Texture2D, u32, u32, bool)>,
@@ -64,6 +83,10 @@ struct NativeDecoder {
 
 impl Drop for NativeDecoder {
     fn drop(&mut self) {
+        // Release cached views and output ring before flushing/shutting down the MFT
+        // so the decoder does not observe lingering external references to its DXGI surfaces.
+        self.input_views.clear();
+        self.output_ring.clear();
         unsafe {
             let _ = self
                 .transform
@@ -215,6 +238,9 @@ impl NativeDecoder {
         };
 
         Ok(Self {
+            output_ring: Vec::new(),
+            output_ring_index: 0,
+            input_views: Vec::new(),
             processor: None,
             enumerator: None,
             upload_surface: None,
@@ -232,6 +258,8 @@ impl NativeDecoder {
     }
 
     fn set_output(&mut self) -> Result<()> {
+        // Release cached input views tied to the previous MFT output surface pool.
+        self.input_views.clear();
         let (w, h, subtype) = select_decoder_output_type(&self.transform, self.hdr)?;
         self.frame_width = w;
         self.frame_height = h;
@@ -314,6 +342,9 @@ impl NativeDecoder {
         {
             return Ok(());
         }
+        self.input_views.clear();
+        self.output_ring.clear();
+        self.output_ring_index = 0;
         self.processor = None;
         self.enumerator = None;
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
@@ -333,6 +364,102 @@ impl NativeDecoder {
         self.target_height = height;
         self.input_is_p010 = is_p010;
         Ok(())
+    }
+
+    fn ensure_output_ring(&mut self, width: u32, height: u32) -> Result<()> {
+        if !self.output_ring.is_empty() {
+            return Ok(());
+        }
+        let enumerator = self.enumerator.as_ref().unwrap();
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: width,
+            Height: height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            ..Default::default()
+        };
+        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let mut ring = Vec::with_capacity(OUTPUT_RING_SIZE);
+        for _ in 0..OUTPUT_RING_SIZE {
+            let mut target = None;
+            unsafe {
+                self.gpu
+                    .device
+                    .CreateTexture2D(&desc, None, Some(&mut target))
+            }?;
+            let texture = target.context("Could not allocate BGRA render target texture.")?;
+            let mut output_view = None;
+            unsafe {
+                self.gpu.video.CreateVideoProcessorOutputView(
+                    &texture,
+                    enumerator,
+                    &out_desc,
+                    Some(&mut output_view),
+                )
+            }?;
+            let output_view =
+                output_view.context("Could not create video processor output view.")?;
+            ring.push(DecodedOutputSlot {
+                texture,
+                output_view,
+            });
+        }
+        self.output_ring = ring;
+        self.output_ring_index = 0;
+        Ok(())
+    }
+
+    fn get_or_create_input_view(
+        &mut self,
+        picture: &ID3D11Texture2D,
+        array_slice: u32,
+        mip_slice: u32,
+    ) -> Result<ID3D11VideoProcessorInputView> {
+        let raw = picture.as_raw();
+        if let Some(entry) = self.input_views.iter().find(|entry| {
+            entry.resource.as_raw() == raw
+                && entry.array_slice == array_slice
+                && entry.mip_slice == mip_slice
+        }) {
+            return Ok(entry.view.clone());
+        }
+        let enumerator = self.enumerator.as_ref().unwrap();
+        let mut in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0::default(),
+            ..Default::default()
+        };
+        in_desc.Anonymous.Texture2D.ArraySlice = array_slice;
+        in_desc.Anonymous.Texture2D.MipSlice = mip_slice;
+        let mut input_view = None;
+        unsafe {
+            self.gpu.video.CreateVideoProcessorInputView(
+                picture,
+                enumerator,
+                &in_desc,
+                Some(&mut input_view),
+            )
+        }?;
+        let view = input_view.context("Could not create video processor input view.")?;
+        if self.input_views.len() >= MAX_CACHED_INPUT_VIEWS {
+            self.input_views.remove(0);
+        }
+        self.input_views.push(CachedInputView {
+            resource: picture.clone(),
+            array_slice,
+            mip_slice,
+            view: view.clone(),
+        });
+        Ok(view)
     }
 
     fn upload_cpu_surface(
@@ -383,6 +510,7 @@ impl NativeDecoder {
             Some((_, w, h, p010)) if w == width && h == height && p010 == is_p010
         );
         if need_new {
+            self.input_views.clear();
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: width,
                 Height: height,
@@ -483,62 +611,16 @@ impl NativeDecoder {
                 (picture, 0, 1, width, height, is_p010)
             };
         self.ensure_processor(width, height, is_p010)?;
-        let enumerator = self.enumerator.as_ref().unwrap();
+        self.ensure_output_ring(width, height)?;
+        let array_slice = subresource / mip_levels;
+        let mip_slice = subresource % mip_levels;
+        let input_view = self.get_or_create_input_view(&picture, array_slice, mip_slice)?;
+
+        let slot_index = self.output_ring_index;
+        self.output_ring_index = (self.output_ring_index + 1) % self.output_ring.len();
+        let target = self.output_ring[slot_index].texture.clone();
+        let output_view = self.output_ring[slot_index].output_view.clone();
         let processor = self.processor.as_ref().unwrap();
-
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: width,
-            Height: height,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
-            ..Default::default()
-        };
-        let mut target = None;
-        unsafe {
-            self.gpu
-                .device
-                .CreateTexture2D(&desc, None, Some(&mut target))
-        }?;
-        let target = target.context("Could not allocate BGRA render target texture.")?;
-
-        let out_desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-            ..Default::default()
-        };
-        let mut output_view = None;
-        unsafe {
-            self.gpu.video.CreateVideoProcessorOutputView(
-                &target,
-                enumerator,
-                &out_desc,
-                Some(&mut output_view),
-            )
-        }?;
-        let output_view = output_view.context("Could not create video processor output view.")?;
-
-        let mut in_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
-            ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
-            Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0::default(),
-            ..Default::default()
-        };
-        in_desc.Anonymous.Texture2D.ArraySlice = subresource / mip_levels;
-        in_desc.Anonymous.Texture2D.MipSlice = subresource % mip_levels;
-        let mut input_view = None;
-        unsafe {
-            self.gpu.video.CreateVideoProcessorInputView(
-                &picture,
-                enumerator,
-                &in_desc,
-                Some(&mut input_view),
-            )
-        }?;
-        let input_view = input_view.context("Could not create video processor input view.")?;
 
         let rect = RECT {
             left: 0,
