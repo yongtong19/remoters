@@ -81,6 +81,50 @@ pub fn is_fully_transparent_rgba(rgba: &[u8]) -> bool {
     rgba.chunks_exact(4).all(|px| px[3] == 0)
 }
 
+/// Scales an RGBA cursor bitmap and hotspot to `(target_w, target_h)` using nearest-neighbor sampling.
+pub fn scale_cursor_rgba(
+    width: u16,
+    height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    rgba: &[u8],
+    target_w: u16,
+    target_h: u16,
+) -> (u16, u16, u16, u16, Vec<u8>) {
+    let expected = usize::from(width) * usize::from(height) * 4;
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return (1, 1, 0, 0, vec![0, 0, 0, 0]);
+    }
+    let dst_w = target_w.max(1);
+    let dst_h = target_h.max(1);
+    if dst_w == width && dst_h == height {
+        return (
+            width,
+            height,
+            hotspot_x.min(width - 1),
+            hotspot_y.min(height - 1),
+            rgba[..expected].to_vec(),
+        );
+    }
+    let src_w = u32::from(width);
+    let src_h = u32::from(height);
+    let out_w = u32::from(dst_w);
+    let out_h = u32::from(dst_h);
+    let mut out = vec![0u8; (out_w * out_h * 4) as usize];
+    for dy in 0..out_h {
+        let sy = ((dy * src_h) / out_h).min(src_h - 1);
+        for dx in 0..out_w {
+            let sx = ((dx * src_w) / out_w).min(src_w - 1);
+            let si = ((sy * src_w + sx) * 4) as usize;
+            let di = ((dy * out_w + dx) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+        }
+    }
+    let scaled_hx = ((u32::from(hotspot_x.min(width - 1)) * out_w) / src_w).min(out_w - 1) as u16;
+    let scaled_hy = ((u32::from(hotspot_y.min(height - 1)) * out_h) / src_h).min(out_h - 1) as u16;
+    (dst_w, dst_h, scaled_hx, scaled_hy, out)
+}
+
 /// Proportionally scales an RGBA cursor bitmap and hotspot so neither side exceeds `max_dim`.
 #[allow(dead_code)]
 pub fn downscale_cursor_rgba(
@@ -99,37 +143,21 @@ pub fn downscale_cursor_rgba(
     if width == 0 || height == 0 || rgba.len() < expected {
         return (1, 1, 0, 0, vec![0, 0, 0, 0]);
     }
+    let Ok(w16) = u16::try_from(width) else {
+        return (1, 1, 0, 0, vec![0, 0, 0, 0]);
+    };
+    let Ok(h16) = u16::try_from(height) else {
+        return (1, 1, 0, 0, vec![0, 0, 0, 0]);
+    };
+    let hx16 = hx.min(width - 1) as u16;
+    let hy16 = hy.min(height - 1) as u16;
     if width <= max_d && height <= max_d {
-        return (
-            width as u16,
-            height as u16,
-            hx.min(width - 1) as u16,
-            hy.min(height - 1) as u16,
-            rgba[..expected].to_vec(),
-        );
+        return scale_cursor_rgba(w16, h16, hx16, hy16, rgba, w16, h16);
     }
     let scale = (f64::from(max_d) / f64::from(width)).min(f64::from(max_d) / f64::from(height));
-    let dst_w = ((f64::from(width) * scale).round() as u32).clamp(1, max_d);
-    let dst_h = ((f64::from(height) * scale).round() as u32).clamp(1, max_d);
-    let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
-    for dy in 0..dst_h {
-        let sy = ((dy * height) / dst_h).min(height - 1);
-        for dx in 0..dst_w {
-            let sx = ((dx * width) / dst_w).min(width - 1);
-            let si = ((sy * width + sx) * 4) as usize;
-            let di = ((dy * dst_w + dx) * 4) as usize;
-            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
-        }
-    }
-    let scaled_hx = ((hx.min(width - 1) * dst_w) / width).min(dst_w - 1);
-    let scaled_hy = ((hy.min(height - 1) * dst_h) / height).min(dst_h - 1);
-    (
-        dst_w as u16,
-        dst_h as u16,
-        scaled_hx as u16,
-        scaled_hy as u16,
-        out,
-    )
+    let dst_w = ((f64::from(width) * scale).round() as u32).clamp(1, max_d) as u16;
+    let dst_h = ((f64::from(height) * scale).round() as u32).clamp(1, max_d) as u16;
+    scale_cursor_rgba(w16, h16, hx16, hy16, rgba, dst_w, dst_h)
 }
 
 pub(crate) fn encode_bitrate_override(mbps: Option<u16>) -> u32 {
@@ -656,5 +684,17 @@ mod tests {
         assert_eq!((w, h, hx, hy), (128, 64, 64, 32));
         let sidx = (32 * 128 + 64) * 4;
         assert_eq!(&scaled[sidx..sidx + 4], &[12, 34, 56, 255]);
+
+        let small = vec![1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255];
+        // Identity pass-through clamps out-of-range hotspots.
+        let (iw, ih, ihx, ihy, ident) = super::scale_cursor_rgba(2, 2, 9, 5, &small, 2, 2);
+        assert_eq!((iw, ih, ihx, ihy), (2, 2, 1, 1));
+        assert_eq!(ident, small);
+
+        // Upscaling preserves pixel sampling and scales hotspot proportionally.
+        let (uw, uh, uhx, uhy, up) = super::scale_cursor_rgba(2, 2, 1, 1, &small, 4, 4);
+        assert_eq!((uw, uh, uhx, uhy), (4, 4, 2, 2));
+        let uidx = (3 * 4 + 3) * 4;
+        assert_eq!(&up[uidx..uidx + 4], &[10, 11, 12, 255]);
     }
 }

@@ -7,5 +7,6 @@ mod state;
 
 pub(crate) use cli::{DesktopAssets, StartupOptions};
 pub(crate) use state::{
-    ActiveTab, ControlDock, Desktop, MenuDrag, Role, SessionTab, SessionTabStatus, Viewer,
+    ActiveTab, ControlDock, CustomCursorRender, Desktop, MenuDrag, Role, SessionTab,
+    SessionTabStatus, Viewer,
 };

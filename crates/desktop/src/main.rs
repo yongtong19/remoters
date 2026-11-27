@@ -21,7 +21,8 @@ mod viewer;
 mod webrtc_http;
 
 pub(crate) use app::{
-    ActiveTab, ControlDock, Desktop, MenuDrag, Role, SessionTab, SessionTabStatus, Viewer,
+    ActiveTab, ControlDock, CustomCursorRender, Desktop, MenuDrag, Role, SessionTab,
+    SessionTabStatus, Viewer,
 };
 
 fn main() {

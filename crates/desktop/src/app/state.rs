@@ -78,12 +78,33 @@ pub(crate) struct SessionReconnectParams {
 }
 
 #[derive(Clone)]
-pub(crate) struct CustomCursorRender {
-    pub(crate) image: Arc<gpui::RenderImage>,
-    pub(crate) width: u16,
-    pub(crate) height: u16,
-    pub(crate) hotspot_x: u16,
-    pub(crate) hotspot_y: u16,
+pub(crate) enum CustomCursorRender {
+    Native {
+        id: u64,
+        source: remoters_core::session::CursorImage,
+        registered_scale: f32,
+        registered_dpi: f32,
+    },
+    Fallback {
+        image: Arc<gpui::RenderImage>,
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+    },
+}
+
+impl CustomCursorRender {
+    pub(crate) fn native_id(&self) -> Option<u64> {
+        match self {
+            Self::Native { id, .. } => Some(*id),
+            Self::Fallback { .. } => None,
+        }
+    }
+
+    pub(crate) fn is_fallback(&self) -> bool {
+        matches!(self, Self::Fallback { .. })
+    }
 }
 
 pub(crate) struct Viewer {

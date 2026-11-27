@@ -8,7 +8,7 @@ use gpui_component::{
 };
 use remoters_core::session::CursorShape;
 
-use crate::{ActiveTab, Desktop, SessionTab, i18n};
+use crate::{ActiveTab, CustomCursorRender, Desktop, SessionTab, i18n};
 
 use super::{
     session_overlays::stats_hud,
@@ -462,23 +462,40 @@ impl Desktop {
         let surface = frame.surface.clone();
         let dimensions = (frame.width as f32, frame.height as f32);
         let capture_bounds = self.screen_bounds.clone();
-        let show_custom_cursor = viewer.controlling
+        let show_fallback_custom_cursor = viewer.controlling
             && viewer.menu_drag.is_none()
             && !viewer.host_cursor_mode
-            && viewer.remote_cursor_image.is_some()
+            && viewer
+                .remote_cursor_image
+                .as_ref()
+                .is_some_and(CustomCursorRender::is_fallback)
             && viewer.local_cursor_pos.is_some();
+        let native_custom_cursor_id = viewer
+            .remote_cursor_image
+            .as_ref()
+            .and_then(CustomCursorRender::native_id);
         let cursor_style = effective_cursor_style(
             viewer.controlling,
             viewer.menu_drag.is_some(),
             viewer.host_cursor_mode,
-            show_custom_cursor,
+            native_custom_cursor_id,
+            show_fallback_custom_cursor,
             viewer.remote_cursor,
         );
-        let custom_cursor = if show_custom_cursor {
-            viewer
-                .remote_cursor_image
-                .clone()
-                .zip(viewer.local_cursor_pos)
+        let fallback_custom_cursor = if show_fallback_custom_cursor {
+            match (&viewer.remote_cursor_image, viewer.local_cursor_pos) {
+                (
+                    Some(CustomCursorRender::Fallback {
+                        image,
+                        width,
+                        height,
+                        hotspot_x,
+                        hotspot_y,
+                    }),
+                    Some(pos),
+                ) => Some((image.clone(), *width, *height, *hotspot_x, *hotspot_y, pos)),
+                _ => None,
+            }
         } else {
             None
         };
@@ -529,12 +546,14 @@ impl Desktop {
                                     false,
                                 );
                             }
-                            if let Some((cursor, pos)) = custom_cursor {
+                            if let Some((image, width, height, hotspot_x, hotspot_y, pos)) =
+                                fallback_custom_cursor
+                            {
                                 let draw_scale = scale.clamp(0.5, 2.0);
-                                let cw = f32::from(cursor.width) * draw_scale;
-                                let ch = f32::from(cursor.height) * draw_scale;
-                                let hx = f32::from(cursor.hotspot_x) * draw_scale;
-                                let hy = f32::from(cursor.hotspot_y) * draw_scale;
+                                let cw = f32::from(width) * draw_scale;
+                                let ch = f32::from(height) * draw_scale;
+                                let hx = f32::from(hotspot_x) * draw_scale;
+                                let hy = f32::from(hotspot_y) * draw_scale;
                                 let cursor_bounds = Bounds::new(
                                     point(pos.x - px(hx), pos.y - px(hy)),
                                     size(px(cw), px(ch)),
@@ -542,7 +561,7 @@ impl Desktop {
                                 let _ = window.paint_image(
                                     cursor_bounds,
                                     gpui::Corners::default(),
-                                    cursor.image,
+                                    image,
                                     0,
                                     false,
                                 );
@@ -572,7 +591,10 @@ impl Desktop {
                     && let Some(viewer) = desktop.active_viewer_mut()
                     && viewer.local_cursor_pos.take().is_some()
                     && !viewer.host_cursor_mode
-                    && viewer.remote_cursor_image.is_some()
+                    && viewer
+                        .remote_cursor_image
+                        .as_ref()
+                        .is_some_and(CustomCursorRender::is_fallback)
                 {
                     cx.notify();
                 }
@@ -585,11 +607,19 @@ impl Desktop {
                         && viewer.controlling
                         && viewer.menu_drag.is_none()
                     {
-                        let moved = viewer.local_cursor_pos != Some(event.position);
-                        viewer.local_cursor_pos = Some(event.position);
-                        if moved && !viewer.host_cursor_mode && viewer.remote_cursor_image.is_some()
+                        if !viewer.host_cursor_mode
+                            && viewer
+                                .remote_cursor_image
+                                .as_ref()
+                                .is_some_and(CustomCursorRender::is_fallback)
                         {
-                            redraw_cursor = true;
+                            let moved = viewer.local_cursor_pos != Some(event.position);
+                            viewer.local_cursor_pos = Some(event.position);
+                            if moved {
+                                redraw_cursor = true;
+                            }
+                        } else {
+                            viewer.local_cursor_pos = None;
                         }
                         send_at = desktop
                             .coordinates(event.position, !desktop.pressed_buttons.is_empty());
@@ -724,13 +754,16 @@ pub(crate) fn effective_cursor_style(
     controlling: bool,
     menu_dragging: bool,
     host_cursor_mode: bool,
-    show_custom_cursor: bool,
+    native_custom_cursor_id: Option<u64>,
+    show_fallback_custom_cursor: bool,
     shape: CursorShape,
 ) -> CursorStyle {
     if !controlling || menu_dragging {
         CursorStyle::Arrow
-    } else if host_cursor_mode || show_custom_cursor {
+    } else if host_cursor_mode || show_fallback_custom_cursor {
         CursorStyle::None
+    } else if let Some(id) = native_custom_cursor_id {
+        CursorStyle::Custom(id)
     } else {
         cursor_style_for(shape)
     }
@@ -776,23 +809,27 @@ mod tests {
     #[test]
     fn effective_cursor_style_respects_host_native_and_custom_bitmap_modes() {
         assert_eq!(
-            effective_cursor_style(false, false, true, true, CursorShape::IBeam),
+            effective_cursor_style(false, false, true, Some(7), true, CursorShape::IBeam),
             CursorStyle::Arrow
         );
         assert_eq!(
-            effective_cursor_style(true, true, false, false, CursorShape::IBeam),
+            effective_cursor_style(true, true, false, Some(7), false, CursorShape::IBeam),
             CursorStyle::Arrow
         );
         assert_eq!(
-            effective_cursor_style(true, false, true, false, CursorShape::Arrow),
+            effective_cursor_style(true, false, true, Some(7), false, CursorShape::Arrow),
             CursorStyle::None
         );
         assert_eq!(
-            effective_cursor_style(true, false, false, true, CursorShape::Arrow),
+            effective_cursor_style(true, false, false, None, true, CursorShape::Arrow),
             CursorStyle::None
         );
         assert_eq!(
-            effective_cursor_style(true, false, false, false, CursorShape::Crosshair),
+            effective_cursor_style(true, false, false, Some(42), false, CursorShape::Arrow),
+            CursorStyle::Custom(42)
+        );
+        assert_eq!(
+            effective_cursor_style(true, false, false, None, false, CursorShape::Crosshair),
             CursorStyle::Crosshair
         );
     }

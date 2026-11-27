@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use gpui::{Context, Window};
+use gpui::{App, Context, Window};
 use gpui_component::IndexPath;
 use remoters_core::{
     Input,
@@ -18,7 +18,7 @@ use remoters_core::{
             random_instance_id,
         },
     },
-    session::CursorShape,
+    session::{CursorImage, CursorShape},
 };
 
 use crate::{
@@ -36,9 +36,10 @@ use crate::{
 use super::{
     discovery::{host_platform, local_addresses, local_interface_addresses},
     state::{
-        ActiveTab, Desktop, Role, SessionReconnectParams, SessionTab, Sharing, Viewer,
-        build_reconnect_stream_preference, effective_audio_muted, find_live_session_by_target,
-        next_active_tab_after_close, session_target_key, update_reconnect_params,
+        ActiveTab, CustomCursorRender, Desktop, Role, SessionReconnectParams, SessionTab, Sharing,
+        Viewer, build_reconnect_stream_preference, effective_audio_muted,
+        find_live_session_by_target, next_active_tab_after_close, session_target_key,
+        update_reconnect_params,
     },
 };
 
@@ -241,7 +242,7 @@ impl Desktop {
             ..
         } = old_tab;
         if let Some(old_cursor) = old_viewer.remote_cursor_image.take() {
-            let _ = window.drop_image(old_cursor.image);
+            release_custom_cursor(old_cursor, window, cx);
         }
         drop(old_viewer);
         thread::sleep(RECONNECT_SETTLE_DELAY);
@@ -455,7 +456,7 @@ impl Desktop {
         let next_tab = next_active_tab_after_close(&ids, index, self.active_tab);
         let removed = self.sessions.remove(index);
         if let Some(old_cursor) = removed.viewer.remote_cursor_image {
-            let _ = window.drop_image(old_cursor.image);
+            release_custom_cursor(old_cursor, window, cx);
         }
         self.active_tab = next_tab;
         if closing_active {
@@ -765,25 +766,16 @@ impl Desktop {
                         changed = true;
                     }
                     viewer::Event::Cursor(update) => {
+                        let bounds = is_active.then(|| self.screen_bounds.get()).flatten();
+                        let dpi = window.scale_factor();
                         let next_image = update.custom.as_ref().and_then(|custom| {
-                            let bgra = codec::rgba_bytes_to_bgra(&custom.rgba);
-                            let buffer = image::RgbaImage::from_raw(
-                                u32::from(custom.width),
-                                u32::from(custom.height),
-                                bgra,
-                            )?;
-                            let frame = image::Frame::new(buffer);
-                            Some(super::state::CustomCursorRender {
-                                image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![frame])),
-                                width: custom.width,
-                                height: custom.height,
-                                hotspot_x: custom.hotspot_x,
-                                hotspot_y: custom.hotspot_y,
-                            })
+                            let draw_scale =
+                                cursor_draw_scale(bounds, tab.viewer.frame.as_ref(), custom);
+                            register_custom_cursor_render(custom, draw_scale, dpi, cx)
                         });
                         let had_image = tab.viewer.remote_cursor_image.is_some();
                         if let Some(old_cursor) = tab.viewer.remote_cursor_image.take() {
-                            let _ = window.drop_image(old_cursor.image);
+                            release_custom_cursor(old_cursor, window, cx);
                         }
                         let shape_changed = tab.viewer.remote_cursor != update.shape;
                         tab.viewer.remote_cursor = update.shape;
@@ -853,6 +845,34 @@ impl Desktop {
                 tab.viewer.frame = Some(frame);
                 if is_active || first_frame {
                     changed = true;
+                }
+            }
+
+            if is_active
+                && tab.closed_notice.is_none()
+                && let Some(CustomCursorRender::Native {
+                    id: _,
+                    ref source,
+                    registered_scale,
+                    registered_dpi,
+                }) = tab.viewer.remote_cursor_image
+            {
+                let draw_scale =
+                    cursor_draw_scale(self.screen_bounds.get(), tab.viewer.frame.as_ref(), source);
+                let dpi = window.scale_factor();
+                if (draw_scale - registered_scale).abs() > 0.08
+                    || (dpi - registered_dpi).abs() > 0.05
+                {
+                    let source = source.clone();
+                    if let Some(updated) =
+                        register_custom_cursor_render(&source, draw_scale, dpi, cx)
+                    {
+                        if let Some(old_cursor) = tab.viewer.remote_cursor_image.take() {
+                            release_custom_cursor(old_cursor, window, cx);
+                        }
+                        tab.viewer.remote_cursor_image = Some(updated);
+                        changed = true;
+                    }
                 }
             }
         }
@@ -951,6 +971,105 @@ impl Desktop {
         }
         if changed {
             cx.notify();
+        }
+    }
+}
+
+fn cursor_draw_scale(
+    bounds: Option<gpui::Bounds<gpui::Pixels>>,
+    frame: Option<&platform::VideoFrame>,
+    custom: &CursorImage,
+) -> f32 {
+    if let (Some(bounds), Some(frame)) = (bounds, frame)
+        && frame.width > 0
+        && frame.height > 0
+    {
+        let scale = (f32::from(bounds.size.width) / frame.width as f32)
+            .min(f32::from(bounds.size.height) / frame.height as f32);
+        if scale.is_finite() && scale > 0.0 {
+            return scale.clamp(0.5, 2.0);
+        }
+    }
+    if custom.width > 48 || custom.height > 48 {
+        0.5
+    } else {
+        1.0
+    }
+}
+
+fn register_custom_cursor_render(
+    custom: &CursorImage,
+    draw_scale: f32,
+    window_scale_factor: f32,
+    cx: &App,
+) -> Option<CustomCursorRender> {
+    let display_width = (f32::from(custom.width) * draw_scale).clamp(1.0, 128.0);
+    let display_height = (f32::from(custom.height) * draw_scale).clamp(1.0, 128.0);
+    #[cfg(target_os = "windows")]
+    let (width, height, hotspot_x, hotspot_y, rgba) = {
+        let phys_w = ((display_width * window_scale_factor).round() as u16).clamp(1, 128);
+        let phys_h = ((display_height * window_scale_factor).round() as u16).clamp(1, 128);
+        let (w, h, hx, hy, scaled) = codec::scale_cursor_rgba(
+            custom.width,
+            custom.height,
+            custom.hotspot_x,
+            custom.hotspot_y,
+            &custom.rgba,
+            phys_w,
+            phys_h,
+        );
+        (
+            u32::from(w),
+            u32::from(h),
+            f32::from(hx),
+            f32::from(hy),
+            scaled,
+        )
+    };
+    #[cfg(not(target_os = "windows"))]
+    let (width, height, hotspot_x, hotspot_y, rgba) = (
+        u32::from(custom.width),
+        u32::from(custom.height),
+        f32::from(custom.hotspot_x),
+        f32::from(custom.hotspot_y),
+        custom.rgba.clone(),
+    );
+
+    if let Some(id) = cx.register_custom_cursor(gpui::CustomCursorImage {
+        width,
+        height,
+        hotspot_x,
+        hotspot_y,
+        display_width,
+        display_height,
+        rgba,
+    }) {
+        return Some(CustomCursorRender::Native {
+            id,
+            source: custom.clone(),
+            registered_scale: draw_scale,
+            registered_dpi: window_scale_factor,
+        });
+    }
+
+    let bgra = codec::rgba_bytes_to_bgra(&custom.rgba);
+    let buffer =
+        image::RgbaImage::from_raw(u32::from(custom.width), u32::from(custom.height), bgra)?;
+    let frame = image::Frame::new(buffer);
+    Some(CustomCursorRender::Fallback {
+        image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![frame])),
+        width: custom.width,
+        height: custom.height,
+        hotspot_x: custom.hotspot_x,
+        hotspot_y: custom.hotspot_y,
+    })
+}
+
+fn release_custom_cursor(cursor: CustomCursorRender, window: &mut Window, cx: &mut App) {
+    match cursor {
+        CustomCursorRender::Native { id, .. } => cx.unregister_custom_cursor(id),
+        CustomCursorRender::Fallback { image, .. } => {
+            let _ = window.drop_image(image);
         }
     }
 }
