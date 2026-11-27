@@ -2,6 +2,8 @@ package com.remoters.android.ui
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -18,49 +20,64 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowForward
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
-import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Shape
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remoters.android.R
 
 @Composable
-internal fun SectionCard(content: @Composable () -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = RemotersColors.Canvas),
-        border = BorderStroke(1.dp, RemotersColors.Border),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+internal fun NoticeBanner(
+    message: String,
+    isError: Boolean = true,
+    modifier: Modifier = Modifier
+) {
+    val colors = LocalRemotersColors.current
+    val bgColor = if (isError) colors.dangerLight else colors.surface
+    val borderColor = if (isError) colors.danger.copy(alpha = 0.28f) else colors.border
+    val textColor = if (isError) colors.danger else colors.muted
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .background(bgColor)
+            .border(1.dp, borderColor, RoundedCornerShape(8.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp)
     ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            content()
-        }
+        Text(
+            text = message,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = textColor
+        )
     }
 }
 
@@ -72,50 +89,105 @@ internal fun RemotersField(
     placeholder: String,
     isPassword: Boolean = false,
     ascii: Boolean = true,
+    monospace: Boolean = false,
     showPasteButton: Boolean = false
 ) {
+    val colors = LocalRemotersColors.current
     val clipboard = LocalClipboardManager.current
     val pasteLabel = stringResource(R.string.action_paste)
-    OutlinedTextField(
-        value = value,
-        onValueChange = onValueChange,
-        singleLine = true,
-        label = { Text(label, fontSize = 12.sp) },
-        placeholder = { Text(placeholder, color = RemotersColors.Subtle, fontSize = 13.sp) },
-        visualTransformation = if (isPassword) PasswordVisualTransformation() else VisualTransformation.None,
-        keyboardOptions = when {
-            isPassword || ascii -> KeyboardOptions(
-                keyboardType = KeyboardType.Password,
-                autoCorrectEnabled = false
-            )
-            else -> KeyboardOptions.Default
-        },
-        trailingIcon = if (showPasteButton) {
-            {
-                TextButton(
-                    onClick = {
-                        val pasted = clipboard.getText()?.text?.trim().orEmpty()
-                        if (pasted.isNotEmpty()) {
-                            onValueChange(pasted)
-                        }
+    var focused by remember { mutableStateOf(false) }
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = colors.muted
+        )
+
+        val borderColor = if (focused) colors.ink else colors.border
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(colors.inputBg)
+                .border(1.dp, borderColor, RoundedCornerShape(8.dp))
+                .padding(start = 12.dp, end = if (showPasteButton) 6.dp else 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart
+            ) {
+                if (value.isEmpty()) {
+                    Text(
+                        text = placeholder,
+                        fontSize = 13.sp,
+                        fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                        color = colors.subtle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                BasicTextField(
+                    value = value,
+                    onValueChange = onValueChange,
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        fontSize = 13.sp,
+                        fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                        color = colors.ink
+                    ),
+                    cursorBrush = SolidColor(colors.ink),
+                    visualTransformation = if (isPassword) {
+                        PasswordVisualTransformation()
+                    } else {
+                        VisualTransformation.None
                     },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)
+                    keyboardOptions = when {
+                        isPassword || ascii -> KeyboardOptions(
+                            keyboardType = KeyboardType.Password,
+                            autoCorrectEnabled = false
+                        )
+                        else -> KeyboardOptions.Default
+                    },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onFocusChanged { focused = it.isFocused }
+                )
+            }
+
+            if (showPasteButton) {
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(colors.surface)
+                        .border(1.dp, colors.border, RoundedCornerShape(6.dp))
+                        .clickable {
+                            val pasted = clipboard.getText()?.text?.trim().orEmpty()
+                            if (pasted.isNotEmpty()) {
+                                onValueChange(pasted)
+                            }
+                        }
+                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Text(pasteLabel, color = RemotersColors.Accent, fontSize = 12.sp)
+                    Text(
+                        text = pasteLabel,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.ink
+                    )
                 }
             }
-        } else {
-            null
-        },
-        shape = RoundedCornerShape(10.dp),
-        colors = OutlinedTextFieldDefaults.colors(
-            focusedBorderColor = RemotersColors.Accent,
-            unfocusedBorderColor = RemotersColors.Border,
-            focusedContainerColor = RemotersColors.Surface,
-            unfocusedContainerColor = RemotersColors.Surface
-        ),
-        modifier = Modifier.fillMaxWidth()
-    )
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -126,23 +198,25 @@ internal fun <T> ChipSelectorRow(
     selected: T,
     onSelect: (T) -> Unit
 ) {
-    Text(
-        text = label,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.Medium,
-        color = RemotersColors.Muted
-    )
-    Spacer(Modifier.height(6.dp))
-    FlowRow(
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        options.forEach { (value, title) ->
-            CompactChip(
-                label = title,
-                selected = selected == value,
-                onClick = { onSelect(value) }
-            )
+    val colors = LocalRemotersColors.current
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = colors.muted
+        )
+        FlowRow(
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            options.forEach { (value, title) ->
+                CompactChip(
+                    label = title,
+                    selected = selected == value,
+                    onClick = { onSelect(value) }
+                )
+            }
         }
     }
 }
@@ -153,65 +227,68 @@ internal fun CompactChip(
     selected: Boolean,
     onClick: () -> Unit
 ) {
-    FilterChip(
-        selected = selected,
-        onClick = onClick,
-        label = {
-            Text(
-                text = label,
-                fontSize = 12.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
-            )
-        },
-        shape = RoundedCornerShape(8.dp),
-        colors = FilterChipDefaults.filterChipColors(
-            selectedContainerColor = RemotersColors.AccentLight,
-            selectedLabelColor = RemotersColors.Accent,
-            containerColor = RemotersColors.Sidebar,
-            labelColor = RemotersColors.Muted
-        ),
-        border = FilterChipDefaults.filterChipBorder(
-            enabled = true,
-            selected = selected,
-            borderColor = RemotersColors.Border,
-            selectedBorderColor = RemotersColors.Accent
+    val colors = LocalRemotersColors.current
+    val bgColor = if (selected) colors.ctaBg else colors.inputBg
+    val borderColor = if (selected) colors.ctaBg else colors.border
+    val textColor = if (selected) colors.ctaText else colors.muted
+
+    Box(
+        modifier = Modifier
+            .height(30.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(bgColor)
+            .border(1.dp, borderColor, RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = textColor,
+            maxLines = 1
         )
-    )
+    }
 }
 
 @Composable
 internal fun CompactPrimaryButton(
     label: String,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    trailingArrow: Boolean = false
+    height: Dp = 40.dp,
+    shape: Shape = RoundedCornerShape(8.dp),
+    horizontalPadding: Dp = 16.dp
 ) {
+    val colors = LocalRemotersColors.current
     Button(
         onClick = onClick,
         enabled = enabled,
-        shape = RoundedCornerShape(10.dp),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = RemotersColors.Accent,
-            contentColor = RemotersColors.Canvas
+        shape = shape,
+        elevation = ButtonDefaults.buttonElevation(
+            defaultElevation = 0.dp,
+            pressedElevation = 0.dp,
+            disabledElevation = 0.dp
         ),
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-        modifier = Modifier
+        colors = ButtonDefaults.buttonColors(
+            containerColor = colors.ctaBg,
+            contentColor = colors.ctaText,
+            disabledContainerColor = colors.surface,
+            disabledContentColor = colors.subtle
+        ),
+        contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 0.dp),
+        modifier = modifier
             .wrapContentWidth()
-            .height(38.dp)
+            .height(height)
     ) {
         Text(
             text = label,
             fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1
         )
-        if (trailingArrow) {
-            Spacer(Modifier.width(6.dp))
-            Icon(
-                imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp)
-            )
-        }
     }
 }
 
@@ -219,78 +296,62 @@ internal fun CompactPrimaryButton(
 internal fun CompactSecondaryButton(
     label: String,
     onClick: () -> Unit,
-    enabled: Boolean = true
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    icon: ImageVector? = null
 ) {
-    OutlinedButton(
-        onClick = onClick,
-        enabled = enabled,
-        shape = RoundedCornerShape(10.dp),
-        border = BorderStroke(1.dp, RemotersColors.Border),
-        colors = ButtonDefaults.outlinedButtonColors(contentColor = RemotersColors.Ink),
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-        modifier = Modifier
-            .wrapContentWidth()
-            .height(34.dp)
-    ) {
-        Icon(
-            imageVector = Icons.Rounded.Refresh,
-            contentDescription = null,
-            modifier = Modifier.size(14.dp)
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(text = label, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-    }
-}
-
-@Composable
-internal fun PlatformBadge(platform: String) {
-    val letter = when {
-        platform.contains("win", ignoreCase = true) -> "W"
-        platform.contains("mac", ignoreCase = true) -> "M"
-        else -> "L"
-    }
-    Box(
-        modifier = Modifier
-            .size(32.dp)
-            .clip(RoundedCornerShape(8.dp))
-            .background(RemotersColors.Sidebar),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = letter,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = RemotersColors.Ink
-        )
-    }
-}
-
-@Composable
-internal fun StatusPill(label: String, active: Boolean) {
+    val colors = LocalRemotersColors.current
     Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = if (active) RemotersColors.Ink else RemotersColors.Sidebar,
-        border = BorderStroke(1.dp, if (active) RemotersColors.Ink else RemotersColors.Border)
+        modifier = modifier
+            .height(30.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(enabled = enabled, onClick = onClick),
+        shape = RoundedCornerShape(6.dp),
+        color = colors.canvas,
+        border = BorderStroke(1.dp, colors.border),
+        shadowElevation = 0.dp
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp),
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(if (active) RemotersColors.Online else RemotersColors.Subtle)
-            )
-            Spacer(Modifier.width(6.dp))
+            if (icon != null) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = if (enabled) colors.muted else colors.subtle,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
             Text(
                 text = label,
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
-                color = if (active) RemotersColors.Canvas else RemotersColors.Muted
+                color = if (enabled) colors.muted else colors.subtle
             )
         }
     }
+}
+
+@Composable
+internal fun StatusDot(
+    online: Boolean,
+    size: Dp = 6.dp,
+    sharing: Boolean = online
+) {
+    val colors = LocalRemotersColors.current
+    val dotColor = when {
+        online && sharing -> colors.online
+        online -> colors.muted
+        else -> colors.subtle
+    }
+    Box(
+        modifier = Modifier
+            .size(size)
+            .clip(CircleShape)
+            .background(dotColor)
+    )
 }
 
 internal fun normalizeHostAddress(raw: String): String {

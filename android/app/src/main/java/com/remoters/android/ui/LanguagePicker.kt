@@ -14,11 +14,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
-import androidx.compose.material.icons.rounded.Language
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -27,7 +26,10 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -40,65 +42,71 @@ internal fun LanguagePickerPill(
     onSelectLocale: (AppLocale) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val colors = LocalRemotersColors.current
+    val pickerDesc = stringResource(R.string.language_picker_desc)
     var expanded by remember { mutableStateOf(false) }
 
     Box(modifier = modifier) {
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = RemotersColors.Sidebar,
-            border = BorderStroke(1.dp, RemotersColors.Border),
-            modifier = Modifier.clickable { expanded = true }
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (expanded) colors.surfaceHover else colors.sidebar)
+                .clickable { expanded = !expanded }
+                .semantics { contentDescription = pickerDesc }
+                .padding(horizontal = 8.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Language,
-                    contentDescription = stringResource(R.string.language_picker_desc),
-                    tint = RemotersColors.Muted,
-                    modifier = Modifier.size(14.dp)
-                )
-                Text(
-                    text = currentLocale.shortLabel,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = RemotersColors.Ink
-                )
-                Icon(
-                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                    contentDescription = null,
-                    tint = RemotersColors.Subtle,
-                    modifier = Modifier.size(14.dp)
-                )
-            }
+            Text(
+                text = currentLocale.shortLabel,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = if (expanded) colors.ink else colors.muted
+            )
+            Icon(
+                imageVector = if (expanded) {
+                    Icons.Rounded.KeyboardArrowUp
+                } else {
+                    Icons.Rounded.KeyboardArrowDown
+                },
+                contentDescription = null,
+                tint = colors.subtle,
+                modifier = Modifier.size(14.dp)
+            )
         }
 
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
-            modifier = Modifier.background(RemotersColors.Canvas)
+            shape = RoundedCornerShape(8.dp),
+            containerColor = colors.canvas,
+            tonalElevation = 0.dp,
+            shadowElevation = 4.dp,
+            border = BorderStroke(1.dp, colors.border)
         ) {
             AppLocale.entries.forEach { locale ->
                 val selected = locale == currentLocale
                 DropdownMenuItem(
+                    modifier = Modifier
+                        .padding(horizontal = 4.dp, vertical = 1.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (selected) colors.surface else colors.canvas),
                     text = {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
                             Text(
                                 text = locale.nativeName,
-                                fontSize = 13.sp,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                color = if (selected) RemotersColors.Accent else RemotersColors.Ink
+                                fontSize = 12.sp,
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                color = colors.ink
                             )
-                            Spacer(Modifier.width(4.dp))
+                            Spacer(Modifier.width(2.dp))
                             Text(
                                 text = locale.shortLabel,
-                                fontSize = 11.sp,
-                                color = RemotersColors.Subtle
+                                fontSize = 10.sp,
+                                color = colors.muted
                             )
                         }
                     },
@@ -107,8 +115,8 @@ internal fun LanguagePickerPill(
                             Icon(
                                 imageVector = Icons.Rounded.Check,
                                 contentDescription = null,
-                                tint = RemotersColors.Accent,
-                                modifier = Modifier.size(16.dp)
+                                tint = colors.ink,
+                                modifier = Modifier.size(14.dp)
                             )
                         }
                     } else {

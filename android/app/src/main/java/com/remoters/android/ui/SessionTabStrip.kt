@@ -3,24 +3,19 @@ package com.remoters.android.ui
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -41,59 +36,42 @@ import com.remoters.android.session.ManagedSession
 import com.remoters.android.session.SessionConnectionState
 
 @Composable
-internal fun HomeSessionTabStrip(
-    sessions: List<ManagedSession>,
-    onSelectSession: (ManagedSession) -> Unit,
-    onCloseSession: (ManagedSession) -> Unit,
+internal fun HomeTabPill(
+    active: Boolean,
+    onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    if (sessions.isEmpty()) return
-
-    Row(
+    val colors = LocalRemotersColors.current
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (active) colors.canvas else Color.Transparent,
+        border = if (active) BorderStroke(1.dp, colors.border) else null,
+        shadowElevation = 0.dp,
         modifier = modifier
-            .fillMaxWidth()
-            .background(RemotersColors.Sidebar)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .height(28.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
     ) {
-        // Active Home indicator pill
-        Surface(
-            shape = RoundedCornerShape(999.dp),
-            color = RemotersColors.AccentLight,
-            border = BorderStroke(1.dp, RemotersColors.Accent)
+        Row(
+            modifier = Modifier.padding(horizontal = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Home,
-                    contentDescription = stringResource(R.string.cd_home),
-                    tint = RemotersColors.Accent,
-                    modifier = Modifier.size(14.dp)
-                )
-                Text(
-                    text = stringResource(R.string.tab_home),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = RemotersColors.Accent
-                )
-            }
-        }
-
-        sessions.forEach { session ->
-            SessionTabPill(
-                session = session,
-                selected = false,
-                onClick = { onSelectSession(session) },
-                onClose = { onCloseSession(session) }
+            Icon(
+                imageVector = Icons.Rounded.Home,
+                contentDescription = stringResource(R.string.cd_home),
+                tint = if (active) colors.ink else colors.muted,
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = stringResource(R.string.tab_home),
+                fontSize = 12.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (active) colors.ink else colors.muted,
+                maxLines = 1
             )
         }
     }
-    HorizontalDivider(color = RemotersColors.Border)
 }
 
 @Composable
@@ -102,32 +80,58 @@ internal fun SessionTabPill(
     selected: Boolean,
     onClick: () -> Unit,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    darkGlass: Boolean = false
 ) {
+    val colors = LocalRemotersColors.current
     val snapshot by session.state.collectAsState()
     val dotColor = when (snapshot.connectionState) {
-        SessionConnectionState.CONNECTED -> RemotersColors.Online
-        SessionConnectionState.CONNECTING -> Color(0xFFFF9F0A)
-        SessionConnectionState.CLOSED -> RemotersColors.Danger
+        SessionConnectionState.CONNECTED -> if (darkGlass) RemotersColors.Online else colors.online
+        SessionConnectionState.CONNECTING -> RemotersColors.Connecting
+        SessionConnectionState.CLOSED -> if (darkGlass) RemotersColors.Danger else colors.danger
+    }
+
+    val containerColor = when {
+        darkGlass && selected -> RemotersColors.Accent
+        darkGlass -> RemotersColors.SessionGlassSurface
+        selected -> colors.canvas
+        else -> colors.surface
+    }
+    val borderColor = when {
+        darkGlass && selected -> RemotersColors.Accent
+        darkGlass -> RemotersColors.SessionGlassBorder
+        else -> colors.border
+    }
+    val textColor = when {
+        darkGlass && selected -> Color.White
+        darkGlass -> RemotersColors.SessionGlassInk
+        selected -> colors.ink
+        else -> colors.muted
+    }
+    val closeTint = when {
+        darkGlass && selected -> Color.White.copy(alpha = 0.85f)
+        darkGlass -> RemotersColors.SessionGlassMuted
+        else -> colors.subtle
     }
 
     Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = if (selected) RemotersColors.AccentLight else RemotersColors.Canvas,
-        border = BorderStroke(
-            width = 1.dp,
-            color = if (selected) RemotersColors.Accent else RemotersColors.Border
-        ),
-        modifier = modifier.clickable(onClick = onClick)
+        shape = RoundedCornerShape(6.dp),
+        color = containerColor,
+        border = BorderStroke(1.dp, borderColor),
+        shadowElevation = 0.dp,
+        modifier = modifier
+            .height(28.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(start = 10.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+            modifier = Modifier.padding(start = 9.dp, end = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(7.dp)
+                    .size(6.dp)
                     .clip(CircleShape)
                     .background(dotColor)
             )
@@ -135,23 +139,23 @@ internal fun SessionTabPill(
                 text = session.title,
                 fontSize = 12.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (selected) RemotersColors.Accent else RemotersColors.Ink,
+                color = textColor,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 132.dp)
+                modifier = Modifier.widthIn(min = 36.dp, max = 124.dp)
             )
             Box(
                 modifier = Modifier
-                    .size(18.dp)
-                    .clip(CircleShape)
+                    .size(17.dp)
+                    .clip(RoundedCornerShape(4.dp))
                     .clickable(onClick = onClose),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = stringResource(R.string.cd_close_session),
-                    tint = if (selected) RemotersColors.Accent else RemotersColors.Subtle,
-                    modifier = Modifier.size(13.dp)
+                    tint = closeTint,
+                    modifier = Modifier.size(11.dp)
                 )
             }
         }
@@ -159,34 +163,69 @@ internal fun SessionTabPill(
 }
 
 @Composable
-internal fun AddHomeTabButton(
+internal fun TopBarAddTabButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val colors = LocalRemotersColors.current
     Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = RemotersColors.Canvas,
-        border = BorderStroke(1.dp, RemotersColors.Border),
-        modifier = modifier.clickable(onClick = onClick)
+        shape = RoundedCornerShape(6.dp),
+        color = colors.canvas,
+        border = BorderStroke(1.dp, colors.border),
+        shadowElevation = 0.dp,
+        modifier = modifier
+            .size(26.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Box(contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = stringResource(R.string.action_connect),
+                tint = colors.muted,
+                modifier = Modifier.size(14.dp)
+            )
+        }
+    }
+}
+
+@Composable
+internal fun AddHomeTabButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    darkGlass: Boolean = false
+) {
+    val colors = LocalRemotersColors.current
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (darkGlass) RemotersColors.SessionGlassSurface else colors.canvas,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (darkGlass) RemotersColors.SessionGlassBorder else colors.border
+        ),
+        shadowElevation = 0.dp,
+        modifier = modifier
+            .height(28.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
+            modifier = Modifier.padding(horizontal = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Icon(
                 imageVector = Icons.Rounded.Add,
                 contentDescription = stringResource(R.string.cd_home),
-                tint = RemotersColors.Accent,
-                modifier = Modifier.size(14.dp)
+                tint = if (darkGlass) RemotersColors.SessionGlassInk else colors.ink,
+                modifier = Modifier.size(13.dp)
             )
             Text(
                 text = stringResource(R.string.tab_home),
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
-                color = RemotersColors.Ink
+                color = if (darkGlass) RemotersColors.SessionGlassInk else colors.ink
             )
-            Spacer(Modifier.width(1.dp))
         }
     }
 }

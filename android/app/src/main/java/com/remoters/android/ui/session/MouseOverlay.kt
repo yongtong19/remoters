@@ -122,14 +122,15 @@ internal fun MouseActionBar(
     if (minimized) {
         Surface(
             shape = CircleShape,
-            color = Color(0xE0FAFAFC),
+            color = if (dragLocked) RemotersColors.Accent else RemotersColors.SessionGlass,
             border = BorderStroke(
                 width = 1.dp,
-                color = if (dragLocked) RemotersColors.Accent else Color(0x28000000)
+                color = if (dragLocked) RemotersColors.Accent else RemotersColors.SessionGlassBorder
             ),
-            shadowElevation = 4.dp,
+            shadowElevation = 6.dp,
             modifier = modifier
                 .padding(12.dp)
+                .clip(CircleShape)
                 .clickable(onClick = onToggleMinimized)
         ) {
             Box(
@@ -139,7 +140,7 @@ internal fun MouseActionBar(
                 Icon(
                     imageVector = Icons.Rounded.Mouse,
                     contentDescription = stringResource(R.string.cd_expand_mouse_bar),
-                    tint = if (dragLocked) RemotersColors.Accent else RemotersColors.Ink,
+                    tint = if (dragLocked) Color.White else RemotersColors.SessionGlassInk,
                     modifier = Modifier.size(18.dp)
                 )
             }
@@ -149,9 +150,9 @@ internal fun MouseActionBar(
 
     Surface(
         shape = RoundedCornerShape(999.dp),
-        color = Color(0xE8FAFAFC),
-        border = BorderStroke(1.dp, Color(0x24000000)),
-        shadowElevation = 4.dp,
+        color = RemotersColors.SessionGlass,
+        border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
+        shadowElevation = 6.dp,
         modifier = modifier.padding(12.dp)
     ) {
         Row(
@@ -189,7 +190,7 @@ internal fun MouseActionBar(
                 Icon(
                     imageVector = Icons.Rounded.ChevronLeft,
                     contentDescription = stringResource(R.string.cd_minimize_mouse_bar),
-                    tint = RemotersColors.Muted,
+                    tint = RemotersColors.SessionGlassMuted,
                     modifier = Modifier.size(18.dp)
                 )
             }
@@ -208,10 +209,10 @@ private fun MouseBarButton(
         modifier = Modifier
             .height(28.dp)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (active) RemotersColors.AccentLight else RemotersColors.Surface)
+            .background(if (active) RemotersColors.Accent else RemotersColors.SessionGlassSurface)
             .border(
                 width = 1.dp,
-                color = if (active) RemotersColors.Accent else RemotersColors.Border,
+                color = if (active) RemotersColors.Accent else RemotersColors.SessionGlassDivider,
                 shape = RoundedCornerShape(999.dp)
             )
             .clickable(onClick = onClick)
@@ -221,7 +222,7 @@ private fun MouseBarButton(
             text = label,
             fontSize = 11.sp,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (active) RemotersColors.Accent else RemotersColors.Ink
+            color = if (active) Color.White else RemotersColors.SessionGlassInk
         )
     }
 }

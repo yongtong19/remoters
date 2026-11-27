@@ -68,7 +68,8 @@ class TouchInputHandler(
     private val sink: InputSink,
     private val touchSlopPx: Float = 16f,
     private val onCursorChanged: ((x: Int, y: Int) -> Unit)? = null,
-    private val onDragLockChanged: ((locked: Boolean) -> Unit)? = null
+    private val onDragLockChanged: ((locked: Boolean) -> Unit)? = null,
+    private val stickyModifiers: StickyModifierController? = null
 ) {
     private var viewWidth: Int = 1
     private var viewHeight: Int = 1
@@ -564,12 +565,7 @@ class TouchInputHandler(
             return false
         }
         val down = event.action == KeyEvent.ACTION_DOWN
-        val vk = mapAndroidKeyCodeToVk(event.keyCode)
-        if (vk != null) {
-            val needsShift = event.isShiftPressed && event.keyCode !in SHIFT_KEYCODES
-            if (down && needsShift) sink.sendKey(VK_LSHIFT, true)
-            sink.sendKey(vk, down)
-            if (!down && needsShift) sink.sendKey(VK_LSHIFT, false)
+        if (handleMappedKeyEvent(event.keyCode, down, event.isShiftPressed)) {
             return true
         }
         if (down && event.unicodeChar != 0) {
@@ -577,6 +573,24 @@ class TouchInputHandler(
             return true
         }
         return false
+    }
+
+    internal fun handleMappedKeyEvent(
+        keyCode: Int,
+        down: Boolean,
+        shiftPressed: Boolean = false
+    ): Boolean {
+        val vk = mapAndroidKeyCodeToVk(keyCode) ?: return false
+        val isModifierKey = keyCode in MODIFIER_KEYCODES
+        val stickyShiftActive = stickyModifiers?.isActive(PcModifier.SHIFT) == true
+        val needsShift = shiftPressed && !stickyShiftActive && keyCode !in SHIFT_KEYCODES
+        if (down && needsShift) sink.sendKey(VK_LSHIFT, true)
+        sink.sendKey(vk, down)
+        if (!down && needsShift) sink.sendKey(VK_LSHIFT, false)
+        if (!down && !isModifierKey) {
+            stickyModifiers?.consumeLatchedModifiers()
+        }
+        return true
     }
 
     fun sendTypedText(text: CharSequence) {
@@ -589,13 +603,17 @@ class TouchInputHandler(
         if (ch == '\n') {
             sink.sendKey(0x0D, true)
             sink.sendKey(0x0D, false)
+            stickyModifiers?.consumeLatchedModifiers()
             return
         }
         val (vk, shift) = charToVk(ch) ?: return
-        if (shift) sink.sendKey(VK_LSHIFT, true)
+        val stickyShiftActive = stickyModifiers?.isActive(PcModifier.SHIFT) == true
+        val pressExtraShift = shift && !stickyShiftActive
+        if (pressExtraShift) sink.sendKey(VK_LSHIFT, true)
         sink.sendKey(vk, true)
         sink.sendKey(vk, false)
-        if (shift) sink.sendKey(VK_LSHIFT, false)
+        if (pressExtraShift) sink.sendKey(VK_LSHIFT, false)
+        stickyModifiers?.consumeLatchedModifiers()
     }
 
     companion object {
@@ -614,6 +632,17 @@ class TouchInputHandler(
         private val SHIFT_KEYCODES = setOf(
             KeyEvent.KEYCODE_SHIFT_LEFT,
             KeyEvent.KEYCODE_SHIFT_RIGHT
+        )
+
+        private val MODIFIER_KEYCODES = setOf(
+            KeyEvent.KEYCODE_SHIFT_LEFT,
+            KeyEvent.KEYCODE_SHIFT_RIGHT,
+            KeyEvent.KEYCODE_CTRL_LEFT,
+            KeyEvent.KEYCODE_CTRL_RIGHT,
+            KeyEvent.KEYCODE_ALT_LEFT,
+            KeyEvent.KEYCODE_ALT_RIGHT,
+            KeyEvent.KEYCODE_META_LEFT,
+            KeyEvent.KEYCODE_META_RIGHT
         )
 
         fun mapAndroidKeyCodeToVk(keyCode: Int): Int? {

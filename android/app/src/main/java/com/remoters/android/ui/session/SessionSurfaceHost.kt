@@ -20,6 +20,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
 import com.remoters.android.input.InputMode
+import com.remoters.android.input.PcModifier
+import com.remoters.android.input.PcShortcut
+import com.remoters.android.input.StickyModifierState
 import com.remoters.android.input.TouchInputHandler
 import com.remoters.android.input.computeFittedVideoRect
 import com.remoters.android.session.ManagedSession
@@ -47,7 +50,7 @@ internal fun buildSessionVideoHost(
     onSurfaceDestroyed: () -> Unit
 ): VideoHostViews {
     val container = FrameLayout(context).apply {
-        setBackgroundColor(android.graphics.Color.parseColor("#0E0F11"))
+        setBackgroundColor(android.graphics.Color.parseColor("#0A0C10"))
         isFocusable = true
         isFocusableInTouchMode = true
     }
@@ -161,6 +164,8 @@ internal fun SessionScreen(
     nativeDisplaySize: NativeDisplaySize,
     selectedResolution: ResolutionChoice,
     pillExpanded: Boolean,
+    pcKeyboardVisible: Boolean,
+    modifierStates: Map<PcModifier, StickyModifierState>,
     gamepadCount: Int,
     inputMode: InputMode,
     cursorX: Int,
@@ -168,6 +173,10 @@ internal fun SessionScreen(
     dragLocked: Boolean,
     mouseBarMinimized: Boolean,
     onToggleExpanded: () -> Unit,
+    onTogglePcKeyboard: () -> Unit,
+    onTapModifier: (PcModifier) -> Unit,
+    onSendPcKey: (Int) -> Unit,
+    onSendPcShortcut: (PcShortcut) -> Unit,
     onSelectSession: (String) -> Unit,
     onCloseSession: (String) -> Unit,
     onGoHome: () -> Unit,
@@ -225,7 +234,7 @@ internal fun SessionScreen(
             )
         }
 
-        if (inputMode == InputMode.MOUSE && activeSnapshot.canControl && closedError == null) {
+        if (inputMode == InputMode.MOUSE && activeSnapshot.canControl && closedError == null && !pcKeyboardVisible) {
             MouseActionBar(
                 dragLocked = dragLocked,
                 minimized = mouseBarMinimized,
@@ -238,6 +247,18 @@ internal fun SessionScreen(
             )
         }
 
+        if (pcKeyboardVisible && activeSnapshot.canControl && closedError == null) {
+            PcKeyboardOverlay(
+                modifierStates = modifierStates,
+                onTapModifier = onTapModifier,
+                onSendKey = onSendPcKey,
+                onSendShortcut = onSendPcShortcut,
+                onOpenSoftKeyboard = onToggleKeyboard,
+                onClose = onTogglePcKeyboard,
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+        }
+
         SessionFloatingChrome(
             sessions = sessions,
             activeSessionId = activeSessionId,
@@ -245,9 +266,11 @@ internal fun SessionScreen(
             nativeDisplaySize = nativeDisplaySize,
             selectedResolution = selectedResolution,
             pillExpanded = pillExpanded,
+            pcKeyboardVisible = pcKeyboardVisible,
             gamepadCount = gamepadCount,
             inputMode = inputMode,
             onToggleExpanded = onToggleExpanded,
+            onTogglePcKeyboard = onTogglePcKeyboard,
             onSelectSession = onSelectSession,
             onCloseSession = onCloseSession,
             onGoHome = onGoHome,

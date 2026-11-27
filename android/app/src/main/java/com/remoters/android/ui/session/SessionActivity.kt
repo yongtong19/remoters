@@ -27,6 +27,7 @@ import com.remoters.android.i18n.LocalizedAppContent
 import com.remoters.android.input.GamepadHandler
 import com.remoters.android.input.InputMode
 import com.remoters.android.input.InputSink
+import com.remoters.android.input.StickyModifierController
 import com.remoters.android.input.TouchInputHandler
 import com.remoters.android.session.ManagedSession
 import com.remoters.android.session.SessionConnectionState
@@ -43,6 +44,7 @@ import com.remoters.android.video.VideoDecoder
 class SessionActivity : ComponentActivity() {
 
     private lateinit var accountPrefs: AccountPreferences
+    private lateinit var stickyModifierController: StickyModifierController
     private lateinit var touchHandler: TouchInputHandler
     private lateinit var gamepadHandler: GamepadHandler
     private var videoHost: VideoHostViews? = null
@@ -50,6 +52,7 @@ class SessionActivity : ComponentActivity() {
     private var nativeDisplaySize: NativeDisplaySize = NativeDisplaySize(1920, 1080)
 
     private var pillExpanded by mutableStateOf(false)
+    private var pcKeyboardVisible by mutableStateOf(false)
     private var inputMode by mutableStateOf(InputMode.TOUCH)
     private var cursorX by mutableIntStateOf(TouchInputHandler.CENTER_COORD)
     private var cursorY by mutableIntStateOf(TouchInputHandler.CENTER_COORD)
@@ -76,31 +79,34 @@ class SessionActivity : ComponentActivity() {
         nativeDisplaySize = detectNativeLandscapeSize(this)
         inputMode = InputMode.fromStoredName(accountPrefs.loadInputMode())
 
+        val inputSink = object : InputSink {
+            override fun sendPointerMove(x: Int, y: Int) {
+                SessionManager.sendPointerMove(x, y)
+            }
+
+            override fun sendPointerButton(x: Int, y: Int, button: Int, down: Boolean) {
+                SessionManager.sendPointerButton(x, y, button, down)
+            }
+
+            override fun sendScroll(x: Int, y: Int, vertical: Int, horizontal: Int) {
+                SessionManager.sendScroll(x, y, vertical, horizontal)
+            }
+
+            override fun sendKey(vkCode: Int, down: Boolean) {
+                SessionManager.sendKey(vkCode, down)
+            }
+        }
+        stickyModifierController = StickyModifierController(inputSink)
         touchHandler = TouchInputHandler(
-            sink = object : InputSink {
-                override fun sendPointerMove(x: Int, y: Int) {
-                    SessionManager.sendPointerMove(x, y)
-                }
-
-                override fun sendPointerButton(x: Int, y: Int, button: Int, down: Boolean) {
-                    SessionManager.sendPointerButton(x, y, button, down)
-                }
-
-                override fun sendScroll(x: Int, y: Int, vertical: Int, horizontal: Int) {
-                    SessionManager.sendScroll(x, y, vertical, horizontal)
-                }
-
-                override fun sendKey(vkCode: Int, down: Boolean) {
-                    SessionManager.sendKey(vkCode, down)
-                }
-            },
+            sink = inputSink,
             onCursorChanged = { x, y ->
                 cursorX = x
                 cursorY = y
             },
             onDragLockChanged = { locked ->
                 dragLocked = locked
-            }
+            },
+            stickyModifiers = stickyModifierController
         )
         touchHandler.setInputMode(inputMode)
 
@@ -146,6 +152,7 @@ class SessionActivity : ComponentActivity() {
             val activeSessionId by SessionManager.activeSessionId.collectAsState()
             val activeSession = sessions.firstOrNull { it.id == activeSessionId }
             val gamepadCount by gamepadHandler.connectedCount.collectAsState()
+            val modifierStates by stickyModifierController.states.collectAsState()
 
             LaunchedEffect(sessions.size, activeSessionId) {
                 if (sessions.isEmpty() || activeSession == null) {
@@ -180,6 +187,8 @@ class SessionActivity : ComponentActivity() {
                             nativeDisplaySize = nativeDisplaySize,
                             selectedResolution = selectedResolution,
                             pillExpanded = pillExpanded,
+                            pcKeyboardVisible = pcKeyboardVisible,
+                            modifierStates = modifierStates,
                             gamepadCount = gamepadCount,
                             inputMode = inputMode,
                             cursorX = cursorX,
@@ -187,9 +196,31 @@ class SessionActivity : ComponentActivity() {
                             dragLocked = dragLocked,
                             mouseBarMinimized = mouseBarMinimized,
                             onToggleExpanded = { pillExpanded = !pillExpanded },
+                            onTogglePcKeyboard = {
+                                if (pcKeyboardVisible) {
+                                    stickyModifierController.releaseAll()
+                                }
+                                pcKeyboardVisible = !pcKeyboardVisible
+                            },
+                            onTapModifier = { modifier ->
+                                if (snapshot.canControl) {
+                                    stickyModifierController.tapModifier(modifier)
+                                }
+                            },
+                            onSendPcKey = { vkCode ->
+                                if (snapshot.canControl) {
+                                    stickyModifierController.sendKey(vkCode)
+                                }
+                            },
+                            onSendPcShortcut = { shortcut ->
+                                if (snapshot.canControl) {
+                                    stickyModifierController.sendShortcut(shortcut)
+                                }
+                            },
                             onSelectSession = { targetId ->
                                 touchHandler.cancelActiveGestures()
                                 touchHandler.setDragLocked(false)
+                                stickyModifierController.releaseAll()
                                 SessionManager.switchTo(targetId)
                                 SessionManager.getSession(targetId)?.let { switched ->
                                     syncActiveSessionMetrics(switched)
@@ -283,11 +314,13 @@ class SessionActivity : ComponentActivity() {
         super.onPause()
         touchHandler.cancelActiveGestures()
         touchHandler.setDragLocked(false)
+        stickyModifierController.releaseAll()
         SessionManager.detachForeground()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        stickyModifierController.releaseAll()
         SessionManager.setListeners(null, null)
         SessionManager.detachForeground()
         gamepadHandler.stop()
@@ -371,6 +404,8 @@ class SessionActivity : ComponentActivity() {
     }
 
     private fun closeSessionOrFinish(sessionId: String) {
+        stickyModifierController.releaseAll()
+        pcKeyboardVisible = false
         val nextId = SessionManager.closeSession(sessionId)
         if (nextId == null) {
             finish()
@@ -384,6 +419,8 @@ class SessionActivity : ComponentActivity() {
 
     private fun goHomeKeepingSessionsAlive() {
         pillExpanded = false
+        pcKeyboardVisible = false
+        stickyModifierController.releaseAll()
         SessionManager.detachForeground()
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -431,6 +468,9 @@ class SessionActivity : ComponentActivity() {
             val active = SessionManager.activeSession
             if (pillExpanded) {
                 pillExpanded = false
+            } else if (pcKeyboardVisible) {
+                stickyModifierController.releaseAll()
+                pcKeyboardVisible = false
             } else if (active != null && active.connectionState == SessionConnectionState.CLOSED) {
                 closeSessionOrFinish(active.id)
             } else {

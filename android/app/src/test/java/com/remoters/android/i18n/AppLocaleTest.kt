@@ -150,6 +150,7 @@ class AppLocaleTest {
             assertTrue("Missing $folder/strings.xml", file.isFile)
             val map = parseStringKeys(file)
             assertEquals("Key mismatch in $folder/strings.xml", baseStrings.keys, map.keys)
+            assertEquals("Remote.rs", map["app_name"])
             for ((k, v) in map) {
                 assertTrue("Empty string $k in $folder/strings.xml", v.isNotEmpty())
             }

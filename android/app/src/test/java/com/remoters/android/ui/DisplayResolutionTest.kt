@@ -36,4 +36,32 @@ class DisplayResolutionTest {
         assertEquals(ResolutionChoice.Fhd, ResolutionChoice.fromDimensions(1920, 1080, nativeSize))
         assertEquals(ResolutionChoice.Qhd, ResolutionChoice.fromDimensions(2560, 1440, nativeSize))
     }
+
+    @Test
+    fun formatsAdvancedOptionsSummaryCompactly() {
+        assertEquals(
+            "Native · Auto · Auto",
+            formatAdvancedOptionsSummary(
+                resolutionLabel = "Native",
+                codecPref = 0,
+                hdrEnabled = false,
+                maxFps = 0,
+                bitrateMbps = 0,
+                autoLabel = "Auto",
+                hz120Label = "120 Hz"
+            )
+        )
+        assertEquals(
+            "原生 · HEVC · 60 Hz · HDR · 50M",
+            formatAdvancedOptionsSummary(
+                resolutionLabel = "原生",
+                codecPref = 2,
+                hdrEnabled = true,
+                maxFps = 60,
+                bitrateMbps = 50,
+                autoLabel = "自动",
+                hz120Label = "120 Hz"
+            )
+        )
+    }
 }

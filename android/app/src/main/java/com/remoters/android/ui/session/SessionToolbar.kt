@@ -1,5 +1,7 @@
 package com.remoters.android.ui.session
 
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -18,14 +20,22 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Gamepad
+import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Mouse
 import androidx.compose.material.icons.rounded.TouchApp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
@@ -43,6 +53,7 @@ import com.remoters.android.ui.RemotersColors
 import com.remoters.android.ui.ResolutionChoice
 import com.remoters.android.ui.SessionTabPill
 import com.remoters.android.video.VideoDecoder
+import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
 
 @Composable
@@ -53,9 +64,11 @@ internal fun SessionFloatingChrome(
     nativeDisplaySize: NativeDisplaySize,
     selectedResolution: ResolutionChoice,
     pillExpanded: Boolean,
+    pcKeyboardVisible: Boolean,
     gamepadCount: Int,
     inputMode: InputMode,
     onToggleExpanded: () -> Unit,
+    onTogglePcKeyboard: () -> Unit,
     onSelectSession: (String) -> Unit,
     onCloseSession: (String) -> Unit,
     onGoHome: () -> Unit,
@@ -69,8 +82,27 @@ internal fun SessionFloatingChrome(
     onDisconnect: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val isReady = activeSnapshot.connectionState == SessionConnectionState.CONNECTED
+    val connectionState = activeSnapshot.connectionState
     val viewOnly = !activeSnapshot.canControl
+
+    var interactionEpoch by remember { mutableIntStateOf(0) }
+    var dimmed by remember { mutableStateOf(false) }
+
+    LaunchedEffect(pillExpanded, pcKeyboardVisible, inputMode, activeSessionId, interactionEpoch) {
+        if (pillExpanded || pcKeyboardVisible) {
+            dimmed = false
+        } else {
+            dimmed = false
+            delay(2500L)
+            dimmed = true
+        }
+    }
+
+    val pillAlpha by animateFloatAsState(
+        targetValue = if (dimmed && !pillExpanded && !pcKeyboardVisible) 0.35f else 1f,
+        animationSpec = tween(durationMillis = 280),
+        label = "sessionPillAlpha"
+    )
 
     Column(
         modifier = modifier
@@ -79,16 +111,18 @@ internal fun SessionFloatingChrome(
         horizontalAlignment = Alignment.End
     ) {
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .alpha(pillAlpha),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
             if (pillExpanded) {
                 Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color(0xEBFAFAFC),
-                    border = BorderStroke(1.dp, Color(0x24000000)),
-                    shadowElevation = 4.dp,
+                    shape = CircleShape,
+                    color = RemotersColors.SessionGlass,
+                    border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
+                    shadowElevation = 6.dp,
                     modifier = Modifier
                         .weight(1f, fill = false)
                         .padding(end = 8.dp)
@@ -97,16 +131,29 @@ internal fun SessionFloatingChrome(
                         modifier = Modifier
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 6.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        AddHomeTabButton(onClick = onGoHome)
+                        AddHomeTabButton(
+                            onClick = {
+                                interactionEpoch++
+                                onGoHome()
+                            },
+                            darkGlass = true
+                        )
                         sessions.forEach { session ->
                             SessionTabPill(
                                 session = session,
                                 selected = session.id == activeSessionId,
-                                onClick = { onSelectSession(session.id) },
-                                onClose = { onCloseSession(session.id) }
+                                onClick = {
+                                    interactionEpoch++
+                                    onSelectSession(session.id)
+                                },
+                                onClose = {
+                                    interactionEpoch++
+                                    onCloseSession(session.id)
+                                },
+                                darkGlass = true
                             )
                         }
                     }
@@ -120,9 +167,18 @@ internal fun SessionFloatingChrome(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (!viewOnly) {
+                    PcKeyboardQuickPill(
+                        active = pcKeyboardVisible,
+                        onToggle = {
+                            interactionEpoch++
+                            onTogglePcKeyboard()
+                        }
+                    )
+
                     InputModeQuickPill(
                         inputMode = inputMode,
                         onToggle = {
+                            interactionEpoch++
                             val next = if (inputMode == InputMode.MOUSE) {
                                 InputMode.TOUCH
                             } else {
@@ -134,13 +190,16 @@ internal fun SessionFloatingChrome(
                 }
 
                 SessionStatusPill(
-                    ready = isReady,
+                    connectionState = connectionState,
                     viewOnly = viewOnly,
                     statsFps = activeSnapshot.stats.fps,
                     statsE2eMs = activeSnapshot.stats.e2eMs,
                     gamepadCount = gamepadCount,
                     sessionCount = sessions.size,
-                    onClick = onToggleExpanded
+                    onClick = {
+                        interactionEpoch++
+                        onToggleExpanded()
+                    }
                 )
             }
         }
@@ -176,20 +235,60 @@ internal fun SessionFloatingChrome(
 }
 
 @Composable
+private fun PcKeyboardQuickPill(
+    active: Boolean,
+    onToggle: () -> Unit
+) {
+    Surface(
+        shape = CircleShape,
+        color = if (active) RemotersColors.Accent else RemotersColors.SessionGlass,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (active) RemotersColors.Accent else RemotersColors.SessionGlassBorder
+        ),
+        shadowElevation = 6.dp,
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onToggle)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Keyboard,
+                contentDescription = stringResource(R.string.cd_pc_keyboard),
+                tint = if (active) Color.White else RemotersColors.SessionGlassInk,
+                modifier = Modifier.size(13.dp)
+            )
+            Text(
+                text = stringResource(R.string.pc_keyboard_toggle),
+                fontSize = 11.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (active) Color.White else RemotersColors.SessionGlassInk
+            )
+        }
+    }
+}
+
+@Composable
 private fun InputModeQuickPill(
     inputMode: InputMode,
     onToggle: () -> Unit
 ) {
     val isMouse = inputMode == InputMode.MOUSE
     Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = if (isMouse) RemotersColors.AccentLight else Color(0xE8FAFAFC),
+        shape = CircleShape,
+        color = if (isMouse) RemotersColors.Accent else RemotersColors.SessionGlass,
         border = BorderStroke(
             width = 1.dp,
-            color = if (isMouse) RemotersColors.Accent else Color(0x24000000)
+            color = if (isMouse) RemotersColors.Accent else RemotersColors.SessionGlassBorder
         ),
-        shadowElevation = 4.dp,
-        modifier = Modifier.clickable(onClick = onToggle)
+        shadowElevation = 6.dp,
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onToggle)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
@@ -199,16 +298,16 @@ private fun InputModeQuickPill(
             Icon(
                 imageVector = if (isMouse) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
                 contentDescription = stringResource(R.string.cd_switch_input_mode),
-                tint = if (isMouse) RemotersColors.Accent else RemotersColors.Ink,
-                modifier = Modifier.size(14.dp)
+                tint = if (isMouse) Color.White else RemotersColors.SessionGlassInk,
+                modifier = Modifier.size(13.dp)
             )
             Text(
                 text = stringResource(
                     if (isMouse) R.string.input_mode_mouse else R.string.input_mode_touch
                 ),
                 fontSize = 11.sp,
-                fontWeight = FontWeight.Medium,
-                color = if (isMouse) RemotersColors.Accent else RemotersColors.Ink
+                fontWeight = if (isMouse) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (isMouse) Color.White else RemotersColors.SessionGlassInk
             )
         }
     }
@@ -216,7 +315,7 @@ private fun InputModeQuickPill(
 
 @Composable
 private fun SessionStatusPill(
-    ready: Boolean,
+    connectionState: SessionConnectionState,
     viewOnly: Boolean,
     statsFps: Double,
     statsE2eMs: Double,
@@ -229,16 +328,23 @@ private fun SessionStatusPill(
     } else {
         stringResource(R.string.session_mode_control)
     }
+    val dotColor = when (connectionState) {
+        SessionConnectionState.CONNECTED -> RemotersColors.Online
+        SessionConnectionState.CONNECTING -> RemotersColors.Connecting
+        SessionConnectionState.CLOSED -> RemotersColors.Danger
+    }
 
     Surface(
-        shape = RoundedCornerShape(999.dp),
-        color = Color(0xE8FAFAFC),
-        border = BorderStroke(1.dp, Color(0x24000000)),
-        shadowElevation = 4.dp,
-        modifier = Modifier.clickable(onClick = onClick)
+        shape = CircleShape,
+        color = RemotersColors.SessionGlass,
+        border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
+        shadowElevation = 6.dp,
+        modifier = Modifier
+            .clip(CircleShape)
+            .clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -246,32 +352,32 @@ private fun SessionStatusPill(
                 modifier = Modifier
                     .size(7.dp)
                     .clip(CircleShape)
-                    .background(if (ready) RemotersColors.Online else RemotersColors.Subtle)
+                    .background(dotColor)
             )
             Text(
                 text = buildString {
                     append(modeLabel)
                     if (statsFps > 0.0) {
-                        append(" · ${statsFps.roundToInt()} fps")
+                        append(" / ${statsFps.roundToInt()} fps")
                     }
                     if (statsE2eMs > 0.0) {
-                        append(" · ${statsE2eMs.roundToInt()} ms")
+                        append(" / ${statsE2eMs.roundToInt()} ms")
                     }
                 },
-                fontSize = 12.sp,
+                fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
-                color = RemotersColors.Ink
+                color = RemotersColors.SessionGlassInk
             )
             if (sessionCount > 1) {
                 Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = RemotersColors.AccentLight
+                    shape = RoundedCornerShape(6.dp),
+                    color = RemotersColors.Accent
                 ) {
                     Text(
                         text = sessionCount.toString(),
                         fontSize = 10.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = RemotersColors.Accent,
+                        color = Color.White,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
                     )
                 }
@@ -281,13 +387,13 @@ private fun SessionStatusPill(
                     imageVector = Icons.Rounded.Gamepad,
                     contentDescription = stringResource(R.string.cd_controllers),
                     tint = RemotersColors.Accent,
-                    modifier = Modifier.size(14.dp)
+                    modifier = Modifier.size(13.dp)
                 )
                 Text(
                     text = gamepadCount.toString(),
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = RemotersColors.Accent
+                    color = RemotersColors.SessionGlassInk
                 )
             }
         }

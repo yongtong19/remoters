@@ -1,22 +1,25 @@
 package com.remoters.android.ui.session
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -35,16 +38,28 @@ internal fun ConnectingOverlayCard(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(12.dp),
-        color = Color(0xEBFAFAFC),
-        border = BorderStroke(1.dp, RemotersColors.Border)
+        shape = RoundedCornerShape(8.dp),
+        color = RemotersColors.SessionGlass,
+        border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
+        shadowElevation = 6.dp
     ) {
-        Text(
-            text = stringResource(R.string.session_connecting),
-            fontSize = 13.sp,
-            color = RemotersColors.Ink,
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
-        )
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CircularProgressIndicator(
+                color = RemotersColors.Accent,
+                strokeWidth = 2.dp,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = stringResource(R.string.session_connecting),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.Medium,
+                color = RemotersColors.SessionGlassInk
+            )
+        }
     }
 }
 
@@ -56,41 +71,51 @@ internal fun SessionEndedCard(
 ) {
     Surface(
         modifier = modifier
-            .widthIn(max = 360.dp)
+            .widthIn(max = 340.dp)
             .padding(16.dp),
-        shape = RoundedCornerShape(14.dp),
-        color = RemotersColors.Canvas,
-        border = BorderStroke(1.dp, RemotersColors.Border)
+        shape = RoundedCornerShape(8.dp),
+        color = RemotersColors.SessionGlassPanel,
+        border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
+        shadowElevation = 10.dp
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
             Text(
                 text = stringResource(R.string.session_ended_title),
-                fontSize = 15.sp,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = RemotersColors.Ink
+                color = RemotersColors.SessionGlassInk
             )
             Spacer(Modifier.height(6.dp))
             Text(
                 text = errorMessage,
-                fontSize = 13.sp,
-                color = RemotersColors.Muted
+                fontSize = 12.sp,
+                color = RemotersColors.SessionGlassMuted
             )
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(14.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
             ) {
-                OutlinedButton(
-                    onClick = onClose,
-                    shape = RoundedCornerShape(10.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp),
-                    modifier = Modifier.wrapContentWidth()
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = RemotersColors.Accent,
+                    shadowElevation = 0.dp,
+                    modifier = Modifier
+                        .height(32.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onClose)
                 ) {
-                    Text(
-                        text = stringResource(R.string.action_close),
-                        fontSize = 13.sp,
-                        color = RemotersColors.Ink
-                    )
+                    Box(
+                        modifier = Modifier.padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_close),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                    }
                 }
             }
         }
@@ -110,7 +135,7 @@ internal fun SessionTelemetryRows(
     )
     TelemetryRow(
         stringResource(R.string.stat_rtt_loss),
-        "${formatMs(stats.rttMs)} · ${stats.lostPackets}"
+        "${formatMs(stats.rttMs)} / ${stats.lostPackets}"
     )
     TelemetryRow(
         stringResource(R.string.stat_fps),
@@ -127,15 +152,20 @@ internal fun SessionTelemetryRows(
 internal fun TelemetryRow(label: String, value: String) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        Text(text = label, fontSize = 11.sp, color = RemotersColors.Muted)
+        Text(
+            text = label,
+            fontSize = 11.sp,
+            color = RemotersColors.SessionGlassMuted
+        )
         Text(
             text = value,
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
-            color = RemotersColors.Ink
+            color = RemotersColors.SessionGlassInk
         )
     }
 }

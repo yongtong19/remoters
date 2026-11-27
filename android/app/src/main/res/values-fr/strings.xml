@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Remoters</string>
+    <string name="app_name">Remote.rs</string>
 
     <!-- Navigation & Top Bar -->
     <string name="tab_connect">Connexion</string>
@@ -127,4 +127,22 @@
     <string name="cd_switch_input_mode">Changer de mode d\'entrée</string>
     <string name="cd_expand_mouse_bar">Afficher les boutons de souris</string>
     <string name="cd_minimize_mouse_bar">Masquer les boutons de souris</string>
+
+    <!-- Advanced Options & Device Detail -->
+    <string name="advanced_options_title">Options avancées</string>
+    <string name="device_detail_address">Adresse</string>
+    <string name="device_detail_display">Écran</string>
+    <string name="device_not_sharing_hint">L\'appareil est en ligne mais ne partage pas son écran actuellement.</string>
+    <string name="device_offline_hint">L\'appareil est actuellement hors ligne.</string>
+    <string name="device_no_address_hint">L\'adresse de l\'hôte est indisponible pour cet appareil.</string>
+    <string name="device_view_only_badge">Lecture seule</string>
+    <string name="action_remove">Supprimer</string>
+
+    <!-- PC Virtual Keyboard -->
+    <string name="pc_keyboard_toggle">Clavier PC</string>
+    <string name="cd_pc_keyboard">Afficher/masquer le clavier virtuel PC</string>
+    <string name="cd_soft_keyboard">Ouvrir le clavier système</string>
+    <string name="pc_kb_fn_row">F1–F12</string>
+    <string name="pc_kb_ime_btn">ABC</string>
+    <string name="pc_kb_space">Espace</string>
 </resources>

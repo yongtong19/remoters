@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Remoters</string>
+    <string name="app_name">Remote.rs</string>
 
     <!-- Navigation & Top Bar -->
     <string name="tab_connect">连接</string>
@@ -127,4 +127,22 @@
     <string name="cd_switch_input_mode">切换输入模式</string>
     <string name="cd_expand_mouse_bar">展开鼠标按键栏</string>
     <string name="cd_minimize_mouse_bar">收起鼠标按键栏</string>
+
+    <!-- Advanced Options & Device Detail -->
+    <string name="advanced_options_title">高级选项</string>
+    <string name="device_detail_address">地址</string>
+    <string name="device_detail_display">显示器</string>
+    <string name="device_not_sharing_hint">设备在线，但当前未开启屏幕共享。</string>
+    <string name="device_offline_hint">设备当前离线。</string>
+    <string name="device_no_address_hint">该设备暂无可用的主机地址。</string>
+    <string name="device_view_only_badge">仅观看</string>
+    <string name="action_remove">移除</string>
+
+    <!-- PC Virtual Keyboard -->
+    <string name="pc_keyboard_toggle">PC 键盘</string>
+    <string name="cd_pc_keyboard">切换 PC 虚拟键盘</string>
+    <string name="cd_soft_keyboard">打开系统输入法</string>
+    <string name="pc_kb_fn_row">F1–F12</string>
+    <string name="pc_kb_ime_btn">输入法</string>
+    <string name="pc_kb_space">空格</string>
 </resources>

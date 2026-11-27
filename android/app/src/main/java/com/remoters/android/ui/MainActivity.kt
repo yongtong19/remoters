@@ -1,37 +1,34 @@
 package com.remoters.android.ui
 
+import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.CastConnected
-import androidx.compose.material.icons.rounded.Devices
-import androidx.compose.material.icons.rounded.Person
-import androidx.compose.material.icons.rounded.WifiFind
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.Icon
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -41,16 +38,23 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowCompat
 import com.remoters.android.R
 import com.remoters.android.i18n.AppLocale
 import com.remoters.android.i18n.AppLocaleManager
 import com.remoters.android.i18n.LocalizedAppContent
 import com.remoters.android.nativebridge.NativeBridge
+import com.remoters.android.session.ManagedSession
 import com.remoters.android.session.SessionLaunchRequest
 import com.remoters.android.session.SessionManager
 import com.remoters.android.ui.session.SessionActivity
@@ -60,17 +64,17 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private enum class HomeTab {
-    Connect,
     Devices,
-    Nearby,
+    Connect,
     Account
 }
 
+private val TopNavTabs = listOf(HomeTab.Devices, HomeTab.Connect)
+
 @Composable
 private fun HomeTab.labelText(): String = when (this) {
-    HomeTab.Connect -> stringResource(R.string.tab_connect)
     HomeTab.Devices -> stringResource(R.string.tab_devices)
-    HomeTab.Nearby -> stringResource(R.string.tab_nearby)
+    HomeTab.Connect -> stringResource(R.string.tab_connect)
     HomeTab.Account -> stringResource(R.string.tab_account)
 }
 
@@ -89,6 +93,7 @@ class MainActivity : ComponentActivity() {
             val currentLocale by AppLocaleManager.currentLocale.collectAsState()
             LocalizedAppContent(locale = currentLocale) {
                 RemotersTheme {
+                    SyncSystemBarsWithPalette()
                     RemotersMainScreen(
                         currentLocale = currentLocale,
                         onSelectLocale = { locale ->
@@ -109,7 +114,25 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SyncSystemBarsWithPalette() {
+    val colors = LocalRemotersColors.current
+    val view = LocalView.current
+    if (!view.isInEditMode) {
+        SideEffect {
+            val window = (view.context as? Activity)?.window ?: return@SideEffect
+            @Suppress("DEPRECATION")
+            window.statusBarColor = colors.sidebar.toArgb()
+            @Suppress("DEPRECATION")
+            window.navigationBarColor = colors.sidebar.toArgb()
+            WindowCompat.getInsetsController(window, view).apply {
+                isAppearanceLightStatusBars = !colors.isDark
+                isAppearanceLightNavigationBars = !colors.isDark
+            }
+        }
+    }
+}
+
 @Composable
 private fun RemotersMainScreen(
     currentLocale: AppLocale,
@@ -118,6 +141,7 @@ private fun RemotersMainScreen(
     initialCode: String = "",
     onOpenSession: (sessionId: String) -> Unit
 ) {
+    val colors = LocalRemotersColors.current
     val context = LocalContext.current
     val prefs = remember { AccountPreferences(context) }
     val nativeDisplaySize = remember(context) { detectNativeLandscapeSize(context) }
@@ -126,8 +150,16 @@ private fun RemotersMainScreen(
 
     val liveSessions by SessionManager.sessions.collectAsState()
 
-    var selectedTab by remember { mutableStateOf(HomeTab.Connect) }
     var accountSession by remember { mutableStateOf(prefs.load()) }
+    var selectedTab by remember {
+        mutableStateOf(
+            if (initialAddress.isBlank() && accountSession.token.isNotBlank()) {
+                HomeTab.Devices
+            } else {
+                HomeTab.Connect
+            }
+        )
+    }
 
     var address by remember { mutableStateOf(initialAddress.ifBlank { prefs.loadLastAddress() }) }
     var pairingCode by remember { mutableStateOf(initialCode) }
@@ -148,7 +180,6 @@ private fun RemotersMainScreen(
 
     var nearbyHosts by remember { mutableStateOf<List<NearbyHost>>(emptyList()) }
     var nearbyLoading by remember { mutableStateOf(false) }
-    var nearbyError by remember { mutableStateOf<String?>(null) }
 
     fun launchWithPreferences(
         targetAddress: String,
@@ -210,9 +241,9 @@ private fun RemotersMainScreen(
     }
 
     fun scanNearby() {
+        if (nearbyLoading) return
         scope.launch {
             nearbyLoading = true
-            nearbyError = null
             val result = withContext(Dispatchers.IO) {
                 runCatching {
                     NativeBridge.discoverNearby(1500)
@@ -222,61 +253,54 @@ private fun RemotersMainScreen(
                 )
             }
             result.onSuccess { nearbyHosts = it }
-                .onFailure { nearbyError = it.message ?: context.getString(R.string.err_lan_scan_failed) }
             nearbyLoading = false
         }
     }
 
+    fun signOut() {
+        prefs.clearAuth()
+        accountSession = accountSession.copy(
+            token = "",
+            userId = "",
+            username = "",
+            displayName = ""
+        )
+        devices = emptyList()
+    }
+
     LaunchedEffect(selectedTab, accountSession.token) {
-        if (selectedTab == HomeTab.Devices && accountSession.token.isNotBlank()) {
-            refreshDevices()
-        } else if (selectedTab == HomeTab.Nearby && nearbyHosts.isEmpty() && !nearbyLoading) {
-            scanNearby()
+        if (selectedTab == HomeTab.Devices) {
+            if (accountSession.token.isNotBlank()) {
+                refreshDevices()
+            }
+            if (nearbyHosts.isEmpty()) {
+                scanNearby()
+            }
         }
     }
 
     Scaffold(
-        containerColor = RemotersColors.Canvas,
+        containerColor = colors.canvas,
         topBar = {
-            Column {
-                TopAppBar(
-                    colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = RemotersColors.Canvas,
-                        titleContentColor = RemotersColors.Ink
-                    ),
-                    title = {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = stringResource(R.string.app_name),
-                                fontSize = 18.sp,
-                                fontWeight = FontWeight.SemiBold,
-                                color = RemotersColors.Ink
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = RemotersColors.Sidebar,
-                                border = BorderStroke(1.dp, RemotersColors.Border)
-                            ) {
-                                Text(
-                                    text = selectedTab.labelText(),
-                                    fontSize = 11.sp,
-                                    color = RemotersColors.Muted,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                                )
-                            }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(colors.sidebar)
+                    .statusBarsPadding()
+            ) {
+                MinimalTopBar(
+                    sessions = liveSessions,
+                    currentLocale = currentLocale,
+                    onSelectLocale = onSelectLocale,
+                    onGoHome = {
+                        if (selectedTab == HomeTab.Account) {
+                            selectedTab = HomeTab.Devices
                         }
                     },
-                    actions = {
-                        LanguagePickerPill(
-                            currentLocale = currentLocale,
-                            onSelectLocale = onSelectLocale,
-                            modifier = Modifier.padding(end = 12.dp)
-                        )
-                    }
-                )
-                HomeSessionTabStrip(
-                    sessions = liveSessions,
+                    onAddConnection = {
+                        connectError = null
+                        selectedTab = HomeTab.Connect
+                    },
                     onSelectSession = { session ->
                         SessionManager.switchTo(session.id)
                         onOpenSession(session.id)
@@ -285,42 +309,27 @@ private fun RemotersMainScreen(
                         SessionManager.closeSession(session.id)
                     }
                 )
+                HorizontalDivider(thickness = 1.dp, color = colors.border)
+                MinimalNavigationBar(
+                    selectedTab = selectedTab,
+                    onSelectTab = { selectedTab = it }
+                )
+                HorizontalDivider(thickness = 1.dp, color = colors.border)
             }
         },
         bottomBar = {
-            NavigationBar(
-                containerColor = RemotersColors.Sidebar,
-                tonalElevation = 0.dp
-            ) {
-                HomeTab.entries.forEach { tab ->
-                    val icon = when (tab) {
-                        HomeTab.Connect -> Icons.Rounded.CastConnected
-                        HomeTab.Devices -> Icons.Rounded.Devices
-                        HomeTab.Nearby -> Icons.Rounded.WifiFind
-                        HomeTab.Account -> Icons.Rounded.Person
-                    }
-                    val tabLabel = tab.labelText()
-                    NavigationBarItem(
-                        selected = selectedTab == tab,
-                        onClick = { selectedTab = tab },
-                        icon = { Icon(icon, contentDescription = tabLabel) },
-                        label = { Text(tabLabel, fontSize = 11.sp) },
-                        colors = NavigationBarItemDefaults.colors(
-                            selectedIconColor = RemotersColors.Accent,
-                            selectedTextColor = RemotersColors.Accent,
-                            indicatorColor = RemotersColors.AccentLight,
-                            unselectedIconColor = RemotersColors.Muted,
-                            unselectedTextColor = RemotersColors.Muted
-                        )
-                    )
-                }
-            }
+            AccountFooterBar(
+                session = accountSession,
+                selected = selectedTab == HomeTab.Account,
+                onClick = { selectedTab = HomeTab.Account },
+                onSignOut = { signOut() }
+            )
         }
     ) { padding ->
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(RemotersColors.Canvas)
+                .background(colors.canvas)
                 .padding(padding)
         ) {
             when (selectedTab) {
@@ -358,7 +367,27 @@ private fun RemotersMainScreen(
                     devices = devices,
                     loading = devicesLoading,
                     error = devicesError,
-                    onRefresh = { refreshDevices() },
+                    nearbyHosts = nearbyHosts,
+                    nativeDisplaySize = nativeDisplaySize,
+                    resolutionChoice = resolutionChoice,
+                    onResolutionChange = { choice ->
+                        resolutionChoice = choice
+                        prefs.saveResolutionChoice(choice.name)
+                    },
+                    codecPref = codecPref,
+                    onCodecChange = { codecPref = it },
+                    hdrEnabled = hdrEnabled,
+                    onHdrChange = { hdrEnabled = it },
+                    maxFps = maxFps,
+                    onFpsChange = { maxFps = it },
+                    bitrateMbps = bitrateMbps,
+                    onBitrateChange = { bitrateMbps = it },
+                    framePacingMode = framePacingMode,
+                    onFramePacingChange = { framePacingMode = it },
+                    onRefresh = {
+                        refreshDevices()
+                        scanNearby()
+                    },
                     onGoAccount = { selectedTab = HomeTab.Account },
                     onConnectDevice = { device ->
                         val hostAddr = device.hostAddress.orEmpty()
@@ -395,15 +424,8 @@ private fun RemotersMainScreen(
                                 devicesError = it.message ?: context.getString(R.string.err_remove_device)
                             }
                         }
-                    }
-                )
-
-                HomeTab.Nearby -> NearbyTab(
-                    hosts = nearbyHosts,
-                    loading = nearbyLoading,
-                    error = nearbyError,
-                    onScan = { scanNearby() },
-                    onSelectHost = { host ->
+                    },
+                    onSelectNearbyHost = { host ->
                         address = host.address
                         selectedHostTitle = host.hostName
                         selectedTab = HomeTab.Connect
@@ -420,16 +442,181 @@ private fun RemotersMainScreen(
                         accountSession = accountSession.copy(serverUrl = url)
                         prefs.saveServerUrl(url)
                     },
-                    onSignOut = {
-                        prefs.clearAuth()
-                        accountSession = accountSession.copy(
-                            token = "",
-                            userId = "",
-                            username = "",
-                            displayName = ""
-                        )
-                        devices = emptyList()
-                    }
+                    onSignOut = { signOut() }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MinimalTopBar(
+    sessions: List<ManagedSession>,
+    currentLocale: AppLocale,
+    onSelectLocale: (AppLocale) -> Unit,
+    onGoHome: () -> Unit,
+    onAddConnection: () -> Unit,
+    onSelectSession: (ManagedSession) -> Unit,
+    onCloseSession: (ManagedSession) -> Unit
+) {
+    val colors = LocalRemotersColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(46.dp)
+            .background(colors.sidebar)
+            .padding(horizontal = 16.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = stringResource(R.string.app_name),
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = (-0.2).sp,
+            color = colors.ink,
+            maxLines = 1,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable(onClick = onGoHome)
+                .padding(vertical = 2.dp)
+        )
+
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            if (sessions.isNotEmpty()) {
+                sessions.forEach { session ->
+                    SessionTabPill(
+                        session = session,
+                        selected = false,
+                        onClick = { onSelectSession(session) },
+                        onClose = { onCloseSession(session) }
+                    )
+                }
+                TopBarAddTabButton(onClick = onAddConnection)
+            }
+        }
+
+        LanguagePickerPill(
+            currentLocale = currentLocale,
+            onSelectLocale = onSelectLocale
+        )
+    }
+}
+
+@Composable
+private fun MinimalNavigationBar(
+    selectedTab: HomeTab,
+    onSelectTab: (HomeTab) -> Unit
+) {
+    val colors = LocalRemotersColors.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.canvas)
+            .padding(horizontal = 20.dp),
+        horizontalArrangement = Arrangement.spacedBy(22.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        TopNavTabs.forEach { tab ->
+            val selected = selectedTab == tab
+            Column(
+                modifier = Modifier
+                    .width(IntrinsicSize.Max)
+                    .clickable { onSelectTab(tab) }
+                    .padding(top = 11.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = tab.labelText(),
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (selected) colors.ink else colors.muted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(bottom = 9.dp)
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(2.dp)
+                        .background(if (selected) colors.ink else Color.Transparent)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AccountFooterBar(
+    session: SavedAccountSession,
+    selected: Boolean,
+    onClick: () -> Unit,
+    onSignOut: () -> Unit
+) {
+    val colors = LocalRemotersColors.current
+    val signedIn = session.token.isNotBlank()
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(colors.sidebar)
+            .navigationBarsPadding()
+    ) {
+        HorizontalDivider(thickness = 1.dp, color = colors.border)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(if (selected) colors.surfaceHover else colors.sidebar)
+                .clickable(onClick = onClick)
+                .padding(horizontal = 20.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            if (signedIn) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StatusDot(online = true, sharing = true, size = 6.dp)
+                    Text(
+                        text = "@${session.username.ifBlank { session.displayName }}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.ink,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Text(
+                    text = stringResource(R.string.action_sign_out),
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.muted,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onSignOut)
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                )
+            } else {
+                Text(
+                    text = stringResource(R.string.tab_account),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.muted
+                )
+                Text(
+                    text = stringResource(R.string.action_sign_in),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = colors.ink
                 )
             }
         }

@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">Remoters</string>
+    <string name="app_name">Remote.rs</string>
 
     <!-- Navigation & Top Bar -->
     <string name="tab_connect">연결</string>
@@ -127,4 +127,22 @@
     <string name="cd_switch_input_mode">입력 모드 전환</string>
     <string name="cd_expand_mouse_bar">마우스 버튼 표시</string>
     <string name="cd_minimize_mouse_bar">마우스 버튼 숨기기</string>
+
+    <!-- Advanced Options & Device Detail -->
+    <string name="advanced_options_title">고급 옵션</string>
+    <string name="device_detail_address">주소</string>
+    <string name="device_detail_display">디스플레이</string>
+    <string name="device_not_sharing_hint">기기가 온라인 상태이지만 현재 화면을 공유하고 있지 않습니다.</string>
+    <string name="device_offline_hint">기기가 현재 오프라인 상태입니다.</string>
+    <string name="device_no_address_hint">이 기기의 호스트 주소를 사용할 수 없습니다.</string>
+    <string name="device_view_only_badge">보기 전용</string>
+    <string name="action_remove">제거</string>
+
+    <!-- PC Virtual Keyboard -->
+    <string name="pc_keyboard_toggle">PC 키보드</string>
+    <string name="cd_pc_keyboard">PC 가상 키보드 전환</string>
+    <string name="cd_soft_keyboard">시스템 키보드 열기</string>
+    <string name="pc_kb_fn_row">F1–F12</string>
+    <string name="pc_kb_ime_btn">입력</string>
+    <string name="pc_kb_space">스페이스</string>
 </resources>
