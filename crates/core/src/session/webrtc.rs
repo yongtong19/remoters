@@ -620,6 +620,9 @@ struct HttpErrorBody<'a> {
     error: &'a str,
 }
 
+/// Optional read-only HTTP GET handler for `/api/debug/*` diagnostic endpoints.
+pub type DebugHttpHandler = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
+
 /// Lightweight HTTP/1.1 WebRTC signaling & static PWA server bound alongside QUIC on `ip:(port+1)`.
 pub struct WebRtcHttpServer {
     address: SocketAddrV4,
@@ -631,6 +634,15 @@ impl WebRtcHttpServer {
         address: SocketAddrV4,
         pairing_code: String,
         assets: &'static [WebRtcStaticAsset],
+    ) -> Result<(Self, mpsc::Receiver<IncomingWebRtcOffer>)> {
+        Self::bind_with_debug(address, pairing_code, assets, None)
+    }
+
+    pub fn bind_with_debug(
+        address: SocketAddrV4,
+        pairing_code: String,
+        assets: &'static [WebRtcStaticAsset],
+        debug_handler: Option<DebugHttpHandler>,
     ) -> Result<(Self, mpsc::Receiver<IncomingWebRtcOffer>)> {
         ensure!(
             network::is_allowed_ip(*address.ip()),
@@ -656,14 +668,23 @@ impl WebRtcHttpServer {
                 }
                 let expected = expected_code.clone();
                 let offers = offers_tx.clone();
+                let debug_handler = debug_handler.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |request| {
                         let expected = expected.clone();
                         let offers = offers.clone();
+                        let debug_handler = debug_handler.clone();
                         async move {
                             Ok::<_, Infallible>(
-                                handle_http_request(request, peer_addr, &expected, &offers, assets)
-                                    .await,
+                                handle_http_request(
+                                    request,
+                                    peer_addr,
+                                    &expected,
+                                    &offers,
+                                    assets,
+                                    debug_handler.as_ref(),
+                                )
+                                .await,
                             )
                         }
                     });
@@ -701,6 +722,7 @@ async fn handle_http_request(
     expected_code: &str,
     offers: &mpsc::Sender<IncomingWebRtcOffer>,
     assets: &'static [WebRtcStaticAsset],
+    debug_handler: Option<&DebugHttpHandler>,
 ) -> Response<Full<Bytes>> {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
@@ -712,6 +734,21 @@ async fn handle_http_request(
             Method::POST => handle_webrtc_offer(body, peer_address, expected_code, offers).await,
             _ => json_error_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed."),
         };
+    }
+
+    if method == Method::GET
+        && path.starts_with("/api/debug/")
+        && let Some(handler) = debug_handler
+        && let Some(payload) = handler(path)
+    {
+        let mut resp = Response::new(Full::new(Bytes::from(payload)));
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static(JSON_CONTENT_TYPE));
+        resp.headers_mut()
+            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        add_cors_headers(&mut resp);
+        return resp;
     }
 
     if method == Method::GET || method == Method::HEAD {
@@ -846,7 +883,10 @@ fn json_error_response(status: StatusCode, message: &str) -> Response<Full<Bytes
 
 #[cfg(test)]
 mod tests {
-    use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+    use std::{
+        net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+        sync::Arc,
+    };
 
     use bytes::Bytes;
     use http_body_util::{BodyExt, Full};
@@ -855,8 +895,9 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::{
-        PendingWebRtcPeer, WebRtcHttpServer, WebRtcOfferError, WebRtcOfferFormat,
-        WebRtcOfferResponse, WebRtcStaticAsset, offer_supports_codec, verify_pairing_code,
+        DebugHttpHandler, PendingWebRtcPeer, WebRtcHttpServer, WebRtcOfferError,
+        WebRtcOfferFormat, WebRtcOfferResponse, WebRtcStaticAsset, offer_supports_codec,
+        verify_pairing_code,
     };
     use crate::{
         network::Pairing,
@@ -1062,6 +1103,33 @@ mod tests {
         assert!(body.contains("active AV1 stream"));
 
         handler.await.unwrap();
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn webrtc_http_server_serves_debug_endpoints_and_404s_unknown_paths() {
+        let (pairing, _, _) = Pairing::identity().unwrap();
+        let debug_handler: DebugHttpHandler = Arc::new(|path| match path {
+            "/api/debug/stats" => Some(br#"{"active":false,"fps":0}"#.to_vec()),
+            _ => None,
+        });
+        let (server, _rx) = WebRtcHttpServer::bind_with_debug(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            pairing.code(),
+            TEST_ASSETS,
+            Some(debug_handler),
+        )
+        .expect("bind signaling server with debug");
+        let addr = server.address();
+
+        let (status, headers, body) = send_http(addr, Method::GET, "/api/debug/stats", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(headers.get(CONTENT_TYPE).unwrap(), "application/json");
+        assert_eq!(headers.get("cache-control").unwrap(), "no-store");
+        assert_eq!(body, r#"{"active":false,"fps":0}"#);
+
+        let (status, _, _) = send_http(addr, Method::GET, "/api/debug/unknown", "").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
         drop(server);
     }
 }

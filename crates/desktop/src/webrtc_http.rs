@@ -1,12 +1,15 @@
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    sync::Arc,
+};
 
 use remoters_core::{
     network::is_allowed_ip,
     session::{
         CODEC_BIT_H264, CODEC_BIT_HEVC, CodecPreference, DisplayPreference, StreamPreference,
         webrtc::{
-            IncomingWebRtcOffer, PendingWebRtcPeer, WebRtcHttpServer, WebRtcOfferError,
-            WebRtcOfferRequest, WebRtcStaticAsset, offer_supports_codec,
+            DebugHttpHandler, IncomingWebRtcOffer, PendingWebRtcPeer, WebRtcHttpServer,
+            WebRtcOfferError, WebRtcOfferRequest, WebRtcStaticAsset, offer_supports_codec,
         },
     },
     video::{Codec, Format},
@@ -55,7 +58,12 @@ pub fn start_signaling_server(
         return None;
     };
     let http_addr = SocketAddrV4::new(*quic_address.ip(), http_port);
-    match WebRtcHttpServer::bind(http_addr, pairing_code, STATIC_ASSETS) {
+    let debug_handler: DebugHttpHandler = Arc::new(|path| match path {
+        "/api/debug/stats" => Some(crate::debug::host_stats_json()),
+        "/api/debug/events" => Some(crate::debug::host_events_json()),
+        _ => None,
+    });
+    match WebRtcHttpServer::bind_with_debug(http_addr, pairing_code, STATIC_ASSETS, Some(debug_handler)) {
         Ok(pair) => Some(pair),
         Err(error) => {
             eprintln!(

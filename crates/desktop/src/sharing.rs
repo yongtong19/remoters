@@ -395,6 +395,7 @@ impl Host {
                                                             .set_embedded(embedded);
                                                         broadcast.trigger_immediate_idr(
                                                             Instant::now(),
+                                                            "cursor_mode",
                                                         );
                                                     }
                                                 }
@@ -1022,6 +1023,12 @@ impl ActiveBroadcast {
             media.encoder.bitrate_control().set_bps(Some(next_bps));
         }
         self.sync_pacer_bitrate(next_bps);
+        crate::debug::set_host_abr(
+            next_bps,
+            self.abr.ceiling_bps(),
+            self.abr.floor_bps(),
+            self.abr.manual_override_mbps(),
+        );
     }
 
     fn sync_pacer_bitrate(&self, target_bps: u32) {
@@ -1035,31 +1042,44 @@ impl ActiveBroadcast {
             PrivacyScreenGuard::activate,
         );
         if changed && self.media.is_some() {
-            self.trigger_immediate_idr(Instant::now());
+            self.trigger_immediate_idr(Instant::now(), "privacy_toggle");
         }
     }
 
-    fn trigger_immediate_idr(&mut self, now: Instant) {
+    fn trigger_immediate_idr(&mut self, now: Instant, reason: &'static str) {
         self.keyframes.record_immediate_idr(now);
         if let Some(media) = self.media.as_ref() {
             media.encoder.keyframe_trigger().request();
+            crate::debug::record_event("idr_trigger", format!("reason={reason} action=ForceIdr"));
         }
     }
 
-    fn apply_keyframe_action(&self, action: KeyframeAction) {
+    fn apply_keyframe_action(&self, action: KeyframeAction, reason: &'static str) {
         let Some(media) = self.media.as_ref() else {
             return;
         };
         match action {
             KeyframeAction::None => {}
-            KeyframeAction::ForceIdr => media.encoder.keyframe_trigger().request(),
-            KeyframeAction::LossRecovery => codec::request_loss_recovery(&media.encoder),
+            KeyframeAction::ForceIdr => {
+                media.encoder.keyframe_trigger().request();
+                crate::debug::record_event(
+                    "idr_trigger",
+                    format!("reason={reason} action=ForceIdr"),
+                );
+            }
+            KeyframeAction::LossRecovery => {
+                codec::request_loss_recovery(&media.encoder);
+                crate::debug::record_event(
+                    "idr_trigger",
+                    format!("reason={reason} action=LossRecovery"),
+                );
+            }
         }
     }
 
     fn flush_coalesced_keyframe(&mut self, now: Instant) {
         let action = self.keyframes.poll_pending(now);
-        self.apply_keyframe_action(action);
+        self.apply_keyframe_action(action, "coalesced_flush");
     }
 
     fn is_congested_minority_peer(&self, peer_id: u64, now: Instant) -> bool {
@@ -1108,7 +1128,7 @@ impl ActiveBroadcast {
         } else {
             self.keyframes.request_loss_recovery(now)
         };
-        self.apply_keyframe_action(action);
+        self.apply_keyframe_action(action, "peer_request");
     }
 
     fn poll_abr_and_recovery(&mut self, now: Instant) {
@@ -1120,14 +1140,17 @@ impl ActiveBroadcast {
         let multi_peer = self.peers.len() > 1;
         let backlog_threshold =
             abr_backlog_threshold_bytes(self.abr.applied_bps(), self.format.frames_per_second);
+        let mut debug_peers = Vec::with_capacity(self.peer_order.len());
 
         for peer_id in &self.peer_order {
             let Some(peer) = self.peers.get_mut(peer_id) else {
                 continue;
             };
-            if let Some(rx) = peer.transport_stats.as_ref()
-                && let Some(snapshot) = *rx.borrow()
-            {
+            let transport_snap = peer
+                .transport_stats
+                .as_ref()
+                .and_then(|rx| *rx.borrow());
+            if let Some(snapshot) = transport_snap {
                 if snapshot.stats.rtt > max_rtt {
                     max_rtt = snapshot.stats.rtt;
                 }
@@ -1159,8 +1182,29 @@ impl ActiveBroadcast {
                 peer.last_slow_recovery_at = Some(now);
                 slow_peer_ready_for_idr = true;
             }
+
+            let snap = transport_snap.unwrap_or_default();
+            debug_peers.push(crate::debug::DebugPeerInfo {
+                addr: peer.addr.to_string(),
+                transport: if peer.transport_stats.is_some() {
+                    "quic"
+                } else {
+                    "webrtc"
+                },
+                rtt_ms: snap.stats.rtt.as_secs_f64() * 1000.0,
+                min_rtt_ms: snap
+                    .min_rtt
+                    .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+                lost_packets: snap.stats.lost_packets,
+                congestion_events: snap.congestion_events,
+                datagram_backlog_bytes: snap.datagram_backlog_bytes,
+                queue_drops: peer.queue_drops,
+                transport_drops: tx_drops,
+                awaiting_keyframe: peer.awaiting_keyframe,
+            });
         }
 
+        crate::debug::update_host_peers(debug_peers);
         self.latest_max_rtt = max_rtt;
         if let Some(next_bps) = self.abr.update(signal, now) {
             self.apply_target_bitrate(next_bps);
@@ -1181,7 +1225,7 @@ impl ActiveBroadcast {
         }
         if slow_peer_ready_for_idr {
             let action = self.keyframes.request_idr_coalesced(now);
-            self.apply_keyframe_action(action);
+            self.apply_keyframe_action(action, "slow_peer");
         }
     }
 
@@ -1351,12 +1395,16 @@ impl ActiveBroadcast {
             },
         );
         self.sync_aux_peers();
+        crate::debug::record_event(
+            "peer_join",
+            format!("peer_id={peer_id} addr={addr} can_control={can_control}"),
+        );
         // New viewer join always requires a full random-access IDR immediately.
-        self.trigger_immediate_idr(Instant::now());
+        self.trigger_immediate_idr(Instant::now(), "peer_join");
     }
 
     fn remove_peer(&mut self, peer_id: u64) -> Option<(usize, bool)> {
-        self.peers.remove(&peer_id)?;
+        let removed = self.peers.remove(&peer_id)?;
         self.peer_order.retain(|&id| id != peer_id);
         let was_controller = if self.controller_id == Some(peer_id) {
             self.controller_id = None;
@@ -1365,6 +1413,14 @@ impl ActiveBroadcast {
             false
         };
         self.sync_aux_peers();
+        crate::debug::record_event(
+            "peer_leave",
+            format!(
+                "peer_id={peer_id} addr={} remaining={}",
+                removed.addr,
+                self.peers.len()
+            ),
+        );
         Some((self.peers.len(), was_controller))
     }
 
@@ -1430,8 +1486,9 @@ impl ActiveBroadcast {
         }
         if should_request_fanout_idr(total_peers, sent_count, dropped_count) {
             let action = self.keyframes.request_idr_coalesced(now);
-            self.apply_keyframe_action(action);
+            self.apply_keyframe_action(action, "fanout_drop");
         }
+        crate::debug::record_host_frame_fanout(bytes, is_keyframe, dropped_count);
         self.stats.record(
             bytes,
             is_keyframe,
@@ -1499,6 +1556,7 @@ async fn teardown_broadcast(
     let Some(mut broadcast) = active.take() else {
         return;
     };
+    crate::debug::clear_host_broadcast();
     let had_virtual_display = broadcast.virtual_display.is_some();
     // Restore local physical screens immediately before tearing down media and virtual display.
     drop(broadcast.privacy_screen.take());
@@ -1883,6 +1941,13 @@ fn finalize_broadcast(
     abr_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let abr = AbrController::new(format, initial_bitrate_mbps, Instant::now());
     let (pacer_bitrate_tx, _) = watch::channel(u64::from(abr.applied_bps()));
+    crate::debug::set_host_broadcast_started(
+        format,
+        abr.applied_bps(),
+        abr.ceiling_bps(),
+        abr.floor_bps(),
+        initial_bitrate_mbps,
+    );
     let mut broadcast = ActiveBroadcast {
         format,
         media: Some(BroadcastMedia {

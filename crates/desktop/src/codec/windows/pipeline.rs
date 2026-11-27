@@ -561,6 +561,35 @@ impl NativeEncoder {
             (gpu, backend, use_p010, CaptureBackend::Wgc(wgc))
         };
 
+        let encoder_info = match &backend {
+            EncoderBackend::Nvenc(nv) => {
+                let s = nv.config_summary();
+                crate::debug::DebugEncoderInfo {
+                    capture_backend: capture.name(),
+                    encoder_backend: backend.name(),
+                    api_version: Some(s.api_version.clone()),
+                    preset: s.preset,
+                    rc_mode: s.rc_mode,
+                    multipass: s.multipass,
+                    vbv_kb: s.vbv_kb,
+                    intra_refresh: s.intra_refresh,
+                    p010: s.p010,
+                }
+            }
+            EncoderBackend::Mft(_) => crate::debug::DebugEncoderInfo {
+                capture_backend: capture.name(),
+                encoder_backend: backend.name(),
+                api_version: None,
+                preset: "mft",
+                rc_mode: "vbr",
+                multipass: "off",
+                vbv_kb: super::mft_encoder::mft_vbv_buffer_bytes(bitrate, fps) / 1024,
+                intra_refresh: false,
+                p010: use_p010,
+            },
+        };
+        crate::debug::set_host_encoder_info(encoder_info);
+
         if log_enabled {
             eprintln!(
                 "[remoters:win] capture_backend={} encoder_backend={} codec={:?} hdr_requested={} p010={}",
@@ -782,10 +811,12 @@ impl NativeEncoder {
                 unreachable!()
             };
             if target_bitrate != self.active_bitrate {
-                if let Err(err) = nv.set_bitrate(target_bitrate)
-                    && self.log_enabled
-                {
-                    eprintln!("[remoters:win] nvenc set_bitrate failed: {err:#}");
+                match nv.set_bitrate(target_bitrate) {
+                    Ok(vbv_kb) => crate::debug::update_host_vbv_kb(vbv_kb),
+                    Err(err) if self.log_enabled => {
+                        eprintln!("[remoters:win] nvenc set_bitrate failed: {err:#}");
+                    }
+                    Err(_) => {}
                 }
                 self.active_bitrate = target_bitrate;
             }
@@ -812,7 +843,18 @@ impl NativeEncoder {
                     }
                 },
             )?;
-            let _ = last_info;
+            if emitted {
+                crate::debug::record_encoder_frame(
+                    last_info.bytes,
+                    force_keyframe
+                        || last_info.pic_type == super::nvenc_ffi::NV_ENC_PIC_TYPE_IDR,
+                    Some(last_info.avg_qp),
+                    encode_elapsed.as_secs_f64() * 1000.0,
+                    self.pending_cap_age_ms,
+                    self.pending_conv_ms,
+                    self.pending_is_keepalive,
+                );
+            }
         }
 
         self.keyframe = false;

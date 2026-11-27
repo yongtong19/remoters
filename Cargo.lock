@@ -5987,6 +5987,8 @@ dependencies = [
  "objc2",
  "remoters-core",
  "screencapturekit 12.0.0",
+ "serde",
+ "serde_json",
  "smallvec",
  "tokio",
  "windows 0.61.3",

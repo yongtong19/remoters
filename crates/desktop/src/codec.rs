@@ -267,6 +267,10 @@ impl AbrController {
         self.applied_bps
     }
 
+    pub fn manual_override_mbps(&self) -> Option<u16> {
+        self.manual_cap_bps.map(|bps| (bps / 1_000_000) as u16)
+    }
+
     #[cfg(test)]
     pub fn manual_cap_bps(&self) -> Option<u32> {
         self.manual_cap_bps

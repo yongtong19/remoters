@@ -15,6 +15,7 @@ pub(crate) struct StartupOptions {
     pub(crate) privacy_screen: bool,
     pub(crate) invite_file: Option<std::path::PathBuf>,
     pub(crate) account_server: Option<String>,
+    pub(crate) debug_log: Option<std::path::PathBuf>,
 }
 
 impl StartupOptions {
@@ -73,6 +74,14 @@ impl StartupOptions {
                     options.account_server =
                         arg.strip_prefix("--account-server=").map(ToOwned::to_owned);
                 }
+                "--debug-log" => {
+                    options.debug_log = args.next().map(|v| std::path::PathBuf::from(v.as_ref()));
+                }
+                _ if arg.starts_with("--debug-log=") => {
+                    options.debug_log = arg
+                        .strip_prefix("--debug-log=")
+                        .map(std::path::PathBuf::from);
+                }
                 _ => {}
             }
         }
@@ -104,6 +113,7 @@ mod tests {
             "single",
             "--bind",
             "192.168.1.50:48000",
+            "--debug-log=/tmp/remoters-host.log",
         ]);
         assert!(parsed.share);
         assert!(parsed.privacy_screen);
@@ -111,6 +121,10 @@ mod tests {
         assert_eq!(parsed.control_mode, HostControlMode::SingleController);
         assert_eq!(parsed.bind_ip, Some(Ipv4Addr::new(192, 168, 1, 50)));
         assert_eq!(parsed.bind_port, Some(48000));
+        assert_eq!(
+            parsed.debug_log,
+            Some(std::path::PathBuf::from("/tmp/remoters-host.log"))
+        );
     }
 }
 

@@ -10,6 +10,7 @@ mod app;
 mod audio;
 mod clipboard;
 mod codec;
+mod debug;
 mod gamepad;
 mod i18n;
 mod metrics;
@@ -37,6 +38,7 @@ fn main() {
         return;
     }
     let startup = std::rc::Rc::new(app::StartupOptions::from_args());
+    debug::init_logging(startup.debug_log.as_deref());
     Application::new()
         .with_assets(app::DesktopAssets)
         .run(move |app: &mut App| {
