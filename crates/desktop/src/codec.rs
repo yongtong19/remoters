@@ -1,6 +1,9 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, ensure};
@@ -29,6 +32,22 @@ pub use windows::{CursorDetector, Decoder, Encoder};
 const FPS: u16 = 60;
 const MAX_FPS: u16 = 120;
 
+pub const MIN_BITRATE_MBPS: u16 = 5;
+pub const MAX_BITRATE_MBPS: u16 = 150;
+pub const MIN_BITRATE_BPS: u32 = 5_000_000;
+pub const MAX_BITRATE_BPS: u32 = 150_000_000;
+
+/// Polling cadence for host-side Adaptive Bitrate (ABR).
+pub const ABR_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const ABR_BACKOFF_COOLDOWN: Duration = Duration::from_millis(200);
+const ABR_RECOVERY_HOLD: Duration = Duration::from_secs(1);
+const ABR_BACKOFF_NUM: f64 = 85.0;
+const ABR_BACKOFF_DEN: f64 = 100.0;
+const ABR_RECOVERY_RATE_PER_SEC: f64 = 0.05;
+const ABR_MIN_APPLY_STEP_BPS: u32 = 250_000;
+const ABR_RTT_INFLATION_MIN: Duration = Duration::from_millis(15);
+const ABR_MIN_RTT_WINDOW: Duration = Duration::from_secs(15);
+
 #[derive(Clone)]
 pub struct BitrateControl(Arc<AtomicU32>);
 
@@ -37,15 +56,310 @@ impl BitrateControl {
         Self(raw)
     }
 
+    #[allow(dead_code)]
     pub fn set(&self, mbps: Option<u16>) {
         self.0
             .store(encode_bitrate_override(mbps), Ordering::Release);
+    }
+
+    pub fn set_bps(&self, bps: Option<u32>) {
+        self.0.store(encode_bitrate_bps(bps), Ordering::Release);
     }
 
     #[allow(dead_code)]
     pub fn raw(&self) -> Arc<AtomicU32> {
         self.0.clone()
     }
+}
+
+/// Triggers encoder loss recovery: prefers non-IDR reference invalidation or
+/// intra-refresh wave where supported (NVENC on Windows), falling back to IDR.
+pub fn request_loss_recovery(encoder: &Encoder) {
+    #[cfg(target_os = "windows")]
+    {
+        encoder.keyframe_trigger().request_loss_recovery();
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        encoder.keyframe_trigger().request();
+    }
+}
+
+/// Two-window per-peer baseline minimum RTT tracker used by host ABR to detect
+/// queueing/bufferbloat delay inflation while adapting to route changes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PeerRttBaseline {
+    baseline_min: Option<Duration>,
+    window_min: Option<Duration>,
+    window_started: Option<Instant>,
+}
+
+impl PeerRttBaseline {
+    pub fn observe_is_inflated(&mut self, rtt: Duration, now: Instant) -> bool {
+        if rtt.is_zero() {
+            return false;
+        }
+        match self.window_started {
+            None => {
+                self.baseline_min = Some(rtt);
+                self.window_min = Some(rtt);
+                self.window_started = Some(now);
+                return false;
+            }
+            Some(started) if now.saturating_duration_since(started) >= ABR_MIN_RTT_WINDOW => {
+                self.baseline_min = self.window_min.or(Some(rtt));
+                self.window_min = Some(rtt);
+                self.window_started = Some(now);
+            }
+            Some(_) => {}
+        }
+        let min_rtt = self.baseline_min.map_or(rtt, |prev| prev.min(rtt));
+        self.baseline_min = Some(min_rtt);
+        self.window_min = Some(self.window_min.map_or(rtt, |prev| prev.min(rtt)));
+
+        let delta = rtt.saturating_sub(min_rtt);
+        let threshold = ABR_RTT_INFLATION_MIN.max(min_rtt / 2);
+        delta >= threshold
+    }
+
+    #[cfg(test)]
+    pub fn baseline_min(&self) -> Option<Duration> {
+        self.baseline_min
+    }
+}
+
+/// Aggregated congestion signals sampled across active viewers for one ABR tick.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AbrSignal {
+    pub rtt_inflated: bool,
+    pub lost_packets_delta: u64,
+    pub queue_drops_delta: u64,
+}
+
+impl AbrSignal {
+    pub const fn is_congested(&self) -> bool {
+        self.rtt_inflated || self.lost_packets_delta > 0 || self.queue_drops_delta > 0
+    }
+}
+
+/// Host-side Adaptive Bitrate controller.
+///
+/// Reacts quickly (~0.85x within ~200 ms) to RTT inflation, packet loss deltas,
+/// or per-peer queue drops, and recovers slowly (~+5%/s after a brief stability
+/// hold) bounded between [`MIN_BITRATE_BPS`] and the format target or manual
+/// user bitrate ceiling.
+#[derive(Clone, Debug)]
+pub struct AbrController {
+    floor_bps: u32,
+    auto_target_bps: u32,
+    manual_cap_bps: Option<u32>,
+    current_bps: f64,
+    applied_bps: u32,
+    last_tick_at: Instant,
+    last_backoff_at: Option<Instant>,
+    last_congestion_at: Option<Instant>,
+}
+
+impl AbrController {
+    pub fn new(format: Format, manual_override_mbps: Option<u16>, now: Instant) -> Self {
+        let auto_target_bps = target_bitrate(format).clamp(MIN_BITRATE_BPS, MAX_BITRATE_BPS);
+        let manual_cap_bps = manual_override_mbps
+            .map(|m| u32::from(m.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS)) * 1_000_000);
+        let initial_bps = manual_cap_bps.unwrap_or(auto_target_bps);
+        Self {
+            floor_bps: MIN_BITRATE_BPS,
+            auto_target_bps,
+            manual_cap_bps,
+            current_bps: f64::from(initial_bps),
+            applied_bps: initial_bps,
+            last_tick_at: now,
+            last_backoff_at: None,
+            last_congestion_at: None,
+        }
+    }
+
+    pub fn ceiling_bps(&self) -> u32 {
+        self.manual_cap_bps.unwrap_or(self.auto_target_bps)
+    }
+
+    pub fn floor_bps(&self) -> u32 {
+        self.floor_bps.min(self.ceiling_bps())
+    }
+
+    #[cfg(test)]
+    pub fn current_bps(&self) -> u32 {
+        self.current_bps.round() as u32
+    }
+
+    pub fn applied_bps(&self) -> u32 {
+        self.applied_bps
+    }
+
+    #[cfg(test)]
+    pub fn manual_cap_bps(&self) -> Option<u32> {
+        self.manual_cap_bps
+    }
+
+    /// Applies a viewer/user manual bitrate override (`Some(mbps)`) as the ABR
+    /// ceiling, or clears it (`None`) to return to the format auto target.
+    /// Returns the immediate bitrate (bps) to push to `BitrateControl`.
+    pub fn set_manual_override(&mut self, mbps: Option<u16>, now: Instant) -> u32 {
+        self.last_tick_at = now;
+        match mbps {
+            Some(mbps) => {
+                let cap = u32::from(mbps.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS)) * 1_000_000;
+                self.manual_cap_bps = Some(cap);
+                self.current_bps = f64::from(cap);
+                self.applied_bps = cap;
+                self.last_congestion_at = None;
+                self.last_backoff_at = None;
+                cap
+            }
+            None => {
+                self.manual_cap_bps = None;
+                let ceiling = self.ceiling_bps();
+                let floor = self.floor_bps();
+                let recently_congested = self
+                    .last_congestion_at
+                    .is_some_and(|t| now.saturating_duration_since(t) < ABR_RECOVERY_HOLD);
+                let next = if recently_congested {
+                    (self.current_bps.round() as u32).clamp(floor, ceiling)
+                } else {
+                    ceiling
+                };
+                self.current_bps = f64::from(next);
+                self.applied_bps = next;
+                next
+            }
+        }
+    }
+
+    /// Advances the ABR state machine for one poll interval and returns
+    /// `Some(new_bps)` whenever the encoder bitrate should be updated.
+    pub fn update(&mut self, signal: AbrSignal, now: Instant) -> Option<u32> {
+        let dt = now.saturating_duration_since(self.last_tick_at);
+        self.last_tick_at = now;
+        let floor = self.floor_bps();
+        let ceiling = self.ceiling_bps();
+
+        if signal.is_congested() {
+            self.last_congestion_at = Some(now);
+            let cooldown_elapsed = self
+                .last_backoff_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= ABR_BACKOFF_COOLDOWN);
+            if !cooldown_elapsed {
+                return None;
+            }
+            let backed_off = ((self.current_bps * ABR_BACKOFF_NUM / ABR_BACKOFF_DEN).round()
+                as u32)
+                .clamp(floor, ceiling);
+            self.current_bps = f64::from(backed_off);
+            self.last_backoff_at = Some(now);
+            if backed_off != self.applied_bps {
+                self.applied_bps = backed_off;
+                return Some(backed_off);
+            }
+            return None;
+        }
+
+        if self
+            .last_congestion_at
+            .is_some_and(|t| now.saturating_duration_since(t) < ABR_RECOVERY_HOLD)
+        {
+            return None;
+        }
+
+        if (self.current_bps.round() as u32) < ceiling && !dt.is_zero() {
+            let growth = 1.0 + ABR_RECOVERY_RATE_PER_SEC * dt.as_secs_f64();
+            self.current_bps = (self.current_bps * growth).min(f64::from(ceiling));
+            let candidate = (self.current_bps.round() as u32).clamp(floor, ceiling);
+            if candidate != self.applied_bps
+                && (candidate == ceiling
+                    || candidate.abs_diff(self.applied_bps) >= ABR_MIN_APPLY_STEP_BPS)
+            {
+                self.applied_bps = candidate;
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+/// Strategy chosen for a non-join packet-loss recovery request on hardware
+/// encoders that support reference-picture invalidation or intra-refresh waves.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum LossRecoveryAction {
+    InvalidateRefFrames,
+    IntraRefreshWave,
+    ForceIdr,
+}
+
+/// Escalates repeated soft loss-recovery attempts to a hard `FORCEIDR` fallback
+/// so a decoder that genuinely lost its DPB never stays corrupted.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct LossRecoveryPolicy {
+    last_soft_recovery: Option<Instant>,
+    consecutive_soft: u8,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+impl LossRecoveryPolicy {
+    const ESCALATION_WINDOW: Duration = Duration::from_millis(600);
+    const MAX_SOFT_ATTEMPTS: u8 = 2;
+
+    pub(crate) fn decide(
+        &mut self,
+        now: Instant,
+        supports_rpi: bool,
+        supports_intra_refresh: bool,
+    ) -> LossRecoveryAction {
+        if self
+            .last_soft_recovery
+            .is_some_and(|t| now.saturating_duration_since(t) > Self::ESCALATION_WINDOW)
+        {
+            self.consecutive_soft = 0;
+        }
+        if self.consecutive_soft >= Self::MAX_SOFT_ATTEMPTS {
+            self.record_idr();
+            return LossRecoveryAction::ForceIdr;
+        }
+        if supports_rpi {
+            self.consecutive_soft += 1;
+            self.last_soft_recovery = Some(now);
+            LossRecoveryAction::InvalidateRefFrames
+        } else if supports_intra_refresh {
+            self.consecutive_soft += 1;
+            self.last_soft_recovery = Some(now);
+            LossRecoveryAction::IntraRefreshWave
+        } else {
+            self.record_idr();
+            LossRecoveryAction::ForceIdr
+        }
+    }
+
+    pub(crate) fn record_idr(&mut self) {
+        self.consecutive_soft = 0;
+        self.last_soft_recovery = None;
+    }
+}
+
+/// Computes capture-to-encode-complete host latency in microseconds from 100ns
+/// QPC timestamps, floored at `encode_us` to avoid under-reporting on clock edge
+/// cases.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn host_latency_us_from_100ns(
+    encode_complete_100ns: i64,
+    capture_arrived_100ns: i64,
+    encode_us: u32,
+) -> u32 {
+    let delta_us = (encode_complete_100ns
+        .saturating_sub(capture_arrived_100ns)
+        .max(0)
+        / 10)
+        .min(i64::from(u32::MAX)) as u32;
+    delta_us.max(encode_us)
 }
 
 #[derive(Clone)]
@@ -161,11 +475,37 @@ pub fn downscale_cursor_rgba(
 }
 
 pub(crate) fn encode_bitrate_override(mbps: Option<u16>) -> u32 {
-    mbps.map_or(0, |m| u32::from(m.clamp(5, 150)))
+    mbps.map_or(0, |m| {
+        u32::from(m.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS))
+    })
 }
 
+pub(crate) fn encode_bitrate_bps(bps: Option<u32>) -> u32 {
+    bps.map_or(0, |b| b.clamp(MIN_BITRATE_BPS, MAX_BITRATE_BPS))
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 pub(crate) fn decode_bitrate_override(raw: u32) -> Option<u16> {
-    u16::try_from(raw).ok().filter(|&m| m > 0)
+    if raw == 0 {
+        None
+    } else if raw >= 1_000_000 {
+        let mbps = ((u64::from(raw) + 500_000) / 1_000_000)
+            .clamp(u64::from(MIN_BITRATE_MBPS), u64::from(MAX_BITRATE_MBPS));
+        Some(mbps as u16)
+    } else {
+        u16::try_from(raw).ok().filter(|&m| m > 0)
+    }
+}
+
+#[cfg_attr(target_os = "linux", allow(dead_code))]
+pub(crate) fn effective_bitrate_from_raw(format: Format, raw: u32) -> u32 {
+    if raw == 0 {
+        target_bitrate(format)
+    } else if raw >= 1_000_000 {
+        raw.clamp(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
+    } else {
+        effective_bitrate(format, u16::try_from(raw).ok())
+    }
 }
 
 pub fn supports_av1_encode() -> bool {
@@ -696,5 +1036,270 @@ mod tests {
         assert_eq!((uw, uh, uhx, uhy), (4, 4, 2, 2));
         let uidx = (3 * 4 + 3) * 4;
         assert_eq!(&up[uidx..uidx + 4], &[10, 11, 12, 255]);
+    }
+
+    #[test]
+    fn bitrate_raw_encoding_supports_exact_bps_and_legacy_mbps() {
+        let format = virtual_format_with(2560, 1440, 60, Codec::Hevc).unwrap();
+        assert_eq!(super::effective_bitrate_from_raw(format, 0), 35_000_000);
+        assert_eq!(
+            super::effective_bitrate_from_raw(format, super::encode_bitrate_override(Some(25))),
+            25_000_000
+        );
+        let raw_bps = super::encode_bitrate_bps(Some(17_350_000));
+        assert_eq!(
+            super::effective_bitrate_from_raw(format, raw_bps),
+            17_350_000
+        );
+        // Legacy Mbps decoder rounds bps cleanly for Linux callers.
+        assert_eq!(super::decode_bitrate_override(raw_bps), Some(17));
+        assert_eq!(
+            super::decode_bitrate_override(super::encode_bitrate_bps(Some(17_600_000))),
+            Some(18)
+        );
+        assert_eq!(
+            super::effective_bitrate_from_raw(format, super::encode_bitrate_bps(Some(1_000_000))),
+            super::MIN_BITRATE_BPS
+        );
+        assert_eq!(
+            super::effective_bitrate_from_raw(format, super::encode_bitrate_bps(Some(250_000_000))),
+            super::MAX_BITRATE_BPS
+        );
+    }
+
+    #[test]
+    fn abr_backs_off_quickly_recovers_slowly_and_clamps_floor_and_ceiling() {
+        use std::time::{Duration, Instant};
+
+        let format = virtual_format_with(3840, 2160, 60, Codec::Hevc).unwrap(); // 50 Mbps target
+        let t0 = Instant::now();
+        let mut abr = super::AbrController::new(format, None, t0);
+        assert_eq!(abr.ceiling_bps(), 50_000_000);
+        assert_eq!(abr.applied_bps(), 50_000_000);
+
+        // Loss event at t+200ms triggers immediate 0.85x backoff (50 -> 42.5 Mbps).
+        let t1 = t0 + Duration::from_millis(200);
+        let next = abr.update(
+            super::AbrSignal {
+                lost_packets_delta: 2,
+                ..Default::default()
+            },
+            t1,
+        );
+        assert_eq!(next, Some(42_500_000));
+        assert_eq!(abr.applied_bps(), 42_500_000);
+
+        // A second congestion tick inside the 200ms cooldown does not double-drop.
+        let t1_fast = t1 + Duration::from_millis(50);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    queue_drops_delta: 1,
+                    ..Default::default()
+                },
+                t1_fast,
+            ),
+            None
+        );
+        assert_eq!(abr.applied_bps(), 42_500_000);
+
+        // Repeated congestion ticks every 200ms drive bitrate down to the 5 Mbps floor and clamp.
+        let mut now = t1;
+        for _ in 0..30 {
+            now += Duration::from_millis(200);
+            abr.update(
+                super::AbrSignal {
+                    rtt_inflated: true,
+                    ..Default::default()
+                },
+                now,
+            );
+        }
+        assert_eq!(abr.applied_bps(), super::MIN_BITRATE_BPS);
+        assert_eq!(abr.current_bps(), super::MIN_BITRATE_BPS);
+
+        // Further congestion at the floor stays clamped and does not emit redundant updates.
+        now += Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    lost_packets_delta: 5,
+                    ..Default::default()
+                },
+                now,
+            ),
+            None
+        );
+        assert_eq!(abr.applied_bps(), super::MIN_BITRATE_BPS);
+
+        // Clean ticks during the 1s stability hold do not ramp prematurely.
+        let congestion_end = now;
+        for _ in 0..4 {
+            now += Duration::from_millis(200);
+            assert_eq!(abr.update(super::AbrSignal::default(), now), None);
+        }
+        assert_eq!(abr.applied_bps(), super::MIN_BITRATE_BPS);
+
+        // After stability hold, clean ticks ramp slowly (~+5%/s).
+        now = congestion_end + Duration::from_secs(1);
+        let _ = abr.update(super::AbrSignal::default(), now);
+        let before_ramp = abr.current_bps();
+        for _ in 0..5 {
+            now += Duration::from_millis(200);
+            let _ = abr.update(super::AbrSignal::default(), now);
+        }
+        let after_1s = abr.current_bps();
+        assert!(
+            after_1s > before_ramp && after_1s <= (before_ramp as f64 * 1.08) as u32,
+            "expected ~+5%/s slow recovery, got {before_ramp} -> {after_1s}"
+        );
+
+        // Prolonged clean link recovers smoothly and clamps at the 50 Mbps auto ceiling.
+        for _ in 0..400 {
+            now += Duration::from_millis(200);
+            let _ = abr.update(super::AbrSignal::default(), now);
+        }
+        assert_eq!(abr.applied_bps(), 50_000_000);
+        assert_eq!(abr.current_bps(), 50_000_000);
+    }
+
+    #[test]
+    fn abr_respects_manual_bitrate_override_as_ceiling() {
+        use std::time::{Duration, Instant};
+
+        let format = virtual_format_with(3840, 2160, 60, Codec::Hevc).unwrap(); // 50 Mbps auto
+        let t0 = Instant::now();
+        let mut abr = super::AbrController::new(format, Some(20), t0);
+        assert_eq!(abr.manual_cap_bps(), Some(20_000_000));
+        assert_eq!(abr.ceiling_bps(), 20_000_000);
+        assert_eq!(abr.applied_bps(), 20_000_000);
+
+        // Clean link must never exceed the 20 Mbps user cap.
+        let mut now = t0;
+        for _ in 0..50 {
+            now += Duration::from_millis(200);
+            assert_eq!(abr.update(super::AbrSignal::default(), now), None);
+        }
+        assert_eq!(abr.applied_bps(), 20_000_000);
+
+        // Congestion still backs off below the user cap to protect latency.
+        now += Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    queue_drops_delta: 1,
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(17_000_000)
+        );
+
+        // Recovery climbs back up to the 20 Mbps user cap and stops there.
+        for _ in 0..50 {
+            now += Duration::from_millis(200);
+            let _ = abr.update(super::AbrSignal::default(), now);
+        }
+        assert_eq!(abr.applied_bps(), 20_000_000);
+
+        // Raising the manual override to 80 Mbps takes effect immediately.
+        now += Duration::from_millis(200);
+        assert_eq!(abr.set_manual_override(Some(80), now), 80_000_000);
+        assert_eq!(abr.ceiling_bps(), 80_000_000);
+
+        // Returning to Auto restores the 50 Mbps format ceiling.
+        now += Duration::from_millis(200);
+        assert_eq!(abr.set_manual_override(None, now), 50_000_000);
+        assert_eq!(abr.manual_cap_bps(), None);
+        assert_eq!(abr.ceiling_bps(), 50_000_000);
+    }
+
+    #[test]
+    fn peer_rtt_baseline_detects_inflation_and_rebaselines_on_route_shift() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut baseline = super::PeerRttBaseline::default();
+        // Zero RTT sample is ignored.
+        assert!(!baseline.observe_is_inflated(Duration::ZERO, t0));
+        assert_eq!(baseline.baseline_min(), None);
+
+        // Establish 4ms LAN baseline; small jitter (10ms) does not false-trigger.
+        assert!(!baseline.observe_is_inflated(Duration::from_millis(4), t0));
+        assert!(
+            !baseline
+                .observe_is_inflated(Duration::from_millis(10), t0 + Duration::from_millis(200))
+        );
+
+        // +15ms bufferbloat spike (4 -> 20ms) triggers inflation.
+        assert!(
+            baseline
+                .observe_is_inflated(Duration::from_millis(20), t0 + Duration::from_millis(400))
+        );
+
+        // After the 15s window rolls over on a permanently higher-RTT path (25ms),
+        // the baseline adapts so steady 25ms is no longer flagged as congested.
+        let t_shift = t0 + Duration::from_secs(16);
+        let _ = baseline.observe_is_inflated(Duration::from_millis(25), t_shift);
+        let t_settled = t_shift + Duration::from_secs(16);
+        assert!(!baseline.observe_is_inflated(Duration::from_millis(25), t_settled));
+        assert_eq!(baseline.baseline_min(), Some(Duration::from_millis(25)));
+    }
+
+    #[test]
+    fn loss_recovery_policy_prefers_rpi_then_ir_and_escalates_to_idr() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        let mut policy = super::LossRecoveryPolicy::default();
+
+        // When RPI is supported, first two rapid loss events use RPI, third escalates to IDR.
+        assert_eq!(
+            policy.decide(t0, true, true),
+            super::LossRecoveryAction::InvalidateRefFrames
+        );
+        assert_eq!(
+            policy.decide(t0 + Duration::from_millis(150), true, true),
+            super::LossRecoveryAction::InvalidateRefFrames
+        );
+        assert_eq!(
+            policy.decide(t0 + Duration::from_millis(300), true, true),
+            super::LossRecoveryAction::ForceIdr
+        );
+
+        // Without RPI, intra-refresh wave is preferred before escalating to IDR.
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(
+            policy.decide(t1, false, true),
+            super::LossRecoveryAction::IntraRefreshWave
+        );
+        assert_eq!(
+            policy.decide(t1 + Duration::from_millis(150), false, true),
+            super::LossRecoveryAction::IntraRefreshWave
+        );
+        assert_eq!(
+            policy.decide(t1 + Duration::from_millis(300), false, true),
+            super::LossRecoveryAction::ForceIdr
+        );
+
+        // When neither RPI nor IR is supported, always falls back to IDR.
+        assert_eq!(
+            policy.decide(t1 + Duration::from_secs(2), false, false),
+            super::LossRecoveryAction::ForceIdr
+        );
+    }
+
+    #[test]
+    fn host_latency_from_100ns_measures_capture_to_encode_complete() {
+        // 3.5ms capture-to-encode (35,000 * 100ns) with 1.2ms encode -> 3500us.
+        assert_eq!(
+            super::host_latency_us_from_100ns(1_035_000, 1_000_000, 1_200),
+            3_500
+        );
+        // Clock skew / keepalive where delta < encode_us floors at encode_us.
+        assert_eq!(
+            super::host_latency_us_from_100ns(1_000_000, 1_005_000, 1_200),
+            1_200
+        );
     }
 }

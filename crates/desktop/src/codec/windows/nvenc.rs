@@ -5,7 +5,11 @@
 //! and configures Sunshine-grade ultra-low-latency CBR + single-frame VBV +
 //! periodic intra refresh with live `NvEncReconfigureEncoder` bitrate updates.
 
-use std::ffi::{CStr, c_void};
+use std::{
+    collections::VecDeque,
+    ffi::{CStr, c_void},
+    time::Instant,
+};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use gpui::{ID3D11Device, ID3D11Texture2D};
@@ -13,6 +17,7 @@ use remoters_core::video::Codec;
 use windows_core::Interface;
 
 use super::nvenc_ffi::*;
+use crate::codec::{LossRecoveryAction, LossRecoveryPolicy};
 
 type PfnGetMaxSupportedVersion = unsafe extern "system" fn(*mut u32) -> NvencStatus;
 type PfnCreateInstance = unsafe extern "system" fn(*mut NV_ENCODE_API_FUNCTION_LIST) -> NvencStatus;
@@ -155,14 +160,21 @@ pub(super) struct NvencEncoder {
     init_params: NV_ENC_INITIALIZE_PARAMS,
     _device: ID3D11Device,
     lib: NvencLibrary,
+    codec: Codec,
     width: u32,
     height: u32,
     fps: u32,
     use_p010: bool,
     buffer_format: u32,
     supports_dyn_bitrate: bool,
-    #[allow(dead_code)]
     supports_ref_pic_invalidation: bool,
+    supports_intra_refresh: bool,
+    base_ir_period: u32,
+    base_ir_cnt: u32,
+    ir_wave_remaining: u32,
+    recent_timestamps: VecDeque<u64>,
+    recovery_policy: LossRecoveryPolicy,
+    log_enabled: bool,
     frame_idx: u32,
 }
 
@@ -342,12 +354,14 @@ impl NvencEncoder {
         let lib = NvencLibrary::load()?;
         let encoder = open_d3d11_session(&lib, device)?;
 
+        let (ir_period, ir_cnt) = nvenc_intra_refresh_params(fps);
         let init_result = (|| -> Result<(
             Box<NV_ENC_CONFIG>,
             NV_ENC_INITIALIZE_PARAMS,
             *mut c_void,
             bool,
             u32,
+            bool,
             bool,
             bool,
         )> {
@@ -468,14 +482,15 @@ impl NvencEncoder {
             rc.flags &= !RC_FLAG_ENABLE_LOOKAHEAD;
             rc.flags |= RC_FLAG_ZERO_REORDER_DELAY;
 
-            let (ir_period, ir_cnt) = nvenc_intra_refresh_params(fps);
-
             match codec {
                 Codec::H264 => {
                     encode_config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
                     let h264 = unsafe { &mut encode_config.encodeCodecConfig.h264Config };
                     h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
                     h264.chromaFormatIDC = 1;
+                    if supports_ref_pic_invalidation {
+                        h264.maxNumRefFrames = h264.maxNumRefFrames.max(4);
+                    }
                     h264.flags |= H264_FLAG_REPEAT_SPSPPS;
                     h264.flags &= !H264_FLAG_ENABLE_FILLER;
                     if caps_intra_refresh {
@@ -502,6 +517,9 @@ impl NvencEncoder {
                     };
                     let hevc = unsafe { &mut encode_config.encodeCodecConfig.hevcConfig };
                     hevc.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+                    if supports_ref_pic_invalidation {
+                        hevc.maxNumRefFramesInDPB = hevc.maxNumRefFramesInDPB.max(4);
+                    }
                     hevc.flags |= HEVC_FLAG_REPEAT_SPSPPS;
                     hevc.flags &= !(HEVC_FLAG_ENABLE_FILLER
                         | HEVC_FLAG_CHROMA_MASK
@@ -538,6 +556,9 @@ impl NvencEncoder {
                     encode_config.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
                     let av1 = unsafe { &mut encode_config.encodeCodecConfig.av1Config };
                     av1.idrPeriod = NVENC_INFINITE_GOPLENGTH;
+                    if supports_ref_pic_invalidation {
+                        av1.maxNumRefFramesInDPB = av1.maxNumRefFramesInDPB.max(4);
+                    }
                     av1.flags &= !(AV1_FLAG_OUTPUT_ANNEXB
                         | AV1_FLAG_DISABLE_SEQ_HDR
                         | AV1_FLAG_ENABLE_PADDING
@@ -640,6 +661,7 @@ impl NvencEncoder {
                 buffer_format,
                 supports_dyn_bitrate,
                 supports_ref_pic_invalidation,
+                caps_intra_refresh,
             ))
         })();
 
@@ -651,6 +673,7 @@ impl NvencEncoder {
             buffer_format,
             supports_dyn_bitrate,
             supports_ref_pic_invalidation,
+            supports_intra_refresh,
         ) = match init_result {
             Ok(parts) => parts,
             Err(err) => {
@@ -669,6 +692,7 @@ impl NvencEncoder {
             init_params,
             _device: device.clone(),
             lib,
+            codec,
             width,
             height,
             fps: fps.max(1),
@@ -676,6 +700,13 @@ impl NvencEncoder {
             buffer_format,
             supports_dyn_bitrate,
             supports_ref_pic_invalidation,
+            supports_intra_refresh,
+            base_ir_period: ir_period,
+            base_ir_cnt: ir_cnt,
+            ir_wave_remaining: 0,
+            recent_timestamps: VecDeque::with_capacity(4),
+            recovery_policy: LossRecoveryPolicy::default(),
+            log_enabled,
             frame_idx: 0,
         })
     }
@@ -723,12 +754,115 @@ impl NvencEncoder {
         )
     }
 
-    #[allow(dead_code)]
-    pub(super) fn invalidate_ref_frames(&mut self, timestamp_100ns: u64) {
+    fn set_intra_refresh_fields(&mut self, period: u32, cnt: u32) {
+        match self.codec {
+            Codec::H264 => {
+                let h264 = unsafe { &mut self.encode_config.encodeCodecConfig.h264Config };
+                h264.intraRefreshPeriod = period;
+                h264.intraRefreshCnt = cnt;
+            }
+            Codec::Hevc => {
+                let hevc = unsafe { &mut self.encode_config.encodeCodecConfig.hevcConfig };
+                hevc.intraRefreshPeriod = period;
+                hevc.intraRefreshCnt = cnt;
+            }
+            Codec::Av1 => {
+                let av1 = unsafe { &mut self.encode_config.encodeCodecConfig.av1Config };
+                av1.intraRefreshPeriod = period;
+                av1.intraRefreshCnt = cnt;
+            }
+        }
+    }
+
+    fn reconfigure_intra_refresh(&mut self, period: u32, cnt: u32) -> bool {
+        let Some(reconf_fn) = self.lib.fns.nvEncReconfigureEncoder else {
+            return false;
+        };
+        self.set_intra_refresh_fields(period, cnt);
+        self.init_params.encodeConfig = &mut *self.encode_config;
+        let mut reconf: NV_ENC_RECONFIGURE_PARAMS = unsafe { std::mem::zeroed() };
+        reconf.version = self.lib.versions.reconfigure_params_ver;
+        reconf.reInitEncodeParams = self.init_params;
+        reconf.flags = 0;
+        let status = unsafe { reconf_fn(self.encoder, &mut reconf) };
+        if status == NV_ENC_SUCCESS {
+            true
+        } else {
+            self.set_intra_refresh_fields(self.base_ir_period, self.base_ir_cnt);
+            false
+        }
+    }
+
+    pub(super) fn invalidate_ref_frames(&mut self, timestamp_100ns: u64) -> bool {
         if self.supports_ref_pic_invalidation
             && let Some(invalidate) = self.lib.fns.nvEncInvalidateRefFrames
         {
-            let _ = unsafe { invalidate(self.encoder, timestamp_100ns) };
+            return unsafe { invalidate(self.encoder, timestamp_100ns) } == NV_ENC_SUCCESS;
+        }
+        false
+    }
+
+    pub(super) fn trigger_intra_refresh_wave(&mut self) -> bool {
+        if !self.supports_intra_refresh {
+            return false;
+        }
+        if self.ir_wave_remaining > 0 {
+            return true;
+        }
+        let wave_cnt = (self.fps / 4).clamp(10, 30);
+        let wave_period = wave_cnt.saturating_add(1);
+        if self.reconfigure_intra_refresh(wave_period, wave_cnt) {
+            self.ir_wave_remaining = wave_cnt;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handles a viewer packet-loss recovery request without forcing a full IDR
+    /// spike whenever NVENC reference-picture invalidation or intra-refresh
+    /// waves are supported. Returns `true` when the caller must fall back to
+    /// `FORCEIDR` (unsupported, rejected, or escalated after repeated loss).
+    pub(super) fn prepare_loss_recovery(&mut self, now: Instant) -> bool {
+        let has_rpi = self.supports_ref_pic_invalidation && !self.recent_timestamps.is_empty();
+        match self
+            .recovery_policy
+            .decide(now, has_rpi, self.supports_intra_refresh)
+        {
+            LossRecoveryAction::InvalidateRefFrames => {
+                let invalid_ts = self.recent_timestamps.back().copied();
+                if let Some(invalid_ts) = invalid_ts
+                    && self.invalidate_ref_frames(invalid_ts)
+                {
+                    if self.log_enabled {
+                        eprintln!(
+                            "[remoters:win] nvenc loss recovery via invalidate_ref_frames(ts={invalid_ts})"
+                        );
+                    }
+                    return false;
+                }
+                if self.trigger_intra_refresh_wave() {
+                    if self.log_enabled {
+                        eprintln!(
+                            "[remoters:win] nvenc loss recovery via intra_refresh_wave (RPI fallback)"
+                        );
+                    }
+                    return false;
+                }
+                self.recovery_policy.record_idr();
+                true
+            }
+            LossRecoveryAction::IntraRefreshWave => {
+                if self.trigger_intra_refresh_wave() {
+                    if self.log_enabled {
+                        eprintln!("[remoters:win] nvenc loss recovery via intra_refresh_wave");
+                    }
+                    return false;
+                }
+                self.recovery_policy.record_idr();
+                true
+            }
+            LossRecoveryAction::ForceIdr => true,
         }
     }
 
@@ -873,25 +1007,51 @@ impl NvencEncoder {
             unsafe { lock_fn(self.encoder, &mut lock) },
             "nvEncLockBitstream",
         )?;
-        let _unlock_guard = UnlockGuard {
-            encoder: self.encoder,
-            unlock_fn: self.lib.fns.nvEncUnlockBitstream,
-            bitstream: self.bitstream,
-            _marker: std::marker::PhantomData,
-        };
+        {
+            let _unlock_guard = UnlockGuard {
+                encoder: self.encoder,
+                unlock_fn: self.lib.fns.nvEncUnlockBitstream,
+                bitstream: self.bitstream,
+                _marker: std::marker::PhantomData,
+            };
 
-        let slice = if !lock.bitstreamBufferPtr.is_null() && lock.bitstreamSizeInBytes > 0 {
-            unsafe {
-                std::slice::from_raw_parts(
-                    lock.bitstreamBufferPtr.cast::<u8>(),
-                    lock.bitstreamSizeInBytes as usize,
-                )
+            let slice = if !lock.bitstreamBufferPtr.is_null() && lock.bitstreamSizeInBytes > 0 {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        lock.bitstreamBufferPtr.cast::<u8>(),
+                        lock.bitstreamSizeInBytes as usize,
+                    )
+                }
+            } else {
+                &[]
+            };
+            let out_time = i64::try_from(lock.outputTimeStamp).unwrap_or(timestamp_100ns);
+            on_packet(slice, out_time);
+        }
+        drop(_unmap_guard);
+
+        let restore_base_ir = if force_keyframe {
+            self.recent_timestamps.clear();
+            self.recovery_policy.record_idr();
+            if self.ir_wave_remaining > 0 {
+                self.ir_wave_remaining = 0;
+                true
+            } else {
+                false
             }
+        } else if self.ir_wave_remaining > 0 {
+            self.ir_wave_remaining -= 1;
+            self.ir_wave_remaining == 0
         } else {
-            &[]
+            false
         };
-        let out_time = i64::try_from(lock.outputTimeStamp).unwrap_or(timestamp_100ns);
-        on_packet(slice, out_time);
+        if self.recent_timestamps.len() >= 4 {
+            self.recent_timestamps.pop_front();
+        }
+        self.recent_timestamps.push_back(pic.inputTimeStamp);
+        if restore_base_ir {
+            let _ = self.reconfigure_intra_refresh(self.base_ir_period, self.base_ir_cnt);
+        }
         Ok(())
     }
 }

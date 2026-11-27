@@ -3,7 +3,7 @@ use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
     time::{Duration, Instant},
@@ -15,7 +15,7 @@ use remoters_core::{
     session::{
         AudioFrame, AuxSender, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, ClipboardData,
         CursorUpdate, HostInput, HostSession, PendingHostSession, ReceivedFile, SessionHost,
-        StreamPreference,
+        StreamPreference, TransportStats,
         webrtc::{
             IncomingWebRtcOffer, PendingWebRtcPeer, WebRtcAuxSender, WebRtcHostSession,
             WebRtcOfferError, WebRtcOfferFormat, WebRtcOfferResponse,
@@ -25,14 +25,15 @@ use remoters_core::{
 };
 use tokio::{
     runtime::Builder,
-    sync::{Notify, mpsc, oneshot},
+    sync::{Notify, mpsc, oneshot, watch},
     task::JoinHandle as TokioJoinHandle,
+    time::{self, Interval, MissedTickBehavior},
 };
 use xcap::Monitor;
 
 use crate::{
     audio::{AudioSink, HostAudioCapture},
-    codec::{self, Encoder},
+    codec::{self, ABR_POLL_INTERVAL, AbrController, AbrSignal, Encoder, PeerRttBaseline},
     metrics::HostStats,
     platform::{
         NativeDesktop,
@@ -42,6 +43,13 @@ use crate::{
 };
 
 const PEER_VIDEO_QUEUE_CAPACITY: usize = 2;
+/// Coalescing window for `HostInput::Keyframe` bursts across peers.
+const KEYFRAME_COALESCE_WINDOW: Duration = Duration::from_millis(100);
+/// Minimum interval between global recovery keyframes triggered on behalf of a
+/// single congested/slow peer when healthy viewers are active.
+const SLOW_PEER_RECOVERY_INTERVAL: Duration = Duration::from_secs(2);
+/// Window during which a peer with recent queue drops is treated as congested.
+const SLOW_PEER_CONGESTION_WINDOW: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 #[repr(u8)]
@@ -334,7 +342,10 @@ impl Host {
                                                     }
                                                 }
                                                 HostInput::Keyframe => {
-                                                    broadcast.media().encoder.keyframe_trigger().request()
+                                                    broadcast.handle_peer_keyframe_request(
+                                                        peer_id,
+                                                        Instant::now(),
+                                                    );
                                                 }
                                                 HostInput::Bitrate(mbps) => {
                                                     if !view_only
@@ -342,11 +353,17 @@ impl Host {
                                                             || broadcast.controller_id
                                                                 == Some(peer_id))
                                                     {
+                                                        let next_bps = broadcast
+                                                            .abr
+                                                            .set_manual_override(
+                                                                mbps,
+                                                                Instant::now(),
+                                                            );
                                                         broadcast
                                                             .media()
                                                             .encoder
                                                             .bitrate_control()
-                                                            .set(mbps);
+                                                            .set_bps(Some(next_bps));
                                                     }
                                                 }
                                                 HostInput::Clipboard(data) => {
@@ -361,15 +378,14 @@ impl Host {
                                                 }
                                                 HostInput::HostCursorEmbedded(embedded) => {
                                                     if allow_control {
-                                                        let media = broadcast.media();
-                                                        media
+                                                        broadcast
+                                                            .media()
                                                             .encoder
                                                             .cursor_control()
                                                             .set_embedded(embedded);
-                                                        media
-                                                            .encoder
-                                                            .keyframe_trigger()
-                                                            .request();
+                                                        broadcast.trigger_immediate_idr(
+                                                            Instant::now(),
+                                                        );
                                                     }
                                                 }
                                             }
@@ -401,6 +417,9 @@ impl Host {
                                 }
                                 Some(data) = outgoing_clipboard.recv(), if !view_only => {
                                     broadcast.send_clipboard(data);
+                                }
+                                _ = broadcast.abr_tick.tick() => {
+                                    broadcast.poll_abr_and_recovery(Instant::now());
                                 }
                                 encoded = broadcast
                                     .media
@@ -721,6 +740,96 @@ struct PeerAttached {
     session: PeerSession,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum KeyframeAction {
+    None,
+    ForceIdr,
+    LossRecovery,
+}
+
+/// Coalesces bursts of recovery/keyframe requests across peers within a
+/// ~100 ms window while guaranteeing at most one deferred retry if requests
+/// arrived during the cooldown.
+#[derive(Clone, Debug, Default)]
+struct KeyframeCoalescer {
+    last_triggered: Option<Instant>,
+    pending_idr: bool,
+    pending_loss_recovery: bool,
+}
+
+impl KeyframeCoalescer {
+    fn record_immediate_idr(&mut self, now: Instant) {
+        self.last_triggered = Some(now);
+        self.pending_idr = false;
+        self.pending_loss_recovery = false;
+    }
+
+    fn request_loss_recovery(&mut self, now: Instant) -> KeyframeAction {
+        let ready = self
+            .last_triggered
+            .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_COALESCE_WINDOW);
+        if ready {
+            self.last_triggered = Some(now);
+            self.pending_loss_recovery = false;
+            if std::mem::take(&mut self.pending_idr) {
+                KeyframeAction::ForceIdr
+            } else {
+                KeyframeAction::LossRecovery
+            }
+        } else {
+            self.pending_loss_recovery = true;
+            KeyframeAction::None
+        }
+    }
+
+    fn request_idr_coalesced(&mut self, now: Instant) -> KeyframeAction {
+        let ready = self
+            .last_triggered
+            .is_none_or(|t| now.saturating_duration_since(t) >= KEYFRAME_COALESCE_WINDOW);
+        if ready {
+            self.last_triggered = Some(now);
+            self.pending_idr = false;
+            self.pending_loss_recovery = false;
+            KeyframeAction::ForceIdr
+        } else {
+            self.pending_idr = true;
+            KeyframeAction::None
+        }
+    }
+
+    fn poll_pending(&mut self, now: Instant) -> KeyframeAction {
+        if !self.pending_idr && !self.pending_loss_recovery {
+            return KeyframeAction::None;
+        }
+        if self
+            .last_triggered
+            .is_some_and(|t| now.saturating_duration_since(t) < KEYFRAME_COALESCE_WINDOW)
+        {
+            return KeyframeAction::None;
+        }
+        self.last_triggered = Some(now);
+        if std::mem::take(&mut self.pending_idr) {
+            self.pending_loss_recovery = false;
+            KeyframeAction::ForceIdr
+        } else {
+            self.pending_loss_recovery = false;
+            KeyframeAction::LossRecovery
+        }
+    }
+}
+
+/// Returns `true` when `fanout_video` queue drops should request an IDR now.
+///
+/// When multiple peers are connected and at least one healthy viewer received
+/// the frame, a single slow peer's full queue must NOT trigger global IDR
+/// storms for healthy viewers.
+fn should_request_fanout_idr(total_peers: usize, sent_count: usize, dropped_count: usize) -> bool {
+    if dropped_count == 0 {
+        return false;
+    }
+    !(total_peers > 1 && sent_count > 0)
+}
+
 struct PeerHandle {
     addr: SocketAddr,
     can_control: bool,
@@ -728,6 +837,16 @@ struct PeerHandle {
     video_tx: mpsc::Sender<AccessUnit>,
     video_task: TokioJoinHandle<()>,
     input_task: TokioJoinHandle<()>,
+    transport_stats: Option<watch::Receiver<Option<TransportStats>>>,
+    transport_drops: Arc<AtomicU64>,
+    queue_drops: u64,
+    last_sampled_queue_drops: u64,
+    last_sampled_transport_drops: u64,
+    last_sampled_lost_packets: Option<u64>,
+    rtt_baseline: PeerRttBaseline,
+    awaiting_keyframe: bool,
+    last_queue_drop_at: Option<Instant>,
+    last_slow_recovery_at: Option<Instant>,
 }
 
 impl Drop for PeerHandle {
@@ -757,6 +876,10 @@ struct ActiveBroadcast {
     peer_order: Vec<u64>,
     peers: HashMap<u64, PeerHandle>,
     controller_id: Option<u64>,
+    abr: AbrController,
+    abr_tick: Interval,
+    keyframes: KeyframeCoalescer,
+    latest_max_rtt: Duration,
     stats: HostStats,
 }
 
@@ -768,10 +891,161 @@ impl ActiveBroadcast {
             enabled,
             PrivacyScreenGuard::activate,
         );
-        if changed && let Some(media) = self.media.as_ref() {
+        if changed && self.media.is_some() {
+            self.trigger_immediate_idr(Instant::now());
+        }
+    }
+
+    fn trigger_immediate_idr(&mut self, now: Instant) {
+        self.keyframes.record_immediate_idr(now);
+        if let Some(media) = self.media.as_ref() {
             media.encoder.keyframe_trigger().request();
         }
     }
+
+    fn apply_keyframe_action(&self, action: KeyframeAction) {
+        let Some(media) = self.media.as_ref() else {
+            return;
+        };
+        match action {
+            KeyframeAction::None => {}
+            KeyframeAction::ForceIdr => media.encoder.keyframe_trigger().request(),
+            KeyframeAction::LossRecovery => codec::request_loss_recovery(&media.encoder),
+        }
+    }
+
+    fn flush_coalesced_keyframe(&mut self, now: Instant) {
+        let action = self.keyframes.poll_pending(now);
+        self.apply_keyframe_action(action);
+    }
+
+    fn is_congested_minority_peer(&self, peer_id: u64, now: Instant) -> bool {
+        if self.peers.len() <= 1 {
+            return false;
+        }
+        let Some(peer) = self.peers.get(&peer_id) else {
+            return false;
+        };
+        let this_congested = peer.awaiting_keyframe
+            || peer
+                .last_queue_drop_at
+                .is_some_and(|t| now.saturating_duration_since(t) < SLOW_PEER_CONGESTION_WINDOW);
+        if !this_congested {
+            return false;
+        }
+        self.peers.iter().any(|(&other_id, other)| {
+            other_id != peer_id
+                && !other.awaiting_keyframe
+                && other
+                    .last_queue_drop_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= SLOW_PEER_CONGESTION_WINDOW)
+        })
+    }
+
+    fn handle_peer_keyframe_request(&mut self, peer_id: u64, now: Instant) {
+        let congested_minority = self.is_congested_minority_peer(peer_id, now);
+        let needs_idr = self
+            .peers
+            .get(&peer_id)
+            .is_some_and(|peer| peer.awaiting_keyframe);
+        if congested_minority {
+            let Some(peer) = self.peers.get_mut(&peer_id) else {
+                return;
+            };
+            if peer
+                .last_slow_recovery_at
+                .is_some_and(|t| now.saturating_duration_since(t) < SLOW_PEER_RECOVERY_INTERVAL)
+            {
+                return;
+            }
+            peer.last_slow_recovery_at = Some(now);
+        }
+        let action = if needs_idr {
+            self.keyframes.request_idr_coalesced(now)
+        } else {
+            self.keyframes.request_loss_recovery(now)
+        };
+        self.apply_keyframe_action(action);
+    }
+
+    fn poll_abr_and_recovery(&mut self, now: Instant) {
+        self.flush_coalesced_keyframe(now);
+
+        let mut signal = AbrSignal::default();
+        let mut max_rtt = Duration::ZERO;
+        let mut slow_peer_ready_for_idr = false;
+        let multi_peer = self.peers.len() > 1;
+
+        for peer_id in &self.peer_order {
+            let Some(peer) = self.peers.get_mut(peer_id) else {
+                continue;
+            };
+            if let Some(rx) = peer.transport_stats.as_ref()
+                && let Some(stats) = *rx.borrow()
+            {
+                if stats.rtt > max_rtt {
+                    max_rtt = stats.rtt;
+                }
+                if peer.rtt_baseline.observe_is_inflated(stats.rtt, now) {
+                    signal.rtt_inflated = true;
+                }
+                if let Some(prev_lost) = peer.last_sampled_lost_packets {
+                    signal.lost_packets_delta = signal
+                        .lost_packets_delta
+                        .saturating_add(stats.lost_packets.saturating_sub(prev_lost));
+                }
+                peer.last_sampled_lost_packets = Some(stats.lost_packets);
+            }
+
+            let queue_delta = peer
+                .queue_drops
+                .saturating_sub(peer.last_sampled_queue_drops);
+            peer.last_sampled_queue_drops = peer.queue_drops;
+
+            let tx_drops = peer.transport_drops.load(Ordering::Relaxed);
+            let tx_delta = tx_drops.saturating_sub(peer.last_sampled_transport_drops);
+            peer.last_sampled_transport_drops = tx_drops;
+
+            signal.queue_drops_delta = signal
+                .queue_drops_delta
+                .saturating_add(queue_delta)
+                .saturating_add(tx_delta);
+
+            if multi_peer
+                && peer.awaiting_keyframe
+                && peer.video_tx.capacity() > 0
+                && peer
+                    .last_slow_recovery_at
+                    .is_none_or(|t| now.saturating_duration_since(t) >= SLOW_PEER_RECOVERY_INTERVAL)
+            {
+                peer.last_slow_recovery_at = Some(now);
+                slow_peer_ready_for_idr = true;
+            }
+        }
+
+        self.latest_max_rtt = max_rtt;
+        if let Some(next_bps) = self.abr.update(signal, now) {
+            if let Some(media) = self.media.as_ref() {
+                media.encoder.bitrate_control().set_bps(Some(next_bps));
+            }
+            if crate::metrics::enabled() {
+                eprintln!(
+                    "[remoters:abr] bitrate={:.2}Mbps cap={:.2}Mbps rtt_inflated={} lost_delta={} drop_delta={} rtt={:.2}ms",
+                    next_bps as f64 / 1_000_000.0,
+                    self.abr.ceiling_bps() as f64 / 1_000_000.0,
+                    signal.rtt_inflated,
+                    signal.lost_packets_delta,
+                    signal.queue_drops_delta,
+                    max_rtt.as_secs_f64() * 1000.0,
+                );
+            }
+        }
+        if slow_peer_ready_for_idr {
+            let action = self.keyframes.request_idr_coalesced(now);
+            self.apply_keyframe_action(action);
+        }
+    }
+
     fn media(&self) -> &BroadcastMedia {
         self.media
             .as_ref()
@@ -794,19 +1068,42 @@ impl ActiveBroadcast {
         let (video_tx, mut video_rx) = mpsc::channel::<AccessUnit>(PEER_VIDEO_QUEUE_CAPACITY);
         let close_tx = self.peer_events_tx.clone();
         let input_tx = self.peer_events_tx.clone();
-        let (aux, video_task, input_task) = match session {
+        let transport_drops = Arc::new(AtomicU64::new(0));
+        let video_drops = transport_drops.clone();
+        let (aux, transport_stats, video_task, input_task) = match session {
             PeerSession::Quic(session) => {
                 let aux = PeerAux::Quic(session.aux_sender());
                 if let Some(update) = self.media().cursor_watcher.latest_cursor() {
                     aux.send_cursor(update);
                 }
                 let (mut video, mut inputs) = session.split();
+                let (stats_tx, stats_rx) = watch::channel(Some(video.transport_stats()));
                 let video_task = tokio::spawn(async move {
                     let mut outcome = Ok(());
-                    while let Some(unit) = video_rx.recv().await {
-                        if let Err(error) = video.send(&unit).await {
-                            outcome = Err(error);
-                            break;
+                    let mut stats_tick = time::interval(ABR_POLL_INTERVAL);
+                    stats_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                    loop {
+                        tokio::select! {
+                            biased;
+                            maybe_unit = video_rx.recv() => {
+                                let Some(unit) = maybe_unit else {
+                                    break;
+                                };
+                                match video.send(&unit).await {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        video_drops.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    Err(error) => {
+                                        outcome = Err(error);
+                                        break;
+                                    }
+                                }
+                                let _ = stats_tx.send(Some(video.transport_stats()));
+                            }
+                            _ = stats_tick.tick() => {
+                                let _ = stats_tx.send(Some(video.transport_stats()));
+                            }
                         }
                     }
                     let _ = close_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
@@ -829,7 +1126,7 @@ impl ActiveBroadcast {
                     };
                     let _ = input_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
                 });
-                (aux, video_task, input_task)
+                (aux, Some(stats_rx), video_task, input_task)
             }
             PeerSession::WebRtc(session) => {
                 let aux = PeerAux::WebRtc(session.aux_sender());
@@ -837,9 +1134,15 @@ impl ActiveBroadcast {
                 let video_task = tokio::spawn(async move {
                     let mut outcome = Ok(());
                     while let Some(unit) = video_rx.recv().await {
-                        if let Err(error) = video.send(&unit).await {
-                            outcome = Err(error);
-                            break;
+                        match video.send(&unit).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                video_drops.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Err(error) => {
+                                outcome = Err(error);
+                                break;
+                            }
                         }
                     }
                     let _ = close_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
@@ -862,7 +1165,7 @@ impl ActiveBroadcast {
                     };
                     let _ = input_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
                 });
-                (aux, video_task, input_task)
+                (aux, None, video_task, input_task)
             }
         };
 
@@ -876,10 +1179,21 @@ impl ActiveBroadcast {
                 video_tx,
                 video_task,
                 input_task,
+                transport_stats,
+                transport_drops,
+                queue_drops: 0,
+                last_sampled_queue_drops: 0,
+                last_sampled_transport_drops: 0,
+                last_sampled_lost_packets: None,
+                rtt_baseline: PeerRttBaseline::default(),
+                awaiting_keyframe: false,
+                last_queue_drop_at: None,
+                last_slow_recovery_at: None,
             },
         );
         self.sync_aux_peers();
-        self.media().encoder.keyframe_trigger().request();
+        // New viewer join always requires a full random-access IDR immediately.
+        self.trigger_immediate_idr(Instant::now());
     }
 
     fn remove_peer(&mut self, peer_id: u64) -> Option<(usize, bool)> {
@@ -928,29 +1242,43 @@ impl ActiveBroadcast {
     }
 
     fn fanout_video(&mut self, unit: AccessUnit) {
+        let now = Instant::now();
+        self.flush_coalesced_keyframe(now);
+
         let bytes = unit.bytes().len();
         let is_keyframe = unit.is_random_access();
-        let mut any_sent = false;
-        let mut need_keyframe = false;
-        let started = Instant::now();
+        let total_peers = self.peer_order.len();
+        let mut sent_count = 0usize;
+        let mut dropped_count = 0usize;
         for peer_id in &self.peer_order {
-            if let Some(peer) = self.peers.get(peer_id) {
-                if peer.video_tx.try_send(unit.clone()).is_ok() {
-                    any_sent = true;
-                } else {
-                    need_keyframe = true;
+            let Some(peer) = self.peers.get_mut(peer_id) else {
+                continue;
+            };
+            if peer.awaiting_keyframe && !is_keyframe {
+                continue;
+            }
+            if peer.video_tx.try_send(unit.clone()).is_ok() {
+                sent_count += 1;
+                if is_keyframe {
+                    peer.awaiting_keyframe = false;
                 }
+            } else {
+                dropped_count += 1;
+                peer.queue_drops = peer.queue_drops.saturating_add(1);
+                peer.awaiting_keyframe = true;
+                peer.last_queue_drop_at = Some(now);
             }
         }
-        if need_keyframe {
-            self.media().encoder.keyframe_trigger().request();
+        if should_request_fanout_idr(total_peers, sent_count, dropped_count) {
+            let action = self.keyframes.request_idr_coalesced(now);
+            self.apply_keyframe_action(action);
         }
         self.stats.record(
             bytes,
             is_keyframe,
-            any_sent,
-            started.elapsed(),
-            Duration::ZERO,
+            sent_count > 0,
+            now.elapsed(),
+            self.latest_max_rtt,
         );
     }
 
@@ -1032,6 +1360,7 @@ async fn teardown_broadcast(
 
 struct PreparedBroadcastMedia {
     format: Format,
+    initial_bitrate_mbps: Option<u16>,
     capture_source: CaptureSource,
     virtual_display: Option<display::VirtualDisplay>,
     encoder: Encoder,
@@ -1316,6 +1645,7 @@ async fn prepare_broadcast_media(
 
     Ok(PreparedBroadcastMedia {
         format,
+        initial_bitrate_mbps: pref.target_bitrate_mbps,
         capture_source,
         virtual_display,
         encoder,
@@ -1337,6 +1667,7 @@ fn finalize_broadcast(
 ) -> Result<ActiveBroadcast> {
     let PreparedBroadcastMedia {
         format,
+        initial_bitrate_mbps,
         capture_source,
         virtual_display,
         encoder,
@@ -1389,6 +1720,8 @@ fn finalize_broadcast(
     let audio_capture = HostAudioCapture::start_linux(audio_sink);
 
     let (peer_events_tx, peer_events_rx) = mpsc::channel(256);
+    let mut abr_tick = time::interval(ABR_POLL_INTERVAL);
+    abr_tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut broadcast = ActiveBroadcast {
         format,
         media: Some(BroadcastMedia {
@@ -1407,6 +1740,10 @@ fn finalize_broadcast(
         peer_order: Vec::new(),
         peers: HashMap::new(),
         controller_id: becomes_controller.then_some(peer_id),
+        abr: AbrController::new(format, initial_bitrate_mbps, Instant::now()),
+        abr_tick,
+        keyframes: KeyframeCoalescer::default(),
+        latest_max_rtt: Duration::ZERO,
         stats: HostStats::new(),
     };
     broadcast.add_peer(PeerAttached {
@@ -1936,5 +2273,85 @@ mod tests {
                 ..StreamPreference::default()
             }
         ));
+    }
+
+    #[test]
+    fn keyframe_coalescer_collapses_bursts_and_flushes_after_100ms() {
+        use std::time::{Duration, Instant};
+
+        use super::{KEYFRAME_COALESCE_WINDOW, KeyframeAction, KeyframeCoalescer};
+
+        let t0 = Instant::now();
+        let mut coalescer = KeyframeCoalescer::default();
+
+        // First loss-recovery request fires immediately.
+        assert_eq!(
+            coalescer.request_loss_recovery(t0),
+            KeyframeAction::LossRecovery
+        );
+
+        // Burst of 10 peer requests inside the 100ms window coalesces into zero immediate triggers.
+        for ms in [10, 20, 35, 50, 75, 95] {
+            assert_eq!(
+                coalescer.request_loss_recovery(t0 + Duration::from_millis(ms)),
+                KeyframeAction::None
+            );
+        }
+
+        // Still inside 100ms window: polling pending does not fire early.
+        assert_eq!(
+            coalescer.poll_pending(t0 + Duration::from_millis(99)),
+            KeyframeAction::None
+        );
+
+        // Once 100ms elapses, exactly one coalesced recovery fires.
+        let t1 = t0 + KEYFRAME_COALESCE_WINDOW;
+        assert_eq!(coalescer.poll_pending(t1), KeyframeAction::LossRecovery);
+        assert_eq!(
+            coalescer.poll_pending(t1 + Duration::from_millis(10)),
+            KeyframeAction::None
+        );
+
+        // An IDR request arriving inside cooldown upgrades the pending latch to ForceIdr.
+        assert_eq!(
+            coalescer.request_loss_recovery(t1 + Duration::from_millis(20)),
+            KeyframeAction::None
+        );
+        assert_eq!(
+            coalescer.request_idr_coalesced(t1 + Duration::from_millis(30)),
+            KeyframeAction::None
+        );
+        assert_eq!(
+            coalescer.poll_pending(t1 + KEYFRAME_COALESCE_WINDOW),
+            KeyframeAction::ForceIdr
+        );
+
+        // Immediate IDR (e.g. new viewer join) clears pending latches and starts a fresh cooldown.
+        let t2 = t1 + KEYFRAME_COALESCE_WINDOW + Duration::from_millis(10);
+        coalescer.record_immediate_idr(t2);
+        assert_eq!(
+            coalescer.request_loss_recovery(t2 + Duration::from_millis(20)),
+            KeyframeAction::None
+        );
+    }
+
+    #[test]
+    fn fanout_idr_policy_isolates_slow_peer_from_healthy_viewers() {
+        use super::should_request_fanout_idr;
+
+        // No drops -> no IDR.
+        assert!(!should_request_fanout_idr(1, 1, 0));
+        assert!(!should_request_fanout_idr(3, 3, 0));
+
+        // Single peer drops -> request IDR (throttled by coalescer).
+        assert!(should_request_fanout_idr(1, 0, 1));
+
+        // Multi-peer: 1 slow peer drops while 1+ healthy peers succeed -> NO global IDR storm!
+        assert!(!should_request_fanout_idr(2, 1, 1));
+        assert!(!should_request_fanout_idr(4, 3, 1));
+        assert!(!should_request_fanout_idr(4, 1, 3));
+
+        // Multi-peer: ALL peers drop simultaneously -> request coalesced IDR.
+        assert!(should_request_fanout_idr(2, 0, 2));
     }
 }
