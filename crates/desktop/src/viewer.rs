@@ -45,6 +45,7 @@ const DRIFT_DEPTH_EWMA_ALPHA: f64 = 0.05;
 const DRIFT_IMBALANCE_EWMA_ALPHA: f64 = 0.02;
 const DRIFT_TRIM_EXCESS_THRESHOLD: f64 = 0.85;
 const DRIFT_TRIM_HYSTERESIS_VSYNCS: u8 = 12;
+const STEADY_SURPLUS_TRIM_VSYNCS: u8 = 26;
 const JITTER_RING_CAPACITY: usize = 256;
 const ARRIVAL_IDLE_RESET: Duration = Duration::from_millis(120);
 const MAX_COMMAND_QUEUE: usize = 512;
@@ -286,6 +287,11 @@ impl<T> DecodeQueue<T> {
         !inner.closed && inner.frames.len() < self.capacity
     }
 
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap().frames.is_empty()
+    }
+
     async fn wait_space(&self) -> bool {
         loop {
             let notified = self.space.notified();
@@ -429,6 +435,7 @@ struct ClockDriftEstimator {
     smoothed_depth_excess: f64,
     smoothed_imbalance: f64,
     sustained_positive_vsyncs: u8,
+    sustained_surplus_vsyncs: u8,
 }
 
 impl ClockDriftEstimator {
@@ -438,6 +445,7 @@ impl ClockDriftEstimator {
             smoothed_depth_excess: 0.0,
             smoothed_imbalance: 0.0,
             sustained_positive_vsyncs: 0,
+            sustained_surplus_vsyncs: 0,
         }
     }
 
@@ -446,6 +454,7 @@ impl ClockDriftEstimator {
         self.smoothed_depth_excess = 0.0;
         self.smoothed_imbalance = 0.0;
         self.sustained_positive_vsyncs = 0;
+        self.sustained_surplus_vsyncs = 0;
     }
 
     fn record_arrival(&mut self) {
@@ -464,7 +473,13 @@ impl ClockDriftEstimator {
         self.smoothed_depth_excess = self.smoothed_depth_excess * (1.0 - DRIFT_DEPTH_EWMA_ALPHA)
             + depth_excess * DRIFT_DEPTH_EWMA_ALPHA;
 
-        if queue_len > target
+        if queue_len > target && arrivals > 0 {
+            self.sustained_surplus_vsyncs = self.sustained_surplus_vsyncs.saturating_add(1);
+        } else {
+            self.sustained_surplus_vsyncs = 0;
+        }
+
+        let drift_ready = if queue_len > target
             && arrivals > 0
             && self.smoothed_depth_excess >= DRIFT_TRIM_EXCESS_THRESHOLD
             && self.smoothed_imbalance >= 0.0
@@ -474,12 +489,15 @@ impl ClockDriftEstimator {
         } else {
             self.sustained_positive_vsyncs = 0;
             false
-        }
+        };
+
+        drift_ready || self.sustained_surplus_vsyncs >= STEADY_SURPLUS_TRIM_VSYNCS
     }
 
     fn on_trim(&mut self) {
         self.smoothed_depth_excess = (self.smoothed_depth_excess - 1.0).max(0.0);
         self.sustained_positive_vsyncs = 0;
+        self.sustained_surplus_vsyncs = 0;
     }
 }
 
@@ -505,7 +523,7 @@ impl<T> PresentQueue<T> {
     fn new(target_fps: u16) -> Self {
         let fps = u64::from(target_fps.clamp(1, 120));
         Self {
-            queue: VecDeque::with_capacity(PRESENT_QUEUE_CAPACITY),
+            queue: VecDeque::with_capacity(PRESENT_QUEUE_CAPACITY + 1),
             cadence: Duration::from_nanos(1_000_000_000 / fps),
             jitter: ArrivalJitterEstimator::new(),
             drift: ClockDriftEstimator::new(),
@@ -563,18 +581,26 @@ impl<T> PresentQueue<T> {
         }
         let cap = match mode {
             FramePacingMode::LowestLatency => LOWEST_LATENCY_QUEUE_CAPACITY,
-            FramePacingMode::Balanced => PRESENT_QUEUE_CAPACITY,
+            FramePacingMode::Balanced => {
+                (self.target_frames(mode) + 2).clamp(4, PRESENT_QUEUE_CAPACITY)
+            }
         };
-        let mut dropped = 0;
-        while self.queue.len() >= cap {
-            self.queue.pop_front();
-            dropped += 1;
-        }
         let became_non_empty = self.queue.is_empty();
         self.queue.push_back(QueuedFrame {
             frame,
             encoded_bytes,
         });
+        let mut dropped = 0;
+        while self.queue.len() > cap {
+            let evicted = match mode {
+                FramePacingMode::LowestLatency => self.queue.pop_front().is_some(),
+                FramePacingMode::Balanced => self.evict_low_motion_or_oldest(),
+            };
+            if !evicted {
+                break;
+            }
+            dropped += 1;
+        }
         (dropped, became_non_empty)
     }
 
@@ -724,6 +750,39 @@ fn is_random_access_frame(codec: Codec, bytes: &[u8]) -> bool {
                 }
             }
             idr && params == 7
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn has_picture_payload(codec: Codec, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    match codec {
+        Codec::Av1 => true,
+        Codec::H264 => nal_units(bytes).any(|nal| matches!(nal[0] & 0x1f, 1..=5)),
+        Codec::Hevc => nal_units(bytes).any(|nal| matches!((nal[0] >> 1) & 0x3f, 0..=31)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn may_reset_vt_session(codec: Codec, bytes: &[u8]) -> bool {
+    match codec {
+        Codec::Av1 | Codec::H264 => is_random_access_frame(codec, bytes),
+        Codec::Hevc => {
+            let mut params = 0u8;
+            let mut keyframe = false;
+            for nal in nal_units(bytes) {
+                match (nal[0] >> 1) & 0x3f {
+                    32 => params |= 1,
+                    33 => params |= 2,
+                    34 => params |= 4,
+                    19..=21 => keyframe = true,
+                    _ => {}
+                }
+            }
+            keyframe && params == 7
         }
     }
 }
@@ -1048,6 +1107,91 @@ async fn run(
                 let mut decoder = Decoder::with_format(device, format);
                 #[cfg(target_os = "linux")]
                 let mut decoder = Decoder::with_format(format);
+
+                let publish_decoded = |decoded: VideoFrame,
+                                       received_at: Instant,
+                                       decode_queue_wait: Duration,
+                                       host_latency_us: u32,
+                                       encoded_bytes: usize,
+                                       elapsed: Duration| {
+                    decode_telemetry.record_decode(elapsed);
+                    let now = Instant::now();
+                    let presented = PresentedFrame {
+                        frame: decoded,
+                        received_at,
+                        decode_queue_wait,
+                        decoded_at: now,
+                        host_latency_us,
+                        encoded_bytes,
+                    };
+                    let mode = FramePacingMode::from_u8(decode_pacing.load(Ordering::Acquire));
+                    let (pacer_dropped, depth, target_frames) = {
+                        let mut queue = decode_present_queue.lock().unwrap();
+                        let (dropped, _) = queue.push(presented, mode, now);
+                        (dropped, queue.len(), queue.target_frames(mode))
+                    };
+                    if pacer_dropped > 0 {
+                        decode_telemetry.record_pacer_drop(pacer_dropped as u64);
+                        decode_stats
+                            .lock()
+                            .unwrap()
+                            .record_drop(pacer_dropped as u64);
+                    }
+                    decode_telemetry.record_present_queue_state(depth, target_frames);
+                    decode_wake.notify_one();
+                    decode_stats.lock().unwrap().record_decode(elapsed, true);
+                };
+
+                #[cfg(target_os = "macos")]
+                const MACOS_MAX_ASYNC_IN_FLIGHT: usize = 4;
+
+                #[cfg(target_os = "macos")]
+                struct InFlightDecode {
+                    received_at: Instant,
+                    decode_queue_wait: Duration,
+                    submitted_at: Instant,
+                    host_latency_us: u32,
+                    encoded_bytes: usize,
+                }
+
+                #[cfg(target_os = "macos")]
+                let mut active_codec: Option<Codec> = None;
+
+                #[cfg(target_os = "macos")]
+                let mut in_flight: VecDeque<InFlightDecode> =
+                    VecDeque::with_capacity(MACOS_MAX_ASYNC_IN_FLIGHT);
+
+                #[cfg(target_os = "macos")]
+                let flush_in_flight =
+                    |decoder: &mut Decoder, in_flight: &mut VecDeque<InFlightDecode>| -> Result<()> {
+                        let drained = decoder.flush()?;
+                        let now = Instant::now();
+                        if in_flight.len() > drained.len() {
+                            let skipped = in_flight.len() - drained.len();
+                            for meta in in_flight.drain(..skipped) {
+                                let elapsed = now.saturating_duration_since(meta.submitted_at);
+                                decode_telemetry.record_decode(elapsed);
+                                decode_stats.lock().unwrap().record_decode(elapsed, false);
+                            }
+                        }
+                        for decoded in drained {
+                            let Some(meta) = in_flight.pop_front() else {
+                                break;
+                            };
+                            let elapsed = now.saturating_duration_since(meta.submitted_at);
+                            publish_decoded(
+                                decoded,
+                                meta.received_at,
+                                meta.decode_queue_wait,
+                                meta.host_latency_us,
+                                meta.encoded_bytes,
+                                elapsed,
+                            );
+                        }
+                        in_flight.clear();
+                        Ok(())
+                    };
+
                 while let Some(((frame, received_at), flushed)) =
                     decoder_queue.pop_blocking(&decode_pacing)
                 {
@@ -1055,42 +1199,101 @@ async fn run(
                         decode_telemetry.record_decode_queue_drop(flushed as u64);
                         decode_stats.lock().unwrap().record_drop(flushed as u64);
                     }
+                    #[cfg(target_os = "macos")]
+                    if !in_flight.is_empty()
+                        && (active_codec != Some(frame.codec)
+                            || may_reset_vt_session(frame.codec, &frame.bytes))
+                    {
+                        flush_in_flight(&mut decoder, &mut in_flight)?;
+                    }
                     let host_latency_us = frame.host_latency_us;
                     let encoded_bytes = frame.bytes.len();
                     let started = Instant::now();
                     let decode_queue_wait = started.saturating_duration_since(received_at);
-                    let decoded = decoder.decode(&frame)?;
-                    let elapsed = started.elapsed();
-                    decode_telemetry.record_decode(elapsed);
-                    if let Some(frame) = decoded {
-                        let now = Instant::now();
-                        let presented = PresentedFrame {
-                            frame,
-                            received_at,
-                            decode_queue_wait,
-                            decoded_at: now,
-                            host_latency_us,
-                            encoded_bytes,
-                        };
-                        let mode = FramePacingMode::from_u8(decode_pacing.load(Ordering::Acquire));
-                        let (pacer_dropped, depth, target_frames) = {
-                            let mut queue = decode_present_queue.lock().unwrap();
-                            let (dropped, _) = queue.push(presented, mode, now);
-                            (dropped, queue.len(), queue.target_frames(mode))
-                        };
-                        if pacer_dropped > 0 {
-                            decode_telemetry.record_pacer_drop(pacer_dropped as u64);
-                            decode_stats
-                                .lock()
-                                .unwrap()
-                                .record_drop(pacer_dropped as u64);
+
+                    #[cfg(target_os = "macos")]
+                    {
+                        if !has_picture_payload(frame.codec, &frame.bytes) {
+                            let elapsed = started.elapsed();
+                            decode_telemetry.record_decode(elapsed);
+                            decode_stats.lock().unwrap().record_decode(elapsed, false);
+                            if !in_flight.is_empty() && decoder_queue.is_empty() {
+                                flush_in_flight(&mut decoder, &mut in_flight)?;
+                            }
+                        } else if active_codec != Some(frame.codec)
+                            || (in_flight.is_empty() && decoder_queue.is_empty())
+                        {
+                            let decoded = decoder.decode(&frame)?;
+                            let elapsed = started.elapsed();
+                            if let Some(decoded) = decoded {
+                                active_codec = Some(frame.codec);
+                                publish_decoded(
+                                    decoded,
+                                    received_at,
+                                    decode_queue_wait,
+                                    host_latency_us,
+                                    encoded_bytes,
+                                    elapsed,
+                                );
+                            } else {
+                                decode_telemetry.record_decode(elapsed);
+                                decode_stats.lock().unwrap().record_decode(elapsed, false);
+                            }
+                        } else {
+                            decoder.submit_async(&frame)?;
+                            in_flight.push_back(InFlightDecode {
+                                received_at,
+                                decode_queue_wait,
+                                submitted_at: started,
+                                host_latency_us,
+                                encoded_bytes,
+                            });
+                            if decoder_queue.is_empty() {
+                                flush_in_flight(&mut decoder, &mut in_flight)?;
+                            } else {
+                                while let Some(decoded) = decoder.try_recv_decoded()? {
+                                    let Some(meta) = in_flight.pop_front() else {
+                                        break;
+                                    };
+                                    let elapsed = meta.submitted_at.elapsed();
+                                    publish_decoded(
+                                        decoded,
+                                        meta.received_at,
+                                        meta.decode_queue_wait,
+                                        meta.host_latency_us,
+                                        meta.encoded_bytes,
+                                        elapsed,
+                                    );
+                                }
+                                if in_flight.len() >= MACOS_MAX_ASYNC_IN_FLIGHT {
+                                    flush_in_flight(&mut decoder, &mut in_flight)?;
+                                }
+                            }
                         }
-                        decode_telemetry.record_present_queue_state(depth, target_frames);
-                        decode_wake.notify_one();
-                        decode_stats.lock().unwrap().record_decode(elapsed, true);
-                    } else {
-                        decode_stats.lock().unwrap().record_decode(elapsed, false);
                     }
+
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let decoded = decoder.decode(&frame)?;
+                        let elapsed = started.elapsed();
+                        if let Some(decoded) = decoded {
+                            publish_decoded(
+                                decoded,
+                                received_at,
+                                decode_queue_wait,
+                                host_latency_us,
+                                encoded_bytes,
+                                elapsed,
+                            );
+                        } else {
+                            decode_telemetry.record_decode(elapsed);
+                            decode_stats.lock().unwrap().record_decode(elapsed, false);
+                        }
+                    }
+                }
+                #[cfg(target_os = "macos")]
+                if !in_flight.is_empty() {
+                    let _ = flush_in_flight(&mut decoder, &mut in_flight);
                 }
                 Ok(())
             })?;
@@ -1301,7 +1504,7 @@ mod tests {
 
     use super::{
         BALANCED_TRIM_HYSTERESIS_VSYNCS, Command, DecodeQueue, FramePacingMode, FramePayloadSize,
-        PresentQueue, command_channel, is_random_access_frame,
+        PresentQueue, STEADY_SURPLUS_TRIM_VSYNCS, command_channel, is_random_access_frame,
     };
 
     impl FramePayloadSize for u32 {
@@ -1445,8 +1648,10 @@ mod tests {
     fn decode_queue_flushes_obsolete_frames_on_keyframe_in_lowest_latency() {
         let queue = DecodeQueue::new(2);
         let mode_atomic = AtomicU8::new(FramePacingMode::LowestLatency.as_u8());
+        assert!(queue.is_empty());
 
         assert_eq!(queue.push(1u32, false, FramePacingMode::LowestLatency), 0);
+        assert!(!queue.is_empty());
         assert_eq!(queue.push(2u32, false, FramePacingMode::LowestLatency), 0);
         assert!(!queue.has_space());
 
@@ -1454,6 +1659,7 @@ mod tests {
         assert_eq!(queue.push(3u32, true, FramePacingMode::LowestLatency), 2);
         assert!(queue.has_space());
         assert_eq!(queue.pop_blocking(&mode_atomic), Some((3, 0)));
+        assert!(queue.is_empty());
 
         // Switching from Balanced to LowestLatency before pop reports drained frames too.
         assert_eq!(queue.push(4u32, false, FramePacingMode::Balanced), 0);
@@ -2147,6 +2353,271 @@ mod tests {
     }
 
     #[test]
+    fn present_queue_balanced_adaptive_push_cap_bounds_depth_to_target_plus_two() {
+        let t0 = Instant::now();
+        let step = Duration::from_micros(8_333);
+
+        // 1. Target = 2 (moderate jitter): cap = (2 + 2).clamp(4, 8) = 4, never balloons to 8.
+        let mut q2 = PresentQueue::<u32>::new(120);
+        let mut t = t0;
+        // Teach ~18 ms jitter gaps (excess ~9.7 ms -> buffered ~11.7 ms -> target = 2) with 50 KiB avg.
+        for clump in 0..4u32 {
+            t += Duration::from_millis(18);
+            for offset in 0..2u32 {
+                q2.push_with_size(
+                    clump * 10 + offset,
+                    50_000,
+                    FramePacingMode::Balanced,
+                    t + Duration::from_millis(u64::from(offset)),
+                );
+            }
+            for v in 0..2u32 {
+                let _ = q2.pop_for_vsync(
+                    FramePacingMode::Balanced,
+                    t + Duration::from_millis(8 * u64::from(v + 1)),
+                );
+            }
+        }
+        let target2 = q2.target_frames(FramePacingMode::Balanced);
+        assert_eq!(target2, 2, "expected Balanced target = 2, got {target2}");
+
+        // Push a heavy 8-frame burst without popping, including one low-motion non-latest frame.
+        let burst_t = t + Duration::from_millis(20);
+        let burst_sizes = [
+            (100u32, 50_000usize),
+            (101, 6_000), // low-motion non-latest candidate
+            (102, 50_000),
+            (103, 50_000),
+            (104, 50_000),
+            (105, 50_000),
+            (106, 50_000),
+            (107, 50_000),
+        ];
+        let mut total_push_drops = 0usize;
+        for (idx, (id, bytes)) in burst_sizes.iter().enumerate() {
+            let (dropped, _) = q2.push_with_size(
+                *id,
+                *bytes,
+                FramePacingMode::Balanced,
+                burst_t + Duration::from_micros(200 * idx as u64),
+            );
+            total_push_drops += dropped;
+            let expected_cap = (q2.target_frames(FramePacingMode::Balanced) + 2).clamp(4, 8);
+            assert!(
+                q2.len() <= expected_cap,
+                "Balanced push must cap queue depth at target + 2 ({expected_cap}), got {}",
+                q2.len()
+            );
+        }
+        assert_eq!(q2.len(), 4);
+        assert_eq!(total_push_drops, 4);
+        let mut drained = Vec::new();
+        let mut pop_t = burst_t + step;
+        while q2.has_pending() {
+            let (frame, _, _) = q2.pop_for_vsync(FramePacingMode::Balanced, pop_t);
+            if let Some(id) = frame {
+                drained.push(id);
+            }
+            pop_t += step;
+        }
+        assert!(
+            !drained.contains(&101),
+            "low-motion frame 101 should have been evicted during burst cap overflow"
+        );
+        assert!(
+            drained.contains(&107),
+            "latest frame 107 must never be evicted on push overflow"
+        );
+        assert!(
+            drained.windows(2).all(|w| w[0] < w[1]),
+            "remaining frames must stay strictly chronological: {drained:?}"
+        );
+
+        // 2. Heavy Wi-Fi burst (target = 4): cap = 4 + 2 = 6, never reaches PRESENT_QUEUE_CAPACITY (8).
+        let mut q4 = PresentQueue::<u32>::new(120);
+        let mut t4 = t0;
+        for clump in 0..4u32 {
+            t4 += Duration::from_millis(38);
+            for offset in 0..4u32 {
+                q4.push_with_size(
+                    clump * 10 + offset,
+                    50_000,
+                    FramePacingMode::Balanced,
+                    t4 + Duration::from_millis(u64::from(offset)),
+                );
+            }
+            for v in 0..4u32 {
+                let _ = q4.pop_for_vsync(
+                    FramePacingMode::Balanced,
+                    t4 + Duration::from_millis(8 * u64::from(v + 1)),
+                );
+            }
+        }
+        let target4 = q4.target_frames(FramePacingMode::Balanced);
+        assert_eq!(target4, 4, "expected Balanced target = 4, got {target4}");
+
+        let burst4_t = t4 + Duration::from_millis(40);
+        let mut drops4 = 0usize;
+        for i in 0..10u32 {
+            let (dropped, _) = q4.push_with_size(
+                200 + i,
+                50_000,
+                FramePacingMode::Balanced,
+                burst4_t + Duration::from_micros(200 * u64::from(i)),
+            );
+            drops4 += dropped;
+            assert!(
+                q4.len() <= target4 + 2,
+                "Balanced depth under target=4 burst must never exceed target + 2 (6), got {}",
+                q4.len()
+            );
+        }
+        assert_eq!(q4.len(), 6);
+        assert_eq!(drops4, 4);
+    }
+
+    #[test]
+    fn present_queue_sustained_one_frame_surplus_trims_to_target_preferring_low_motion() {
+        let t0 = Instant::now();
+        let step = Duration::from_micros(8_333);
+        let mut q = PresentQueue::<u32>::new(120);
+        let mut t = t0;
+        let mut seq = 1u32;
+
+        // Warm up Balanced queue to target = 2 with ~50 KiB average frame size.
+        for _ in 0..4 {
+            t += Duration::from_millis(18);
+            for offset in 0..2u64 {
+                q.push_with_size(
+                    seq,
+                    50_000,
+                    FramePacingMode::Balanced,
+                    t + Duration::from_millis(offset),
+                );
+                seq += 1;
+            }
+            for v in 0..2u64 {
+                let _ = q.pop_for_vsync(
+                    FramePacingMode::Balanced,
+                    t + Duration::from_millis(8 * (v + 1)),
+                );
+            }
+        }
+        let target = q.target_frames(FramePacingMode::Balanced);
+        assert_eq!(target, 2, "expected Balanced target = 2, got {target}");
+
+        // Prime cleanly to target so steady-state pre-pop depth == target (post-pop == target - 1).
+        assert_eq!(
+            q.pop_for_vsync(FramePacingMode::Balanced, t + Duration::from_millis(30)),
+            (None, 0, false)
+        );
+        t += Duration::from_millis(40);
+        for _ in 0..target {
+            q.push_with_size(seq, 50_000, FramePacingMode::Balanced, t);
+            seq += 1;
+            t += Duration::from_millis(1);
+        }
+        let (primed, primed_drops, _) = q.pop_for_vsync(FramePacingMode::Balanced, t);
+        assert!(primed.is_some());
+        assert_eq!(primed_drops, 0);
+        assert_eq!(q.len(), target - 1);
+
+        // Part A: Brief 5-vsync clump at len == target + 1 followed by a stall must NOT drop.
+        t += step;
+        q.push_with_size(seq, 50_000, FramePacingMode::Balanced, t);
+        seq += 1;
+        q.push_with_size(
+            seq,
+            6_000,
+            FramePacingMode::Balanced,
+            t + Duration::from_micros(200),
+        );
+        seq += 1;
+        let (_, d0, _) = q.pop_for_vsync(FramePacingMode::Balanced, t + Duration::from_micros(500));
+        assert_eq!(d0, 0);
+        for _ in 0..4 {
+            t += step;
+            q.push_with_size(seq, 50_000, FramePacingMode::Balanced, t);
+            seq += 1;
+            let (_, d, _) = q.pop_for_vsync(FramePacingMode::Balanced, t);
+            assert_eq!(d, 0, "brief 3-5 vsync clump at target + 1 must not drop");
+        }
+        // Stall 1 vsync to drain back to target (also nudging smoothed_imbalance slightly negative).
+        t += step;
+        let (_, stall_drop, _) = q.pop_for_vsync(FramePacingMode::Balanced, t);
+        assert_eq!(stall_drop, 0);
+        assert_eq!(q.len(), target - 1);
+
+        // Part B: Introduce a persistent 1-frame surplus (pre-pop len == target + 1 == 3)
+        // with exact 1:1 arrival/vsync rate (zero clock skew) and slightly negative smoothed
+        // imbalance from an earlier stall. After STEADY_SURPLUS_TRIM_VSYNCS vsyncs, it must
+        // trim 1 frame (preferring a low-motion small frame) and settle right at target.
+        let mut small_id = 0u32;
+        let mut presented = Vec::new();
+        let mut surplus_drops = 0usize;
+        // Inject 1 extra frame on tick 1 so pre-pop depth stays at target + 1 = 3.
+        t += step;
+        q.push_with_size(seq, 50_000, FramePacingMode::Balanced, t);
+        seq += 1;
+        q.push_with_size(
+            seq,
+            50_000,
+            FramePacingMode::Balanced,
+            t + Duration::from_micros(200),
+        );
+        seq += 1;
+        let (f, d, _) = q.pop_for_vsync(FramePacingMode::Balanced, t + Duration::from_micros(500));
+        presented.push(f.unwrap());
+        surplus_drops += d;
+        assert_eq!(q.len(), target, "post-pop depth should be stuck at target (pre-pop target + 1)");
+
+        let trim_tick = usize::from(STEADY_SURPLUS_TRIM_VSYNCS);
+        for tick in 2..=30usize {
+            t += step;
+            // Place a low-motion small frame 1 tick before the trim vsync so at trim_tick
+            // it is a non-latest candidate in the queue.
+            let bytes = if tick == trim_tick - 1 {
+                small_id = seq;
+                6_000
+            } else {
+                50_000
+            };
+            q.push_with_size(seq, bytes, FramePacingMode::Balanced, t);
+            seq += 1;
+            let (frame, dropped, _) = q.pop_for_vsync(FramePacingMode::Balanced, t);
+            presented.push(frame.unwrap());
+            surplus_drops += dropped;
+        }
+        assert_eq!(
+            surplus_drops, 1,
+            "sustained 1-frame surplus should trim exactly once within 30 vsyncs"
+        );
+        assert_eq!(
+            q.len(),
+            target - 1,
+            "post-pop depth must settle back to target - 1 (pre-pop == target)"
+        );
+        // Continue 30 more steady 1:1 vsyncs: depth stays right at target with 0 further drops.
+        for _ in 0..30 {
+            t += step;
+            q.push_with_size(seq, 50_000, FramePacingMode::Balanced, t);
+            seq += 1;
+            assert_eq!(q.len(), target, "steady-state pre-pop depth must sit right at target");
+            let (frame, dropped, _) = q.pop_for_vsync(FramePacingMode::Balanced, t);
+            assert_eq!(dropped, 0);
+            presented.push(frame.unwrap());
+        }
+        assert!(
+            small_id > 0 && !presented.contains(&small_id),
+            "sustained surplus trim should evict low-motion frame {small_id}"
+        );
+        assert!(
+            presented.windows(2).all(|w| w[0] < w[1]),
+            "presented frames must remain strictly chronological"
+        );
+    }
+
+    #[test]
     fn random_access_detection_identifies_h264_and_hevc_keyframes() {
         let h264_idr = [
             0, 0, 0, 1, 0x67, 0x64, // SPS
@@ -2186,5 +2657,24 @@ mod tests {
         let hevc_p = [0, 0, 0, 1, 1 << 1, 1];
         assert!(is_random_access_frame(Codec::Hevc, &hevc_idr));
         assert!(!is_random_access_frame(Codec::Hevc, &hevc_p));
+
+        #[cfg(target_os = "macos")]
+        {
+            assert!(super::has_picture_payload(Codec::H264, &h264_idr));
+            assert!(super::has_picture_payload(Codec::H264, &h264_p));
+            assert!(!super::has_picture_payload(Codec::H264, &[]));
+            assert!(!super::has_picture_payload(
+                Codec::H264,
+                &[0, 0, 0, 1, 0x06, 0x05]
+            ));
+            assert!(super::has_picture_payload(Codec::Hevc, &hevc_idr));
+            assert!(super::has_picture_payload(Codec::Hevc, &hevc_p));
+            assert!(!super::has_picture_payload(
+                Codec::Hevc,
+                &[0, 0, 0, 1, 39 << 1, 1]
+            ));
+            assert!(super::may_reset_vt_session(Codec::Hevc, &hevc_idr));
+            assert!(!super::may_reset_vt_session(Codec::Hevc, &hevc_p));
+        }
     }
 }
