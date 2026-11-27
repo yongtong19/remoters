@@ -55,6 +55,7 @@ impl Format {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AccessUnit {
     pub sequence: u64,
+    pub rfi_recovery: bool,
     bytes: Bytes,
     random_access: bool,
     rtp_timestamp: Option<u64>,
@@ -70,6 +71,7 @@ impl AccessUnit {
         let random_access = annex_b::inspect(codec, &bytes)?;
         Ok(Self {
             sequence,
+            rfi_recovery: false,
             bytes,
             random_access,
             rtp_timestamp: None,
@@ -79,6 +81,18 @@ impl AccessUnit {
 
     pub fn bytes(&self) -> &Bytes {
         &self.bytes
+    }
+
+    /// Marks an access unit as an RFI (Reference Frame Invalidation) recovery P-frame
+    /// referencing an older confirmed reference frame so the viewer can resynchronize
+    /// without waiting for a full IDR keyframe.
+    pub fn with_rfi_recovery(mut self, rfi_recovery: bool) -> Self {
+        self.rfi_recovery = rfi_recovery;
+        self
+    }
+
+    pub fn is_rfi_recovery(&self) -> bool {
+        self.rfi_recovery
     }
 
     /// Marks an access unit with a capture-based timestamp in the 90 kHz video clock.
@@ -106,11 +120,12 @@ impl AccessUnit {
     }
 }
 
-/// Reassembled video as delivered by WebRTC. Timestamps use the RTP 90 kHz
+/// Reassembled video as delivered by the session transport. Timestamps use the RTP 90 kHz
 /// video clock and have a session-specific origin.
 pub struct ReceivedFrame {
     pub codec: Codec,
     pub rtp_timestamp: u64,
     pub host_latency_us: u32,
+    pub rfi_recovery: bool,
     pub bytes: Arc<[u8]>,
 }

@@ -1067,3 +1067,71 @@ async fn quic_exposes_host_and_viewer_transport_telemetry_without_breaking_stats
     })
     .await?
 }
+
+#[tokio::test]
+async fn quic_raw_udp_video_auto_upgrade_and_disabled_fallback() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        // 1. Default session auto-upgrades to raw UDP video with 0 QUIC datagram video traffic.
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, FORMAT, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !sender.udp_video_active() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(sender.udp_video_active());
+
+        for seq in 0..4u64 {
+            let payload: &'static [u8] = if seq == 0 { KEYFRAME } else { DELTA };
+            let unit = AccessUnit::from_annex_b(Codec::H264, seq, payload.into())?
+                .with_rtp_timestamp(1_500 * (seq + 1));
+            assert!(sender.send(&unit).await?);
+            let frame = receiver.recv().await?.expect("raw UDP frame");
+            assert_eq!(&*frame.bytes, payload);
+            assert!(!frame.rfi_recovery);
+        }
+        assert!(receiver.udp_video_active());
+        assert!(sender.udp_video_packets_sent() > 0);
+        assert_eq!(sender.quic_video_datagrams_sent(), 0);
+        assert_eq!(receiver.quic_video_datagrams_received(), 0);
+        assert!(!sender.delay_congested());
+
+        // QUIC input control remains live alongside raw UDP video.
+        let click = Input::Button {
+            at: Point { x: 100, y: 200 },
+            button: Button::Left,
+            down: true,
+        };
+        receiver.input(click).await?;
+        assert!(matches!(
+            sender.next_input().await?,
+            Some(HostInput::Remote(event)) if event == click
+        ));
+        receiver.disconnect().await;
+        assert!(sender.next_input().await?.is_none());
+
+        // 2. When raw UDP video is disabled, host stays cleanly on QUIC datagrams.
+        let host =
+            SessionHost::bind("127.0.0.1:0".parse()?, FORMAT, false)?.with_udp_video_enabled(false);
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+        let unit = AccessUnit::from_annex_b(Codec::H264, 0, KEYFRAME.into())?;
+        assert!(sender.send(&unit).await?);
+        let frame = receiver.recv().await?.expect("QUIC fallback frame");
+        assert_eq!(&*frame.bytes, KEYFRAME);
+        assert!(!sender.udp_video_active());
+        assert!(!receiver.udp_video_active());
+        assert_eq!(sender.udp_video_packets_sent(), 0);
+        assert!(sender.quic_video_datagrams_sent() > 0);
+
+        receiver.disconnect().await;
+        assert!(sender.next_input().await?.is_none());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

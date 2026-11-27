@@ -531,7 +531,8 @@ async fn quic_delivers_normal_frames_over_fec_datagrams() -> Result<()> {
             tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
 
         assert!(sender.video.connection.max_datagram_size().is_some());
-        let dgrams_before = sender.video.connection.stats().frame_tx.datagram;
+        let dgrams_before =
+            sender.video.connection.stats().frame_tx.datagram + sender.udp_video_packets_sent();
 
         let frames: Vec<(u64, u64, u32, Vec<u8>)> = vec![
             (0, 1_500, 1_100, synthetic_h264_frame(true, 42_000, 1)),
@@ -549,10 +550,11 @@ async fn quic_delivers_normal_frames_over_fec_datagrams() -> Result<()> {
             assert_eq!(&*got.bytes, bytes.as_slice());
         }
 
-        let dgrams_after = sender.video.connection.stats().frame_tx.datagram;
+        let dgrams_after =
+            sender.video.connection.stats().frame_tx.datagram + sender.udp_video_packets_sent();
         assert!(
             dgrams_after > dgrams_before + 50,
-            "expected multi-shard video frames to transmit over QUIC datagrams (before={dgrams_before}, after={dgrams_after})"
+            "expected multi-shard video frames to transmit over FEC datagrams (before={dgrams_before}, after={dgrams_after})"
         );
 
         receiver.disconnect().await;
@@ -584,14 +586,15 @@ async fn quic_falls_back_to_uni_stream_for_oversized_frame() -> Result<()> {
         let unit0 = AccessUnit::from_annex_b(Codec::H264, 0, giant_idr.clone().into())?
             .with_rtp_timestamp(90_000)
             .with_host_latency_us(2_500);
-        let dgrams_before = sender.video.connection.stats().frame_tx.datagram;
+        let dgrams_before =
+            sender.video.connection.stats().frame_tx.datagram + sender.udp_video_packets_sent();
         assert!(sender.send(&unit0).await?);
         let got0 = receiver.recv().await?.expect("oversized keyframe");
         assert_eq!(got0.rtp_timestamp, 90_000);
         assert_eq!(got0.host_latency_us, 2_500);
         assert_eq!(&*got0.bytes, giant_idr.as_slice());
         assert_eq!(
-            sender.video.connection.stats().frame_tx.datagram,
+            sender.video.connection.stats().frame_tx.datagram + sender.udp_video_packets_sent(),
             dgrams_before,
             "oversized frame should use uni-stream without sending video datagrams"
         );
@@ -606,7 +609,10 @@ async fn quic_falls_back_to_uni_stream_for_oversized_frame() -> Result<()> {
         let got1 = receiver.recv().await?.expect("delta frame after giant IDR");
         assert_eq!(got1.rtp_timestamp, 91_500);
         assert_eq!(&*got1.bytes, delta.as_slice());
-        assert!(sender.video.connection.stats().frame_tx.datagram > dgrams_before);
+        assert!(
+            sender.video.connection.stats().frame_tx.datagram + sender.udp_video_packets_sent()
+                > dgrams_before
+        );
 
         receiver.disconnect().await;
         assert!(sender.next_input().await?.is_none());
@@ -918,7 +924,8 @@ async fn quic_delivers_large_keyframe_over_multiblock_fec_datagrams() -> Result<
         let unit = AccessUnit::from_annex_b(Codec::H264, 0, large_idr.clone().into())?
             .with_rtp_timestamp(90_000)
             .with_host_latency_us(1_800);
-        let dgrams_before = sender.video.connection.stats().frame_tx.datagram;
+        let dgrams_before =
+            sender.video.connection.stats().frame_tx.datagram + sender.udp_video_packets_sent();
         assert!(
             timeout(Duration::from_secs(2), sender.send(&unit))
                 .await
@@ -930,8 +937,9 @@ async fn quic_delivers_large_keyframe_over_multiblock_fec_datagrams() -> Result<
             .unwrap_or_else(|_| {
                 panic!(
                     "recv timed out: tx_dgrams={}, rx_dgrams={}, lost={}, fec_erased={}, fec_recovered={}, dropped={}",
-                    sender.video.connection.stats().frame_tx.datagram - dgrams_before,
-                    receiver.connection.stats().frame_rx.datagram,
+                    (sender.video.connection.stats().frame_tx.datagram + sender.udp_video_packets_sent())
+                        .saturating_sub(dgrams_before),
+                    receiver.connection.stats().frame_rx.datagram + receiver.udp_video_packets_received(),
                     sender.video.connection.stats().path.lost_packets,
                     receiver.fec_erased_frames(),
                     receiver.fec_recovered_frames(),
@@ -943,7 +951,8 @@ async fn quic_delivers_large_keyframe_over_multiblock_fec_datagrams() -> Result<
         assert_eq!(got.host_latency_us, 1_800);
         assert_eq!(&*got.bytes, large_idr.as_slice());
 
-        let dgrams_after = sender.video.connection.stats().frame_tx.datagram;
+        let dgrams_after =
+            sender.video.connection.stats().frame_tx.datagram + sender.udp_video_packets_sent();
         assert!(
             dgrams_after >= dgrams_before + 300,
             "350 KiB keyframe should transmit via multi-block FEC datagrams (delta={})",
@@ -1086,14 +1095,9 @@ async fn quic_loss_recovery_requires_idr_and_resyncs_promptly() -> Result<()> {
         let max_dgram = video_conn.max_datagram_size().expect("datagrams enabled");
 
         let send_raw = |seq: u64, payload: &[u8]| -> Result<()> {
-            let pkts = fec::encode_frame_datagrams(
-                seq,
-                90_000 + seq * 750,
-                500,
-                payload,
-                max_dgram,
-            )?
-            .expect("frame fits in FEC datagrams");
+            let pkts =
+                fec::encode_frame_datagrams(seq, 90_000 + seq * 750, 500, payload, max_dgram)?
+                    .expect("frame fits in FEC datagrams");
             for pkt in pkts {
                 video_conn.send_datagram(pkt)?;
             }
@@ -1105,8 +1109,14 @@ async fn quic_loss_recovery_requires_idr_and_resyncs_promptly() -> Result<()> {
         let f1 = synthetic_h264_frame(false, 8_000, 2);
         send_raw(0, &f0)?;
         send_raw(1, &f1)?;
-        assert_eq!(&*receiver.recv().await?.expect("seq 0 IDR").bytes, f0.as_slice());
-        assert_eq!(&*receiver.recv().await?.expect("seq 1 P").bytes, f1.as_slice());
+        assert_eq!(
+            &*receiver.recv().await?.expect("seq 0 IDR").bytes,
+            f0.as_slice()
+        );
+        assert_eq!(
+            &*receiver.recv().await?.expect("seq 1 P").bytes,
+            f1.as_slice()
+        );
 
         // Skip seq 2 completely and transmit seq 3 (P) -> viewer hits reorder timeout,
         // enters desync (`synchronized = false`), discards seq 3, and requests Keyframe.
@@ -1314,6 +1324,395 @@ async fn quic_high_rate_4k_frames_and_concurrent_input_latency_slo() -> Result<(
         );
 
         receiver.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[test]
+fn delay_feedback_and_rfi_request_wire_round_trips() {
+    use super::protocol::{
+        decode_delay_feedback, decode_rfi_request, encode_delay_feedback, encode_rfi_request,
+    };
+    use crate::session::DelayFeedback;
+
+    let report = DelayFeedback {
+        queuing_delay_us: 14_250,
+        gradient_us_per_sec: -12_500,
+        rx_bps: 72_500_000,
+        udp_active: true,
+    };
+    let encoded = encode_delay_feedback(report);
+    assert_eq!(decode_delay_feedback(&encoded[1..]).unwrap(), report);
+    let mut bad_flag = encoded;
+    bad_flag[13] = 2;
+    assert!(decode_delay_feedback(&bad_flag[1..]).is_err());
+    assert!(decode_delay_feedback(&encoded[1..6]).is_err());
+
+    let rfi = encode_rfi_request(42, 43);
+    assert_eq!(decode_rfi_request(&rfi[1..]).unwrap(), (42, 43));
+    assert!(decode_rfi_request(&rfi[1..10]).is_err());
+}
+
+#[tokio::test]
+async fn raw_udp_video_auto_upgrades_with_zero_quic_video_datagrams_and_reports_delay_feedback()
+-> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 3840,
+            height: 2160,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, format, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+
+        // Wait for the viewer's authenticated UDP_HELLO probe to reach the host.
+        let upgrade_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !sender.udp_video_active() && tokio::time::Instant::now() < upgrade_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            sender.udp_video_active(),
+            "host must auto-upgrade to raw UDP video after UDP_HELLO"
+        );
+
+        let quic_dgrams_before = sender.video.connection.stats().frame_tx.datagram;
+        assert_eq!(sender.quic_video_datagrams_sent(), 0);
+
+        // Send a 160 KiB multi-block IDR followed by 7 P-frames over raw UDP.
+        for seq in 0..8u64 {
+            let is_idr = seq == 0;
+            let size = if is_idr { 160 * 1024 } else { 24 * 1024 };
+            let payload = synthetic_h264_frame(is_idr, size, seq as u8 + 1);
+            let ts = (seq + 1) * 1_500;
+            let lat = 900 + seq as u32;
+            let unit = AccessUnit::from_annex_b(Codec::H264, seq, payload.clone().into())?
+                .with_rtp_timestamp(ts)
+                .with_host_latency_us(lat);
+            assert!(sender.send(&unit).await?);
+            let got = receiver
+                .recv()
+                .await?
+                .expect("expected raw UDP video frame");
+            assert_eq!(got.rtp_timestamp, ts);
+            assert_eq!(got.host_latency_us, lat);
+            assert!(!got.rfi_recovery);
+            assert_eq!(&*got.bytes, payload.as_slice());
+        }
+
+        assert!(receiver.udp_video_active());
+        assert!(sender.udp_video_packets_sent() > 150);
+        assert!(receiver.udp_video_packets_received() > 150);
+        assert_eq!(
+            sender.quic_video_datagrams_sent(),
+            0,
+            "raw UDP video must send 0 QUIC video datagrams once upgraded"
+        );
+        assert_eq!(
+            receiver.quic_video_datagrams_received(),
+            0,
+            "viewer must receive 0 QUIC video datagrams when raw UDP is active"
+        );
+        assert_eq!(
+            sender.video.connection.stats().frame_tx.datagram,
+            quic_dgrams_before,
+            "QUIC datagram tx counter must not advance for raw UDP video"
+        );
+
+        // Wait briefly for DELAY_FEEDBACK to arrive on the host over the QUIC control stream.
+        let fb_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while sender.estimated_bandwidth_bps() == 0 && tokio::time::Instant::now() < fb_deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            sender.estimated_bandwidth_bps() > 0,
+            "expected positive estimated_bandwidth_bps from DELAY_FEEDBACK"
+        );
+        assert!(!sender.delay_congested());
+        assert!(sender.queuing_delay_ms() < 20.0);
+
+        receiver.disconnect().await;
+        assert!(sender.next_input().await?.is_none());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn rfi_request_and_recovery_p_frame_resyncs_viewer_without_idr() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, format, false)?.with_rfi_support(true);
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+
+        assert!(sender.supports_rfi());
+        assert!(receiver.supports_rfi());
+
+        let upgrade_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !sender.udp_video_active() && tokio::time::Instant::now() < upgrade_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(sender.udp_video_active());
+
+        // Deliver seq 0 (IDR) and seq 1 (P-frame) normally so viewer's DPB has seq 1.
+        let idr0 = synthetic_h264_frame(true, 16_000, 1);
+        let p1 = synthetic_h264_frame(false, 8_000, 2);
+        assert!(
+            sender
+                .send(
+                    &AccessUnit::from_annex_b(Codec::H264, 0, idr0.clone().into())?
+                        .with_rtp_timestamp(1_500)
+                )
+                .await?
+        );
+        assert_eq!(&*receiver.recv().await?.unwrap().bytes, idr0.as_slice());
+
+        assert!(
+            sender
+                .send(
+                    &AccessUnit::from_annex_b(Codec::H264, 1, p1.clone().into())?
+                        .with_rtp_timestamp(3_000)
+                )
+                .await?
+        );
+        assert_eq!(&*receiver.recv().await?.unwrap().bytes, p1.as_slice());
+
+        // Simulate unrecoverable erasure of seq 2 by transmitting seq 3 (P-frame) directly
+        // over the raw UDP channel without sending seq 2.
+        let p3 = synthetic_h264_frame(false, 8_000, 3);
+        let peer = sender
+            .video
+            .udp_video
+            .as_ref()
+            .and_then(|u| u.active_peer())
+            .expect("active UDP peer");
+        let encoder =
+            fec::FecFrameEncoder::new(3, 6_000, 500, &p3, 1200, 0.10)?.expect("seq 3 fits in FEC");
+        let mut scratch = Vec::with_capacity(1300);
+        for pkt in encoder.data_shards().chain(encoder.parity_shards()) {
+            sender
+                .video
+                .udp_video
+                .as_ref()
+                .unwrap()
+                .send_shard(peer, &pkt, false, &mut scratch)
+                .await?;
+        }
+
+        // Viewer waits REORDER_TIMEOUT (22 ms), drops seq 3, and sends RFI_REQUEST(1, 2).
+        let rfi_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mut got_recovery = None;
+        while tokio::time::Instant::now() < rfi_deadline {
+            if let Some(req) = sender.take_recovery_request() {
+                got_recovery = Some(req);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            got_recovery,
+            Some(RecoveryRequest::InvalidateRefFrames {
+                last_good_seq: 1,
+                first_lost_seq: 2,
+            })
+        );
+        assert!(!sender.keyframe_requested());
+
+        // Host responds with an RFI recovery P-frame (NOT an IDR!) at seq 4.
+        let p4_rfi = synthetic_h264_frame(false, 10_000, 4);
+        let unit4 = AccessUnit::from_annex_b(Codec::H264, 4, p4_rfi.clone().into())?
+            .with_rtp_timestamp(7_500)
+            .with_host_latency_us(777)
+            .with_rfi_recovery(true);
+        assert!(!unit4.is_random_access());
+        assert!(unit4.is_rfi_recovery());
+        assert!(sender.send(&unit4).await?);
+
+        let got4 = receiver.recv().await?.expect("RFI recovery P-frame");
+        assert!(got4.rfi_recovery);
+        assert_eq!(got4.rtp_timestamp, 7_500);
+        assert_eq!(got4.host_latency_us, 777);
+        assert_eq!(&*got4.bytes, p4_rfi.as_slice());
+
+        // Subsequent normal P-frame seq 5 flows contiguously with zero IDR ever requested!
+        let p5 = synthetic_h264_frame(false, 6_000, 5);
+        let unit5 =
+            AccessUnit::from_annex_b(Codec::H264, 5, p5.clone().into())?.with_rtp_timestamp(9_000);
+        assert!(sender.send(&unit5).await?);
+        let got5 = receiver.recv().await?.expect("post-RFI normal P-frame");
+        assert!(!got5.rfi_recovery);
+        assert_eq!(got5.rtp_timestamp, 9_000);
+        assert_eq!(&*got5.bytes, p5.as_slice());
+
+        assert!(
+            timeout(Duration::from_millis(160), sender.next_input())
+                .await
+                .is_err(),
+            "successful RFI recovery must not fall back to KEYFRAME_REQUEST"
+        );
+
+        receiver.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn rfi_falls_back_to_keyframe_request_after_120ms_if_unanswered() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, format, false)?.with_rfi_support(true);
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+
+        let idr0 = synthetic_h264_frame(true, 10_000, 1);
+        let p1 = synthetic_h264_frame(false, 6_000, 2);
+        assert!(
+            sender
+                .send(&AccessUnit::from_annex_b(Codec::H264, 0, idr0.into())?)
+                .await?
+        );
+        assert!(receiver.recv().await?.is_some());
+        assert!(
+            sender
+                .send(&AccessUnit::from_annex_b(Codec::H264, 1, p1.into())?)
+                .await?
+        );
+        assert!(receiver.recv().await?.is_some());
+
+        // Inject seq 3 (skipping seq 2) over QUIC datagrams to trigger RFI_REQUEST.
+        let p3 = synthetic_h264_frame(false, 6_000, 3);
+        let max_dgram = sender.video.connection.max_datagram_size().unwrap();
+        for pkt in fec::encode_frame_datagrams(3, 6_000, 0, &p3, max_dgram)?.unwrap() {
+            sender.video.connection.send_datagram(pkt)?;
+        }
+
+        // First we receive the RFI_REQUEST...
+        let rfi_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let mut rfi = None;
+        while tokio::time::Instant::now() < rfi_deadline {
+            if let Some(req) = sender.take_recovery_request() {
+                rfi = Some(req);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            rfi,
+            Some(RecoveryRequest::InvalidateRefFrames {
+                last_good_seq: 1,
+                first_lost_seq: 2,
+            })
+        );
+
+        // ...intentionally do NOT reply with an rfi_recovery frame. After ~120 ms, the
+        // viewer must automatically fall back to a standard KEYFRAME_REQUEST.
+        assert!(matches!(
+            timeout(Duration::from_millis(500), sender.next_input()).await?,
+            Ok(Some(HostInput::Keyframe))
+        ));
+        assert!(sender.keyframe_requested());
+        assert_eq!(
+            sender.take_recovery_request(),
+            Some(RecoveryRequest::Keyframe)
+        );
+
+        receiver.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn blocked_udp_port_falls_back_transparently_to_quic_datagrams() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        // Bind a sinkhole UDP socket that never reads or forwards UDP_HELLO, simulating a
+        // firewall dropping the raw UDP video port.
+        let sinkhole = std::net::UdpSocket::bind("127.0.0.1:0")?;
+        let blocked_port = sinkhole.local_addr()?.port();
+
+        let host = SessionHost::bind_dynamic("127.0.0.1:0".parse()?, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) = tokio::try_join!(
+            async {
+                host.accept_pending()
+                    .await?
+                    .with_udp_offer_port_override(blocked_port)
+                    .start(format)
+                    .await
+            },
+            ViewerSession::connect(address, ticket)
+        )?;
+
+        // Wait past all 3 spaced UDP_HELLO probes (0 ms, 25 ms, 75 ms).
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            !sender.udp_video_active(),
+            "host must stay on QUIC when UDP_HELLO is blocked"
+        );
+
+        let idr = synthetic_h264_frame(true, 24_000, 1);
+        let delta = synthetic_h264_frame(false, 12_000, 2);
+        assert!(
+            sender
+                .send(
+                    &AccessUnit::from_annex_b(Codec::H264, 0, idr.clone().into())?
+                        .with_rtp_timestamp(1_500)
+                )
+                .await?
+        );
+        assert_eq!(&*receiver.recv().await?.unwrap().bytes, idr.as_slice());
+
+        assert!(
+            sender
+                .send(
+                    &AccessUnit::from_annex_b(Codec::H264, 1, delta.clone().into())?
+                        .with_rtp_timestamp(3_000)
+                )
+                .await?
+        );
+        assert_eq!(&*receiver.recv().await?.unwrap().bytes, delta.as_slice());
+
+        assert!(!sender.udp_video_active());
+        assert!(!receiver.udp_video_active());
+        assert_eq!(sender.udp_video_packets_sent(), 0);
+        assert_eq!(receiver.udp_video_packets_received(), 0);
+        assert!(sender.quic_video_datagrams_sent() > 20);
+        assert!(receiver.quic_video_datagrams_received() > 20);
+
+        drop(sinkhole);
+        receiver.disconnect().await;
+        assert!(sender.next_input().await?.is_none());
         Ok::<_, anyhow::Error>(())
     })
     .await?

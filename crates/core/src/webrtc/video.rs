@@ -161,6 +161,7 @@ impl VideoOutput {
                 codec,
                 rtp_timestamp,
                 host_latency_us: 0,
+                rfi_recovery: false,
                 bytes,
             })
             .is_ok();

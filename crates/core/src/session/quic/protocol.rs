@@ -1,6 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
 
-use crate::video::{Codec, Format, MAX_LONG_EDGE, MAX_SHORT_EDGE};
+use crate::{
+    session::delay_cc::DelayFeedback,
+    video::{Codec, Format, MAX_LONG_EDGE, MAX_SHORT_EDGE},
+};
 
 pub(super) const HELLO_SIZE: usize = 37;
 pub(super) const INPUT_SIZE: usize = 24;
@@ -10,6 +13,12 @@ pub(super) const BITRATE_REQUEST: u8 = 1;
 pub(super) const INPUT_REQUEST: u8 = 2;
 pub(super) const FEC_FEEDBACK: u8 = 3;
 pub(super) const FEC_FEEDBACK_SIZE: usize = 8;
+pub(super) const DELAY_FEEDBACK: u8 = 4;
+pub(super) const DELAY_FEEDBACK_SIZE: usize = 13;
+pub(super) const RFI_REQUEST: u8 = 5;
+pub(super) const RFI_REQUEST_SIZE: usize = 16;
+/// Bit 31 of the uni-stream `host_latency_us` header word marks an RFI recovery frame.
+pub(super) const RFI_STREAM_LATENCY_FLAG: u32 = 1 << 31;
 const MIN_FPS_CAP: u16 = 30;
 const MAX_FPS_CAP: u16 = 120;
 const MIN_BITRATE_MBPS: u16 = 5;
@@ -315,6 +324,60 @@ pub(super) fn decode_fec_feedback(bytes: &[u8]) -> Result<FecFeedbackReport> {
         recovered_shards: u16::from_be_bytes([bytes[4], bytes[5]]),
         total_data_shards: u16::from_be_bytes([bytes[6], bytes[7]]),
     })
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RecoveryRequest {
+    Keyframe,
+    InvalidateRefFrames {
+        last_good_seq: u64,
+        first_lost_seq: u64,
+    },
+}
+
+pub(super) fn encode_delay_feedback(report: DelayFeedback) -> [u8; 1 + DELAY_FEEDBACK_SIZE] {
+    let mut out = [0u8; 1 + DELAY_FEEDBACK_SIZE];
+    out[0] = DELAY_FEEDBACK;
+    out[1..5].copy_from_slice(&report.queuing_delay_us.to_be_bytes());
+    out[5..9].copy_from_slice(&report.gradient_us_per_sec.to_be_bytes());
+    out[9..13].copy_from_slice(&report.rx_bps.to_be_bytes());
+    out[13] = u8::from(report.udp_active);
+    out
+}
+
+pub(super) fn decode_delay_feedback(bytes: &[u8]) -> Result<DelayFeedback> {
+    ensure!(
+        bytes.len() == DELAY_FEEDBACK_SIZE,
+        "Invalid delay feedback payload length."
+    );
+    ensure!(bytes[12] <= 1, "Invalid delay feedback udp_active flag.");
+    Ok(DelayFeedback {
+        queuing_delay_us: u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]),
+        gradient_us_per_sec: i32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]),
+        rx_bps: u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
+        udp_active: bytes[12] == 1,
+    })
+}
+
+pub(super) fn encode_rfi_request(
+    last_good_seq: u64,
+    first_lost_seq: u64,
+) -> [u8; 1 + RFI_REQUEST_SIZE] {
+    let mut out = [0u8; 1 + RFI_REQUEST_SIZE];
+    out[0] = RFI_REQUEST;
+    out[1..9].copy_from_slice(&last_good_seq.to_be_bytes());
+    out[9..17].copy_from_slice(&first_lost_seq.to_be_bytes());
+    out
+}
+
+pub(super) fn decode_rfi_request(bytes: &[u8]) -> Result<(u64, u64)> {
+    ensure!(
+        bytes.len() == RFI_REQUEST_SIZE,
+        "Invalid RFI request payload length."
+    );
+    let last_good_seq = u64::from_be_bytes(bytes[0..8].try_into()?);
+    let first_lost_seq = u64::from_be_bytes(bytes[8..16].try_into()?);
+    Ok((last_good_seq, first_lost_seq))
 }
 
 pub(super) fn format_packet(format: Format, can_control: bool) -> [u8; 9] {

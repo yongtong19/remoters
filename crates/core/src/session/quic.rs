@@ -24,7 +24,7 @@ pub use host::{
 };
 pub use protocol::{
     CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, CodecPreference, DisplayPreference,
-    StreamPreference, negotiate_codec,
+    RecoveryRequest, StreamPreference, negotiate_codec,
 };
 pub use transport::TransportStats;
 pub use viewer::{KeyframeRequestBreakdown, ViewerSession};

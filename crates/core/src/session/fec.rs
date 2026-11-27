@@ -28,6 +28,14 @@ pub const FEC_VIDEO_MAGIC: u8 = 0xFE;
 /// they remain on 0-RTT QUIC datagrams instead of falling back to HoL-blocking uni streams.
 pub const FEC_VIDEO_MAGIC_V2: u8 = 0xFD;
 
+/// Distinct 1-byte magic prefix marking single-block FEC video datagrams carrying an
+/// RFI (Reference Frame Invalidation) recovery P-frame.
+pub const FEC_VIDEO_MAGIC_RFI: u8 = 0xFC;
+
+/// Distinct 1-byte magic prefix marking multi-block FEC video datagrams carrying an
+/// RFI (Reference Frame Invalidation) recovery P-frame.
+pub const FEC_VIDEO_MAGIC_V2_RFI: u8 = 0xF9;
+
 /// Wire header size for every single-block FEC video datagram:
 /// `[magic: 1][sequence: 8][timestamp: 8][host_latency_us: 4][frame_len: 4][k: 1][m: 1][idx: 1]`
 pub const FEC_HEADER_SIZE: usize = 28;
@@ -793,6 +801,7 @@ pub struct FecFrame {
     pub sequence: u64,
     pub timestamp: u64,
     pub host_latency_us: u32,
+    pub rfi_recovery: bool,
     pub bytes: Vec<u8>,
 }
 
@@ -825,6 +834,7 @@ pub struct FecFrameEncoder<'a> {
     sequence: u64,
     timestamp: u64,
     host_latency_us: u32,
+    rfi_recovery: bool,
     frame_len: u32,
     payload: &'a [u8],
     blocks: Vec<FecBlockPlan>,
@@ -894,10 +904,16 @@ impl<'a> FecFrameEncoder<'a> {
             sequence,
             timestamp,
             host_latency_us,
+            rfi_recovery: false,
             frame_len,
             payload,
             blocks,
         }))
+    }
+
+    pub fn with_rfi_recovery(mut self, rfi_recovery: bool) -> Self {
+        self.rfi_recovery = rfi_recovery;
+        self
     }
 
     #[cfg(test)]
@@ -917,7 +933,11 @@ impl<'a> FecFrameEncoder<'a> {
 
     fn write_header(&self, buf: &mut BytesMut, block: FecBlockPlan, shard_idx: usize) {
         if self.blocks.len() == 1 {
-            buf.put_u8(FEC_VIDEO_MAGIC);
+            buf.put_u8(if self.rfi_recovery {
+                FEC_VIDEO_MAGIC_RFI
+            } else {
+                FEC_VIDEO_MAGIC
+            });
             buf.put_u64(self.sequence);
             buf.put_u64(self.timestamp);
             buf.put_u32(self.host_latency_us);
@@ -926,7 +946,11 @@ impl<'a> FecFrameEncoder<'a> {
             buf.put_u8(block.m as u8);
             buf.put_u8(shard_idx as u8);
         } else {
-            buf.put_u8(FEC_VIDEO_MAGIC_V2);
+            buf.put_u8(if self.rfi_recovery {
+                FEC_VIDEO_MAGIC_V2_RFI
+            } else {
+                FEC_VIDEO_MAGIC_V2
+            });
             buf.put_u64(self.sequence);
             buf.put_u64(self.timestamp);
             buf.put_u32(self.host_latency_us);
@@ -1063,6 +1087,7 @@ struct IncompleteBlock {
 struct IncompleteFrame {
     timestamp: u64,
     host_latency_us: u32,
+    rfi_recovery: bool,
     frame_len: usize,
     block_count: usize,
     first_seen: Instant,
@@ -1159,10 +1184,18 @@ impl FecReassembler {
 
     /// Expires incomplete frames older than their expiry deadline, returning how many
     /// genuinely unrecoverable frames were dropped.
+    #[cfg(test)]
     pub fn expire(&mut self, now: Instant) -> usize {
+        self.expire_with_first_seq(now).0
+    }
+
+    /// Expires incomplete frames older than their expiry deadline, returning `(dropped_count,
+    /// lowest_expired_seq)` so the viewer can send an accurate `RFI_REQUEST`.
+    pub fn expire_with_first_seq(&mut self, now: Instant) -> (usize, Option<u64>) {
         let mut dropped = 0usize;
+        let mut first_seq = None::<u64>;
         let timeout = self.timeout;
-        self.incomplete.retain(|_, frame| {
+        self.incomplete.retain(|&seq, frame| {
             let expiry = if frame.block_count <= 1 {
                 frame.first_seen + timeout
             } else {
@@ -1174,11 +1207,12 @@ impl FecReassembler {
             let keep = now < expiry;
             if !keep {
                 dropped += 1;
+                first_seq = Some(first_seq.map_or(seq, |prev| prev.min(seq)));
             }
             keep
         });
         self.stats.erased_frames = self.stats.erased_frames.saturating_add(dropped as u64);
-        dropped
+        (dropped, first_seq)
     }
 
     /// Processes a single incoming QUIC datagram.
@@ -1191,26 +1225,53 @@ impl FecReassembler {
         now: Instant,
         delivered_up_to: Option<u64>,
     ) -> Result<(PushOutcome, bool)> {
-        let (header_size, block_count, block_idx, data_shards, parity_shards, shard_idx) =
-            match datagram.first().copied() {
-                Some(FEC_VIDEO_MAGIC) if datagram.len() > FEC_HEADER_SIZE => (
-                    FEC_HEADER_SIZE,
-                    1usize,
-                    0usize,
-                    usize::from(datagram[25]),
-                    usize::from(datagram[26]),
-                    usize::from(datagram[27]),
-                ),
-                Some(FEC_VIDEO_MAGIC_V2) if datagram.len() > FEC_V2_HEADER_SIZE => (
-                    FEC_V2_HEADER_SIZE,
-                    usize::from(datagram[25]),
-                    usize::from(datagram[26]),
-                    usize::from(datagram[27]),
-                    usize::from(datagram[28]),
-                    usize::from(datagram[29]),
-                ),
-                _ => return Ok((PushOutcome::Ignored, false)),
-            };
+        let (
+            header_size,
+            rfi_recovery,
+            block_count,
+            block_idx,
+            data_shards,
+            parity_shards,
+            shard_idx,
+        ) = match datagram.first().copied() {
+            Some(FEC_VIDEO_MAGIC) if datagram.len() > FEC_HEADER_SIZE => (
+                FEC_HEADER_SIZE,
+                false,
+                1usize,
+                0usize,
+                usize::from(datagram[25]),
+                usize::from(datagram[26]),
+                usize::from(datagram[27]),
+            ),
+            Some(FEC_VIDEO_MAGIC_RFI) if datagram.len() > FEC_HEADER_SIZE => (
+                FEC_HEADER_SIZE,
+                true,
+                1usize,
+                0usize,
+                usize::from(datagram[25]),
+                usize::from(datagram[26]),
+                usize::from(datagram[27]),
+            ),
+            Some(FEC_VIDEO_MAGIC_V2) if datagram.len() > FEC_V2_HEADER_SIZE => (
+                FEC_V2_HEADER_SIZE,
+                false,
+                usize::from(datagram[25]),
+                usize::from(datagram[26]),
+                usize::from(datagram[27]),
+                usize::from(datagram[28]),
+                usize::from(datagram[29]),
+            ),
+            Some(FEC_VIDEO_MAGIC_V2_RFI) if datagram.len() > FEC_V2_HEADER_SIZE => (
+                FEC_V2_HEADER_SIZE,
+                true,
+                usize::from(datagram[25]),
+                usize::from(datagram[26]),
+                usize::from(datagram[27]),
+                usize::from(datagram[28]),
+                usize::from(datagram[29]),
+            ),
+            _ => return Ok((PushOutcome::Ignored, false)),
+        };
 
         let sequence = u64::from_be_bytes(datagram[1..9].try_into()?);
         if delivered_up_to.is_some_and(|prev| sequence <= prev)
@@ -1268,6 +1329,7 @@ impl FecReassembler {
                 IncompleteFrame {
                     timestamp,
                     host_latency_us,
+                    rfi_recovery,
                     frame_len,
                     block_count,
                     first_seen: now,
@@ -1287,6 +1349,7 @@ impl FecReassembler {
             .expect("incomplete frame inserted");
         if entry.timestamp != timestamp
             || entry.host_latency_us != host_latency_us
+            || entry.rfi_recovery != rfi_recovery
             || entry.frame_len != frame_len
             || entry.block_count != block_count
         {
@@ -1403,6 +1466,7 @@ impl FecReassembler {
                 sequence,
                 timestamp: frame.timestamp,
                 host_latency_us: frame.host_latency_us,
+                rfi_recovery: frame.rfi_recovery,
                 bytes: out,
             }),
             evicted_unrecoverable,
@@ -1599,6 +1663,7 @@ mod tests {
                     sequence: 99,
                     timestamp: 1,
                     host_latency_us: 2,
+                    rfi_recovery: false,
                     bytes: tiny,
                 })
             );
@@ -1652,7 +1717,9 @@ mod tests {
 
         // Advancing past an incomplete frame at reorder timeout also records an erasure.
         let mut advance_reassembler = FecReassembler::new(Duration::from_millis(50));
-        let (outcome, _) = advance_reassembler.push_datagram(&packets[0], t0, None).unwrap();
+        let (outcome, _) = advance_reassembler
+            .push_datagram(&packets[0], t0, None)
+            .unwrap();
         assert_eq!(outcome, PushOutcome::Buffered);
         advance_reassembler.advance_delivered(5);
         assert_eq!(advance_reassembler.stats().erased_frames, 1);
@@ -1914,6 +1981,46 @@ mod tests {
                     assert_eq!(actual[1 + len], CANARY_AFTER);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fec_preserves_rfi_recovery_flag_across_single_and_multiblock_erasure_recovery() {
+        let mtu = 1200;
+        for (seq, size) in [(7u64, 24_000usize), (8u64, 260_000usize)] {
+            let payload = synthetic_payload(size, seq as u8);
+            let encoder = FecFrameEncoder::new(seq, 123_456, 789, &payload, mtu, 0.20)
+                .unwrap()
+                .expect("fits in FEC")
+                .with_rfi_recovery(true);
+            let pkts: Vec<Bytes> = encoder
+                .data_shards()
+                .chain(encoder.parity_shards())
+                .collect();
+            let expected_magic = if encoder.block_count() == 1 {
+                FEC_VIDEO_MAGIC_RFI
+            } else {
+                FEC_VIDEO_MAGIC_V2_RFI
+            };
+            assert!(pkts.iter().all(|p| p[0] == expected_magic));
+
+            let mut reassembler = FecReassembler::default();
+            let now = Instant::now();
+            let mut recovered = None;
+            // Drop the first data shard so Reed-Solomon erasure recovery is exercised.
+            for pkt in pkts.into_iter().skip(1) {
+                let (outcome, evicted) = reassembler.push_datagram(&pkt, now, None).unwrap();
+                assert!(!evicted);
+                if let PushOutcome::Completed(frame) = outcome {
+                    recovered = Some(frame);
+                }
+            }
+            let frame = recovered.expect("RFI frame should reconstruct");
+            assert_eq!(frame.sequence, seq);
+            assert_eq!(frame.timestamp, 123_456);
+            assert_eq!(frame.host_latency_us, 789);
+            assert!(frame.rfi_recovery);
+            assert_eq!(frame.bytes, payload);
         }
     }
 }

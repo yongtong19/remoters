@@ -1,9 +1,9 @@
 use std::{
     collections::BTreeMap,
-    net::SocketAddrV4,
+    net::{SocketAddr, SocketAddrV4},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -22,8 +22,9 @@ use super::{
     aux_types::{AudioFrame, SessionAuxiliary, VIEWER_AUDIO_CHANNEL_CAPACITY},
     protocol::{
         BITRATE_REQUEST, DisplayPreference, FRAME_HEADER, FecFeedbackReport, HELLO_SIZE,
-        INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST, StreamPreference, encode_bitrate_mbps,
-        encode_fec_feedback, parse_format,
+        INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST, RFI_STREAM_LATENCY_FLAG, StreamPreference,
+        encode_bitrate_mbps, encode_delay_feedback, encode_fec_feedback, encode_rfi_request,
+        parse_format,
     },
     transport::{
         ALPN, CLOSE_NORMAL, CONNECT_TIMEOUT, FRAME_EXPIRED, FRAME_TIMEOUT, MAX_VIDEO_STREAMS,
@@ -34,15 +35,24 @@ use super::{
 use crate::{
     Input,
     network::{self, Pairing},
-    session::fec::{FecReassembler, FecReassemblerStats, PushOutcome},
+    session::{
+        delay_cc::{DelayFeedback, DelayGradientEstimator},
+        fec::{FecReassembler, FecReassemblerStats, PushOutcome},
+        udp_video::{
+            RAW_UDP_RECV_BUFFER_CAPACITY, UDP_FLAG_RFI_RECOVERY, UDP_VIDEO_OFFER_MAGIC,
+            UDP_VIDEO_OFFER_SIZE, UdpVideoOffer, ViewerUdpVideoChannel,
+        },
+    },
     video::{Codec, Format, MAX_ACCESS_UNIT, ReceivedFrame, inspect},
 };
 
-const FEEDBACK_CHANNEL_CAPACITY: usize = 16;
+const FEEDBACK_CHANNEL_CAPACITY: usize = 32;
 const VIEWER_OUTPUT_CHANNEL_CAPACITY: usize = 30;
 const MAX_PENDING_REORDER_FRAMES: usize = 16;
 const FEC_FEEDBACK_INTERVAL: Duration = Duration::from_millis(200);
 const FEC_RECOVERY_FEEDBACK_MIN_INTERVAL: Duration = Duration::from_millis(50);
+const RFI_FALLBACK_TIMEOUT: Duration = Duration::from_millis(120);
+const MAX_UDP_DRAIN_BATCH: usize = 32;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct KeyframeRequestBreakdown {
@@ -63,12 +73,21 @@ struct ViewerTransportTelemetry {
     kf_req_fec_expired: AtomicU64,
     kf_req_fec_evicted: AtomicU64,
     kf_req_stream_error: AtomicU64,
+    udp_video_active: AtomicBool,
+    udp_rx_bytes: AtomicU64,
+    udp_rx_packets: AtomicU64,
+    quic_video_datagrams_recv: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug)]
 enum ViewerFeedback {
     Keyframe,
     FecReport(FecFeedbackReport),
+    DelayReport(DelayFeedback),
+    Rfi {
+        last_good_seq: u64,
+        first_lost_seq: u64,
+    },
 }
 
 pub struct ViewerSession {
@@ -84,6 +103,7 @@ pub struct ViewerSession {
     aux_worker: Option<JoinHandle<Result<()>>>,
     format: Format,
     can_control: bool,
+    supports_rfi: bool,
     input_epoch: u64,
     movement: u64,
 }
@@ -127,35 +147,43 @@ impl ViewerSession {
         let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
         config.transport_config(transport(false));
         endpoint.set_default_client_config(config);
-        let (connection, control, format, can_control) = timeout(CONNECT_TIMEOUT, async {
-            let connection = endpoint
-                .connect(address.into(), "lan-remote.local")?
-                .await?;
-            let (mut control, mut reply) = connection.open_bi().await?;
-            control.set_priority(10)?;
-            let mut hello = [0; HELLO_SIZE];
-            hello[..24].copy_from_slice(pairing.secret());
-            hello[24..].copy_from_slice(&encoded_preference);
-            control.write_all(&hello).await?;
-            let mut metadata = [0; 9];
-            reply
-                .read_exact(&mut metadata)
-                .await
-                .map_err(|error| match error {
-                    quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(
-                        quinn::ConnectionError::ApplicationClosed(ref close),
-                    )) if !close.reason.is_empty() => {
-                        anyhow::anyhow!(
-                            "QUIC pairing was not accepted: {}",
-                            String::from_utf8_lossy(&close.reason)
-                        )
-                    }
-                    other => anyhow::Error::new(other).context("QUIC pairing was not accepted."),
-                })?;
-            let (format, can_control) = parse_format(metadata)?;
-            Ok::<_, anyhow::Error>((connection, control, format, can_control))
-        })
-        .await??;
+        let (connection, control, format, can_control, udp_offer) =
+            timeout(CONNECT_TIMEOUT, async {
+                let connection = endpoint
+                    .connect(address.into(), "lan-remote.local")?
+                    .await?;
+                let (mut control, mut reply) = connection.open_bi().await?;
+                control.set_priority(10)?;
+                let mut hello = [0; HELLO_SIZE];
+                hello[..24].copy_from_slice(pairing.secret());
+                hello[24..].copy_from_slice(&encoded_preference);
+                control.write_all(&hello).await?;
+                let mut metadata = [0; 9];
+                reply
+                    .read_exact(&mut metadata)
+                    .await
+                    .map_err(|error| match error {
+                        quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(
+                            quinn::ConnectionError::ApplicationClosed(ref close),
+                        )) if !close.reason.is_empty() => {
+                            anyhow::anyhow!(
+                                "QUIC pairing was not accepted: {}",
+                                String::from_utf8_lossy(&close.reason)
+                            )
+                        }
+                        other => {
+                            anyhow::Error::new(other).context("QUIC pairing was not accepted.")
+                        }
+                    })?;
+                let (format, can_control) = parse_format(metadata)?;
+                let udp_offer = read_optional_udp_offer(&mut reply).await?;
+                Ok::<_, anyhow::Error>((connection, control, format, can_control, udp_offer))
+            })
+            .await??;
+        let supports_rfi = udp_offer.is_some_and(|offer| offer.supports_rfi);
+        let udp_video = udp_offer
+            .filter(|offer| offer.udp_port != 0)
+            .and_then(|offer| ViewerUdpVideoChannel::connect(local, *address.ip(), offer).ok());
         let (output, frames) = mpsc::channel(VIEWER_OUTPUT_CHANNEL_CAPACITY);
         let (aux_tx, aux_rx) = mpsc::channel(64);
         let (audio_tx, audio_rx) = mpsc::channel(VIEWER_AUDIO_CHANNEL_CAPACITY);
@@ -166,6 +194,8 @@ impl ViewerSession {
         let worker = tokio::spawn(read_video(
             connection.clone(),
             format.codec,
+            udp_video,
+            supports_rfi,
             output,
             feedback_tx,
             telemetry.clone(),
@@ -191,6 +221,7 @@ impl ViewerSession {
             aux_worker: Some(aux_worker),
             format,
             can_control,
+            supports_rfi,
             input_epoch: 0,
             movement: 0,
         })
@@ -234,12 +265,31 @@ impl ViewerSession {
     pub fn transport_stats(&self) -> TransportStats {
         let stats = self.connection.stats();
         self.telemetry.min_rtt.observe(stats.path.rtt);
+        let udp_rx_bytes = self.telemetry.udp_rx_bytes.load(Ordering::Relaxed);
         TransportStats {
-            rx_bytes: stats.udp_rx.bytes,
+            rx_bytes: stats.udp_rx.bytes.saturating_add(udp_rx_bytes),
             tx_bytes: stats.udp_tx.bytes,
             rtt: stats.path.rtt,
             lost_packets: stats.path.lost_packets,
         }
+    }
+
+    pub fn udp_video_active(&self) -> bool {
+        self.telemetry.udp_video_active.load(Ordering::Relaxed)
+    }
+
+    pub fn udp_video_packets_received(&self) -> u64 {
+        self.telemetry.udp_rx_packets.load(Ordering::Relaxed)
+    }
+
+    pub fn quic_video_datagrams_received(&self) -> u64 {
+        self.telemetry
+            .quic_video_datagrams_recv
+            .load(Ordering::Relaxed)
+    }
+
+    pub fn supports_rfi(&self) -> bool {
+        self.supports_rfi
     }
 
     pub fn min_rtt(&self) -> Option<Duration> {
@@ -336,7 +386,34 @@ struct Picture {
     sequence: u64,
     timestamp: u64,
     host_latency_us: u32,
+    rfi_recovery: bool,
     bytes: Vec<u8>,
+}
+
+async fn read_optional_udp_offer(reply: &mut RecvStream) -> Result<Option<UdpVideoOffer>> {
+    let mut tag = [0u8; 1];
+    match reply.read_exact(&mut tag).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    if tag[0] != UDP_VIDEO_OFFER_MAGIC {
+        return Ok(None);
+    }
+    let mut raw = [0u8; UDP_VIDEO_OFFER_SIZE];
+    raw[0] = tag[0];
+    reply.read_exact(&mut raw[1..]).await?;
+    Ok(Some(UdpVideoOffer::decode(&raw)?))
+}
+
+async fn recv_optional_udp(
+    udp: Option<&ViewerUdpVideoChannel>,
+    buf: &mut [u8],
+) -> Option<std::io::Result<(usize, SocketAddr)>> {
+    match udp {
+        Some(channel) => Some(channel.recv_raw(buf).await),
+        None => std::future::pending().await,
+    }
 }
 
 async fn picture(mut stream: RecvStream) -> Result<Option<Picture>> {
@@ -360,12 +437,15 @@ async fn picture(mut stream: RecvStream) -> Result<Option<Picture>> {
     ensure!(bytes.len() > FRAME_HEADER, "Truncated QUIC video frame.");
     let sequence = u64::from_be_bytes(bytes[..8].try_into()?);
     let timestamp = u64::from_be_bytes(bytes[8..16].try_into()?);
-    let host_latency_us = u32::from_be_bytes(bytes[16..20].try_into()?);
+    let raw_latency = u32::from_be_bytes(bytes[16..20].try_into()?);
+    let rfi_recovery = (raw_latency & RFI_STREAM_LATENCY_FLAG) != 0;
+    let host_latency_us = raw_latency & !RFI_STREAM_LATENCY_FLAG;
     let bytes = bytes[FRAME_HEADER..].to_vec();
     Ok(Some(Picture {
         sequence,
         timestamp,
         host_latency_us,
+        rfi_recovery,
         bytes,
     }))
 }
@@ -381,6 +461,17 @@ async fn send_feedback_loop(
                 let packet = encode_fec_feedback(report);
                 write_control(&control, &packet).await
             }
+            ViewerFeedback::DelayReport(report) => {
+                let packet = encode_delay_feedback(report);
+                write_control(&control, &packet).await
+            }
+            ViewerFeedback::Rfi {
+                last_good_seq,
+                first_lost_seq,
+            } => {
+                let packet = encode_rfi_request(last_good_seq, first_lost_seq);
+                write_control(&control, &packet).await
+            }
         };
         if res.is_err() {
             break;
@@ -388,24 +479,88 @@ async fn send_feedback_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn handle_udp_packet(
+    udp: &mut ViewerUdpVideoChannel,
+    src: SocketAddr,
+    raw: &mut [u8],
+    fec: &mut FecReassembler,
+    pending: &mut BTreeMap<u64, Picture>,
+    previous: Option<u64>,
+    synchronized: &mut bool,
+    last_delivered_seq: Option<u64>,
+    supports_rfi: bool,
+    delay_cc: &mut DelayGradientEstimator,
+    feedback: &mpsc::Sender<ViewerFeedback>,
+    last_request: &mut Option<Instant>,
+    rfi_pending_since: &mut Option<Instant>,
+    telemetry: &ViewerTransportTelemetry,
+) -> Result<()> {
+    let wire_len = raw.len();
+    let Some(opened) = udp.open_from(src, raw) else {
+        return Ok(());
+    };
+    telemetry.udp_video_active.store(true, Ordering::Relaxed);
+    telemetry
+        .udp_rx_bytes
+        .fetch_add(wire_len as u64, Ordering::Relaxed);
+    telemetry.udp_rx_packets.fetch_add(1, Ordering::Relaxed);
+
+    let now = std::time::Instant::now();
+    delay_cc.observe_packet(opened.packet_seq, opened.send_time_us, now, wire_len);
+    let rfi_flag = (opened.flags & UDP_FLAG_RFI_RECOVERY) != 0;
+    let (outcome, evicted) = fec.push_datagram(opened.payload, now, previous)?;
+    if let PushOutcome::Completed(frame) = outcome
+        && previous.is_none_or(|last| frame.sequence > last)
+    {
+        pending.entry(frame.sequence).or_insert(Picture {
+            sequence: frame.sequence,
+            timestamp: frame.timestamp,
+            host_latency_us: frame.host_latency_us,
+            rfi_recovery: frame.rfi_recovery || rfi_flag,
+            bytes: frame.bytes,
+        });
+    }
+    if evicted {
+        *synchronized = false;
+        telemetry.kf_req_fec_evicted.fetch_add(1, Ordering::Relaxed);
+        let missing_seq = last_delivered_seq.map_or(0, |s| s.saturating_add(1));
+        request_recovery(
+            supports_rfi,
+            last_delivered_seq,
+            missing_seq,
+            feedback,
+            last_request,
+            rfi_pending_since,
+        );
+    }
+    Ok(())
+}
+
 async fn read_video(
     connection: Connection,
     codec: Codec,
+    mut udp_video: Option<ViewerUdpVideoChannel>,
+    supports_rfi: bool,
     output: mpsc::Sender<ReceivedFrame>,
     feedback: mpsc::Sender<ViewerFeedback>,
     telemetry: Arc<ViewerTransportTelemetry>,
 ) -> Result<()> {
     let mut readers = JoinSet::new();
     let mut fec = FecReassembler::default();
+    let mut delay_cc = DelayGradientEstimator::new();
+    let mut udp_buf = vec![0u8; RAW_UDP_RECV_BUFFER_CAPACITY];
     let mut pending = BTreeMap::<u64, Picture>::new();
     let mut previous = None::<u64>;
+    let mut last_delivered_seq = None::<u64>;
     let mut synchronized = false;
     let mut missing_since = None::<Instant>;
     let mut last_request = None::<Instant>;
+    let mut rfi_pending_since = None::<Instant>;
     let mut last_reported_fec = FecReassemblerStats::default();
     let mut last_fec_feedback = None::<Instant>;
     loop {
-        let next_deadline = match (
+        let mut next_deadline = match (
             missing_since.map(|since| since + REORDER_TIMEOUT),
             fec.next_expiry().map(Instant::from_std),
         ) {
@@ -413,6 +568,9 @@ async fn read_video(
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
+        if let Some(rfi_deadline) = rfi_pending_since.map(|since| since + RFI_FALLBACK_TIMEOUT) {
+            next_deadline = Some(next_deadline.map_or(rfi_deadline, |d| d.min(rfi_deadline)));
+        }
         let wait = async {
             if let Some(deadline) = next_deadline {
                 sleep_until(deadline).await;
@@ -422,10 +580,66 @@ async fn read_video(
         };
         tokio::select! {
             biased;
+            Some(udp_res) = recv_optional_udp(udp_video.as_ref(), &mut udp_buf) => {
+                if let Ok((len, src)) = udp_res
+                    && let Some(udp) = udp_video.as_mut()
+                {
+                    handle_udp_packet(
+                        udp,
+                        src,
+                        &mut udp_buf[..len],
+                        &mut fec,
+                        &mut pending,
+                        previous,
+                        &mut synchronized,
+                        last_delivered_seq,
+                        supports_rfi,
+                        &mut delay_cc,
+                        &feedback,
+                        &mut last_request,
+                        &mut rfi_pending_since,
+                        &telemetry,
+                    )?;
+                    for _ in 1..MAX_UDP_DRAIN_BATCH {
+                        match udp.try_recv_raw(&mut udp_buf) {
+                            Ok((more_len, more_src)) => {
+                                handle_udp_packet(
+                                    udp,
+                                    more_src,
+                                    &mut udp_buf[..more_len],
+                                    &mut fec,
+                                    &mut pending,
+                                    previous,
+                                    &mut synchronized,
+                                    last_delivered_seq,
+                                    supports_rfi,
+                                    &mut delay_cc,
+                                    &feedback,
+                                    &mut last_request,
+                                    &mut rfi_pending_since,
+                                    &telemetry,
+                                )?;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if let Some(report) = delay_cc.poll_feedback(
+                        std::time::Instant::now(),
+                        telemetry.udp_video_active.load(Ordering::Relaxed),
+                    ) {
+                        let _ = feedback.try_send(ViewerFeedback::DelayReport(report));
+                    }
+                }
+            }
             datagram = connection.read_datagram() => match datagram {
                 Ok(bytes) => {
                     let (outcome, evicted) =
                         fec.push_datagram(&bytes, std::time::Instant::now(), previous)?;
+                    if !matches!(outcome, PushOutcome::Ignored) {
+                        telemetry
+                            .quic_video_datagrams_recv
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     if let PushOutcome::Completed(frame) = outcome
                         && previous.is_none_or(|last| frame.sequence > last)
                     {
@@ -433,6 +647,7 @@ async fn read_video(
                             sequence: frame.sequence,
                             timestamp: frame.timestamp,
                             host_latency_us: frame.host_latency_us,
+                            rfi_recovery: frame.rfi_recovery,
                             bytes: frame.bytes,
                         });
                     }
@@ -441,7 +656,15 @@ async fn read_video(
                         telemetry
                             .kf_req_fec_evicted
                             .fetch_add(1, Ordering::Relaxed);
-                        request_keyframe(&feedback, &mut last_request);
+                        let missing_seq = last_delivered_seq.map_or(0, |s| s.saturating_add(1));
+                        request_recovery(
+                            supports_rfi,
+                            last_delivered_seq,
+                            missing_seq,
+                            &feedback,
+                            &mut last_request,
+                            &mut rfi_pending_since,
+                        );
                     }
                 }
                 Err(error) if normal_close(&error) => return Ok(()),
@@ -468,6 +691,7 @@ async fn read_video(
                         telemetry
                             .kf_req_stream_error
                             .fetch_add(1, Ordering::Relaxed);
+                        rfi_pending_since = None;
                         request_keyframe(&feedback, &mut last_request);
                     }
                 }
@@ -476,9 +700,11 @@ async fn read_video(
         }
         while let Some((&sequence, first)) = pending.first_key_value() {
             let starts_chain = inspect(codec, &first.bytes)?;
+            let rfi_resync = first.rfi_recovery && last_delivered_seq.is_some();
             let contiguous = previous.and_then(|last| last.checked_add(1)) == Some(sequence);
             if !contiguous
                 && !starts_chain
+                && !rfi_resync
                 && pending.len() < MAX_PENDING_REORDER_FRAMES
             {
                 let since = missing_since.get_or_insert_with(Instant::now);
@@ -490,37 +716,63 @@ async fn read_video(
             missing_since = None;
             previous = Some(sequence);
             fec.advance_delivered(sequence);
-            if (synchronized && contiguous) || starts_chain {
+            if (synchronized && contiguous) || starts_chain || rfi_resync {
                 if output
                     .try_send(ReceivedFrame {
                         codec,
                         rtp_timestamp: picture.timestamp,
                         host_latency_us: picture.host_latency_us,
+                        rfi_recovery: picture.rfi_recovery,
                         bytes: picture.bytes.into(),
                     })
                     .is_ok()
                 {
                     synchronized = true;
+                    last_delivered_seq = Some(sequence);
+                    rfi_pending_since = None;
                     continue;
                 }
-                telemetry
-                    .kf_req_output_full
-                    .fetch_add(1, Ordering::Relaxed);
+                telemetry.kf_req_output_full.fetch_add(1, Ordering::Relaxed);
+                synchronized = false;
+                rfi_pending_since = None;
+                request_keyframe(&feedback, &mut last_request);
+                continue;
             } else if synchronized {
                 telemetry
                     .kf_req_reorder_timeout
                     .fetch_add(1, Ordering::Relaxed);
             }
-            // Do not decode any inter-frame reference until a fresh keyframe arrives.
+            // Do not decode any inter-frame reference until an RFI recovery frame or keyframe arrives.
             synchronized = false;
-            request_keyframe(&feedback, &mut last_request);
+            let missing_seq = last_delivered_seq.map_or(0, |s| s.saturating_add(1));
+            request_recovery(
+                supports_rfi,
+                last_delivered_seq,
+                missing_seq,
+                &feedback,
+                &mut last_request,
+                &mut rfi_pending_since,
+            );
         }
-        if fec.expire(std::time::Instant::now()) > 0 {
+        let (expired, first_expired_seq) = fec.expire_with_first_seq(std::time::Instant::now());
+        if expired > 0 {
             synchronized = false;
-            telemetry
-                .kf_req_fec_expired
-                .fetch_add(1, Ordering::Relaxed);
-            request_keyframe(&feedback, &mut last_request);
+            telemetry.kf_req_fec_expired.fetch_add(1, Ordering::Relaxed);
+            let missing_seq = first_expired_seq
+                .unwrap_or_else(|| last_delivered_seq.map_or(0, |s| s.saturating_add(1)));
+            request_recovery(
+                supports_rfi,
+                last_delivered_seq,
+                missing_seq,
+                &feedback,
+                &mut last_request,
+                &mut rfi_pending_since,
+            );
+        }
+        if rfi_pending_since.is_some_and(|since| since.elapsed() >= RFI_FALLBACK_TIMEOUT) {
+            rfi_pending_since = None;
+            let _ = feedback.try_send(ViewerFeedback::Keyframe);
+            last_request = Some(Instant::now());
         }
         publish_fec_telemetry(
             &fec,
@@ -530,6 +782,31 @@ async fn read_video(
             &mut last_fec_feedback,
         );
     }
+}
+
+fn request_recovery(
+    supports_rfi: bool,
+    last_delivered_seq: Option<u64>,
+    first_lost_seq: u64,
+    feedback: &mpsc::Sender<ViewerFeedback>,
+    last_request: &mut Option<Instant>,
+    rfi_pending_since: &mut Option<Instant>,
+) {
+    if supports_rfi && let Some(last_good_seq) = last_delivered_seq {
+        if rfi_pending_since.is_none()
+            && last_request.is_none_or(|sent| sent.elapsed() >= RFI_FALLBACK_TIMEOUT)
+        {
+            let _ = feedback.try_send(ViewerFeedback::Rfi {
+                last_good_seq,
+                first_lost_seq: first_lost_seq.max(last_good_seq.saturating_add(1)),
+            });
+            let now = Instant::now();
+            *last_request = Some(now);
+            *rfi_pending_since = Some(now);
+        }
+        return;
+    }
+    request_keyframe(feedback, last_request);
 }
 
 fn request_keyframe(feedback: &mpsc::Sender<ViewerFeedback>, last_request: &mut Option<Instant>) {

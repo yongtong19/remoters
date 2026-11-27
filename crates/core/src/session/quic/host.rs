@@ -1,9 +1,9 @@
 use std::{
-    net::{SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant as StdInstant},
 };
@@ -28,9 +28,11 @@ use super::{
         AudioFrame, AudioSendQueue, ClipboardData, CursorUpdate, ReceivedFile, SessionAuxiliary,
     },
     protocol::{
-        BITRATE_REQUEST, DisplayPreference, FEC_FEEDBACK, FEC_FEEDBACK_SIZE, FRAME_HEADER,
-        HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST, StreamPreference,
-        decode_bitrate_mbps, decode_fec_feedback, format_packet,
+        BITRATE_REQUEST, DELAY_FEEDBACK, DELAY_FEEDBACK_SIZE, DisplayPreference, FEC_FEEDBACK,
+        FEC_FEEDBACK_SIZE, FRAME_HEADER, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST,
+        RFI_REQUEST, RFI_REQUEST_SIZE, RFI_STREAM_LATENCY_FLAG, RecoveryRequest, StreamPreference,
+        decode_bitrate_mbps, decode_delay_feedback, decode_fec_feedback, decode_rfi_request,
+        format_packet,
     },
     transport::{
         ALPN, CLOSE_NORMAL, CLOSE_REJECTED, CONNECT_TIMEOUT, DATAGRAM_SEND_BUFFER_SIZE,
@@ -42,7 +44,13 @@ use super::{
 use crate::{
     Input,
     network::{self, Pairing},
-    session::fec,
+    session::{
+        delay_cc::HostDelayState,
+        fec,
+        udp_video::{
+            HostUdpVideoChannel, RAW_UDP_MAX_FEC_SHARD_SIZE, UDP_VIDEO_OVERHEAD, UdpVideoOffer,
+        },
+    },
     video::{AccessUnit, Format},
 };
 
@@ -55,6 +63,8 @@ pub struct SessionHost {
     pairing: Pairing,
     format: Option<Format>,
     view_only: bool,
+    supports_rfi: bool,
+    udp_video_enabled: bool,
 }
 
 impl SessionHost {
@@ -65,6 +75,16 @@ impl SessionHost {
 
     pub fn bind_dynamic(address: SocketAddrV4, view_only: bool) -> Result<Self> {
         Self::bind_internal(address, None, view_only)
+    }
+
+    pub fn with_rfi_support(mut self, supports_rfi: bool) -> Self {
+        self.supports_rfi = supports_rfi;
+        self
+    }
+
+    pub fn with_udp_video_enabled(mut self, enabled: bool) -> Self {
+        self.udp_video_enabled = enabled;
+        self
     }
 
     fn bind_internal(
@@ -92,6 +112,8 @@ impl SessionHost {
             pairing,
             format,
             view_only,
+            supports_rfi: false,
+            udp_video_enabled: true,
         })
     }
 
@@ -107,6 +129,7 @@ impl SessionHost {
     }
 
     pub async fn accept_pending(&self) -> Result<PendingHostSession> {
+        let local_ip = *self.address()?.ip();
         let incoming = self
             .endpoint
             .accept()
@@ -145,10 +168,15 @@ impl SessionHost {
         .await??;
         Ok(PendingHostSession {
             connection,
+            local_ip,
             reply: Some(reply),
             control: Some(control),
             stream_preference,
             view_only: self.view_only,
+            supports_rfi: self.supports_rfi,
+            udp_video_enabled: self.udp_video_enabled,
+            #[cfg(test)]
+            udp_offer_port_override: None,
             finished: false,
         })
     }
@@ -164,10 +192,15 @@ impl SessionHost {
 
 pub struct PendingHostSession {
     connection: Connection,
+    local_ip: Ipv4Addr,
     reply: Option<SendStream>,
     control: Option<RecvStream>,
     stream_preference: StreamPreference,
     view_only: bool,
+    supports_rfi: bool,
+    udp_video_enabled: bool,
+    #[cfg(test)]
+    udp_offer_port_override: Option<u16>,
     finished: bool,
 }
 
@@ -184,6 +217,26 @@ impl PendingHostSession {
         self.stream_preference
     }
 
+    pub fn with_rfi_support(mut self, supports_rfi: bool) -> Self {
+        self.supports_rfi = supports_rfi;
+        self
+    }
+
+    pub fn set_rfi_support(&mut self, supports_rfi: bool) {
+        self.supports_rfi = supports_rfi;
+    }
+
+    pub fn with_udp_video_enabled(mut self, enabled: bool) -> Self {
+        self.udp_video_enabled = enabled;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_udp_offer_port_override(mut self, port: u16) -> Self {
+        self.udp_offer_port_override = Some(port);
+        self
+    }
+
     pub async fn start(self, format: Format) -> Result<HostSession> {
         self.start_with_receive_dir(format, None).await
     }
@@ -194,6 +247,18 @@ impl PendingHostSession {
         receive_dir: Option<PathBuf>,
     ) -> Result<HostSession> {
         self.start_with_options(format, None, receive_dir).await
+    }
+
+    pub async fn start_with_rfi_options(
+        mut self,
+        format: Format,
+        view_only_override: Option<bool>,
+        receive_dir: Option<PathBuf>,
+        supports_rfi: bool,
+    ) -> Result<HostSession> {
+        self.supports_rfi = supports_rfi;
+        self.start_with_options(format, view_only_override, receive_dir)
+            .await
     }
 
     pub async fn start_with_options(
@@ -212,10 +277,63 @@ impl PendingHostSession {
             .control
             .take()
             .context("Pending session already started.")?;
+
+        let (udp_video, udp_offer) = if self.udp_video_enabled
+            && let SocketAddr::V4(peer_v4) = self.connection.remote_address()
+        {
+            match HostUdpVideoChannel::bind(self.local_ip, *peer_v4.ip(), self.supports_rfi) {
+                Ok((channel, offer)) => {
+                    #[cfg(test)]
+                    let offer = if let Some(port) = self.udp_offer_port_override {
+                        UdpVideoOffer {
+                            udp_port: port,
+                            ..offer
+                        }
+                    } else {
+                        offer
+                    };
+                    (Some(channel), offer)
+                }
+                Err(_) => (
+                    None,
+                    UdpVideoOffer {
+                        udp_port: 0,
+                        session_id: [0; 8],
+                        key: [0; 32],
+                        supports_rfi: self.supports_rfi,
+                    },
+                ),
+            }
+        } else {
+            (
+                None,
+                UdpVideoOffer {
+                    udp_port: 0,
+                    session_id: [0; 8],
+                    key: [0; 32],
+                    supports_rfi: self.supports_rfi,
+                },
+            )
+        };
+
+        let udp_video_active = udp_video
+            .as_ref()
+            .map(HostUdpVideoChannel::active_handle)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let udp_tx_bytes = udp_video
+            .as_ref()
+            .map(HostUdpVideoChannel::tx_bytes_handle)
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+        let udp_tx_packets = udp_video
+            .as_ref()
+            .map(HostUdpVideoChannel::tx_packets_handle)
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+
         reply.set_priority(10)?;
         reply
             .write_all(&format_packet(format, !effective_view_only))
             .await?;
+        reply.write_all(&udp_offer.encode()).await?;
         reply.finish()?;
         self.finished = true;
         let default_bitrate_bps = default_target_bitrate_bps(format);
@@ -234,6 +352,13 @@ impl PendingHostSession {
             default_bitrate_bps,
             target_bitrate_bps: AtomicU64::new(initial_bitrate_bps),
             adaptive_fec: StdMutex::new(fec::AdaptiveFecController::new(now)),
+            udp_video_active,
+            udp_tx_bytes,
+            udp_tx_packets,
+            quic_video_datagrams_sent: AtomicU64::new(0),
+            delay_state: StdMutex::new(HostDelayState::default()),
+            pending_recovery: StdMutex::new(None),
+            supports_rfi: self.supports_rfi,
         });
         let (incoming, input) = mpsc::channel(HOST_INPUT_CHANNEL_CAPACITY);
         let (requests, feedback) = mpsc::channel(1);
@@ -268,6 +393,8 @@ impl PendingHostSession {
             video: HostVideoSender {
                 _guard: guard.clone(),
                 connection: self.connection.clone(),
+                udp_video,
+                udp_scratch: Vec::with_capacity(RAW_UDP_MAX_FEC_SHARD_SIZE + UDP_VIDEO_OVERHEAD),
                 requests,
                 cursor: cursor_tx,
                 audio: audio_queue,
@@ -338,6 +465,65 @@ struct HostTransportTelemetry {
     default_bitrate_bps: u64,
     target_bitrate_bps: AtomicU64,
     adaptive_fec: StdMutex<fec::AdaptiveFecController>,
+    udp_video_active: Arc<AtomicBool>,
+    udp_tx_bytes: Arc<AtomicU64>,
+    udp_tx_packets: Arc<AtomicU64>,
+    quic_video_datagrams_sent: AtomicU64,
+    delay_state: StdMutex<HostDelayState>,
+    pending_recovery: StdMutex<Option<RecoveryRequest>>,
+    supports_rfi: bool,
+}
+
+impl HostTransportTelemetry {
+    fn record_keyframe_recovery(&self) {
+        let mut slot = self
+            .pending_recovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = Some(RecoveryRequest::Keyframe);
+    }
+
+    fn record_rfi_recovery(&self, last_good_seq: u64, first_lost_seq: u64) {
+        let mut slot = self
+            .pending_recovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match *slot {
+            Some(RecoveryRequest::Keyframe) => {}
+            Some(RecoveryRequest::InvalidateRefFrames {
+                last_good_seq: prev_good,
+                first_lost_seq: prev_lost,
+            }) => {
+                *slot = Some(RecoveryRequest::InvalidateRefFrames {
+                    last_good_seq: prev_good.min(last_good_seq),
+                    first_lost_seq: prev_lost.min(first_lost_seq),
+                });
+            }
+            None => {
+                *slot = Some(RecoveryRequest::InvalidateRefFrames {
+                    last_good_seq,
+                    first_lost_seq,
+                });
+            }
+        }
+    }
+
+    fn take_recovery_request(&self) -> Option<RecoveryRequest> {
+        self.pending_recovery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+    }
+
+    fn keyframe_requested(&self) -> bool {
+        matches!(
+            *self
+                .pending_recovery
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            Some(RecoveryRequest::Keyframe)
+        )
+    }
 }
 
 enum DatagramSendOutcome {
@@ -349,6 +535,8 @@ enum DatagramSendOutcome {
 pub struct HostVideoSender {
     _guard: Arc<HostConnectionGuard>,
     pub(super) connection: Connection,
+    pub(super) udp_video: Option<HostUdpVideoChannel>,
+    udp_scratch: Vec<u8>,
     requests: mpsc::Sender<()>,
     cursor: watch::Sender<Option<CursorUpdate>>,
     audio: Arc<AudioSendQueue>,
@@ -393,12 +581,76 @@ impl HostVideoSender {
     pub fn transport_stats(&self) -> TransportStats {
         let stats = self.connection.stats();
         self.telemetry.min_rtt.observe(stats.path.rtt);
+        let udp_tx_bytes = self.telemetry.udp_tx_bytes.load(Ordering::Relaxed);
         TransportStats {
             rx_bytes: stats.udp_rx.bytes,
-            tx_bytes: stats.udp_tx.bytes,
+            tx_bytes: stats.udp_tx.bytes.saturating_add(udp_tx_bytes),
             rtt: stats.path.rtt,
             lost_packets: stats.path.lost_packets,
         }
+    }
+
+    /// Returns whether the raw UDP video data plane has completed `UDP_HELLO` discovery
+    /// and is actively carrying FEC video shards.
+    pub fn udp_video_active(&self) -> bool {
+        self.telemetry.udp_video_active.load(Ordering::Acquire)
+    }
+
+    /// Returns the viewer-reported one-way queuing delay in milliseconds on the raw UDP
+    /// video channel (`0.0` if inactive or stale).
+    pub fn queuing_delay_ms(&self) -> f32 {
+        self.telemetry
+            .delay_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .queuing_delay_ms(StdInstant::now())
+    }
+
+    /// Returns the viewer-estimated receive bandwidth (bits/sec) on the raw UDP video
+    /// channel (`0` if inactive or stale).
+    pub fn estimated_bandwidth_bps(&self) -> u64 {
+        self.telemetry
+            .delay_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .estimated_bandwidth_bps(StdInstant::now())
+    }
+
+    /// Returns whether the delay-gradient controller currently detects sustained queuing
+    /// congestion on the raw UDP video path.
+    pub fn delay_congested(&self) -> bool {
+        self.telemetry
+            .delay_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delay_congested(StdInstant::now())
+    }
+
+    /// Returns whether this host session advertised RFI (Reference Frame Invalidation).
+    pub fn supports_rfi(&self) -> bool {
+        self.telemetry.supports_rfi
+    }
+
+    /// Consumes the latest pending recovery request (`Keyframe` or `InvalidateRefFrames`).
+    pub fn take_recovery_request(&self) -> Option<RecoveryRequest> {
+        self.telemetry.take_recovery_request()
+    }
+
+    /// Returns whether a full keyframe recovery request is currently pending.
+    pub fn keyframe_requested(&self) -> bool {
+        self.telemetry.keyframe_requested()
+    }
+
+    /// Returns total encrypted FEC shard packets sent over the raw UDP video socket.
+    pub fn udp_video_packets_sent(&self) -> u64 {
+        self.telemetry.udp_tx_packets.load(Ordering::Relaxed)
+    }
+
+    /// Returns total FEC shard datagrams sent over QUIC `send_datagram`.
+    pub fn quic_video_datagrams_sent(&self) -> u64 {
+        self.telemetry
+            .quic_video_datagrams_sent
+            .load(Ordering::Relaxed)
     }
 
     /// Returns the lowest non-zero RTT observed on this connection.
@@ -511,6 +763,32 @@ impl HostVideoSender {
         }
     }
 
+    async fn send_paced_udp_shard(
+        &mut self,
+        peer: SocketAddr,
+        shard: &[u8],
+        rfi_recovery: bool,
+        frame_deadline: TokioInstant,
+    ) -> Result<bool> {
+        let wire_len = shard.len() + UDP_VIDEO_OVERHEAD;
+        let now = StdInstant::now();
+        let delay = self.pacer.take_or_delay(wire_len, now);
+        if !delay.is_zero() {
+            let wake_at = TokioInstant::now() + delay;
+            if wake_at >= frame_deadline {
+                return Ok(false);
+            }
+            self.sleep_pacing_until(now + delay, wake_at).await;
+            self.pacer.consume_after_sleep(wire_len, StdInstant::now());
+        }
+        let Some(udp) = &self.udp_video else {
+            return Ok(false);
+        };
+        udp.send_shard(peer, shard, rfi_recovery, &mut self.udp_scratch)
+            .await?;
+        Ok(true)
+    }
+
     pub async fn send(&mut self, unit: &AccessUnit) -> Result<bool> {
         ensure!(
             self.previous.is_none_or(|last| unit.sequence > last),
@@ -518,7 +796,9 @@ impl HostVideoSender {
         );
         if self.previous.and_then(|last| last.checked_add(1)) != Some(unit.sequence)
             && !unit.is_random_access()
+            && !unit.is_rfi_recovery()
         {
+            self.telemetry.record_keyframe_recovery();
             let _ = self.requests.try_send(());
             return Ok(false);
         }
@@ -543,71 +823,116 @@ impl HostVideoSender {
         let target_bps = self.telemetry.target_bitrate_bps.load(Ordering::Relaxed);
         self.pacer.set_target_bitrate_bps(target_bps, now);
 
-        // Skip stale delta frames immediately when QUIC's datagram send queue already holds
-        // more than ~2 frames of backlog (>= 192 KiB), and request a fresh recovery keyframe
-        // instead of building multi-hundred-ms queues.
-        let backlog = self.datagram_backlog_bytes();
-        let backlog_limit = datagram_backlog_limit_bytes(target_bps, self.format.frames_per_second);
-        if !unit.is_random_access() && backlog > backlog_limit {
-            self.telemetry
-                .dropped_frames
-                .fetch_add(1, Ordering::Relaxed);
-            let _ = self.requests.try_send(());
-            return Ok(false);
-        }
-
         let timestamp = unit.rtp_timestamp().unwrap_or_else(|| {
             unit.sequence.saturating_mul(90_000) / u64::from(self.format.frames_per_second)
         });
         let host_latency_us = unit.host_latency_us();
+        let rfi_recovery = unit.is_rfi_recovery();
 
-        // Fast 0-RTT path: stream systematic data shards immediately before computing
-        // adaptive GF(2^8) Reed-Solomon parity shards (including multi-block keyframes).
-        // Oversized frames or unsupported peers fall through seamlessly to uni streams.
-        if let Some(max_dgram) = self.connection.max_datagram_size()
-            && let Some(encoder) = fec::FecFrameEncoder::new(
+        // Primary independent data plane: encrypted raw UDP video channel (bypasses QUIC's
+        // single-flow cwnd and ACK loop once authenticated UDP_HELLO has been received).
+        if let Some(udp_peer) = self.udp_video.as_ref().and_then(|u| u.active_peer()) {
+            if let Some(encoder) = fec::FecFrameEncoder::new(
                 unit.sequence,
                 timestamp,
                 host_latency_us,
                 unit.bytes(),
-                max_dgram,
+                RAW_UDP_MAX_FEC_SHARD_SIZE,
                 parity_ratio,
             )?
-        {
-            let est_wire_bytes = (unit.bytes().len() as f64) * (1.0 + f64::from(parity_ratio));
-            let paced_bytes_per_sec = self.pacer.rate_bytes_per_sec().max(1.0);
-            let expected_pacing = Duration::from_secs_f64(est_wire_bytes / paced_bytes_per_sec);
-            let frame_budget = VIDEO_WRITE_TIMEOUT
-                .max(expected_pacing.saturating_add(Duration::from_millis(80)))
-                .min(MAX_FRAME_PACING_TIMEOUT);
-            let frame_deadline = TokioInstant::now() + frame_budget;
-            // Pace every frame in 6–12 KiB (~5–10 packet) micro-bursts so neither large
-            // P-frames nor single-block IDRs blast 40–195 packets back-to-back into Wi-Fi.
-            // Small frames (<= 6 KiB) still ship immediately with zero pacing delay.
-            let pace_frame = true;
-            let mut fallback_to_stream = false;
-            for pkt in encoder.data_shards().chain(encoder.parity_shards()) {
-                match self
-                    .send_paced_datagram(pkt, frame_deadline, pace_frame)
-                    .await?
-                {
-                    DatagramSendOutcome::Sent => {}
-                    DatagramSendOutcome::TimedOut => {
+            .map(|e| e.with_rfi_recovery(rfi_recovery))
+            {
+                let est_wire_bytes = (unit.bytes().len() as f64) * (1.0 + f64::from(parity_ratio));
+                let paced_bytes_per_sec = self.pacer.rate_bytes_per_sec().max(1.0);
+                let expected_pacing = Duration::from_secs_f64(est_wire_bytes / paced_bytes_per_sec);
+                let frame_budget = VIDEO_WRITE_TIMEOUT
+                    .max(expected_pacing.saturating_add(Duration::from_millis(80)))
+                    .min(MAX_FRAME_PACING_TIMEOUT);
+                let frame_deadline = TokioInstant::now() + frame_budget;
+                for pkt in encoder.data_shards().chain(encoder.parity_shards()) {
+                    if !self
+                        .send_paced_udp_shard(udp_peer, &pkt, rfi_recovery, frame_deadline)
+                        .await?
+                    {
                         self.telemetry
                             .dropped_frames
                             .fetch_add(1, Ordering::Relaxed);
+                        self.telemetry.record_keyframe_recovery();
                         let _ = self.requests.try_send(());
                         return Ok(false);
                     }
-                    DatagramSendOutcome::FallbackToStream => {
-                        fallback_to_stream = true;
-                        break;
-                    }
                 }
-            }
-            if !fallback_to_stream {
                 self.previous = Some(unit.sequence);
                 return Ok(true);
+            }
+        } else {
+            // Transparent QUIC datagram fallback when raw UDP is unavailable or blocked.
+            // Skip stale delta frames immediately when QUIC's datagram send queue already holds
+            // more than ~2 frames of backlog, and request a fresh recovery keyframe instead of
+            // building multi-hundred-ms queues.
+            let backlog = self.datagram_backlog_bytes();
+            let backlog_limit =
+                datagram_backlog_limit_bytes(target_bps, self.format.frames_per_second);
+            if !unit.is_random_access() && !rfi_recovery && backlog > backlog_limit {
+                self.telemetry
+                    .dropped_frames
+                    .fetch_add(1, Ordering::Relaxed);
+                self.telemetry.record_keyframe_recovery();
+                let _ = self.requests.try_send(());
+                return Ok(false);
+            }
+
+            // Fast 0-RTT path: stream systematic data shards immediately before computing
+            // adaptive GF(2^8) Reed-Solomon parity shards (including multi-block keyframes).
+            // Oversized frames or unsupported peers fall through seamlessly to uni streams.
+            if let Some(max_dgram) = self.connection.max_datagram_size()
+                && let Some(encoder) = fec::FecFrameEncoder::new(
+                    unit.sequence,
+                    timestamp,
+                    host_latency_us,
+                    unit.bytes(),
+                    max_dgram,
+                    parity_ratio,
+                )?
+                .map(|e| e.with_rfi_recovery(rfi_recovery))
+            {
+                let est_wire_bytes = (unit.bytes().len() as f64) * (1.0 + f64::from(parity_ratio));
+                let paced_bytes_per_sec = self.pacer.rate_bytes_per_sec().max(1.0);
+                let expected_pacing = Duration::from_secs_f64(est_wire_bytes / paced_bytes_per_sec);
+                let frame_budget = VIDEO_WRITE_TIMEOUT
+                    .max(expected_pacing.saturating_add(Duration::from_millis(80)))
+                    .min(MAX_FRAME_PACING_TIMEOUT);
+                let frame_deadline = TokioInstant::now() + frame_budget;
+                let pace_frame = true;
+                let mut fallback_to_stream = false;
+                for pkt in encoder.data_shards().chain(encoder.parity_shards()) {
+                    match self
+                        .send_paced_datagram(pkt, frame_deadline, pace_frame)
+                        .await?
+                    {
+                        DatagramSendOutcome::Sent => {
+                            self.telemetry
+                                .quic_video_datagrams_sent
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        DatagramSendOutcome::TimedOut => {
+                            self.telemetry
+                                .dropped_frames
+                                .fetch_add(1, Ordering::Relaxed);
+                            self.telemetry.record_keyframe_recovery();
+                            let _ = self.requests.try_send(());
+                            return Ok(false);
+                        }
+                        DatagramSendOutcome::FallbackToStream => {
+                            fallback_to_stream = true;
+                            break;
+                        }
+                    }
+                }
+                if !fallback_to_stream {
+                    self.previous = Some(unit.sequence);
+                    return Ok(true);
+                }
             }
         }
 
@@ -615,14 +940,21 @@ impl HostVideoSender {
             self.telemetry
                 .dropped_frames
                 .fetch_add(1, Ordering::Relaxed);
+            self.telemetry.record_keyframe_recovery();
             let _ = self.requests.try_send(());
             return Ok(false);
         };
         let mut stream = opened?;
+        let wire_latency_word = (host_latency_us & !RFI_STREAM_LATENCY_FLAG)
+            | if rfi_recovery {
+                RFI_STREAM_LATENCY_FLAG
+            } else {
+                0
+            };
         let mut header = [0; FRAME_HEADER];
         header[..8].copy_from_slice(&unit.sequence.to_be_bytes());
         header[8..16].copy_from_slice(&timestamp.to_be_bytes());
-        header[16..20].copy_from_slice(&host_latency_us.to_be_bytes());
+        header[16..20].copy_from_slice(&wire_latency_word.to_be_bytes());
         let result = timeout(VIDEO_WRITE_TIMEOUT, async {
             stream.write_all(&header).await?;
             stream.write_chunk(unit.bytes().clone()).await?;
@@ -645,6 +977,7 @@ impl HostVideoSender {
                 self.telemetry
                     .dropped_frames
                     .fetch_add(1, Ordering::Relaxed);
+                self.telemetry.record_keyframe_recovery();
                 let _ = self.requests.try_send(());
                 Ok(false)
             }
@@ -653,6 +986,7 @@ impl HostVideoSender {
                 self.telemetry
                     .dropped_frames
                     .fetch_add(1, Ordering::Relaxed);
+                self.telemetry.record_keyframe_recovery();
                 let _ = self.requests.try_send(());
                 Ok(false)
             }
@@ -786,6 +1120,42 @@ impl HostSession {
         self.video.set_target_bitrate_bps(bits_per_second);
     }
 
+    pub fn udp_video_active(&self) -> bool {
+        self.video.udp_video_active()
+    }
+
+    pub fn queuing_delay_ms(&self) -> f32 {
+        self.video.queuing_delay_ms()
+    }
+
+    pub fn estimated_bandwidth_bps(&self) -> u64 {
+        self.video.estimated_bandwidth_bps()
+    }
+
+    pub fn delay_congested(&self) -> bool {
+        self.video.delay_congested()
+    }
+
+    pub fn supports_rfi(&self) -> bool {
+        self.video.supports_rfi()
+    }
+
+    pub fn take_recovery_request(&self) -> Option<RecoveryRequest> {
+        self.video.take_recovery_request()
+    }
+
+    pub fn keyframe_requested(&self) -> bool {
+        self.video.keyframe_requested()
+    }
+
+    pub fn udp_video_packets_sent(&self) -> u64 {
+        self.video.udp_video_packets_sent()
+    }
+
+    pub fn quic_video_datagrams_sent(&self) -> u64 {
+        self.video.quic_video_datagrams_sent()
+    }
+
     pub async fn next_input(&mut self) -> Result<Option<HostInput>> {
         self.inputs.next_input().await
     }
@@ -819,7 +1189,7 @@ async fn read_input(
     feedback: mpsc::Sender<()>,
     telemetry: Arc<HostTransportTelemetry>,
 ) -> Result<()> {
-    let mut buf = [0; 1 + INPUT_SIZE];
+    let mut buf = [0; 64];
     let mut filled = 0;
     let mut epoch = 0u64;
     let mut latest_movement = 0;
@@ -846,6 +1216,8 @@ async fn read_input(
                         BITRATE_REQUEST => 3,
                         INPUT_REQUEST => 1 + INPUT_SIZE,
                         FEC_FEEDBACK => 1 + FEC_FEEDBACK_SIZE,
+                        DELAY_FEEDBACK => 1 + DELAY_FEEDBACK_SIZE,
+                        RFI_REQUEST => 1 + RFI_REQUEST_SIZE,
                         _ => bail!("Unknown QUIC control message: {kind}."),
                     };
                     if filled - offset < msg_len {
@@ -855,7 +1227,25 @@ async fn read_input(
                     offset += msg_len;
                     match kind {
                         KEYFRAME_REQUEST => {
+                            telemetry.record_keyframe_recovery();
                             let _ = feedback.try_send(());
+                            telemetry
+                                .adaptive_fec
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_keyframe_request(StdInstant::now());
+                        }
+                        DELAY_FEEDBACK => {
+                            let report = decode_delay_feedback(&msg[1..])?;
+                            telemetry
+                                .delay_state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_feedback(report, StdInstant::now());
+                        }
+                        RFI_REQUEST => {
+                            let (last_good_seq, first_lost_seq) = decode_rfi_request(&msg[1..])?;
+                            telemetry.record_rfi_recovery(last_good_seq, first_lost_seq);
                             telemetry
                                 .adaptive_fec
                                 .lock()
