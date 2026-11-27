@@ -559,7 +559,8 @@ impl Connection {
             .name("lan-viewer".into())
             .spawn(move || {
                 let result = (|| {
-                    Builder::new_current_thread()
+                    Builder::new_multi_thread()
+                        .worker_threads(2)
                         .enable_all()
                         .build()?
                         .block_on(async {

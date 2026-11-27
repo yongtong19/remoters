@@ -246,6 +246,10 @@ pub(super) fn transport(server: bool) -> Arc<TransportConfig> {
     config
         .ack_frequency_config(Some(acknowledgements))
         .initial_rtt(Duration::from_millis(10))
+        .mtu_discovery_config(None)
+        .enable_segmentation_offload(false)
+        .packet_threshold(8)
+        .time_threshold(2.0)
         .max_concurrent_bidi_streams(MAX_BIDI_STREAMS.into())
         .max_concurrent_uni_streams(if server { 0 } else { MAX_VIDEO_STREAMS }.into())
         .stream_receive_window(((MAX_ACCESS_UNIT + FRAME_HEADER) as u32).into())
