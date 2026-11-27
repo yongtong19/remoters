@@ -138,6 +138,7 @@ impl Desktop {
             paused_by_user: false,
             blur_suspended: false,
             frame: None,
+            frame_seq: 0,
             remote_cursor: CursorShape::Arrow,
             remote_cursor_image: None,
             host_cursor_mode: false,
@@ -222,6 +223,7 @@ impl Desktop {
         });
         self.active_tab = ActiveTab::Session(id);
         self.sync_session_audio_mute();
+        self.sync_native_video_layer(window, cx);
         Ok(id)
     }
 
@@ -347,6 +349,7 @@ impl Desktop {
                 self.active_tab = ActiveTab::Home;
             }
         }
+        self.sync_native_video_layer(window, cx);
         cx.notify();
     }
 
@@ -487,6 +490,7 @@ impl Desktop {
             self.sync_clipboard(cx);
         }
         self.sync_session_audio_mute();
+        self.sync_native_video_layer(window, cx);
         cx.notify();
     }
 
@@ -550,6 +554,7 @@ impl Desktop {
             }
         }
         self.sync_session_audio_mute();
+        self.sync_native_video_layer(window, cx);
         cx.notify();
     }
 
@@ -791,6 +796,179 @@ impl Desktop {
         });
     }
 
+    #[cfg(target_os = "macos")]
+    fn effective_video_viewport(
+        &self,
+        window: &Window,
+    ) -> Option<platform::macos_video_layer::RectF> {
+        let viewport = window.viewport_size();
+        let captured = self.screen_bounds.get().map(|bounds| {
+            platform::macos_video_layer::RectF::new(
+                f64::from(f32::from(bounds.origin.x)),
+                f64::from(f32::from(bounds.origin.y)),
+                f64::from(f32::from(bounds.size.width)),
+                f64::from(f32::from(bounds.size.height)),
+            )
+        });
+        platform::macos_video_layer::resolve_video_viewport(
+            captured,
+            f64::from(f32::from(viewport.width)),
+            f64::from(f32::from(viewport.height)),
+            window.is_fullscreen(),
+            f64::from(crate::ui::TITLEBAR_HEIGHT),
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    fn set_native_video_backdrop_transparent(
+        &mut self,
+        transparent: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let theme = gpui_component::Theme::global_mut(cx);
+        if transparent {
+            let needs_update =
+                !self.native_video_backdrop_transparent || theme.colors.background.a > 0.0;
+            if needs_update {
+                theme.colors.background = gpui::transparent_black();
+                self.native_video_backdrop_transparent = true;
+            }
+            needs_update
+        } else {
+            let needs_update =
+                self.native_video_backdrop_transparent || theme.colors.background.a < 1.0;
+            if needs_update {
+                let p = crate::ui::palette(window);
+                theme.colors.background = gpui::rgb(p.canvas).into();
+                self.native_video_backdrop_transparent = false;
+            }
+            needs_update
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn disable_native_video_layer_fallback(
+        &mut self,
+        reason: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        crate::debug::record_event("native_video_layer", reason);
+        if let Some(mut layer) = self.native_video_layer.take() {
+            layer.hide_and_flush();
+        }
+        self.set_native_video_backdrop_transparent(false, window, cx);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn present_active_native_video_frame(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(viewport) = self.effective_video_viewport(window) else {
+            return false;
+        };
+        let scale = f64::from(window.scale_factor());
+        let active_frame = self.active_session().and_then(|tab| {
+            tab.closed_notice
+                .is_none()
+                .then(|| {
+                    tab.viewer.frame.as_ref().map(|frame| {
+                        (
+                            tab.id,
+                            tab.viewer.frame_seq,
+                            frame.width,
+                            frame.height,
+                            frame.surface.clone(),
+                        )
+                    })
+                })
+                .flatten()
+        });
+        let Some((tab_id, frame_seq, width, height, surface)) = active_frame else {
+            return false;
+        };
+        let Some(layer) = self.native_video_layer.as_mut() else {
+            return false;
+        };
+        if let Err(err) = layer.update_layout(viewport, width, height, scale) {
+            self.disable_native_video_layer_fallback(
+                format!("layout failed, falling back to gpui::surface: {err:#}"),
+                window,
+                cx,
+            );
+            return false;
+        }
+        let key = (tab_id, frame_seq);
+        let switching_tab = layer
+            .presented_key()
+            .is_some_and(|(prev_tab, _)| prev_tab != tab_id);
+        if switching_tab {
+            layer.flush_image();
+        }
+        if layer.presented_key() != Some(key)
+            && let Err(err) = layer.enqueue(&surface, key)
+        {
+            self.disable_native_video_layer_fallback(
+                format!("enqueue failed, falling back to gpui::surface: {err:#}"),
+                window,
+                cx,
+            );
+            return false;
+        }
+        layer.set_visible(true);
+        self.set_native_video_backdrop_transparent(true, window, cx);
+        true
+    }
+
+    /// Keeps the native video layer visibility, Cocoa geometry, and GPUI backdrop transparency
+    /// synchronized with active tab, window resize, DPI change, fullscreen, and theme toggles.
+    pub(crate) fn sync_native_video_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(target_os = "macos")]
+        {
+            if self.is_native_video_visible() {
+                let backdrop_was_opaque = !self.native_video_backdrop_transparent
+                    || gpui_component::Theme::global(cx).colors.background.a > 0.0;
+                if self.present_active_native_video_frame(window, cx) {
+                    if backdrop_was_opaque {
+                        window.refresh();
+                    }
+                } else {
+                    window.refresh();
+                }
+            } else {
+                if let Some(layer) = self.native_video_layer.as_mut() {
+                    layer.hide_and_flush();
+                }
+                if self.set_native_video_backdrop_transparent(false, window, cx) {
+                    window.refresh();
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (window, cx);
+        }
+    }
+
+    fn can_bypass_gpui_render_on_vsync(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.is_native_video_visible()
+                && self.native_video_backdrop_transparent
+                && self
+                    .native_video_layer
+                    .as_ref()
+                    .is_some_and(|layer| layer.is_visible())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     fn schedule_vsync_present(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.vsync_frame_scheduled {
             return;
@@ -802,7 +980,12 @@ impl Desktop {
                 desktop.present_vsync_frame(window, cx);
             });
         });
-        window.refresh();
+        // On macOS, GPUI drives `on_next_frame` via `CVDisplayLink` without needing
+        // `window.refresh()`. Skipping `window.refresh()` while the native video layer is
+        // active avoids marking the GPUI scene dirty on steady-state 60-120 fps video frames.
+        if !self.can_bypass_gpui_render_on_vsync() {
+            window.refresh();
+        }
     }
 
     fn present_vsync_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -810,6 +993,12 @@ impl Desktop {
         let mut changed = false;
         let mut focus_remote = false;
         let mut any_keep_armed = false;
+        #[cfg(target_os = "macos")]
+        let native_layer_attached = self.native_video_layer.is_some();
+        #[cfg(target_os = "macos")]
+        let mut active_native_present = false;
+        #[cfg(target_os = "macos")]
+        let mut active_native_needs_ui_notify = false;
 
         for tab in &mut self.sessions {
             if tab.closed_notice.is_some() {
@@ -819,7 +1008,14 @@ impl Desktop {
             let (frame, keep_armed) = tab.viewer.connection.take_frame_for_vsync();
             any_keep_armed |= keep_armed;
             if let Some(frame) = frame {
-                let first_frame = tab.viewer.frame.is_none();
+                let prev_dims = tab
+                    .viewer
+                    .frame
+                    .as_ref()
+                    .map(|prev| (prev.width, prev.height));
+                let first_frame = prev_dims.is_none();
+                let resolution_changed =
+                    prev_dims.is_some_and(|dims| dims != (frame.width, frame.height));
                 if first_frame {
                     tab.viewer.telemetry = tab.viewer.connection.telemetry();
                     if is_active
@@ -837,9 +1033,36 @@ impl Desktop {
                     }
                 }
                 tab.viewer.frame = Some(frame);
-                if is_active || first_frame {
+                tab.viewer.frame_seq = tab.viewer.frame_seq.wrapping_add(1).max(1);
+                if is_active {
+                    #[cfg(target_os = "macos")]
+                    if native_layer_attached {
+                        active_native_present = true;
+                        if first_frame
+                            || resolution_changed
+                            || !self.native_video_backdrop_transparent
+                        {
+                            active_native_needs_ui_notify = true;
+                        }
+                    } else {
+                        changed = true;
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = resolution_changed;
+                        changed = true;
+                    }
+                } else if first_frame {
                     changed = true;
                 }
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        if active_native_present {
+            let presented = self.present_active_native_video_frame(window, cx);
+            if !presented || active_native_needs_ui_notify {
+                changed = true;
             }
         }
 
@@ -949,9 +1172,7 @@ impl Desktop {
                 if is_active {
                     active_closed = true;
                 }
-            } else if tab.closed_notice.is_none()
-                && tab.viewer.connection.has_pending_frames()
-            {
+            } else if tab.closed_notice.is_none() && tab.viewer.connection.has_pending_frames() {
                 schedule_vsync = true;
             }
 
@@ -991,6 +1212,7 @@ impl Desktop {
             self.last_sent_move = None;
             self.last_clipboard_hash = None;
             self.screen_bounds.set(None);
+            self.sync_native_video_layer(window, cx);
         }
         if mute_dirty {
             self.sync_session_audio_mute();

@@ -117,6 +117,7 @@ pub(crate) struct Viewer {
     pub(crate) paused_by_user: bool,
     pub(crate) blur_suspended: bool,
     pub(crate) frame: Option<platform::VideoFrame>,
+    pub(crate) frame_seq: u64,
     pub(crate) remote_cursor: CursorShape,
     pub(crate) remote_cursor_image: Option<CustomCursorRender>,
     pub(crate) host_cursor_mode: bool,
@@ -215,6 +216,10 @@ pub(crate) struct Desktop {
     pub(crate) account: AccountState,
     pub(crate) wake: Arc<Notify>,
     pub(crate) vsync_frame_scheduled: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) native_video_layer: Option<platform::macos_video_layer::MacosVideoLayer>,
+    #[cfg(target_os = "macos")]
+    pub(crate) native_video_backdrop_transparent: bool,
 }
 
 impl Desktop {
@@ -391,6 +396,37 @@ impl Desktop {
         })
         .detach();
 
+        #[cfg(target_os = "macos")]
+        let native_video_layer = if platform::macos_video_layer::env_enabled() {
+            match platform::macos_video_layer::MacosVideoLayer::attach_to_current_window() {
+                Ok(layer) => {
+                    crate::debug::record_event(
+                        "native_video_layer",
+                        "attached macOS AVSampleBufferDisplayLayer behind GPUI CAMetalLayer",
+                    );
+                    Some(layer)
+                }
+                Err(err) => {
+                    crate::debug::record_event(
+                        "native_video_layer",
+                        format!("unavailable, falling back to gpui::surface: {err:#}"),
+                    );
+                    None
+                }
+            }
+        } else {
+            crate::debug::record_event(
+                "native_video_layer",
+                "disabled via REMOTERS_NATIVE_VIDEO_LAYER=0; using gpui::surface",
+            );
+            None
+        };
+        #[cfg(target_os = "macos")]
+        cx.observe_window_bounds(window, |desktop, window, cx| {
+            desktop.sync_native_video_layer(window, cx);
+        })
+        .detach();
+
         let mut desktop = Self {
             role: if startup.share {
                 Role::Share
@@ -433,6 +469,10 @@ impl Desktop {
             account,
             wake,
             vsync_frame_scheduled: false,
+            #[cfg(target_os = "macos")]
+            native_video_layer,
+            #[cfg(target_os = "macos")]
+            native_video_backdrop_transparent: false,
         };
         if let Some(pacing) = startup.pacing {
             desktop.frame_pacing = pacing;
@@ -523,6 +563,20 @@ impl Desktop {
 
     pub(crate) fn is_controlling(&self) -> bool {
         self.active_viewer().is_some_and(|v| v.controlling)
+    }
+
+    pub(crate) fn is_native_video_visible(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            self.native_video_layer.is_some()
+                && self
+                    .active_session()
+                    .is_some_and(|tab| tab.closed_notice.is_none() && tab.viewer.frame.is_some())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
     }
 
     pub(crate) fn set_active_bitrate_mbps(

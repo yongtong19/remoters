@@ -58,6 +58,7 @@ impl Desktop {
         let hud_on_right = layout.pill_x < 260.0 && layout.pill_y < 190.0;
 
         let tab_id = tab.id;
+        let native_video = self.is_native_video_visible();
         div()
             .id(("session-panel", tab_id))
             .flex_1()
@@ -65,7 +66,7 @@ impl Desktop {
             .w_full()
             .relative()
             .flex()
-            .bg(rgb(SESSION_BACKGROUND))
+            .when(!native_video, |el| el.bg(rgb(SESSION_BACKGROUND)))
             .text_color(rgb(SESSION_INK))
             .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
                 style.border_2().border_color(rgb(SESSION_ACCENT))
@@ -459,7 +460,8 @@ impl Desktop {
         viewer: &crate::Viewer,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let surface = frame.surface.clone();
+        let native_video = self.is_native_video_visible();
+        let surface = (!native_video).then(|| frame.surface.clone());
         let dimensions = (frame.width as f32, frame.height as f32);
         let capture_bounds = self.screen_bounds.clone();
         let show_fallback_custom_cursor = viewer.controlling
@@ -505,7 +507,7 @@ impl Desktop {
             .min_h_0()
             .w_full()
             .relative()
-            .bg(rgb(SESSION_BACKGROUND))
+            .when(!native_video, |el| el.bg(rgb(SESSION_BACKGROUND)))
             .overflow_hidden()
             .cursor(cursor_style)
             .track_focus(&self.remote_focus)
@@ -522,29 +524,31 @@ impl Desktop {
                                     (bounds.size.width - fitted.width) / 2.0,
                                     (bounds.size.height - fitted.height) / 2.0,
                                 );
-                            #[cfg(target_os = "windows")]
-                            window.paint_surface(Bounds::new(origin, fitted), surface);
-                            #[cfg(target_os = "macos")]
-                            {
-                                use core_foundation::base::TCFType;
-                                // SAFETY: The capture wrapper owns this CVPixelBuffer.
-                                // GPUI needs a retained reference to the same IOSurface.
-                                let buffer = unsafe {
-                                    core_video::pixel_buffer::CVPixelBuffer::wrap_under_get_rule(
-                                        surface.as_ptr().cast(),
-                                    )
-                                };
-                                window.paint_surface(Bounds::new(origin, fitted), buffer);
-                            }
-                            #[cfg(target_os = "linux")]
-                            {
-                                let _ = window.paint_image(
-                                    Bounds::new(origin, fitted),
-                                    gpui::Corners::default(),
-                                    surface,
-                                    0,
-                                    false,
-                                );
+                            if let Some(surface) = surface {
+                                #[cfg(target_os = "windows")]
+                                window.paint_surface(Bounds::new(origin, fitted), surface);
+                                #[cfg(target_os = "macos")]
+                                {
+                                    use core_foundation::base::TCFType;
+                                    // SAFETY: The capture wrapper owns this CVPixelBuffer.
+                                    // GPUI needs a retained reference to the same IOSurface.
+                                    let buffer = unsafe {
+                                        core_video::pixel_buffer::CVPixelBuffer::wrap_under_get_rule(
+                                            surface.as_ptr().cast(),
+                                        )
+                                    };
+                                    window.paint_surface(Bounds::new(origin, fitted), buffer);
+                                }
+                                #[cfg(target_os = "linux")]
+                                {
+                                    let _ = window.paint_image(
+                                        Bounds::new(origin, fitted),
+                                        gpui::Corners::default(),
+                                        surface,
+                                        0,
+                                        false,
+                                    );
+                                }
                             }
                             if let Some((image, width, height, hotspot_x, hotspot_y, pos)) =
                                 fallback_custom_cursor
