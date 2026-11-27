@@ -105,7 +105,9 @@
     <string name="session_telemetry_title">Telemetría de sesión</string>
     <string name="stat_e2e_latency">Latencia E2E</string>
     <string name="stat_encode_decode">Codif. / Decodif.</string>
+    <string name="stat_queue_jitter">Cola / Jitter</string>
     <string name="stat_rtt_loss">RTT / Pérdida</string>
+    <string name="stat_drops">Descartes</string>
     <string name="stat_fps">FPS</string>
     <string name="stat_bitrate">Tasa de bits</string>
     <string name="stat_gamepads">Mandos</string>

@@ -15,6 +15,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.hypot
 
 enum class SessionConnectionState {
     CONNECTING,
@@ -41,6 +42,7 @@ data class ManagedSessionSnapshot(
     val connectionState: SessionConnectionState = SessionConnectionState.CONNECTING,
     val stats: StreamStats = StreamStats(),
     val decodeMs: Double = 0.0,
+    val videoTelemetry: VideoDecoder.VideoTelemetrySnapshot = VideoDecoder.VideoTelemetrySnapshot(),
     val requestedWidth: Int = 0,
     val requestedHeight: Int = 0,
     val requestedMaxFps: Int = 0,
@@ -58,6 +60,40 @@ data class ManagedSessionSnapshot(
 ) {
     val effectiveAudioMuted: Boolean
         get() = audioMuted || backgroundMuted
+
+    val effectiveE2eMs: Double
+        get() {
+            if (!stats.e2eMs.isFinite() || stats.e2eMs <= 0.0) return 0.0
+            val viewerMs = when {
+                videoTelemetry.viewerMs > 0.0 -> videoTelemetry.viewerMs
+                decodeMs > 0.0 -> decodeMs
+                else -> 0.0
+            }
+            return stats.e2eMs + viewerMs
+        }
+
+    val effectiveE2eP95Ms: Double
+        get() {
+            if (!stats.e2eP95Ms.isFinite() || stats.e2eP95Ms <= 0.0) return 0.0
+            val viewerP95Ms = when {
+                videoTelemetry.viewerP95Ms > 0.0 -> videoTelemetry.viewerP95Ms
+                videoTelemetry.decodeP95Ms > 0.0 -> videoTelemetry.decodeP95Ms
+                decodeMs > 0.0 -> decodeMs
+                else -> 0.0
+            }
+            return (stats.e2eP95Ms + viewerP95Ms).coerceAtLeast(effectiveE2eMs)
+        }
+
+    val effectiveJitterMs: Double
+        get() {
+            val s = if (stats.jitterMs.isFinite() && stats.jitterMs > 0.0) stats.jitterMs else 0.0
+            val v = if (videoTelemetry.viewerJitterMs.isFinite() && videoTelemetry.viewerJitterMs > 0.0) {
+                videoTelemetry.viewerJitterMs
+            } else {
+                0.0
+            }
+            return if (s == 0.0 && v == 0.0) 0.0 else hypot(s, v)
+        }
 }
 
 interface SessionNativeAdapter {
@@ -87,6 +123,8 @@ interface SessionNativeAdapter {
 
 interface SessionVideoEngine {
     val averageDecodeMs: Double
+    fun telemetrySnapshot(): VideoDecoder.VideoTelemetrySnapshot =
+        VideoDecoder.VideoTelemetrySnapshot(decodeMs = averageDecodeMs)
     fun setHdr(enabled: Boolean)
     fun setFramePacingMode(mode: VideoDecoder.FramePacingMode)
     fun setOnOutputFormatChangedListener(listener: ((width: Int, height: Int) -> Unit)?)
@@ -161,6 +199,7 @@ private class AndroidVideoEngine(
     private val decoder: VideoDecoder = VideoDecoder()
 ) : SessionVideoEngine {
     override val averageDecodeMs: Double get() = decoder.averageDecodeMs
+    override fun telemetrySnapshot(): VideoDecoder.VideoTelemetrySnapshot = decoder.telemetrySnapshot()
     override fun setHdr(enabled: Boolean) = decoder.setHdr(enabled)
     override fun setFramePacingMode(mode: VideoDecoder.FramePacingMode) =
         decoder.setFramePacingMode(mode)
@@ -786,8 +825,19 @@ class SessionCoordinator(
             override fun onStatsJson(json: String) {
                 if (isStale()) return
                 val parsed = JsonParsers.parseStats(json) ?: return
-                val decodeMs = session.videoDecoder.averageDecodeMs
-                session.updateState { it.copy(stats = parsed, decodeMs = decodeMs) }
+                val telemetry = session.videoDecoder.telemetrySnapshot()
+                val decodeMs = if (telemetry.decodeMs > 0.0) {
+                    telemetry.decodeMs
+                } else {
+                    session.videoDecoder.averageDecodeMs
+                }
+                session.updateState {
+                    it.copy(
+                        stats = parsed,
+                        decodeMs = decodeMs,
+                        videoTelemetry = telemetry
+                    )
+                }
             }
 
             override fun onClosed(error: String?) {

@@ -7,10 +7,13 @@ import android.os.Build
 import android.util.Log
 import android.view.Surface
 import java.util.ArrayDeque
+import java.util.Arrays
 import java.util.LinkedHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
+import kotlin.math.abs
 
 class VideoDecoder {
 
@@ -19,7 +22,24 @@ class VideoDecoder {
         BALANCED
     }
 
+    data class VideoTelemetrySnapshot(
+        val decodeMs: Double = 0.0,
+        val decodeP95Ms: Double = 0.0,
+        val queueMs: Double = 0.0,
+        val queueP95Ms: Double = 0.0,
+        val viewerMs: Double = 0.0,
+        val viewerP95Ms: Double = 0.0,
+        val viewerJitterMs: Double = 0.0,
+        val droppedQueue: Long = 0L,
+        val droppedDecoder: Long = 0L,
+        val droppedPacer: Long = 0L
+    ) {
+        val totalDroppedFrames: Long
+            get() = droppedQueue + droppedDecoder + droppedPacer
+    }
+
     private val stateLock = Any()
+    private val telemetryTracker = VideoTelemetryTracker()
     private var surface: Surface? = null
     private var requestedHdr: Boolean = false
     private var released: Boolean = false
@@ -33,6 +53,8 @@ class VideoDecoder {
     @Volatile
     var averageDecodeMs: Double = 0.0
         private set
+
+    fun telemetrySnapshot(): VideoTelemetrySnapshot = telemetryTracker.snapshot()
 
     @Volatile
     private var onOutputFormatChanged: ((width: Int, height: Int) -> Unit)? = null
@@ -166,7 +188,10 @@ class VideoDecoder {
 
         fun enqueue(frame: EncodedFrame) {
             if (stopping.get()) return
-            inputQueue.enqueue(frame)
+            val dropped = inputQueue.enqueue(frame)
+            if (dropped > 0) {
+                telemetryTracker.recordQueueDrop(dropped)
+            }
         }
 
         fun shutdown() {
@@ -222,31 +247,53 @@ class VideoDecoder {
             if (awaitingKeyframe && !frame.keyframe) {
                 return
             }
-            if (frame.keyframe) {
-                awaitingKeyframe = false
-            }
 
             val activeCodec = codec ?: return
             try {
                 val inputIndex = activeCodec.dequeueInputBuffer(INPUT_TIMEOUT_US)
                 if (inputIndex < 0) {
+                    telemetryTracker.recordDecoderDrop()
+                    if (frame.keyframe) {
+                        awaitingKeyframe = true
+                    }
                     return
                 }
-                val inputBuffer = activeCodec.getInputBuffer(inputIndex) ?: return
+                val inputBuffer = activeCodec.getInputBuffer(inputIndex)
+                if (inputBuffer == null) {
+                    telemetryTracker.recordDecoderDrop()
+                    if (frame.keyframe) {
+                        awaitingKeyframe = true
+                    }
+                    return
+                }
                 inputBuffer.clear()
                 if (inputBuffer.capacity() < frame.data.size) {
                     activeCodec.queueInputBuffer(inputIndex, 0, 0, 0L, 0)
+                    telemetryTracker.recordDecoderDrop()
+                    if (frame.keyframe) {
+                        awaitingKeyframe = true
+                    }
                     return
                 }
                 inputBuffer.put(frame.data)
                 val ptsUs = ptsClock.nextPtsUs()
-                timingTracker.recordSubmit(ptsUs, System.nanoTime())
+                val submitNs = System.nanoTime()
+                val receivedNs = if (frame.receivedNs > 0L) frame.receivedNs else submitNs
+                if (frame.receivedNs > 0L) {
+                    val queueWaitUs = (submitNs - frame.receivedNs).coerceAtLeast(0L) / 1_000L
+                    telemetryTracker.recordQueueWaitUs(queueWaitUs)
+                }
+                timingTracker.recordSubmit(ptsUs, submitNs, receivedNs)
                 val flags = if (frame.keyframe) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 activeCodec.queueInputBuffer(inputIndex, 0, frame.data.size, ptsUs, flags)
+                if (frame.keyframe) {
+                    awaitingKeyframe = false
+                }
             } catch (e: Exception) {
                 if (!stopping.get()) {
                     Log.w(TAG, "MediaCodec input error, resetting decoder", e)
                 }
+                telemetryTracker.recordDecoderDrop()
                 releaseCodec()
                 awaitingKeyframe = true
             }
@@ -362,6 +409,7 @@ class VideoDecoder {
         private fun runOutputLoop(activeCodec: MediaCodec, running: AtomicBoolean) {
             val info = MediaCodec.BufferInfo()
             val readyBuffers = ArrayList<ReadyOutputBuffer>(4)
+            val durationsUs = LongArray(2)
             while (running.get() && !stopping.get()) {
                 try {
                     val firstIndex = activeCodec.dequeueOutputBuffer(info, OUTPUT_POLL_TIMEOUT_US)
@@ -393,10 +441,22 @@ class VideoDecoder {
                     for (i in readyBuffers.indices) {
                         val buf = readyBuffers[i]
                         val render = decisions[i] && buf.size > 0
-                        val elapsedMs = timingTracker.complete(buf.ptsUs, System.nanoTime())
+                        val hasTiming = timingTracker.completeDetailed(
+                            buf.ptsUs,
+                            System.nanoTime(),
+                            durationsUs
+                        )
                         activeCodec.releaseOutputBuffer(buf.index, render)
-                        if (render && elapsedMs != null) {
-                            recordDecodeLatencyMs(elapsedMs)
+                        if (render && hasTiming) {
+                            val decodeUs = durationsUs[0]
+                            val viewerTotalUs = durationsUs[1]
+                            recordDecodeLatencyMs(decodeUs / 1_000.0)
+                            telemetryTracker.recordFrameDecoded(
+                                decodeUs = decodeUs,
+                                viewerTotalUs = viewerTotalUs
+                            )
+                        } else if (!render && buf.size > 0) {
+                            telemetryTracker.recordPacerDrop()
                         }
                     }
                 } catch (e: Exception) {
@@ -566,28 +626,192 @@ class VideoDecoder {
         }
     }
 
-    internal class DecodeTimingTracker(private val maxEntries: Int = MAX_TRACKED_SUBMIT_TIMES) {
-        private val lock = Any()
-        private val submitTimesNs = LinkedHashMap<Long, Long>()
+    internal class LatencySampleRing(capacity: Int = ROLLING_SAMPLE_CAPACITY) {
+        private val cap = capacity.coerceAtLeast(1)
+        private val samples = LongArray(cap)
+        private val sortedScratch = LongArray(cap)
+        private var len = 0
+        private var next = 0
 
-        fun recordSubmit(ptsUs: Long, nowNs: Long) = synchronized(lock) {
-            submitTimesNs[ptsUs] = nowNs
-            while (submitTimesNs.size > maxEntries) {
-                val oldestKey = submitTimesNs.entries.iterator().next().key
-                submitTimesNs.remove(oldestKey)
+        fun push(valueUs: Long) {
+            val clamped = valueUs.coerceAtLeast(0L)
+            samples[next] = clamped
+            next = (next + 1) % cap
+            if (len < cap) {
+                len++
+            }
+        }
+
+        fun isEmpty(): Boolean = len == 0
+
+        fun averageMs(): Double {
+            if (len == 0) return 0.0
+            var sum = 0L
+            for (i in 0 until len) {
+                sum += samples[i]
+            }
+            return (sum.toDouble() / len.toDouble()) / 1_000.0
+        }
+
+        fun p95Ms(): Double {
+            if (len == 0) return 0.0
+            System.arraycopy(samples, 0, sortedScratch, 0, len)
+            Arrays.sort(sortedScratch, 0, len)
+            val idx = (((len * 95) + 99) / 100 - 1).coerceIn(0, len - 1)
+            return sortedScratch[idx].toDouble() / 1_000.0
+        }
+
+        fun jitterMs(): Double {
+            if (len < 2) return 0.0
+            val start = if (len == cap) next else 0
+            var diffSum = 0L
+            var prev = samples[start]
+            for (i in 1 until len) {
+                val curr = samples[(start + i) % cap]
+                diffSum += abs(curr - prev)
+                prev = curr
+            }
+            return (diffSum.toDouble() / (len - 1).toDouble()) / 1_000.0
+        }
+
+        fun clear() {
+            len = 0
+            next = 0
+        }
+    }
+
+    internal class VideoTelemetryTracker(capacity: Int = ROLLING_SAMPLE_CAPACITY) {
+        private val lock = Any()
+        private val queueRing = LatencySampleRing(capacity)
+        private val decodeRing = LatencySampleRing(capacity)
+        private val viewerRing = LatencySampleRing(capacity)
+        private val droppedQueue = AtomicLong(0L)
+        private val droppedDecoder = AtomicLong(0L)
+        private val droppedPacer = AtomicLong(0L)
+
+        fun recordQueueWaitUs(waitUs: Long) = synchronized(lock) {
+            queueRing.push(waitUs)
+        }
+
+        fun recordFrameDecoded(decodeUs: Long, viewerTotalUs: Long) = synchronized(lock) {
+            decodeRing.push(decodeUs)
+            viewerRing.push(viewerTotalUs)
+        }
+
+        fun recordQueueDrop(count: Int) {
+            if (count > 0) {
+                droppedQueue.addAndGet(count.toLong())
+            }
+        }
+
+        fun recordDecoderDrop(count: Int = 1) {
+            if (count > 0) {
+                droppedDecoder.addAndGet(count.toLong())
+            }
+        }
+
+        fun recordPacerDrop(count: Int = 1) {
+            if (count > 0) {
+                droppedPacer.addAndGet(count.toLong())
+            }
+        }
+
+        fun snapshot(): VideoTelemetrySnapshot = synchronized(lock) {
+            VideoTelemetrySnapshot(
+                decodeMs = decodeRing.averageMs(),
+                decodeP95Ms = decodeRing.p95Ms(),
+                queueMs = queueRing.averageMs(),
+                queueP95Ms = queueRing.p95Ms(),
+                viewerMs = viewerRing.averageMs(),
+                viewerP95Ms = viewerRing.p95Ms(),
+                viewerJitterMs = viewerRing.jitterMs(),
+                droppedQueue = droppedQueue.get(),
+                droppedDecoder = droppedDecoder.get(),
+                droppedPacer = droppedPacer.get()
+            )
+        }
+    }
+
+    internal class DecodeTimingTracker(maxEntries: Int = MAX_TRACKED_SUBMIT_TIMES) {
+        private val cap = maxEntries.coerceAtLeast(1)
+        private val lock = Any()
+        private val ptsRing = LongArray(cap)
+        private val submitNsRing = LongArray(cap)
+        private val receivedNsRing = LongArray(cap)
+        private var head = 0
+        private var count = 0
+
+        fun recordSubmit(ptsUs: Long, nowNs: Long, receivedNs: Long = nowNs) = synchronized(lock) {
+            if (count == cap) {
+                // Overwrite oldest entry without allocating.
+                ptsRing[head] = ptsUs
+                submitNsRing[head] = nowNs
+                receivedNsRing[head] = receivedNs
+                head = (head + 1) % cap
+            } else {
+                val tail = (head + count) % cap
+                ptsRing[tail] = ptsUs
+                submitNsRing[tail] = nowNs
+                receivedNsRing[tail] = receivedNs
+                count++
             }
         }
 
         fun complete(ptsUs: Long, nowNs: Long): Double? = synchronized(lock) {
-            val submitted = submitTimesNs.remove(ptsUs) ?: return null
-            val elapsedNs = (nowNs - submitted).coerceAtLeast(0L)
+            val slot = findSlotLocked(ptsUs) ?: return null
+            val elapsedNs = (nowNs - submitNsRing[slot]).coerceAtLeast(0L)
+            removeSlotLocked(slot)
             elapsedNs / 1_000_000.0
         }
 
-        fun size(): Int = synchronized(lock) { submitTimesNs.size }
+        fun completeDetailed(ptsUs: Long, nowNs: Long, outDurationsUs: LongArray): Boolean = synchronized(lock) {
+            val slot = findSlotLocked(ptsUs) ?: return false
+            val decodeNs = (nowNs - submitNsRing[slot]).coerceAtLeast(0L)
+            val viewerNs = (nowNs - receivedNsRing[slot]).coerceAtLeast(decodeNs)
+            removeSlotLocked(slot)
+            outDurationsUs[0] = decodeNs / 1_000L
+            outDurationsUs[1] = viewerNs / 1_000L
+            true
+        }
+
+        fun size(): Int = synchronized(lock) { count }
 
         fun clear() = synchronized(lock) {
-            submitTimesNs.clear()
+            head = 0
+            count = 0
+        }
+
+        private fun findSlotLocked(ptsUs: Long): Int? {
+            for (i in 0 until count) {
+                val idx = (head + i) % cap
+                if (ptsRing[idx] == ptsUs) {
+                    return idx
+                }
+            }
+            return null
+        }
+
+        private fun removeSlotLocked(targetSlot: Int) {
+            var pos = -1
+            for (i in 0 until count) {
+                if ((head + i) % cap == targetSlot) {
+                    pos = i
+                    break
+                }
+            }
+            if (pos < 0) return
+            if (pos == 0) {
+                head = (head + 1) % cap
+            } else {
+                for (i in pos until count - 1) {
+                    val dst = (head + i) % cap
+                    val src = (head + i + 1) % cap
+                    ptsRing[dst] = ptsRing[src]
+                    submitNsRing[dst] = submitNsRing[src]
+                    receivedNsRing[dst] = receivedNsRing[src]
+                }
+            }
+            count--
         }
     }
 
@@ -675,6 +899,7 @@ class VideoDecoder {
         internal const val INPUT_QUEUE_CAPACITY = 2
         internal const val BALANCED_MAX_BACKLOG = 2
         internal const val MAX_TRACKED_SUBMIT_TIMES = 64
+        internal const val ROLLING_SAMPLE_CAPACITY = 128
 
         private const val INPUT_TIMEOUT_US = 8_000L
         private const val OUTPUT_POLL_TIMEOUT_US = 5_000L

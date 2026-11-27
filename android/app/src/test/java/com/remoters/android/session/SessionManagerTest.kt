@@ -73,12 +73,26 @@ class SessionManagerTest {
 
     private class FakeVideoEngine : SessionVideoEngine {
         override var averageDecodeMs: Double = 2.4
+        var telemetry: VideoDecoder.VideoTelemetrySnapshot = VideoDecoder.VideoTelemetrySnapshot(
+            decodeMs = 2.4,
+            decodeP95Ms = 3.6,
+            queueMs = 0.8,
+            queueP95Ms = 1.4,
+            viewerMs = 3.2,
+            viewerP95Ms = 5.0,
+            viewerJitterMs = 0.4,
+            droppedQueue = 1,
+            droppedDecoder = 0,
+            droppedPacer = 2
+        )
         var hdrEnabled: Boolean = false
         var pacingMode: VideoDecoder.FramePacingMode = VideoDecoder.FramePacingMode.LOWEST_LATENCY
         var surfaceAttachedCount: Int = 0
         var surfaceDetachedCount: Int = 0
         var released: Boolean = false
         var outputFormatListener: ((width: Int, height: Int) -> Unit)? = null
+
+        override fun telemetrySnapshot(): VideoDecoder.VideoTelemetrySnapshot = telemetry
 
         override fun setHdr(enabled: Boolean) {
             hdrEnabled = enabled
@@ -405,5 +419,32 @@ class SessionManagerTest {
 
         native.callbacksByHandle[secondHandle]!!.onReady(viewOnly = false, hdr = true)
         assertEquals(SessionConnectionState.CONNECTED, session.connectionState)
+    }
+
+    @Test
+    fun mergesNativeStatsWithVideoTelemetryForEffectiveE2eP95JitterAndDrops() {
+        val (coordinator, native, _) = createCoordinator()
+        coordinator.attachForeground(null)
+
+        val session = coordinator.connectOrSwitch(
+            SessionLaunchRequest(address = "192.168.1.9:47821", code = "TELEMETRY")
+        ).session
+        val cb = native.callbacksByHandle[session.nativeHandle]!!
+
+        cb.onStatsJson(
+            """{"ok":true,"width":1920,"height":1080,"targetFps":120,"codec":"HEVC","hdr":false,"fps":119.5,"videoBps":35000000.0,"rttMs":4.0,"rttP95Ms":6.0,"encodeMs":2.0,"encodeP95Ms":3.5,"e2eMs":4.0,"e2eP95Ms":6.5,"jitterMs":0.3,"lostPackets":0}"""
+        )
+
+        val snap = session.state.value
+        assertEquals(2.4, snap.decodeMs, 0.01)
+        // Effective E2E = 4.0 (host+net) + 3.2 (viewer queue+decode) = 7.2ms
+        assertEquals(7.2, snap.effectiveE2eMs, 0.01)
+        // Effective E2E p95 = 6.5 + 5.0 = 11.5ms
+        assertEquals(11.5, snap.effectiveE2eP95Ms, 0.01)
+        // Effective jitter = hypot(0.3, 0.4) = 0.5ms
+        assertEquals(0.5, snap.effectiveJitterMs, 0.01)
+        assertEquals(3L, snap.videoTelemetry.totalDroppedFrames)
+        assertEquals(1L, snap.videoTelemetry.droppedQueue)
+        assertEquals(2L, snap.videoTelemetry.droppedPacer)
     }
 }

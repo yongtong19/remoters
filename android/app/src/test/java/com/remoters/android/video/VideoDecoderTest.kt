@@ -1,6 +1,9 @@
 package com.remoters.android.video
 
 import com.remoters.android.ui.JsonParsers
+import com.remoters.android.ui.session.formatFrameDrops
+import com.remoters.android.ui.session.formatLatencyWithP95
+import com.remoters.android.ui.session.formatQueueJitter
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -339,5 +342,97 @@ class VideoDecoderTest {
         )
         // Invalid dimensions return null
         assertNull(VideoDecoder.resolveOutputFormatDimensions(0, 0))
+    }
+
+    @Test
+    fun latencySampleRingAndVideoTelemetryTrackerComputeP95JitterAndDrops() {
+        val ring = VideoDecoder.LatencySampleRing(capacity = 128)
+        assertEquals(0.0, ring.averageMs(), 0.001)
+        assertEquals(0.0, ring.p95Ms(), 0.001)
+        assertEquals(0.0, ring.jitterMs(), 0.001)
+
+        for (i in 0 until 19) {
+            ring.push(10_000L)
+        }
+        ring.push(30_000L)
+        assertEquals(10.0, ring.p95Ms(), 0.01)
+        ring.push(30_000L)
+        assertEquals(30.0, ring.p95Ms(), 0.01)
+
+        // Wrap around past capacity with alternating 8ms and 12ms samples.
+        for (i in 0 until 200) {
+            ring.push(if (i % 2 == 0) 8_000L else 12_000L)
+        }
+        assertEquals(10.0, ring.averageMs(), 0.01)
+        assertEquals(12.0, ring.p95Ms(), 0.01)
+        assertEquals(4.0, ring.jitterMs(), 0.01)
+
+        val tracker = VideoDecoder.VideoTelemetryTracker()
+        for (i in 0 until 20) {
+            val spike = i >= 18
+            val queueUs = if (spike) 4_000L else 1_000L
+            val decodeUs = if (spike) 6_000L else 2_000L
+            tracker.recordQueueWaitUs(queueUs)
+            tracker.recordFrameDecoded(decodeUs = decodeUs, viewerTotalUs = queueUs + decodeUs)
+        }
+        tracker.recordQueueDrop(2)
+        tracker.recordDecoderDrop(1)
+        tracker.recordPacerDrop(3)
+
+        val snap = tracker.snapshot()
+        assertEquals(1.3, snap.queueMs, 0.01)
+        assertEquals(4.0, snap.queueP95Ms, 0.01)
+        assertEquals(2.4, snap.decodeMs, 0.01)
+        assertEquals(6.0, snap.decodeP95Ms, 0.01)
+        assertEquals(3.7, snap.viewerMs, 0.01)
+        assertEquals(10.0, snap.viewerP95Ms, 0.01)
+        // Single transition 3ms -> 10ms over 19 intervals = 7/19 ms jitter.
+        assertEquals(7.0 / 19.0, snap.viewerJitterMs, 0.02)
+        assertEquals(2L, snap.droppedQueue)
+        assertEquals(1L, snap.droppedDecoder)
+        assertEquals(3L, snap.droppedPacer)
+        assertEquals(6L, snap.totalDroppedFrames)
+
+        // Zero-alloc detailed timing tracker returns both decode and total viewer latency.
+        val timing = VideoDecoder.DecodeTimingTracker(maxEntries = 4)
+        timing.recordSubmit(ptsUs = 100L, nowNs = 5_000_000L, receivedNs = 3_500_000L)
+        val outUs = LongArray(2)
+        assertTrue(timing.completeDetailed(ptsUs = 100L, nowNs = 7_500_000L, outDurationsUs = outUs))
+        assertEquals(2_500L, outUs[0]) // decode: 2.5ms
+        assertEquals(4_000L, outUs[1]) // viewer total (queue + decode): 4.0ms
+        assertFalse(timing.completeDetailed(ptsUs = 100L, nowNs = 8_000_000L, outDurationsUs = outUs))
+    }
+
+    @Test
+    fun parsesExtendedP95JitterStatsAndFormatsHudRowsCompactly() {
+        val stats = JsonParsers.parseStats(
+            """{"ok":true,"width":2560,"height":1440,"targetFps":120,"codec":"HEVC","hdr":false,"fps":119.2,"videoBps":42000000.0,"rttMs":4.0,"rttP95Ms":7.5,"encodeMs":2.1,"encodeP95Ms":4.8,"e2eMs":4.1,"e2eP95Ms":8.5,"jitterMs":0.6,"lostPackets":1}"""
+        )
+        assertNotNull(stats)
+        assertEquals(7.5, stats!!.rttP95Ms, 0.01)
+        assertEquals(4.8, stats.encodeP95Ms, 0.01)
+        assertEquals(8.5, stats.e2eP95Ms, 0.01)
+        assertEquals(0.6, stats.jitterMs, 0.01)
+
+        assertEquals("—", formatLatencyWithP95(0.0, 0.0))
+        assertEquals("8.5 ms", formatLatencyWithP95(8.5, 0.0))
+        assertEquals("8.5 · p95 11 ms", formatLatencyWithP95(8.5, 11.2))
+        assertEquals("<1 · p95 2.3 ms", formatLatencyWithP95(0.4, 2.3))
+
+        assertEquals("—", formatQueueJitter(0.0, 0.0))
+        assertEquals("1.2 ms · ±0.4 ms", formatQueueJitter(1.2, 0.4))
+        assertEquals("< 1 ms · ±0.0 ms", formatQueueJitter(0.3, 0.0))
+
+        assertEquals("0", formatFrameDrops(VideoDecoder.VideoTelemetrySnapshot()))
+        assertEquals(
+            "6 (Q2 D1 P3)",
+            formatFrameDrops(
+                VideoDecoder.VideoTelemetrySnapshot(
+                    droppedQueue = 2,
+                    droppedDecoder = 1,
+                    droppedPacer = 3
+                )
+            )
+        )
     }
 }

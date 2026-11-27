@@ -29,6 +29,7 @@ import androidx.compose.ui.unit.sp
 import com.remoters.android.R
 import com.remoters.android.ui.RemotersColors
 import com.remoters.android.ui.StreamStats
+import com.remoters.android.video.VideoDecoder
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -126,16 +127,31 @@ internal fun SessionEndedCard(
 internal fun SessionTelemetryRows(
     stats: StreamStats,
     decodeMs: Double,
+    videoTelemetry: VideoDecoder.VideoTelemetrySnapshot = VideoDecoder.VideoTelemetrySnapshot(),
+    effectiveE2eMs: Double = stats.e2eMs,
+    effectiveE2eP95Ms: Double = stats.e2eP95Ms,
+    effectiveJitterMs: Double = stats.jitterMs,
     gamepadCount: Int
 ) {
-    TelemetryRow(stringResource(R.string.stat_e2e_latency), formatMs(stats.e2eMs))
+    TelemetryRow(
+        stringResource(R.string.stat_e2e_latency),
+        formatLatencyWithP95(effectiveE2eMs, effectiveE2eP95Ms)
+    )
     TelemetryRow(
         stringResource(R.string.stat_encode_decode),
         "${formatMs(stats.encodeMs)} / ${formatMs(decodeMs)}"
     )
     TelemetryRow(
+        stringResource(R.string.stat_queue_jitter),
+        formatQueueJitter(videoTelemetry.queueMs, effectiveJitterMs)
+    )
+    TelemetryRow(
         stringResource(R.string.stat_rtt_loss),
         "${formatMs(stats.rttMs)} / ${stats.lostPackets}"
+    )
+    TelemetryRow(
+        stringResource(R.string.stat_drops),
+        formatFrameDrops(videoTelemetry)
     )
     TelemetryRow(
         stringResource(R.string.stat_fps),
@@ -172,10 +188,47 @@ internal fun TelemetryRow(label: String, value: String) {
 
 internal fun formatMs(ms: Double): String {
     if (!ms.isFinite() || ms <= 0.0) return "—"
-    return if (ms < 10.0) {
-        String.format(Locale.US, "%.1f ms", ms)
+    return when {
+        ms < 1.0 -> "< 1 ms"
+        ms < 10.0 -> String.format(Locale.US, "%.1f ms", ms)
+        else -> "${ms.roundToInt()} ms"
+    }
+}
+
+internal fun formatMsCompact(ms: Double): String {
+    if (!ms.isFinite() || ms <= 0.0) return "—"
+    return when {
+        ms < 1.0 -> "<1"
+        ms < 10.0 -> String.format(Locale.US, "%.1f", ms)
+        else -> ms.roundToInt().toString()
+    }
+}
+
+internal fun formatLatencyWithP95(avgMs: Double, p95Ms: Double): String {
+    if (!avgMs.isFinite() || avgMs <= 0.0) return "—"
+    if (!p95Ms.isFinite() || p95Ms <= 0.0) return formatMs(avgMs)
+    return "${formatMsCompact(avgMs)} · p95 ${formatMsCompact(p95Ms)} ms"
+}
+
+internal fun formatQueueJitter(queueMs: Double, jitterMs: Double): String {
+    val hasQueue = queueMs.isFinite() && queueMs > 0.0
+    val hasJitter = jitterMs.isFinite() && jitterMs > 0.0
+    if (!hasQueue && !hasJitter) return "—"
+    val queueText = if (hasQueue) formatMs(queueMs) else "—"
+    val jitterText = if (jitterMs.isFinite() && jitterMs >= 0.0) {
+        String.format(Locale.US, "±%.1f ms", jitterMs)
     } else {
-        "${ms.roundToInt()} ms"
+        "—"
+    }
+    return "$queueText · $jitterText"
+}
+
+internal fun formatFrameDrops(telemetry: VideoDecoder.VideoTelemetrySnapshot): String {
+    val total = telemetry.totalDroppedFrames
+    return if (total <= 0L) {
+        "0"
+    } else {
+        "$total (Q${telemetry.droppedQueue} D${telemetry.droppedDecoder} P${telemetry.droppedPacer})"
     }
 }
 

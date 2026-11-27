@@ -65,6 +65,8 @@ struct DiscoveryOkResponse {
     hosts: Vec<DiscoveredHostDto>,
 }
 
+const ROLLING_SAMPLE_CAPACITY: usize = 128;
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionStatsDto {
@@ -77,8 +79,12 @@ struct SessionStatsDto {
     fps: f64,
     video_bps: f64,
     rtt_ms: f64,
+    rtt_p95_ms: f64,
     encode_ms: f64,
+    encode_p95_ms: f64,
     e2e_ms: f64,
+    e2e_p95_ms: f64,
+    jitter_ms: f64,
     lost_packets: u64,
 }
 
@@ -113,6 +119,67 @@ pub(crate) fn discovery_success_json(hosts: Vec<DiscoveredHostDto>) -> String {
         .unwrap_or_else(|error| error_json(error))
 }
 
+struct SampleRing {
+    samples: [u64; ROLLING_SAMPLE_CAPACITY],
+    len: usize,
+    next: usize,
+}
+
+impl SampleRing {
+    const fn new() -> Self {
+        Self {
+            samples: [0; ROLLING_SAMPLE_CAPACITY],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    fn push(&mut self, value_us: u64) {
+        self.samples[self.next] = value_us;
+        self.next = (self.next + 1) % ROLLING_SAMPLE_CAPACITY;
+        if self.len < ROLLING_SAMPLE_CAPACITY {
+            self.len += 1;
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn p95_ms(&self) -> f64 {
+        if self.len == 0 {
+            return 0.0;
+        }
+        let mut sorted = [0u64; ROLLING_SAMPLE_CAPACITY];
+        sorted[..self.len].copy_from_slice(&self.samples[..self.len]);
+        sorted[..self.len].sort_unstable();
+        let idx = (self.len * 95)
+            .div_ceil(100)
+            .saturating_sub(1)
+            .min(self.len - 1);
+        sorted[idx] as f64 / 1000.0
+    }
+
+    fn jitter_ms(&self) -> f64 {
+        if self.len < 2 {
+            return 0.0;
+        }
+        let start = if self.len == ROLLING_SAMPLE_CAPACITY {
+            self.next
+        } else {
+            0
+        };
+        let mut diff_sum = 0u64;
+        let mut prev = self.samples[start];
+        for i in 1..self.len {
+            let curr = self.samples[(start + i) % ROLLING_SAMPLE_CAPACITY];
+            diff_sum = diff_sum.saturating_add(curr.abs_diff(prev));
+            prev = curr;
+        }
+        (diff_sum as f64 / (self.len - 1) as f64) / 1000.0
+    }
+}
+
 pub(crate) struct StatsAccumulator {
     format: Format,
     window_start: Instant,
@@ -122,8 +189,15 @@ pub(crate) struct StatsAccumulator {
     encode_samples: u64,
     e2e_us_sum: u64,
     e2e_samples: u64,
+    encode_ring: SampleRing,
+    rtt_ring: SampleRing,
+    e2e_ring: SampleRing,
     last_encode_ms: f64,
+    last_encode_p95_ms: f64,
+    last_rtt_p95_ms: f64,
     last_e2e_ms: f64,
+    last_e2e_p95_ms: f64,
+    last_jitter_ms: f64,
 }
 
 impl StatsAccumulator {
@@ -137,8 +211,15 @@ impl StatsAccumulator {
             encode_samples: 0,
             e2e_us_sum: 0,
             e2e_samples: 0,
+            encode_ring: SampleRing::new(),
+            rtt_ring: SampleRing::new(),
+            e2e_ring: SampleRing::new(),
             last_encode_ms: 0.0,
+            last_encode_p95_ms: 0.0,
+            last_rtt_p95_ms: 0.0,
             last_e2e_ms: 0.0,
+            last_e2e_p95_ms: 0.0,
+            last_jitter_ms: 0.0,
         }
     }
 
@@ -149,10 +230,17 @@ impl StatsAccumulator {
         if host > 0 {
             self.encode_us_sum += host;
             self.encode_samples += 1;
+            self.encode_ring.push(host);
         }
-        let one_way_us = (rtt.as_micros() as u64) / 2;
-        self.e2e_us_sum += host.saturating_add(one_way_us);
+        let rtt_us = rtt.as_micros() as u64;
+        if rtt_us > 0 {
+            self.rtt_ring.push(rtt_us);
+        }
+        let one_way_us = rtt_us / 2;
+        let total_us = host.saturating_add(one_way_us);
+        self.e2e_us_sum += total_us;
         self.e2e_samples += 1;
+        self.e2e_ring.push(total_us);
     }
 
     pub(crate) fn flush_json(&mut self, now: Instant, rtt: Duration, lost_packets: u64) -> String {
@@ -160,11 +248,25 @@ impl StatsAccumulator {
         let secs = elapsed.as_secs_f64().max(0.001);
         let fps = self.frames as f64 / secs;
         let video_bps = (self.video_bytes as f64 * 8.0) / secs;
+        let rtt_us = rtt.as_micros() as u64;
+        if self.frames == 0 && rtt_us > 0 {
+            self.rtt_ring.push(rtt_us);
+        }
         if self.encode_samples > 0 {
             self.last_encode_ms = (self.encode_us_sum as f64 / self.encode_samples as f64) / 1000.0;
         }
+        if !self.encode_ring.is_empty() {
+            self.last_encode_p95_ms = self.encode_ring.p95_ms();
+        }
+        if !self.rtt_ring.is_empty() {
+            self.last_rtt_p95_ms = self.rtt_ring.p95_ms();
+        }
         if self.e2e_samples > 0 {
             self.last_e2e_ms = (self.e2e_us_sum as f64 / self.e2e_samples as f64) / 1000.0;
+        }
+        if !self.e2e_ring.is_empty() {
+            self.last_e2e_p95_ms = self.e2e_ring.p95_ms();
+            self.last_jitter_ms = self.e2e_ring.jitter_ms();
         }
 
         self.window_start = now;
@@ -185,8 +287,12 @@ impl StatsAccumulator {
             fps,
             video_bps,
             rtt_ms: rtt.as_secs_f64() * 1000.0,
+            rtt_p95_ms: self.last_rtt_p95_ms,
             encode_ms: self.last_encode_ms,
+            encode_p95_ms: self.last_encode_p95_ms,
             e2e_ms: self.last_e2e_ms,
+            e2e_p95_ms: self.last_e2e_p95_ms,
+            jitter_ms: self.last_jitter_ms,
             lost_packets,
         };
         serde_json::to_string(&dto).unwrap_or_else(|error| error_json(error))
@@ -283,8 +389,12 @@ mod tests {
         assert!((parsed["fps"].as_f64().unwrap() - 2.0).abs() < 0.01);
         assert!((parsed["videoBps"].as_f64().unwrap() - 2_000_000.0).abs() < 1.0);
         assert!((parsed["rttMs"].as_f64().unwrap() - 12.0).abs() < 0.01);
+        assert!((parsed["rttP95Ms"].as_f64().unwrap() - 12.0).abs() < 0.01);
         assert!((parsed["encodeMs"].as_f64().unwrap() - 4.5).abs() < 0.01);
+        assert!((parsed["encodeP95Ms"].as_f64().unwrap() - 4.5).abs() < 0.01);
         assert!((parsed["e2eMs"].as_f64().unwrap() - 10.5).abs() < 0.01);
+        assert!((parsed["e2eP95Ms"].as_f64().unwrap() - 10.5).abs() < 0.01);
+        assert!((parsed["jitterMs"].as_f64().unwrap() - 0.0).abs() < 0.01);
 
         let mut av1_hdr_stats = StatsAccumulator::new(Format {
             codec: Codec::Av1,
@@ -300,5 +410,53 @@ mod tests {
         let av1_parsed: Value = serde_json::from_str(&av1_json).unwrap();
         assert_eq!(av1_parsed["codec"], "AV1");
         assert_eq!(av1_parsed["hdr"], true);
+    }
+
+    #[test]
+    fn sample_ring_and_stats_accumulator_compute_rolling_p95_and_jitter() {
+        let mut ring = SampleRing::new();
+        assert_eq!(ring.p95_ms(), 0.0);
+        assert_eq!(ring.jitter_ms(), 0.0);
+
+        for _ in 0..19 {
+            ring.push(10_000);
+        }
+        ring.push(30_000);
+        assert!((ring.p95_ms() - 10.0).abs() < 0.01);
+        ring.push(30_000);
+        assert!((ring.p95_ms() - 30.0).abs() < 0.01);
+
+        // Wrap around past ROLLING_SAMPLE_CAPACITY with alternating 8ms / 12ms samples.
+        for i in 0..200 {
+            ring.push(if i % 2 == 0 { 8_000 } else { 12_000 });
+        }
+        assert!((ring.p95_ms() - 12.0).abs() < 0.01);
+        assert!((ring.jitter_ms() - 4.0).abs() < 0.01);
+
+        let mut stats = StatsAccumulator::new(Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        });
+        let t0 = stats.window_start;
+        for i in 0..20 {
+            let spike = i >= 18;
+            let host_us = if spike { 8_000 } else { 2_000 };
+            let rtt = Duration::from_millis(if spike { 16 } else { 4 });
+            stats.record_frame(40_000, host_us, rtt);
+        }
+        let json = stats.flush_json(t0 + Duration::from_millis(500), Duration::from_millis(4), 1);
+        let parsed: Value = serde_json::from_str(&json).unwrap();
+        // Steady: host=2ms, rtt=4ms (one-way 2ms) -> e2e=4ms
+        // Spike (2 of 20): host=8ms, rtt=16ms (one-way 8ms) -> e2e=16ms
+        assert!((parsed["encodeMs"].as_f64().unwrap() - 2.6).abs() < 0.01);
+        assert!((parsed["encodeP95Ms"].as_f64().unwrap() - 8.0).abs() < 0.01);
+        assert!((parsed["rttP95Ms"].as_f64().unwrap() - 16.0).abs() < 0.01);
+        assert!((parsed["e2eMs"].as_f64().unwrap() - 5.2).abs() < 0.01);
+        assert!((parsed["e2eP95Ms"].as_f64().unwrap() - 16.0).abs() < 0.01);
+        // Single transition 4ms -> 16ms over 19 intervals = 12 / 19 ms jitter.
+        assert!((parsed["jitterMs"].as_f64().unwrap() - (12.0 / 19.0)).abs() < 0.02);
     }
 }

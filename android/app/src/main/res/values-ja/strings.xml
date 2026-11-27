@@ -105,7 +105,9 @@
     <string name="session_telemetry_title">セッション統計</string>
     <string name="stat_e2e_latency">E2E 遅延</string>
     <string name="stat_encode_decode">エンコード / デコード</string>
+    <string name="stat_queue_jitter">キュー / ジッター</string>
     <string name="stat_rtt_loss">RTT / 損失</string>
+    <string name="stat_drops">ドロップ</string>
     <string name="stat_fps">FPS</string>
     <string name="stat_bitrate">ビットレート</string>
     <string name="stat_gamepads">ゲームパッド</string>

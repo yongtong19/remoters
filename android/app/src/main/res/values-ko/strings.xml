@@ -105,7 +105,9 @@
     <string name="session_telemetry_title">세션 텔레메트리</string>
     <string name="stat_e2e_latency">E2E 지연</string>
     <string name="stat_encode_decode">인코딩 / 디코딩</string>
+    <string name="stat_queue_jitter">대기열 / 지터</string>
     <string name="stat_rtt_loss">RTT / 손실</string>
+    <string name="stat_drops">드롭</string>
     <string name="stat_fps">FPS</string>
     <string name="stat_bitrate">비트레이트</string>
     <string name="stat_gamepads">게임패드</string>

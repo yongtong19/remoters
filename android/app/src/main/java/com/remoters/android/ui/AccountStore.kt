@@ -42,8 +42,12 @@ data class StreamStats(
     val fps: Double = 0.0,
     val videoBps: Double = 0.0,
     val rttMs: Double = 0.0,
+    val rttP95Ms: Double = 0.0,
     val encodeMs: Double = 0.0,
+    val encodeP95Ms: Double = 0.0,
     val e2eMs: Double = 0.0,
+    val e2eP95Ms: Double = 0.0,
+    val jitterMs: Double = 0.0,
     val lostPackets: Long = 0L
 )
 
@@ -210,8 +214,12 @@ object JsonParsers {
                 fps = obj.optDouble("fps", 0.0),
                 videoBps = obj.optDouble("videoBps", 0.0),
                 rttMs = obj.optDouble("rttMs", 0.0),
+                rttP95Ms = obj.optDouble("rttP95Ms", 0.0),
                 encodeMs = obj.optDouble("encodeMs", 0.0),
+                encodeP95Ms = obj.optDouble("encodeP95Ms", 0.0),
                 e2eMs = obj.optDouble("e2eMs", 0.0),
+                e2eP95Ms = obj.optDouble("e2eP95Ms", 0.0),
+                jitterMs = obj.optDouble("jitterMs", 0.0),
                 lostPackets = obj.optLong("lostPackets", 0L)
             )
         }.getOrNull()

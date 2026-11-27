@@ -59,6 +59,10 @@ internal fun SessionSettingsSheet(
     framePacingMode: VideoDecoder.FramePacingMode,
     stats: StreamStats,
     decodeMs: Double,
+    videoTelemetry: VideoDecoder.VideoTelemetrySnapshot = VideoDecoder.VideoTelemetrySnapshot(),
+    effectiveE2eMs: Double = stats.e2eMs,
+    effectiveE2eP95Ms: Double = stats.e2eP95Ms,
+    effectiveJitterMs: Double = stats.jitterMs,
     gamepadCount: Int,
     onCollapse: () -> Unit,
     onToggleMute: () -> Unit,
@@ -136,6 +140,10 @@ internal fun SessionSettingsSheet(
                 SessionTelemetryRows(
                     stats = stats,
                     decodeMs = decodeMs,
+                    videoTelemetry = videoTelemetry,
+                    effectiveE2eMs = effectiveE2eMs,
+                    effectiveE2eP95Ms = effectiveE2eP95Ms,
+                    effectiveJitterMs = effectiveJitterMs,
                     gamepadCount = gamepadCount
                 )
             }
