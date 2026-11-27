@@ -48,12 +48,12 @@ pub const MAX_TOTAL_SHARDS: usize = 255;
 /// Maximum number of FEC blocks for a single multi-block frame (~750 KiB at 1200 B MTU).
 pub const MAX_FEC_BLOCKS: usize = 4;
 
-/// Adaptive FEC parity ratio bounds (5% to 50%).
+/// Adaptive FEC parity ratio bounds (5% to 35%).
 pub const MIN_PARITY_RATIO: f32 = 0.05;
 pub const DEFAULT_PARITY_RATIO: f32 = 0.10;
 #[cfg(test)]
 pub const LEGACY_PARITY_RATIO: f32 = 0.20;
-pub const MAX_PARITY_RATIO: f32 = 0.50;
+pub const MAX_PARITY_RATIO: f32 = 0.35;
 
 /// Maximum concurrent incomplete FEC frames buffered on the viewer.
 const MAX_INCOMPLETE_FRAMES: usize = 16;
@@ -212,7 +212,7 @@ fn parity_ratio_bps(parity_ratio: f32) -> usize {
 }
 
 /// Computes the number of parity shards for `data_shards` using an explicit `parity_ratio`
-/// clamped to `[MIN_PARITY_RATIO, MAX_PARITY_RATIO]` (5%–50%).
+/// clamped to `[MIN_PARITY_RATIO, MAX_PARITY_RATIO]` (5%–35%).
 ///
 /// Uses a minimum of 1 parity shard (avoiding 200% overhead on 1-shard frames while still
 /// recovering single-packet loss in 0-RTT).
@@ -251,7 +251,7 @@ fn block_byte_range(frame_len: usize, block_count: usize, block_idx: usize) -> (
 }
 
 /// Adaptive FEC parity-ratio controller reacting to viewer recovery/erasure feedback and
-/// QUIC packet-loss observations within `[MIN_PARITY_RATIO, MAX_PARITY_RATIO]` (5%–50%).
+/// QUIC packet-loss observations within `[MIN_PARITY_RATIO, MAX_PARITY_RATIO]` (5%–35%).
 #[derive(Clone, Debug)]
 pub struct AdaptiveFecController {
     ratio: f32,
@@ -301,9 +301,14 @@ impl AdaptiveFecController {
                 (loss_rate * 2.0 + MIN_PARITY_RATIO).clamp(MIN_PARITY_RATIO, MAX_PARITY_RATIO);
             if target > self.ratio {
                 self.ratio = target;
+                self.clean_samples_since_loss = 0;
+                self.last_decay = now;
+            } else if self.ratio > target + 0.03
+                && now.saturating_duration_since(self.last_decay) >= Duration::from_millis(500)
+            {
+                self.ratio = (self.ratio - 0.02).max(target);
+                self.last_decay = now;
             }
-            self.clean_samples_since_loss = 0;
-            self.last_decay = now;
             return;
         }
         if recovered_frames > 0 {
@@ -315,7 +320,7 @@ impl AdaptiveFecController {
 
     /// Bumps parity ratio when the viewer requests a recovery keyframe.
     pub fn record_keyframe_request(&mut self, now: Instant) {
-        self.ratio = (self.ratio + 0.08).clamp(MIN_PARITY_RATIO, MAX_PARITY_RATIO);
+        self.ratio = (self.ratio + 0.04).clamp(MIN_PARITY_RATIO, MAX_PARITY_RATIO);
         self.clean_samples_since_loss = 0;
         self.last_decay = now;
     }
@@ -1464,14 +1469,14 @@ mod tests {
         let mut ctrl = AdaptiveFecController::new(t0);
         assert!((ctrl.parity_ratio() - DEFAULT_PARITY_RATIO).abs() < 1e-6);
 
-        // 1-shard frame never exceeds 1 parity shard across the entire 5%..=50% range.
+        // 1-shard frame never exceeds 1 parity shard across the entire 5%..=35% range.
         for ratio in [MIN_PARITY_RATIO, 0.10, 0.25, MAX_PARITY_RATIO] {
             assert_eq!(parity_shard_count_for_ratio(1, ratio), 1);
         }
         assert_eq!(parity_shard_count_for_ratio(20, MIN_PARITY_RATIO), 1);
-        assert_eq!(parity_shard_count_for_ratio(20, MAX_PARITY_RATIO), 10);
+        assert_eq!(parity_shard_count_for_ratio(20, MAX_PARITY_RATIO), 7);
 
-        // Unrecoverable erasure ramps parity aggressively and clamps at 50%.
+        // Unrecoverable erasure ramps parity aggressively and clamps at 35%.
         ctrl.record_viewer_feedback(0, 1, 0, 20, t0 + Duration::from_millis(50));
         assert!(ctrl.parity_ratio() >= 0.20);
         for step in 1..=5u64 {
@@ -1479,8 +1484,20 @@ mod tests {
         }
         assert!((ctrl.parity_ratio() - MAX_PARITY_RATIO).abs() < 1e-6);
 
+        // Steady 2% recovered loss with zero erasures converges parity downward toward ~9%.
+        let mut converge_t = t0 + Duration::from_secs(1);
+        for _ in 0..20 {
+            converge_t += Duration::from_millis(600);
+            ctrl.record_viewer_feedback(1, 0, 2, 100, converge_t);
+        }
+        assert!(
+            ctrl.parity_ratio() <= 0.12,
+            "expected downward convergence near 9%, got {}",
+            ctrl.parity_ratio()
+        );
+
         // Sustained clean intervals decay smoothly down to the 5% floor.
-        let mut t = t0 + Duration::from_secs(2);
+        let mut t = converge_t + Duration::from_secs(2);
         let mut sent = 100u64;
         for _ in 0..40 {
             for _ in 0..30 {

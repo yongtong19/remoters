@@ -27,4 +27,4 @@ pub use protocol::{
     StreamPreference, negotiate_codec,
 };
 pub use transport::TransportStats;
-pub use viewer::ViewerSession;
+pub use viewer::{KeyframeRequestBreakdown, ViewerSession};

@@ -23,7 +23,7 @@ pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
 pub(super) const VIDEO_WRITE_TIMEOUT: Duration = Duration::from_millis(120);
 pub(super) const CONTROL_TIMEOUT: Duration = Duration::from_secs(1);
 pub(super) const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
-pub(super) const REORDER_TIMEOUT: Duration = Duration::from_millis(25);
+pub(super) const REORDER_TIMEOUT: Duration = Duration::from_millis(45);
 pub(super) const MAX_VIDEO_STREAMS: u32 = 8;
 pub(super) const MAX_BIDI_STREAMS: u32 = 8;
 /// Datagram send buffer sized for a 4K keyframe + FEC (512 KiB, < 60 ms at 72 Mbps)
@@ -241,7 +241,10 @@ impl PacketPacer {
 
 pub(super) fn transport(server: bool) -> Arc<TransportConfig> {
     let mut acknowledgements = AckFrequencyConfig::default();
-    acknowledgements.max_ack_delay(Some(Duration::from_millis(2)));
+    acknowledgements
+        .ack_eliciting_threshold(VarInt::from_u32(20))
+        .max_ack_delay(Some(Duration::from_millis(10)))
+        .reordering_threshold(VarInt::from_u32(7));
     let mut config = TransportConfig::default();
     config
         .ack_frequency_config(Some(acknowledgements))

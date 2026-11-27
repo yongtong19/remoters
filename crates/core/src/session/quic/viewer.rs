@@ -39,14 +39,30 @@ use crate::{
 };
 
 const FEEDBACK_CHANNEL_CAPACITY: usize = 16;
+const VIEWER_OUTPUT_CHANNEL_CAPACITY: usize = 12;
+const MAX_PENDING_REORDER_FRAMES: usize = 16;
 const FEC_FEEDBACK_INTERVAL: Duration = Duration::from_millis(200);
 const FEC_RECOVERY_FEEDBACK_MIN_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct KeyframeRequestBreakdown {
+    pub output_full: u64,
+    pub reorder_timeout: u64,
+    pub fec_expired: u64,
+    pub fec_evicted: u64,
+    pub stream_error: u64,
+}
 
 #[derive(Default)]
 struct ViewerTransportTelemetry {
     min_rtt: MinRttTracker,
     fec_recovered_frames: AtomicU64,
     fec_erased_frames: AtomicU64,
+    kf_req_output_full: AtomicU64,
+    kf_req_reorder_timeout: AtomicU64,
+    kf_req_fec_expired: AtomicU64,
+    kf_req_fec_evicted: AtomicU64,
+    kf_req_stream_error: AtomicU64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -140,7 +156,7 @@ impl ViewerSession {
             Ok::<_, anyhow::Error>((connection, control, format, can_control))
         })
         .await??;
-        let (output, frames) = mpsc::channel(3);
+        let (output, frames) = mpsc::channel(VIEWER_OUTPUT_CHANNEL_CAPACITY);
         let (aux_tx, aux_rx) = mpsc::channel(64);
         let (audio_tx, audio_rx) = mpsc::channel(VIEWER_AUDIO_CHANNEL_CAPACITY);
         let (feedback_tx, feedback_rx) = mpsc::channel(FEEDBACK_CHANNEL_CAPACITY);
@@ -241,6 +257,19 @@ impl ViewerSession {
 
     pub fn fec_erased_frames(&self) -> u64 {
         self.telemetry.fec_erased_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn keyframe_request_breakdown(&self) -> KeyframeRequestBreakdown {
+        KeyframeRequestBreakdown {
+            output_full: self.telemetry.kf_req_output_full.load(Ordering::Relaxed),
+            reorder_timeout: self
+                .telemetry
+                .kf_req_reorder_timeout
+                .load(Ordering::Relaxed),
+            fec_expired: self.telemetry.kf_req_fec_expired.load(Ordering::Relaxed),
+            fec_evicted: self.telemetry.kf_req_fec_evicted.load(Ordering::Relaxed),
+            stream_error: self.telemetry.kf_req_stream_error.load(Ordering::Relaxed),
+        }
     }
 
     pub async fn input(&mut self, input: Input) -> Result<()> {
@@ -409,13 +438,16 @@ async fn read_video(
                     }
                     if evicted {
                         synchronized = false;
+                        telemetry
+                            .kf_req_fec_evicted
+                            .fetch_add(1, Ordering::Relaxed);
                         request_keyframe(&feedback, &mut last_request);
                     }
                 }
                 Err(error) if normal_close(&error) => return Ok(()),
                 Err(error) => return Err(error.into()),
             },
-            stream = connection.accept_uni(), if readers.len() + pending.len() < MAX_VIDEO_STREAMS as usize => match stream {
+            stream = connection.accept_uni(), if readers.len() < MAX_VIDEO_STREAMS as usize => match stream {
                 Ok(stream) => { readers.spawn(picture(stream)); }
                 Err(error) if normal_close(&error) => return Ok(()),
                 Err(error) => return Err(error.into()),
@@ -432,7 +464,12 @@ async fn read_video(
                     None if connection.close_reason().is_some_and(|error| normal_close(&error)) => {
                         return Ok(());
                     }
-                    None => request_keyframe(&feedback, &mut last_request),
+                    None => {
+                        telemetry
+                            .kf_req_stream_error
+                            .fetch_add(1, Ordering::Relaxed);
+                        request_keyframe(&feedback, &mut last_request);
+                    }
                 }
             }
             _ = wait => {},
@@ -442,7 +479,7 @@ async fn read_video(
             let contiguous = previous.and_then(|last| last.checked_add(1)) == Some(sequence);
             if !contiguous
                 && !starts_chain
-                && readers.len() + pending.len() < MAX_VIDEO_STREAMS as usize
+                && pending.len() < MAX_PENDING_REORDER_FRAMES
             {
                 let since = missing_since.get_or_insert_with(Instant::now);
                 if since.elapsed() < REORDER_TIMEOUT {
@@ -453,8 +490,8 @@ async fn read_video(
             missing_since = None;
             previous = Some(sequence);
             fec.advance_delivered(sequence);
-            if ((synchronized && contiguous) || starts_chain)
-                && output
+            if (synchronized && contiguous) || starts_chain {
+                if output
                     .try_send(ReceivedFrame {
                         codec,
                         rtp_timestamp: picture.timestamp,
@@ -462,9 +499,17 @@ async fn read_video(
                         bytes: picture.bytes.into(),
                     })
                     .is_ok()
-            {
-                synchronized = true;
-                continue;
+                {
+                    synchronized = true;
+                    continue;
+                }
+                telemetry
+                    .kf_req_output_full
+                    .fetch_add(1, Ordering::Relaxed);
+            } else {
+                telemetry
+                    .kf_req_reorder_timeout
+                    .fetch_add(1, Ordering::Relaxed);
             }
             // Do not decode any inter-frame reference until a fresh keyframe arrives.
             synchronized = false;
@@ -472,6 +517,9 @@ async fn read_video(
         }
         if fec.expire(std::time::Instant::now()) > 0 {
             synchronized = false;
+            telemetry
+                .kf_req_fec_expired
+                .fetch_add(1, Ordering::Relaxed);
             request_keyframe(&feedback, &mut last_request);
         }
         publish_fec_telemetry(

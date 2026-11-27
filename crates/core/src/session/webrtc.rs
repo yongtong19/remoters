@@ -2,19 +2,21 @@
 use std::{
     convert::Infallible,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use http_body_util::{BodyExt, Full, Limited, combinators::BoxBody};
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::Incoming,
+    body::{Body, Frame, Incoming},
     header::{
         ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
         CACHE_CONTROL, CONTENT_TYPE, HeaderValue,
@@ -52,6 +54,10 @@ const SEND_TIMEOUT: Duration = Duration::from_millis(100);
 const HTTP_OFFER_MAX_BYTES: usize = 128 * 1024;
 const HTTP_OFFER_TIMEOUT: Duration = Duration::from_secs(15);
 const JSON_CONTENT_TYPE: &str = "application/json";
+const NDJSON_CONTENT_TYPE: &str = "application/x-ndjson; charset=utf-8";
+const DEFAULT_DEBUG_STREAM_INTERVAL_MS: u64 = 250;
+const MIN_DEBUG_STREAM_INTERVAL_MS: u64 = 50;
+const MAX_DEBUG_STREAM_INTERVAL_MS: u64 = 5_000;
 
 /// Constant-time verification of a pairing code offered over HTTP signaling against
 /// the host's active pairing code.
@@ -716,6 +722,61 @@ impl Drop for WebRtcHttpServer {
     }
 }
 
+struct NdjsonStreamBody {
+    handler: DebugHttpHandler,
+    target_path: &'static str,
+    interval: tokio::time::Interval,
+}
+
+impl NdjsonStreamBody {
+    fn new(handler: DebugHttpHandler, target_path: &'static str, interval_ms: u64) -> Self {
+        let mut interval = tokio::time::interval(Duration::from_millis(interval_ms));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        Self {
+            handler,
+            target_path,
+            interval,
+        }
+    }
+}
+
+impl Body for NdjsonStreamBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        match self.interval.poll_tick(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(_) => {
+                let Some(mut payload) = (self.handler)(self.target_path) else {
+                    return Poll::Ready(None);
+                };
+                payload.push(b'\n');
+                Poll::Ready(Some(Ok(Frame::data(Bytes::from(payload)))))
+            }
+        }
+    }
+}
+
+fn parse_stream_interval_ms(query: Option<&str>) -> u64 {
+    let parsed = query.and_then(|q| {
+        q.split('&').find_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            (k == "interval_ms").then(|| v.parse::<u64>().ok()).flatten()
+        })
+    });
+    parsed
+        .unwrap_or(DEFAULT_DEBUG_STREAM_INTERVAL_MS)
+        .clamp(MIN_DEBUG_STREAM_INTERVAL_MS, MAX_DEBUG_STREAM_INTERVAL_MS)
+}
+
+fn boxed_response(response: Response<Full<Bytes>>) -> Response<BoxBody<Bytes, Infallible>> {
+    response.map(|body| body.boxed())
+}
+
 async fn handle_http_request(
     request: Request<Incoming>,
     peer_address: SocketAddr,
@@ -723,32 +784,54 @@ async fn handle_http_request(
     offers: &mpsc::Sender<IncomingWebRtcOffer>,
     assets: &'static [WebRtcStaticAsset],
     debug_handler: Option<&DebugHttpHandler>,
-) -> Response<Full<Bytes>> {
+) -> Response<BoxBody<Bytes, Infallible>> {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
+    let query = parts.uri.query();
     let method = parts.method;
 
     if path == "/api/webrtc/offer" {
-        return match method {
+        return boxed_response(match method {
             Method::OPTIONS => cors_preflight_response(),
             Method::POST => handle_webrtc_offer(body, peer_address, expected_code, offers).await,
             _ => json_error_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed."),
-        };
+        });
     }
 
-    if method == Method::GET
-        && path.starts_with("/api/debug/")
-        && let Some(handler) = debug_handler
-        && let Some(payload) = handler(path)
-    {
-        let mut resp = Response::new(Full::new(Bytes::from(payload)));
-        *resp.status_mut() = StatusCode::OK;
-        resp.headers_mut()
-            .insert(CONTENT_TYPE, HeaderValue::from_static(JSON_CONTENT_TYPE));
-        resp.headers_mut()
-            .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-        add_cors_headers(&mut resp);
-        return resp;
+    if method == Method::GET && let Some(handler) = debug_handler {
+        let stream_target = match path {
+            "/api/debug/stream" => Some("/api/debug/stats"),
+            "/api/debug/viewer/stream" => Some("/api/debug/viewer"),
+            _ => None,
+        };
+        if let Some(target_path) = stream_target
+            && handler(target_path).is_some()
+        {
+            let interval_ms = parse_stream_interval_ms(query);
+            let stream_body = NdjsonStreamBody::new(handler.clone(), target_path, interval_ms);
+            let mut resp = Response::new(stream_body.boxed());
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(NDJSON_CONTENT_TYPE));
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp.headers_mut()
+                .insert("x-accel-buffering", HeaderValue::from_static("no"));
+            add_cors_headers(&mut resp);
+            return resp;
+        }
+        if path.starts_with("/api/debug/")
+            && let Some(payload) = handler(path)
+        {
+            let mut resp = Response::new(Full::new(Bytes::from(payload)).boxed());
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(JSON_CONTENT_TYPE));
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            add_cors_headers(&mut resp);
+            return resp;
+        }
     }
 
     if method == Method::GET || method == Method::HEAD {
@@ -759,7 +842,7 @@ async fn handle_http_request(
             } else {
                 Bytes::from_static(asset.body)
             };
-            let mut resp = Response::new(Full::new(payload));
+            let mut resp = Response::new(Full::new(payload).boxed());
             *resp.status_mut() = StatusCode::OK;
             if let Ok(ct) = HeaderValue::from_str(asset.content_type) {
                 resp.headers_mut().insert(CONTENT_TYPE, ct);
@@ -770,7 +853,7 @@ async fn handle_http_request(
         }
     }
 
-    json_error_response(StatusCode::NOT_FOUND, "Not found.")
+    boxed_response(json_error_response(StatusCode::NOT_FOUND, "Not found."))
 }
 
 async fn handle_webrtc_offer(
@@ -1130,6 +1213,67 @@ mod tests {
 
         let (status, _, _) = send_http(addr, Method::GET, "/api/debug/unknown", "").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn webrtc_http_server_streams_ndjson_over_persistent_connection() {
+        let (pairing, _, _) = Pairing::identity().unwrap();
+        let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let seq_handler = seq.clone();
+        let debug_handler: DebugHttpHandler = Arc::new(move |path| match path {
+            "/api/debug/stats" => {
+                let n = seq_handler.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(format!(r#"{{"seq":{n}}}"#).into_bytes())
+            }
+            _ => None,
+        });
+        let (server, _rx) = WebRtcHttpServer::bind_with_debug(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            pairing.code(),
+            TEST_ASSETS,
+            Some(debug_handler),
+        )
+        .expect("bind signaling server with debug stream");
+        let addr = server.address();
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/api/debug/stream?interval_ms=50")
+            .header("Host", addr.to_string())
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let mut resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get(CONTENT_TYPE).unwrap(),
+            "application/x-ndjson; charset=utf-8"
+        );
+
+        let mut received = String::new();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        while received.lines().count() < 3 && tokio::time::Instant::now() < deadline {
+            if let Ok(Some(Ok(frame))) =
+                tokio::time::timeout(std::time::Duration::from_millis(500), resp.frame()).await
+                && let Ok(data) = frame.into_data()
+            {
+                received.push_str(&String::from_utf8_lossy(&data));
+            }
+        }
+        let lines: Vec<&str> = received.lines().collect();
+        assert!(lines.len() >= 3, "expected >=3 NDJSON lines, got {lines:?}");
+        for line in &lines {
+            let parsed: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(parsed["seq"].is_u64());
+        }
+        drop(resp);
+        drop(sender);
         drop(server);
     }
 }
