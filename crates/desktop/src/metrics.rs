@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Mutex, OnceLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -42,6 +42,11 @@ pub struct SessionTelemetry {
     pub dropped_decode_queue: u64,
     pub dropped_pacer: u64,
     pub dropped_slot_overwrite: u64,
+    pub present_interval_p95_ms: f64,
+    pub present_interval_max_ms: f64,
+    pub present_stutters: u64,
+    pub present_queue_depth: u8,
+    pub jitter_buffer_target_frames: u8,
 }
 
 impl SessionTelemetry {
@@ -93,6 +98,18 @@ impl SampleRing {
         sorted[idx] as f64 / 1000.0
     }
 
+    fn max_ms(&self) -> f64 {
+        if self.len == 0 {
+            return 0.0;
+        }
+        self.samples[..self.len]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0) as f64
+            / 1000.0
+    }
+
     fn jitter_ms(&self) -> f64 {
         if self.len < 2 {
             return 0.0;
@@ -120,11 +137,13 @@ struct TelemetryWindow {
     prev_rx_bytes: u64,
     prev_tx_bytes: u64,
     last_transport: TransportStats,
+    last_present_at: Option<Instant>,
     encode_ring: SampleRing,
     decode_ring: SampleRing,
     queue_ring: SampleRing,
     rtt_ring: SampleRing,
     e2e_ring: SampleRing,
+    present_interval_ring: SampleRing,
     published: SessionTelemetry,
 }
 
@@ -142,6 +161,9 @@ pub struct LiveViewerMetrics {
     dropped_decode_queue: AtomicU64,
     dropped_pacer: AtomicU64,
     dropped_slot_overwrite: AtomicU64,
+    present_stutters: AtomicU64,
+    present_queue_depth: AtomicU8,
+    jitter_buffer_target_frames: AtomicU8,
     window: Mutex<TelemetryWindow>,
 }
 
@@ -165,6 +187,9 @@ impl LiveViewerMetrics {
             dropped_decode_queue: AtomicU64::new(0),
             dropped_pacer: AtomicU64::new(0),
             dropped_slot_overwrite: AtomicU64::new(0),
+            present_stutters: AtomicU64::new(0),
+            present_queue_depth: AtomicU8::new(0),
+            jitter_buffer_target_frames: AtomicU8::new(1),
             window: Mutex::new(TelemetryWindow {
                 window_start: now,
                 has_window_sample: false,
@@ -172,11 +197,13 @@ impl LiveViewerMetrics {
                 prev_rx_bytes: 0,
                 prev_tx_bytes: 0,
                 last_transport: TransportStats::default(),
+                last_present_at: None,
                 encode_ring: SampleRing::new(),
                 decode_ring: SampleRing::new(),
                 queue_ring: SampleRing::new(),
                 rtt_ring: SampleRing::new(),
                 e2e_ring: SampleRing::new(),
+                present_interval_ring: SampleRing::new(),
                 published: SessionTelemetry {
                     codec: "—",
                     ..SessionTelemetry::default()
@@ -254,6 +281,33 @@ impl LiveViewerMetrics {
 
     pub fn record_slot_overwrite(&self) {
         self.dropped_slot_overwrite.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_present_queue_state(&self, depth: usize, target_frames: usize) {
+        self.present_queue_depth
+            .store(depth.min(u8::MAX as usize) as u8, Ordering::Relaxed);
+        self.jitter_buffer_target_frames
+            .store(target_frames.min(u8::MAX as usize) as u8, Ordering::Relaxed);
+    }
+
+    pub fn record_present_interval(&self, now: Instant, target_fps: u16) {
+        let mut window = self.window.lock().unwrap();
+        let prev = window.last_present_at.replace(now);
+        let Some(prev) = prev else {
+            return;
+        };
+        let dt = now.saturating_duration_since(prev);
+        if dt.is_zero() || dt > Duration::from_millis(250) {
+            return;
+        }
+        let dt_us = dt.as_micros() as u64;
+        window.present_interval_ring.push(dt_us);
+        let fps = u64::from(target_fps.clamp(1, 120));
+        let nominal_us = 1_000_000 / fps;
+        let stutter_threshold_us = (nominal_us * 7 / 4).max(15_000);
+        if dt_us > stutter_threshold_us {
+            self.present_stutters.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     pub fn record_transport(&self, stats: TransportStats) {
@@ -369,6 +423,15 @@ impl LiveViewerMetrics {
             window.published.dropped_pacer = self.dropped_pacer.load(Ordering::Relaxed);
             window.published.dropped_slot_overwrite =
                 self.dropped_slot_overwrite.load(Ordering::Relaxed);
+            if !window.present_interval_ring.is_empty() {
+                window.published.present_interval_p95_ms = window.present_interval_ring.p95_ms();
+                window.published.present_interval_max_ms = window.present_interval_ring.max_ms();
+            }
+            window.published.present_stutters = self.present_stutters.load(Ordering::Relaxed);
+            window.published.present_queue_depth =
+                self.present_queue_depth.load(Ordering::Relaxed);
+            window.published.jitter_buffer_target_frames =
+                self.jitter_buffer_target_frames.load(Ordering::Relaxed);
 
             if roll {
                 window.has_window_sample = true;
@@ -798,5 +861,34 @@ mod tests {
         assert_eq!(format_latency(0.0), "—");
         assert_eq!(format_latency(0.4), "< 1 ms");
         assert_eq!(format_latency(8.24), "8.2 ms");
+    }
+
+    #[test]
+    fn live_viewer_metrics_tracks_present_intervals_and_stutters_ignoring_idle_gaps() {
+        let t0 = Instant::now();
+        let metrics = LiveViewerMetrics::new_at(t0);
+        let mut t = t0;
+        // Baseline 120 Hz active frames (~8.33 ms spacing) plus one 24 ms stutter.
+        for i in 0..20 {
+            let step = if i == 10 {
+                Duration::from_millis(24)
+            } else {
+                Duration::from_micros(8_333)
+            };
+            t += step;
+            metrics.record_present_interval(t, 120);
+            metrics.record_present();
+        }
+        // An idle desktop pause (> 250 ms) must not poison present intervals or stutters.
+        t += Duration::from_millis(400);
+        metrics.record_present_interval(t, 120);
+        metrics.record_present_queue_state(2, 3);
+
+        let snap = metrics.snapshot_at(t0 + Duration::from_secs(1));
+        assert_eq!(snap.present_stutters, 1);
+        assert_eq!(snap.present_queue_depth, 2);
+        assert_eq!(snap.jitter_buffer_target_frames, 3);
+        assert!((snap.present_interval_max_ms - 24.0).abs() < 0.05);
+        assert!(snap.present_interval_p95_ms >= 8.3 && snap.present_interval_p95_ms <= 24.05);
     }
 }

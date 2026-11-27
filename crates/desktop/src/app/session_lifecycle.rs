@@ -791,8 +791,72 @@ impl Desktop {
         });
     }
 
+    fn schedule_vsync_present(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vsync_frame_scheduled {
+            return;
+        }
+        self.vsync_frame_scheduled = true;
+        let entity = cx.entity().downgrade();
+        window.on_next_frame(move |window, cx| {
+            let _ = entity.update(cx, |desktop, cx| {
+                desktop.present_vsync_frame(window, cx);
+            });
+        });
+        window.refresh();
+    }
+
+    fn present_vsync_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.vsync_frame_scheduled = false;
+        let mut changed = false;
+        let mut focus_remote = false;
+        let mut any_keep_armed = false;
+
+        for tab in &mut self.sessions {
+            if tab.closed_notice.is_some() {
+                continue;
+            }
+            let is_active = self.active_tab == ActiveTab::Session(tab.id);
+            let (frame, keep_armed) = tab.viewer.connection.take_frame_for_vsync();
+            any_keep_armed |= keep_armed;
+            if let Some(frame) = frame {
+                let first_frame = tab.viewer.frame.is_none();
+                if first_frame {
+                    tab.viewer.telemetry = tab.viewer.connection.telemetry();
+                    if is_active
+                        && tab.viewer.can_control
+                        && !tab.viewer.paused_by_user
+                        && (tab.viewer.auto_control_armed || tab.viewer.blur_suspended)
+                        && window.is_window_active()
+                    {
+                        tab.viewer.controlling = true;
+                        tab.viewer.auto_control_armed = false;
+                        tab.viewer.blur_suspended = false;
+                    }
+                    if is_active && tab.viewer.controlling {
+                        focus_remote = true;
+                    }
+                }
+                tab.viewer.frame = Some(frame);
+                if is_active || first_frame {
+                    changed = true;
+                }
+            }
+        }
+
+        if focus_remote {
+            window.focus(&self.remote_focus);
+        }
+        if changed {
+            cx.notify();
+        }
+        if any_keep_armed {
+            self.schedule_vsync_present(window, cx);
+        }
+    }
+
     pub(crate) fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
+        let mut schedule_vsync = false;
         let mut viewer_clipboard = None;
         let mut viewer_became_ready = false;
         let mut clear_code_input = false;
@@ -886,29 +950,9 @@ impl Desktop {
                     active_closed = true;
                 }
             } else if tab.closed_notice.is_none()
-                && let Some(frame) = tab.viewer.connection.take_frame()
+                && tab.viewer.connection.has_pending_frames()
             {
-                let first_frame = tab.viewer.frame.is_none();
-                if first_frame {
-                    tab.viewer.telemetry = tab.viewer.connection.telemetry();
-                    if is_active
-                        && tab.viewer.can_control
-                        && !tab.viewer.paused_by_user
-                        && (tab.viewer.auto_control_armed || tab.viewer.blur_suspended)
-                        && window.is_window_active()
-                    {
-                        tab.viewer.controlling = true;
-                        tab.viewer.auto_control_armed = false;
-                        tab.viewer.blur_suspended = false;
-                    }
-                    if is_active && tab.viewer.controlling {
-                        focus_remote = true;
-                    }
-                }
-                tab.viewer.frame = Some(frame);
-                if is_active || first_frame {
-                    changed = true;
-                }
+                schedule_vsync = true;
             }
 
             if is_active
@@ -1055,6 +1099,9 @@ impl Desktop {
                     .detach();
                 }
             }
+        }
+        if schedule_vsync {
+            self.schedule_vsync_present(window, cx);
         }
         if changed {
             cx.notify();

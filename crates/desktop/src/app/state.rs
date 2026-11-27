@@ -211,6 +211,7 @@ pub(crate) struct Desktop {
     pub(crate) fullscreen_bar_revealed: bool,
     pub(crate) account: AccountState,
     pub(crate) wake: Arc<Notify>,
+    pub(crate) vsync_frame_scheduled: bool,
 }
 
 impl Desktop {
@@ -428,6 +429,7 @@ impl Desktop {
             fullscreen_bar_revealed: false,
             account,
             wake,
+            vsync_frame_scheduled: false,
         };
         if startup.share {
             desktop.share(cx);

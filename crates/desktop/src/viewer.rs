@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -33,7 +33,13 @@ use crate::{
 };
 
 const DECODE_QUEUE_CAPACITY: usize = 6;
-const BALANCED_PACING_CAPACITY: usize = 2;
+const PRESENT_QUEUE_CAPACITY: usize = 6;
+const LOWEST_LATENCY_QUEUE_CAPACITY: usize = 2;
+const BALANCED_MIN_TARGET_FRAMES: usize = 1;
+const BALANCED_MAX_TARGET_FRAMES: usize = 4;
+const BALANCED_MAX_PRIME_WAIT: Duration = Duration::from_millis(28);
+const JITTER_RING_CAPACITY: usize = 32;
+const ARRIVAL_IDLE_RESET: Duration = Duration::from_millis(120);
 const MAX_COMMAND_QUEUE: usize = 512;
 const GAMEPAD_SOFT_LIMIT: usize = 96;
 
@@ -352,97 +358,161 @@ impl<T> Drop for DecodeQueueCloseGuard<T> {
     }
 }
 
-struct FramePacer<T> {
-    queue: VecDeque<T>,
-    last_release: Option<Instant>,
-    cadence: Duration,
+struct ArrivalJitterEstimator {
+    last_arrival: Option<Instant>,
+    excess_us: [u64; JITTER_RING_CAPACITY],
+    len: usize,
+    next: usize,
 }
 
-impl<T> FramePacer<T> {
+impl ArrivalJitterEstimator {
+    fn new() -> Self {
+        Self {
+            last_arrival: None,
+            excess_us: [0; JITTER_RING_CAPACITY],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    fn observe(&mut self, now: Instant, cadence: Duration) {
+        let prev = self.last_arrival.replace(now);
+        let Some(prev) = prev else {
+            return;
+        };
+        let dt = now.saturating_duration_since(prev);
+        if dt > ARRIVAL_IDLE_RESET {
+            return;
+        }
+        let excess = dt.saturating_sub(cadence).as_micros() as u64;
+        self.excess_us[self.next] = excess;
+        self.next = (self.next + 1) % JITTER_RING_CAPACITY;
+        if self.len < JITTER_RING_CAPACITY {
+            self.len += 1;
+        }
+    }
+
+    fn p95_ms(&self) -> f64 {
+        if self.len == 0 {
+            return 0.0;
+        }
+        let mut sorted = [0u64; JITTER_RING_CAPACITY];
+        sorted[..self.len].copy_from_slice(&self.excess_us[..self.len]);
+        sorted[..self.len].sort_unstable();
+        let idx = (self.len * 95)
+            .div_ceil(100)
+            .saturating_sub(1)
+            .min(self.len - 1);
+        sorted[idx] as f64 / 1000.0
+    }
+}
+
+struct PresentQueue<T> {
+    queue: VecDeque<T>,
+    cadence: Duration,
+    jitter: ArrivalJitterEstimator,
+    priming: bool,
+    prime_started: Option<Instant>,
+}
+
+impl<T> PresentQueue<T> {
     fn new(target_fps: u16) -> Self {
         let fps = u64::from(target_fps.clamp(1, 120));
         Self {
-            queue: VecDeque::with_capacity(BALANCED_PACING_CAPACITY),
-            last_release: None,
+            queue: VecDeque::with_capacity(PRESENT_QUEUE_CAPACITY),
             cadence: Duration::from_nanos(1_000_000_000 / fps),
+            jitter: ArrivalJitterEstimator::new(),
+            priming: false,
+            prime_started: None,
         }
     }
 
-    fn next_deadline(&self) -> Option<Instant> {
-        if self.queue.is_empty() {
-            return None;
+    fn set_target_fps(&mut self, target_fps: u16) {
+        let fps = u64::from(target_fps.clamp(1, 120));
+        self.cadence = Duration::from_nanos(1_000_000_000 / fps);
+    }
+
+    fn target_frames(&self, mode: FramePacingMode) -> usize {
+        match mode {
+            FramePacingMode::LowestLatency => 1,
+            FramePacingMode::Balanced => {
+                let cadence_ms = (self.cadence.as_secs_f64() * 1000.0).max(1.0);
+                let buffered_ms = self.jitter.p95_ms().clamp(2.0, 30.0);
+                (buffered_ms / cadence_ms).ceil().clamp(
+                    BALANCED_MIN_TARGET_FRAMES as f64,
+                    BALANCED_MAX_TARGET_FRAMES as f64,
+                ) as usize
+            }
         }
-        let last = self.last_release?;
-        let step = if self.queue.len() >= BALANCED_PACING_CAPACITY {
-            self.cadence.mul_f64(0.85)
-        } else {
-            self.cadence
+    }
+
+    fn push(&mut self, frame: T, mode: FramePacingMode, now: Instant) -> (usize, bool) {
+        self.jitter.observe(now, self.cadence);
+        let cap = match mode {
+            FramePacingMode::LowestLatency => LOWEST_LATENCY_QUEUE_CAPACITY,
+            FramePacingMode::Balanced => PRESENT_QUEUE_CAPACITY,
         };
-        Some(last + step)
+        let mut dropped = 0;
+        while self.queue.len() >= cap {
+            self.queue.pop_front();
+            dropped += 1;
+        }
+        let became_non_empty = self.queue.is_empty();
+        self.queue.push_back(frame);
+        (dropped, became_non_empty)
     }
 
-    fn push(&mut self, frame: T, mode: FramePacingMode, now: Instant) -> (Option<T>, usize) {
+    fn pop_for_vsync(
+        &mut self,
+        mode: FramePacingMode,
+        now: Instant,
+    ) -> (Option<T>, usize, bool) {
+        if self.queue.is_empty() {
+            self.priming = true;
+            self.prime_started = None;
+            return (None, 0, false);
+        }
         match mode {
             FramePacingMode::LowestLatency => {
-                let dropped = self.queue.len();
-                self.queue.clear();
-                self.last_release = Some(now);
-                (Some(frame), dropped)
-            }
-            FramePacingMode::Balanced => {
+                self.priming = false;
+                self.prime_started = None;
                 let mut dropped = 0;
-                if self.queue.len() >= BALANCED_PACING_CAPACITY {
+                while self.queue.len() > LOWEST_LATENCY_QUEUE_CAPACITY {
                     self.queue.pop_front();
                     dropped += 1;
                 }
-                self.queue.push_back(frame);
-                let (ready, poll_dropped) = self.poll_due(mode, now);
-                (ready, dropped + poll_dropped)
+                let frame = self.queue.pop_front();
+                (frame, dropped, !self.queue.is_empty())
+            }
+            FramePacingMode::Balanced => {
+                let target = self.target_frames(mode);
+                if self.priming {
+                    let started = *self.prime_started.get_or_insert(now);
+                    if self.queue.len() < target
+                        && now.saturating_duration_since(started) < BALANCED_MAX_PRIME_WAIT
+                    {
+                        return (None, 0, true);
+                    }
+                    self.priming = false;
+                    self.prime_started = None;
+                }
+                let mut dropped = 0;
+                if self.queue.len() > target + 1 {
+                    self.queue.pop_front();
+                    dropped = 1;
+                }
+                let frame = self.queue.pop_front();
+                (frame, dropped, !self.queue.is_empty())
             }
         }
     }
 
-    fn poll_due(&mut self, mode: FramePacingMode, now: Instant) -> (Option<T>, usize) {
-        if self.queue.is_empty() {
-            return (None, 0);
-        }
-        match mode {
-            FramePacingMode::LowestLatency => {
-                let latest = self.queue.pop_back();
-                let dropped = self.queue.len();
-                self.queue.clear();
-                if latest.is_some() {
-                    self.last_release = Some(now);
-                }
-                (latest, dropped)
-            }
-            FramePacingMode::Balanced => {
-                let due = match self.next_deadline() {
-                    None => true,
-                    Some(deadline) => now >= deadline,
-                };
-                if !due {
-                    return (None, 0);
-                }
-                let Some(frame) = self.queue.pop_front() else {
-                    return (None, 0);
-                };
-                self.last_release = Some(match self.last_release {
-                    Some(prev) => {
-                        let nominal = prev + self.cadence;
-                        if now >= nominal
-                            && now.saturating_duration_since(nominal) <= self.cadence / 4
-                        {
-                            nominal
-                        } else {
-                            now
-                        }
-                    }
-                    None => now,
-                });
-                (Some(frame), 0)
-            }
-        }
+    fn has_pending(&self) -> bool {
+        !self.queue.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.queue.len()
     }
 }
 
@@ -490,13 +560,14 @@ struct PresentedFrame {
 pub struct Connection {
     sink: CommandSender,
     pub events: Receiver<Event>,
-    latest: Arc<Mutex<Option<PresentedFrame>>>,
+    present_queue: Arc<Mutex<PresentQueue<PresentedFrame>>>,
+    wake: Arc<Notify>,
     stats: Arc<Mutex<ViewerStats>>,
     telemetry: Arc<LiveViewerMetrics>,
     rtt_us: Arc<AtomicU64>,
+    target_fps: Arc<AtomicU16>,
     audio_muted: Arc<AtomicBool>,
     frame_pacing: Arc<AtomicU8>,
-    pacing_notify: Arc<Notify>,
     connected_gamepads: Arc<AtomicU8>,
     _stop: oneshot::Sender<()>,
 }
@@ -538,20 +609,21 @@ impl Connection {
         let (sink, mut commands) = command_channel();
         let gamepad_sink = sink.clone();
         let (events, receiver) = channel();
-        let latest = Arc::new(Mutex::new(None));
-        let slot = latest.clone();
+        let present_queue = Arc::new(Mutex::new(PresentQueue::new(60)));
+        let worker_present_queue = present_queue.clone();
         let stats = Arc::new(Mutex::new(ViewerStats::new()));
         let worker_stats = stats.clone();
         let telemetry = Arc::new(LiveViewerMetrics::new());
         let worker_telemetry = telemetry.clone();
         let rtt_us = Arc::new(AtomicU64::new(0));
         let worker_rtt = rtt_us.clone();
+        let target_fps = Arc::new(AtomicU16::new(60));
+        let worker_target_fps = target_fps.clone();
         let audio_muted = Arc::new(AtomicBool::new(false));
         let worker_audio_muted = audio_muted.clone();
         let frame_pacing = Arc::new(AtomicU8::new(FramePacingMode::default().as_u8()));
         let worker_frame_pacing = frame_pacing.clone();
-        let pacing_notify = Arc::new(Notify::new());
-        let worker_pacing_notify = pacing_notify.clone();
+        let worker_wake = wake.clone();
         let connected_gamepads = Arc::new(AtomicU8::new(0));
         let worker_gamepads = connected_gamepads.clone();
         let (stop, mut stopped) = oneshot::channel();
@@ -574,10 +646,10 @@ impl Connection {
                             };
                             let can_control = session.can_control();
                             let _ = events.send(Event::Ready(can_control));
-                            wake.notify_one();
+                            worker_wake.notify_one();
                             let _gamepad_reader = can_control
                                 .then(|| {
-                                    let count_wake = wake.clone();
+                                    let count_wake = worker_wake.clone();
                                     crate::gamepad::GamepadReader::start(
                                         worker_gamepads.clone(),
                                         move |_| count_wake.notify_one(),
@@ -594,14 +666,14 @@ impl Connection {
                                     &mut session,
                                     &mut commands,
                                     &events,
-                                    slot,
-                                    wake.clone(),
+                                    worker_present_queue,
+                                    worker_wake.clone(),
                                     worker_stats,
                                     worker_telemetry,
                                     worker_rtt,
+                                    worker_target_fps,
                                     worker_audio_muted,
                                     worker_frame_pacing,
-                                    worker_pacing_notify,
                                     #[cfg(target_os = "windows")]
                                     device,
                                 ) => result,
@@ -612,18 +684,19 @@ impl Connection {
                         })
                 })();
                 let _ = events.send(Event::Closed(result));
-                wake.notify_one();
+                worker_wake.notify_one();
             })?;
         Ok(Self {
             sink,
             events: receiver,
-            latest,
+            present_queue,
+            wake,
             stats,
             telemetry,
             rtt_us,
+            target_fps,
             audio_muted,
             frame_pacing,
-            pacing_notify,
             connected_gamepads,
             _stop: stop,
         })
@@ -640,7 +713,7 @@ impl Connection {
 
     pub fn set_frame_pacing(&self, mode: FramePacingMode) {
         self.frame_pacing.store(mode.as_u8(), Ordering::Release);
-        self.pacing_notify.notify_one();
+        self.wake.notify_one();
     }
 
     #[allow(dead_code)]
@@ -648,9 +721,33 @@ impl Connection {
         FramePacingMode::from_u8(self.frame_pacing.load(Ordering::Acquire))
     }
 
-    pub fn take_frame(&self) -> Option<VideoFrame> {
-        let presented = self.latest.lock().unwrap().take()?;
+    pub fn has_pending_frames(&self) -> bool {
+        self.present_queue.lock().unwrap().has_pending()
+    }
+
+    pub fn take_frame_for_vsync(&self) -> (Option<VideoFrame>, bool) {
         let now = Instant::now();
+        let mode = FramePacingMode::from_u8(self.frame_pacing.load(Ordering::Acquire));
+        let (presented, pacer_dropped, keep_armed, depth, target_frames) = {
+            let mut queue = self.present_queue.lock().unwrap();
+            let (frame, dropped, keep_armed) = queue.pop_for_vsync(mode, now);
+            (
+                frame,
+                dropped,
+                keep_armed,
+                queue.len(),
+                queue.target_frames(mode),
+            )
+        };
+        if pacer_dropped > 0 {
+            self.telemetry.record_pacer_drop(pacer_dropped as u64);
+            self.stats.lock().unwrap().record_drop(pacer_dropped as u64);
+        }
+        self.telemetry
+            .record_present_queue_state(depth, target_frames);
+        let Some(presented) = presented else {
+            return (None, keep_armed);
+        };
         let ui_handoff_wait = now.saturating_duration_since(presented.decoded_at);
         let queue_handoff_wait = presented.decode_queue_wait.saturating_add(ui_handoff_wait);
         let viewer_elapsed = now.saturating_duration_since(presented.received_at);
@@ -662,8 +759,10 @@ impl Connection {
         self.telemetry.record_queue_wait(queue_handoff_wait);
         self.telemetry
             .record_e2e(presented.host_latency_us, rtt, viewer_elapsed);
+        self.telemetry
+            .record_present_interval(now, self.target_fps.load(Ordering::Relaxed));
         self.telemetry.record_present();
-        Some(presented.frame)
+        (Some(presented.frame), keep_armed)
     }
 
     pub fn telemetry(&self) -> SessionTelemetry {
@@ -709,18 +808,23 @@ async fn run(
     session: &mut ViewerSession,
     commands: &mut CommandReceiver,
     events: &Sender<Event>,
-    slot: Arc<Mutex<Option<PresentedFrame>>>,
+    present_queue: Arc<Mutex<PresentQueue<PresentedFrame>>>,
     wake: Arc<Notify>,
     stats: Arc<Mutex<ViewerStats>>,
     telemetry: Arc<LiveViewerMetrics>,
     rtt_us: Arc<AtomicU64>,
+    target_fps: Arc<AtomicU16>,
     audio_muted: Arc<AtomicBool>,
     frame_pacing: Arc<AtomicU8>,
-    pacing_notify: Arc<Notify>,
     #[cfg(target_os = "windows")] device: gpui::ID3D11Device,
 ) -> Result<()> {
     let format = session.format();
     telemetry.set_format(format);
+    target_fps.store(format.frames_per_second, Ordering::Relaxed);
+    present_queue
+        .lock()
+        .unwrap()
+        .set_target_fps(format.frames_per_second);
     let initial_transport = session.transport_stats();
     rtt_us.store(initial_transport.rtt.as_micros() as u64, Ordering::Relaxed);
     telemetry.record_transport(initial_transport);
@@ -740,64 +844,13 @@ async fn run(
     let decode_queue = Arc::new(DecodeQueue::<(ReceivedFrame, Instant)>::new(
         DECODE_QUEUE_CAPACITY,
     ));
-    let pacer = Arc::new(Mutex::new(FramePacer::<PresentedFrame>::new(
-        format.frames_per_second,
-    )));
-    let pacer_task = {
-        let pacer = pacer.clone();
-        let pacing_mode = frame_pacing.clone();
-        let pacing_notify = pacing_notify.clone();
-        let pacer_slot = slot.clone();
-        let pacer_wake = wake.clone();
-        let pacer_telemetry = telemetry.clone();
-        let pacer_stats = stats.clone();
-        tokio::spawn(async move {
-            loop {
-                let notified = pacing_notify.notified();
-                tokio::pin!(notified);
-                notified.as_mut().enable();
-                let (due_frame, dropped, next_deadline) = {
-                    let mode = FramePacingMode::from_u8(pacing_mode.load(Ordering::Acquire));
-                    let mut guard = pacer.lock().unwrap();
-                    let (frame, dropped) = guard.poll_due(mode, Instant::now());
-                    let next = guard.next_deadline();
-                    (frame, dropped, next)
-                };
-                if dropped > 0 {
-                    pacer_telemetry.record_pacer_drop(dropped as u64);
-                    pacer_stats.lock().unwrap().record_drop(dropped as u64);
-                }
-                if let Some(frame) = due_frame {
-                    if pacer_slot.lock().unwrap().replace(frame).is_some() {
-                        pacer_telemetry.record_slot_overwrite();
-                        pacer_stats.lock().unwrap().record_drop(1);
-                    }
-                    pacer_wake.notify_one();
-                    continue;
-                }
-                match next_deadline {
-                    Some(deadline) => {
-                        tokio::select! {
-                            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {}
-                            _ = notified => {}
-                        }
-                    }
-                    None => {
-                        notified.await;
-                    }
-                }
-            }
-        })
-    };
 
     let decoder_queue = decode_queue.clone();
-    let decode_slot = slot;
+    let decode_present_queue = present_queue.clone();
     let decode_wake = wake.clone();
     let decode_stats = stats.clone();
     let decode_telemetry = telemetry.clone();
     let decode_pacing = frame_pacing.clone();
-    let decode_pacer = pacer;
-    let decode_pacing_notify = pacing_notify;
     let decoder_thread =
         thread::Builder::new()
             .name("video-decoder".into())
@@ -832,8 +885,11 @@ async fn run(
                             host_latency_us,
                         };
                         let mode = FramePacingMode::from_u8(decode_pacing.load(Ordering::Acquire));
-                        let (ready_now, pacer_dropped) =
-                            decode_pacer.lock().unwrap().push(presented, mode, now);
+                        let (pacer_dropped, depth, target_frames) = {
+                            let mut queue = decode_present_queue.lock().unwrap();
+                            let (dropped, _) = queue.push(presented, mode, now);
+                            (dropped, queue.len(), queue.target_frames(mode))
+                        };
                         if pacer_dropped > 0 {
                             decode_telemetry.record_pacer_drop(pacer_dropped as u64);
                             decode_stats
@@ -841,15 +897,8 @@ async fn run(
                                 .unwrap()
                                 .record_drop(pacer_dropped as u64);
                         }
-                        if let Some(frame) = ready_now {
-                            if decode_slot.lock().unwrap().replace(frame).is_some() {
-                                decode_telemetry.record_slot_overwrite();
-                                decode_stats.lock().unwrap().record_drop(1);
-                            }
-                            decode_wake.notify_one();
-                        } else {
-                            decode_pacing_notify.notify_one();
-                        }
+                        decode_telemetry.record_present_queue_state(depth, target_frames);
+                        decode_wake.notify_one();
                         decode_stats.lock().unwrap().record_decode(elapsed, true);
                     } else {
                         decode_stats.lock().unwrap().record_decode(elapsed, false);
@@ -1007,6 +1056,11 @@ async fn run(
                     dropped_decode_queue: snap.dropped_decode_queue,
                     dropped_pacer: snap.dropped_pacer,
                     dropped_slot_overwrite: snap.dropped_slot_overwrite,
+                    present_interval_p95_ms: snap.present_interval_p95_ms,
+                    present_interval_max_ms: snap.present_interval_max_ms,
+                    present_stutters: snap.present_stutters,
+                    present_queue_depth: snap.present_queue_depth,
+                    jitter_buffer_target_frames: snap.jitter_buffer_target_frames,
                     fec_recovered_frames: session.fec_recovered_frames(),
                     fec_erased_frames: session.fec_erased_frames(),
                     keyframe_requests: crate::debug::DebugKeyframeReasons {
@@ -1038,8 +1092,6 @@ async fn run(
         }
     };
     decode_queue.close();
-    pacer_task.abort();
-    let _ = pacer_task.await;
     if let Some(task) = audio_task {
         task.abort();
         let _ = task.await;
@@ -1060,7 +1112,8 @@ mod tests {
     use remoters_core::{Button, GamepadState, Input, Point, video::Codec};
 
     use super::{
-        Command, DecodeQueue, FramePacer, FramePacingMode, command_channel, is_random_access_frame,
+        Command, DecodeQueue, FramePacingMode, PresentQueue, command_channel,
+        is_random_access_frame,
     };
 
     fn pt(x: u16, y: u16) -> Point {
@@ -1215,88 +1268,130 @@ mod tests {
     }
 
     #[test]
-    fn frame_pacer_releases_immediately_in_lowest_latency_and_smoothly_in_balanced() {
+    fn present_queue_vsync_drains_cleanly_in_lowest_latency_and_adapts_in_balanced() {
         let t0 = Instant::now();
-        let mut pacer = FramePacer::new(60);
+        let mut queue = PresentQueue::new(120);
 
-        // LowestLatency always presents immediately and discards stale buffered frames.
+        // LowestLatency: 2 frames arriving before a vsync drain cleanly across 2 vsyncs with 0 drops.
+        assert_eq!(queue.push(1u32, FramePacingMode::LowestLatency, t0), (0, true));
         assert_eq!(
-            pacer.push(1u32, FramePacingMode::LowestLatency, t0),
-            (Some(1), 0)
+            queue.push(2u32, FramePacingMode::LowestLatency, t0 + Duration::from_millis(4)),
+            (0, false)
         );
         assert_eq!(
-            pacer.push(
-                2u32,
-                FramePacingMode::LowestLatency,
-                t0 + Duration::from_millis(2)
-            ),
-            (Some(2), 0)
-        );
-
-        // Balanced mode absorbs a tight jitter burst and paces on ~16.67ms cadence.
-        let mut balanced = FramePacer::new(60);
-        assert_eq!(
-            balanced.push(10u32, FramePacingMode::Balanced, t0),
-            (Some(10), 0)
-        );
-        // Second frame arrives only 2ms later -> held until ~16.67ms.
-        assert_eq!(
-            balanced.push(
-                11u32,
-                FramePacingMode::Balanced,
-                t0 + Duration::from_millis(2)
-            ),
-            (None, 0)
+            queue.pop_for_vsync(FramePacingMode::LowestLatency, t0 + Duration::from_millis(8)),
+            (Some(1), 0, true)
         );
         assert_eq!(
-            balanced.poll_due(FramePacingMode::Balanced, t0 + Duration::from_millis(10)),
-            (None, 0)
-        );
-        assert_eq!(
-            balanced.poll_due(FramePacingMode::Balanced, t0 + Duration::from_millis(17)),
-            (Some(11), 0)
+            queue.pop_for_vsync(FramePacingMode::LowestLatency, t0 + Duration::from_millis(16)),
+            (Some(2), 0, false)
         );
 
-        // Burst of 3 frames stays bounded at 2 frames, evicting oldest (1 drop).
-        let base = t0 + Duration::from_millis(17);
+        // Burst of 3 frames before one vsync evicts only the oldest frame (1 drop).
         assert_eq!(
-            balanced.push(
-                12u32,
-                FramePacingMode::Balanced,
-                base + Duration::from_millis(1)
-            ),
-            (None, 0)
+            queue.push(3u32, FramePacingMode::LowestLatency, t0 + Duration::from_millis(24)),
+            (0, true)
         );
         assert_eq!(
-            balanced.push(
-                13u32,
-                FramePacingMode::Balanced,
-                base + Duration::from_millis(2)
-            ),
-            (None, 0)
+            queue.push(4u32, FramePacingMode::LowestLatency, t0 + Duration::from_millis(25)),
+            (0, false)
         );
         assert_eq!(
-            balanced.push(
-                14u32,
-                FramePacingMode::Balanced,
-                base + Duration::from_millis(3)
-            ),
-            (None, 1)
+            queue.push(5u32, FramePacingMode::LowestLatency, t0 + Duration::from_millis(26)),
+            (1, false)
         );
-        // Switching to LowestLatency flushes directly to latest (14), dropping 13.
         assert_eq!(
-            balanced.poll_due(
+            queue.pop_for_vsync(FramePacingMode::LowestLatency, t0 + Duration::from_millis(33)),
+            (Some(4), 0, true)
+        );
+        assert_eq!(
+            queue.pop_for_vsync(FramePacingMode::LowestLatency, t0 + Duration::from_millis(41)),
+            (Some(5), 0, false)
+        );
+
+        // Balanced mode: clean LAN maintains target=1 frame; repeated ~25 ms arrival clumps expand target to 3-4.
+        let mut clean = PresentQueue::new(120);
+        let mut t = t0;
+        for seq in 0..10u32 {
+            t += Duration::from_micros(8_333);
+            clean.push(seq, FramePacingMode::Balanced, t);
+            let _ = clean.pop_for_vsync(FramePacingMode::Balanced, t);
+        }
+        assert_eq!(clean.target_frames(FramePacingMode::Balanced), 1);
+
+        let mut jittered = PresentQueue::new(120);
+        // Empty pop enters priming state.
+        assert_eq!(jittered.pop_for_vsync(FramePacingMode::Balanced, t0), (None, 0, false));
+        // Simulate repeated 32 ms inter-clump gaps followed by 4-frame bursts so arrival jitter
+        // exceeds 23 ms and expands Balanced adaptive target to 3-4 frames.
+        let mut jt = t0;
+        for clump in 0..4u32 {
+            jt += Duration::from_millis(35);
+            for offset in 0..4u32 {
+                let (dropped, _) = jittered.push(
+                    clump * 10 + offset,
+                    FramePacingMode::Balanced,
+                    jt + Duration::from_millis(offset.into()),
+                );
+                assert_eq!(dropped, 0);
+            }
+            for v in 0..4u32 {
+                let _ = jittered.pop_for_vsync(
+                    FramePacingMode::Balanced,
+                    jt + Duration::from_millis(8 * (v + 1) as u64),
+                );
+            }
+        }
+        let target = jittered.target_frames(FramePacingMode::Balanced);
+        assert!(
+            (3..=4).contains(&target),
+            "expected Balanced adaptive target in 3..=4 for 20ms Wi-Fi jitter, got {target}"
+        );
+
+        // Re-enter priming, push 1 frame -> held briefly while priming (<28 ms), released once depth reaches target or prime wait elapses.
+        assert_eq!(
+            jittered.pop_for_vsync(FramePacingMode::Balanced, jt + Duration::from_millis(50)),
+            (None, 0, false)
+        );
+        let prime_t = jt + Duration::from_millis(60);
+        assert_eq!(jittered.push(100, FramePacingMode::Balanced, prime_t), (0, true));
+        assert_eq!(
+            jittered.pop_for_vsync(FramePacingMode::Balanced, prime_t + Duration::from_millis(4)),
+            (None, 0, true)
+        );
+        assert_eq!(
+            jittered.push(101, FramePacingMode::Balanced, prime_t + Duration::from_millis(6)),
+            (0, false)
+        );
+        assert_eq!(
+            jittered.push(102, FramePacingMode::Balanced, prime_t + Duration::from_millis(8)),
+            (0, false)
+        );
+        assert_eq!(
+            jittered.push(103, FramePacingMode::Balanced, prime_t + Duration::from_millis(10)),
+            (0, false)
+        );
+        // Either reaches target and releases oldest (100) cleanly with 0 drops or releases at max prime wait.
+        let (first, dropped, keep) =
+            jittered.pop_for_vsync(FramePacingMode::Balanced, prime_t + Duration::from_millis(12));
+        assert_eq!(first, Some(100));
+        assert_eq!(dropped, 0);
+        assert!(keep);
+
+        // Switching back to LowestLatency trims down to latest 2 frames (102, 103).
+        assert_eq!(
+            jittered.pop_for_vsync(
                 FramePacingMode::LowestLatency,
-                base + Duration::from_millis(4)
+                prime_t + Duration::from_millis(20)
             ),
-            (Some(14), 1)
+            (Some(102), 1, true)
         );
         assert_eq!(
-            balanced.poll_due(
+            jittered.pop_for_vsync(
                 FramePacingMode::LowestLatency,
-                base + Duration::from_millis(5)
+                prime_t + Duration::from_millis(28)
             ),
-            (None, 0)
+            (Some(103), 0, false)
         );
     }
 
