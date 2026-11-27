@@ -455,3 +455,207 @@ async fn postgres_end_to_end_when_configured() {
     client.logout(&session.token).await.unwrap();
     server.shutdown().await;
 }
+
+async fn raw_http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (u16, String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let payload = body.unwrap_or("");
+    let req = if body.is_some() {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            payload.len()
+        )
+    } else {
+        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+    };
+    stream.write_all(req.as_bytes()).await.unwrap();
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let text = String::from_utf8(raw).unwrap();
+    let (head, resp_body) = text.split_once("\r\n\r\n").unwrap();
+    let mut lines = head.lines();
+    let status_line = lines.next().unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let content_type = lines
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            k.eq_ignore_ascii_case("content-type")
+                .then(|| v.trim().to_owned())
+        })
+        .unwrap_or_default();
+    (status, content_type, resp_body.to_owned())
+}
+
+#[tokio::test]
+async fn static_pwa_assets_served_with_expected_mime_types() {
+    let dir = TempDir::new("pwa-assets");
+    let (server, _client) = spawn_server(dir.file("pwa.db")).await;
+    let addr = server.local_addr();
+
+    let cases = [
+        ("/", "text/html", "Remote.rs"),
+        ("/index.html", "text/html", "manifest.webmanifest"),
+        ("/app.css", "text/css", "#18181b"),
+        ("/app.js", "application/javascript", "remoters-control"),
+        (
+            "/manifest.webmanifest",
+            "application/manifest+json",
+            "\"standalone\"",
+        ),
+        ("/icon.svg", "image/svg+xml", "<svg"),
+    ];
+
+    for (path, expected_mime, needle) in cases {
+        let (status, content_type, body) = raw_http_request(addr, "GET", path, None).await;
+        assert_eq!(status, 200, "path {path} returned unexpected status");
+        assert!(
+            content_type.starts_with(expected_mime),
+            "path {path} expected content-type starting with {expected_mime}, got {content_type}"
+        );
+        assert!(
+            body.to_ascii_lowercase()
+                .contains(&needle.to_ascii_lowercase()),
+            "path {path} body did not contain expected marker {needle:?}"
+        );
+    }
+
+    let (status, _, _) = raw_http_request(addr, "POST", "/app.js", Some("{}")).await;
+    assert_eq!(status, 405);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn webrtc_offer_proxy_rejects_public_ips_and_invalid_addresses() {
+    let dir = TempDir::new("webrtc-ssrf");
+    let (server, _client) = spawn_server(dir.file("ssrf.db")).await;
+    let addr = server.local_addr();
+
+    // Public IPv4 must be rejected with 403 Forbidden (SSRF protection).
+    let public_body = r#"{"address":"8.8.8.8:47821","code":"abc","sdp":"v=0\r\n"}"#;
+    let (status, content_type, resp_body) =
+        raw_http_request(addr, "POST", "/api/v1/webrtc/offer", Some(public_body)).await;
+    assert_eq!(
+        status, 403,
+        "expected 403 for public IP, got {status}: {resp_body}"
+    );
+    assert!(content_type.starts_with("application/json"));
+
+    // Non-CGNAT 100.x public IP must also be rejected with 403.
+    let non_cgnat = r#"{"address":"100.128.0.1:47821","code":"abc","sdp":"v=0\r\n"}"#;
+    let (status, _, _) =
+        raw_http_request(addr, "POST", "/api/v1/webrtc/offer", Some(non_cgnat)).await;
+    assert_eq!(status, 403);
+
+    // Invalid address must be rejected with 400 Bad Request.
+    let bad_addr = r#"{"address":"not-an-ip:47821","code":"abc","sdp":"v=0\r\n"}"#;
+    let (status, _, _) =
+        raw_http_request(addr, "POST", "/api/v1/webrtc/offer", Some(bad_addr)).await;
+    assert_eq!(status, 400);
+
+    // Port 65535 without explicit signaling_port overflows port + 1 -> 400.
+    let overflow_port = r#"{"address":"127.0.0.1:65535","code":"abc","sdp":"v=0\r\n"}"#;
+    let (status, _, _) =
+        raw_http_request(addr, "POST", "/api/v1/webrtc/offer", Some(overflow_port)).await;
+    assert_eq!(status, 400);
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn webrtc_offer_proxy_forwards_to_local_signaling_host() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = TempDir::new("webrtc-proxy");
+    let (server, _client) = spawn_server(dir.file("proxy.db")).await;
+    let server_addr = server.local_addr();
+
+    // Bind a mock host signaling listener on 127.0.0.1:<mock_port>.
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = mock_listener.local_addr().unwrap().port();
+    assert!(mock_port > 1);
+    let quic_port = mock_port - 1;
+
+    let mock_task = tokio::spawn(async move {
+        let (mut sock, _) = mock_listener.accept().await.unwrap();
+        let mut buf = vec![0u8; 8192];
+        let mut total = Vec::new();
+        // Read headers + body based on Content-Length.
+        loop {
+            let n = sock.read(&mut buf).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            total.extend_from_slice(&buf[..n]);
+            if let Some(pos) = total.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = std::str::from_utf8(&total[..pos]).unwrap();
+                let content_len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                if total.len() >= pos + 4 + content_len {
+                    break;
+                }
+            }
+        }
+        let req_str = String::from_utf8(total).unwrap();
+        let (head, body) = req_str.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /api/webrtc/offer HTTP/1.1"));
+        let parsed: serde_json::Value = serde_json::from_str(body).unwrap();
+        assert_eq!(parsed["code"], "fixture-pair-code");
+        assert_eq!(parsed["sdp"], "v=0\r\ns=offer\r\n");
+        assert_eq!(parsed["width"], 2560);
+        assert_eq!(parsed["height"], 1440);
+        assert_eq!(parsed["max_fps"], 120);
+        assert_eq!(parsed["codec"], "h264");
+        assert_eq!(parsed["bitrate_mbps"], 50);
+        assert!(parsed.get("address").is_none());
+
+        let answer_json = r#"{"sdp":"v=0\r\ns=answer\r\n","format":{"codec":"h264","width":2560,"height":1440,"fps":120,"hdr":false},"can_control":true}"#;
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer_json}",
+            answer_json.len()
+        );
+        sock.write_all(resp.as_bytes()).await.unwrap();
+    });
+
+    // Proxy derives port + 1 == mock_port from 127.0.0.1:<quic_port>.
+    let offer_req = format!(
+        r#"{{"address":"127.0.0.1:{quic_port}","code":"fixture-pair-code","sdp":"v=0\r\ns=offer\r\n","width":2560,"height":1440,"max_fps":120,"codec":"h264","bitrate_mbps":50}}"#
+    );
+    let (status, content_type, body) = raw_http_request(
+        server_addr,
+        "POST",
+        "/api/v1/webrtc/offer",
+        Some(&offer_req),
+    )
+    .await;
+    mock_task.await.unwrap();
+
+    assert_eq!(status, 200, "unexpected proxy status {status}: {body}");
+    assert!(content_type.starts_with("application/json"));
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["sdp"], "v=0\r\ns=answer\r\n");
+    assert_eq!(parsed["format"]["codec"], "h264");
+    assert_eq!(parsed["format"]["width"], 2560);
+    assert_eq!(parsed["can_control"], true);
+
+    server.shutdown().await;
+}

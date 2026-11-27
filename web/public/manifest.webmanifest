@@ -1,0 +1,19 @@
+{
+  "name": "Remote.rs",
+  "short_name": "Remote.rs",
+  "description": "Fast, crisp remote desktop over LAN & VPN",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#FFFFFF",
+  "background_color": "#FFFFFF",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
