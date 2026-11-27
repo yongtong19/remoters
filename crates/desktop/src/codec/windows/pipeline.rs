@@ -98,7 +98,6 @@ pub(super) fn next_clamped_sample_time(
 #[derive(Clone)]
 pub struct KeyframeTrigger {
     request: Arc<AtomicBool>,
-    loss_recovery: Arc<AtomicBool>,
     wake: Arc<CaptureWake>,
 }
 
@@ -107,16 +106,10 @@ impl KeyframeTrigger {
         self.request.store(true, Ordering::Release);
         self.wake.signal();
     }
-
-    pub fn request_loss_recovery(&self) {
-        self.loss_recovery.store(true, Ordering::Release);
-        self.wake.signal();
-    }
 }
 
 pub struct Encoder {
     request: Arc<AtomicBool>,
-    loss_recovery: Arc<AtomicBool>,
     wake: Arc<CaptureWake>,
     bitrate_override: Arc<AtomicU32>,
     embed_cursor: Arc<AtomicBool>,
@@ -144,12 +137,10 @@ impl Encoder {
             monitor.y()? + i32::try_from(monitor.height()? / 2)?,
         );
         let request = Arc::new(AtomicBool::new(true));
-        let loss_recovery = Arc::new(AtomicBool::new(false));
         let wake = Arc::new(CaptureWake::new()?);
         let bitrate_override = Arc::new(AtomicU32::new(encode_bitrate_override(bitrate_mbps)));
         let embed_cursor = Arc::new(AtomicBool::new(false));
         let worker_request = request.clone();
-        let worker_loss_recovery = loss_recovery.clone();
         let worker_wake = wake.clone();
         let worker_bitrate = bitrate_override.clone();
         let worker_embed_cursor = embed_cursor.clone();
@@ -164,7 +155,6 @@ impl Encoder {
                     monitor_id,
                     center,
                     &worker_request,
-                    &worker_loss_recovery,
                     &worker_wake,
                     bitrate_mbps,
                     &worker_bitrate,
@@ -184,7 +174,6 @@ impl Encoder {
             .map_err(|_| anyhow!("Windows encoder initialization stopped."))??;
         Ok(Self {
             request,
-            loss_recovery,
             wake,
             bitrate_override,
             embed_cursor,
@@ -195,7 +184,6 @@ impl Encoder {
     pub fn keyframe_trigger(&self) -> KeyframeTrigger {
         KeyframeTrigger {
             request: self.request.clone(),
-            loss_recovery: self.loss_recovery.clone(),
             wake: self.wake.clone(),
         }
     }
@@ -367,7 +355,6 @@ struct NativeEncoder {
     stats: StageStats,
     log_enabled: bool,
     keyframe: bool,
-    loss_recovery: bool,
     has_encoded: bool,
 }
 
@@ -615,7 +602,6 @@ impl NativeEncoder {
             stats: StageStats::default(),
             log_enabled,
             keyframe: true,
-            loss_recovery: false,
             has_encoded: false,
         })
     }
@@ -730,7 +716,7 @@ impl NativeEncoder {
         if self.has_encoded
             && let Some(idx) = self.converter.last_surface_idx
         {
-            let urgent = self.keyframe || self.loss_recovery;
+            let urgent = self.keyframe;
             let required = if urgent {
                 Duration::from_nanos(self.duration.max(1) as u64 * 100)
             } else {
@@ -759,17 +745,8 @@ impl NativeEncoder {
         Ok(None)
     }
 
-    fn poll(
-        &mut self,
-        force_idr: bool,
-        loss_recovery: bool,
-        wait_ms: u32,
-        state: &mut EncodedOutput<'_>,
-    ) -> Result<()> {
+    fn poll(&mut self, force_idr: bool, wait_ms: u32, state: &mut EncodedOutput<'_>) -> Result<()> {
         self.keyframe |= force_idr;
-        if !self.keyframe {
-            self.loss_recovery |= loss_recovery;
-        }
         match self.backend {
             EncoderBackend::Nvenc(_) => self.poll_nvenc(wait_ms, state),
             EncoderBackend::Mft(_) => self.poll_mft(wait_ms, state),
@@ -812,13 +789,7 @@ impl NativeEncoder {
                 }
                 self.active_bitrate = target_bitrate;
             }
-            let force_keyframe = if self.keyframe {
-                true
-            } else if self.loss_recovery {
-                nv.prepare_loss_recovery(submit_at)
-            } else {
-                false
-            };
+            let force_keyframe = self.keyframe;
             nv.encode_texture(
                 &tex,
                 dxgi_fmt,
@@ -842,7 +813,6 @@ impl NativeEncoder {
         }
 
         self.keyframe = false;
-        self.loss_recovery = false;
         self.has_encoded = true;
         self.last_time = frame.time;
         self.submit_at = submit_at;
@@ -966,7 +936,7 @@ impl NativeEncoder {
         let target_bitrate =
             effective_bitrate_from_raw(self.format, self.bitrate_override.load(Ordering::Acquire));
         let fps = u32::from(self.format.frames_per_second);
-        let force_keyframe = self.keyframe || self.loss_recovery;
+        let force_keyframe = self.keyframe;
         let duration = self.duration;
 
         let buffer =
@@ -1006,7 +976,6 @@ impl NativeEncoder {
         self.pending_is_keepalive = frame.is_keepalive;
         self.submit_at = submit_at;
         self.keyframe = false;
-        self.loss_recovery = false;
         self.has_encoded = true;
         self.last_time = frame.time;
         self.last_submit = submit_at;
@@ -1108,7 +1077,6 @@ fn capture(
     monitor_id: Option<u32>,
     center: (i32, i32),
     request: &AtomicBool,
-    loss_recovery: &AtomicBool,
     wake: &Arc<CaptureWake>,
     bitrate_mbps: Option<u16>,
     bitrate_override: &Arc<AtomicU32>,
@@ -1144,12 +1112,7 @@ fn capture(
     };
     while !output.is_closed() {
         encoder
-            .poll(
-                request.swap(false, Ordering::AcqRel),
-                loss_recovery.swap(false, Ordering::AcqRel),
-                50,
-                &mut state,
-            )
+            .poll(request.swap(false, Ordering::AcqRel), 50, &mut state)
             .context("Windows desktop capture or encoding failed.")?;
         if let Some(error) = state.error.take() {
             return Err(error);

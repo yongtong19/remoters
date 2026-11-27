@@ -45,7 +45,8 @@ const ABR_BACKOFF_NUM: f64 = 85.0;
 const ABR_BACKOFF_DEN: f64 = 100.0;
 const ABR_RECOVERY_RATE_PER_SEC: f64 = 0.20;
 const ABR_RECOVERY_MIN_ADDITIVE_BPS_PER_SEC: f64 = 2_000_000.0;
-const ABR_MIN_APPLY_STEP_BPS: u32 = 250_000;
+const ABR_MIN_APPLY_STEP_BPS: u32 = 5_000_000;
+const ABR_RECOVERY_APPLY_INTERVAL: Duration = Duration::from_secs(1);
 const ABR_RTT_INFLATION_MIN: Duration = Duration::from_millis(25);
 const ABR_MIN_RTT_WINDOW: Duration = Duration::from_secs(15);
 const ABR_HYSTERESIS_TICKS: u8 = 2;
@@ -79,17 +80,10 @@ impl BitrateControl {
     }
 }
 
-/// Triggers encoder loss recovery: prefers non-IDR reference invalidation or
-/// intra-refresh wave where supported (NVENC on Windows), falling back to IDR.
+/// Triggers encoder loss recovery by emitting an immediate IDR keyframe on all
+/// platforms so QUIC viewers (`synchronized = false`) resynchronize in 1 RTT.
 pub fn request_loss_recovery(encoder: &Encoder) {
-    #[cfg(target_os = "windows")]
-    {
-        encoder.keyframe_trigger().request_loss_recovery();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        encoder.keyframe_trigger().request();
-    }
+    encoder.keyframe_trigger().request();
 }
 
 /// Two-window per-peer baseline minimum RTT tracker used by host ABR to detect
@@ -224,6 +218,7 @@ pub struct AbrController {
     last_tick_at: Instant,
     last_backoff_at: Option<Instant>,
     last_congestion_at: Option<Instant>,
+    last_recovery_apply_at: Option<Instant>,
     consecutive_rtt_ticks: u8,
     consecutive_backlog_ticks: u8,
     consecutive_drop_ticks: u8,
@@ -244,10 +239,15 @@ impl AbrController {
             last_tick_at: now,
             last_backoff_at: None,
             last_congestion_at: None,
+            last_recovery_apply_at: None,
             consecutive_rtt_ticks: 0,
             consecutive_backlog_ticks: 0,
             consecutive_drop_ticks: 0,
         }
+    }
+
+    fn min_apply_step_bps(applied_bps: u32) -> u32 {
+        ABR_MIN_APPLY_STEP_BPS.max(applied_bps / 10)
     }
 
     pub fn ceiling_bps(&self) -> u32 {
@@ -277,6 +277,7 @@ impl AbrController {
     /// Returns the immediate bitrate (bps) to push to `BitrateControl`.
     pub fn set_manual_override(&mut self, mbps: Option<u16>, now: Instant) -> u32 {
         self.last_tick_at = now;
+        self.last_recovery_apply_at = None;
         self.consecutive_rtt_ticks = 0;
         self.consecutive_backlog_ticks = 0;
         self.consecutive_drop_ticks = 0;
@@ -351,7 +352,12 @@ impl AbrController {
                 .clamp(floor, ceiling);
             self.current_bps = f64::from(backed_off);
             self.last_backoff_at = Some(now);
-            if backed_off != self.applied_bps {
+            self.last_recovery_apply_at = None;
+            if backed_off != self.applied_bps
+                && (backed_off == floor
+                    || backed_off.abs_diff(self.applied_bps)
+                        >= Self::min_apply_step_bps(self.applied_bps))
+            {
                 self.applied_bps = backed_off;
                 return Some(backed_off);
             }
@@ -371,81 +377,29 @@ impl AbrController {
             return None;
         }
 
-        if (self.current_bps.round() as u32) < ceiling && !dt.is_zero() {
-            let dt_secs = dt.as_secs_f64();
-            let mult_next = self.current_bps * (1.0 + ABR_RECOVERY_RATE_PER_SEC * dt_secs);
-            let add_next = self.current_bps + ABR_RECOVERY_MIN_ADDITIVE_BPS_PER_SEC * dt_secs;
-            self.current_bps = mult_next.max(add_next).min(f64::from(ceiling));
+        if ((self.current_bps.round() as u32) < ceiling || self.applied_bps < ceiling)
+            && !dt.is_zero()
+        {
+            if (self.current_bps.round() as u32) < ceiling {
+                let dt_secs = dt.as_secs_f64();
+                let mult_next = self.current_bps * (1.0 + ABR_RECOVERY_RATE_PER_SEC * dt_secs);
+                let add_next = self.current_bps + ABR_RECOVERY_MIN_ADDITIVE_BPS_PER_SEC * dt_secs;
+                self.current_bps = mult_next.max(add_next).min(f64::from(ceiling));
+            }
             let candidate = (self.current_bps.round() as u32).clamp(floor, ceiling);
-            if candidate != self.applied_bps
-                && (candidate == ceiling
-                    || candidate.abs_diff(self.applied_bps) >= ABR_MIN_APPLY_STEP_BPS)
-            {
+            let step_met = candidate == ceiling
+                || candidate.abs_diff(self.applied_bps)
+                    >= Self::min_apply_step_bps(self.applied_bps);
+            let interval_elapsed = self
+                .last_recovery_apply_at
+                .is_none_or(|t| now.saturating_duration_since(t) >= ABR_RECOVERY_APPLY_INTERVAL);
+            if candidate != self.applied_bps && step_met && interval_elapsed {
                 self.applied_bps = candidate;
+                self.last_recovery_apply_at = Some(now);
                 return Some(candidate);
             }
         }
         None
-    }
-}
-
-/// Strategy chosen for a non-join packet-loss recovery request on hardware
-/// encoders that support reference-picture invalidation or intra-refresh waves.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum LossRecoveryAction {
-    InvalidateRefFrames,
-    IntraRefreshWave,
-    ForceIdr,
-}
-
-/// Escalates repeated soft loss-recovery attempts to a hard `FORCEIDR` fallback
-/// so a decoder that genuinely lost its DPB never stays corrupted.
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct LossRecoveryPolicy {
-    last_soft_recovery: Option<Instant>,
-    consecutive_soft: u8,
-}
-
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
-impl LossRecoveryPolicy {
-    const ESCALATION_WINDOW: Duration = Duration::from_millis(600);
-    const MAX_SOFT_ATTEMPTS: u8 = 2;
-
-    pub(crate) fn decide(
-        &mut self,
-        now: Instant,
-        supports_rpi: bool,
-        supports_intra_refresh: bool,
-    ) -> LossRecoveryAction {
-        if self
-            .last_soft_recovery
-            .is_some_and(|t| now.saturating_duration_since(t) > Self::ESCALATION_WINDOW)
-        {
-            self.consecutive_soft = 0;
-        }
-        if self.consecutive_soft >= Self::MAX_SOFT_ATTEMPTS {
-            self.record_idr();
-            return LossRecoveryAction::ForceIdr;
-        }
-        if supports_rpi {
-            self.consecutive_soft += 1;
-            self.last_soft_recovery = Some(now);
-            LossRecoveryAction::InvalidateRefFrames
-        } else if supports_intra_refresh {
-            self.consecutive_soft += 1;
-            self.last_soft_recovery = Some(now);
-            LossRecoveryAction::IntraRefreshWave
-        } else {
-            self.record_idr();
-            LossRecoveryAction::ForceIdr
-        }
-    }
-
-    pub(crate) fn record_idr(&mut self) {
-        self.consecutive_soft = 0;
-        self.last_soft_recovery = None;
     }
 }
 
@@ -1303,7 +1257,9 @@ mod tests {
         }
         assert_eq!(abr.applied_bps(), 20_000_000);
 
-        // Two consecutive ticks with minor drops confirm congestion and back off below the user cap.
+        // Two consecutive ticks with minor drops confirm congestion and back off internally
+        // (20 -> 17 Mbps, below the 5 Mbps encoder reconfig step); a third tick hits the
+        // 15 Mbps 4K floor and applies immediately without spamming small reconfigs.
         now += Duration::from_millis(200);
         assert_eq!(
             abr.update(
@@ -1324,7 +1280,20 @@ mod tests {
                 },
                 now,
             ),
-            Some(17_000_000)
+            None
+        );
+        assert_eq!(abr.current_bps(), 17_000_000);
+        assert_eq!(abr.applied_bps(), 20_000_000);
+        now += Duration::from_millis(200);
+        assert_eq!(
+            abr.update(
+                super::AbrSignal {
+                    queue_drops_delta: 1,
+                    ..Default::default()
+                },
+                now,
+            ),
+            Some(15_000_000)
         );
 
         // Recovery climbs back up to the 20 Mbps user cap and stops there.
@@ -1609,45 +1578,56 @@ mod tests {
     }
 
     #[test]
-    fn loss_recovery_policy_prefers_rpi_then_ir_and_escalates_to_idr() {
+    fn abr_coalesces_small_steps_and_rate_limits_recovery_applies() {
         use std::time::{Duration, Instant};
 
+        let uhd_120 = virtual_format_with(3840, 2160, 120, Codec::Hevc).unwrap();
         let t0 = Instant::now();
-        let mut policy = super::LossRecoveryPolicy::default();
+        let mut abr = super::AbrController::new(uhd_120, None, t0);
 
-        // When RPI is supported, first two rapid loss events use RPI, third escalates to IDR.
-        assert_eq!(
-            policy.decide(t0, true, true),
-            super::LossRecoveryAction::InvalidateRefFrames
-        );
-        assert_eq!(
-            policy.decide(t0 + Duration::from_millis(150), true, true),
-            super::LossRecoveryAction::InvalidateRefFrames
-        );
-        assert_eq!(
-            policy.decide(t0 + Duration::from_millis(300), true, true),
-            super::LossRecoveryAction::ForceIdr
-        );
+        // Drive bitrate down to the 15 Mbps 4K floor under severe congestion.
+        let mut now = t0;
+        for _ in 0..20 {
+            now += Duration::from_millis(200);
+            let _ = abr.update(
+                super::AbrSignal {
+                    queue_drops_delta: 5,
+                    ..Default::default()
+                },
+                now,
+            );
+        }
+        assert_eq!(abr.applied_bps(), 15_000_000);
 
-        // Without RPI, intra-refresh wave is preferred before escalating to IDR.
-        let t1 = t0 + Duration::from_secs(2);
-        assert_eq!(
-            policy.decide(t1, false, true),
-            super::LossRecoveryAction::IntraRefreshWave
-        );
-        assert_eq!(
-            policy.decide(t1 + Duration::from_millis(150), false, true),
-            super::LossRecoveryAction::IntraRefreshWave
-        );
-        assert_eq!(
-            policy.decide(t1 + Duration::from_millis(300), false, true),
-            super::LossRecoveryAction::ForceIdr
-        );
-
-        // When neither RPI nor IR is supported, always falls back to IDR.
-        assert_eq!(
-            policy.decide(t1 + Duration::from_secs(2), false, false),
-            super::LossRecoveryAction::ForceIdr
+        // Recover back to 72.5 Mbps and assert every encoder reconfigure step is
+        // >= max(5 Mbps, prev_applied / 10) (or hits ceiling) and at least 1.0 s apart.
+        let mut prev_applied = abr.applied_bps();
+        let mut last_apply_at: Option<Instant> = None;
+        let mut applies = 0usize;
+        for _ in 0..75 {
+            now += Duration::from_millis(200);
+            if let Some(next_bps) = abr.update(super::AbrSignal::default(), now) {
+                applies += 1;
+                let min_step = 5_000_000u32.max(prev_applied / 10);
+                assert!(
+                    next_bps == 72_500_000 || next_bps.abs_diff(prev_applied) >= min_step,
+                    "recovery step too small: {prev_applied} -> {next_bps} (min_step={min_step})"
+                );
+                if let Some(prev_at) = last_apply_at {
+                    assert!(
+                        now.duration_since(prev_at) >= Duration::from_secs(1),
+                        "recovery encoder reconfigs must be >= 1.0 s apart, got {:?}",
+                        now.duration_since(prev_at)
+                    );
+                }
+                prev_applied = next_bps;
+                last_apply_at = Some(now);
+            }
+        }
+        assert_eq!(abr.applied_bps(), 72_500_000);
+        assert!(
+            applies <= 10,
+            "expected <= 10 encoder reconfigs across 15 -> 72.5 Mbps recovery, got {applies}"
         );
     }
 

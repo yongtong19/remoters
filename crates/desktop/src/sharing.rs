@@ -141,7 +141,10 @@ impl Host {
             }
             HostDisplayTarget::Virtual(VirtualResolution::Adaptive) => {}
         }
-        let runtime = Builder::new_current_thread().enable_all().build()?;
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(3)
+            .enable_all()
+            .build()?;
         let host = {
             let _entered = runtime.enter();
             SessionHost::bind_dynamic(address, view_only)

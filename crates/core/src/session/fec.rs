@@ -625,7 +625,6 @@ impl<'a> FecFrameEncoder<'a> {
         }))
     }
 
-    #[cfg(test)]
     pub fn block_count(&self) -> usize {
         self.blocks.len()
     }

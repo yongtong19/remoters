@@ -447,7 +447,8 @@ impl HostVideoSender {
     }
 
     /// Updates the target video bitrate (bits/sec) used by the application-layer packet
-    /// pacer (2.0x target in ~4 ms bursts) and datagram backlog threshold.
+    /// pacer (2.5x target in ~8 ms, 160–256 KiB bursts for multi-block keyframes) and
+    /// datagram backlog threshold.
     pub fn set_target_bitrate_bps(&self, bits_per_second: u64) {
         let clamped = bits_per_second.clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
         self.telemetry
@@ -471,16 +472,19 @@ impl HostVideoSender {
         &mut self,
         pkt: Bytes,
         frame_deadline: TokioInstant,
+        pace: bool,
     ) -> Result<DatagramSendOutcome> {
-        let now = StdInstant::now();
-        let delay = self.pacer.take_or_delay(pkt.len(), now);
-        if !delay.is_zero() {
-            let wake_at = TokioInstant::now() + delay;
-            if wake_at >= frame_deadline {
-                return Ok(DatagramSendOutcome::TimedOut);
+        if pace {
+            let now = StdInstant::now();
+            let delay = self.pacer.take_or_delay(pkt.len(), now);
+            if !delay.is_zero() {
+                let wake_at = TokioInstant::now() + delay;
+                if wake_at >= frame_deadline {
+                    return Ok(DatagramSendOutcome::TimedOut);
+                }
+                self.sleep_pacing_until(now + delay, wake_at).await;
+                self.pacer.consume_after_sleep(pkt.len(), StdInstant::now());
             }
-            self.sleep_pacing_until(now + delay, wake_at).await;
-            self.pacer.consume_after_sleep(pkt.len(), StdInstant::now());
         }
 
         let send_res = if self.connection.datagram_send_buffer_space() < pkt.len() {
@@ -577,9 +581,16 @@ impl HostVideoSender {
                 .max(expected_pacing.saturating_add(Duration::from_millis(80)))
                 .min(MAX_FRAME_PACING_TIMEOUT);
             let frame_deadline = TokioInstant::now() + frame_budget;
+            // Only apply application-layer burst pacing on oversized multi-block frames
+            // (e.g. 250+ KiB 4K keyframes). Normal single-block frames flush in <1 ms via
+            // Quinn's built-in QUIC pacing without risking mid-frame OS timer sleeps.
+            let pace_frame = encoder.block_count() > 1;
             let mut fallback_to_stream = false;
             for pkt in encoder.data_shards().chain(encoder.parity_shards()) {
-                match self.send_paced_datagram(pkt, frame_deadline).await? {
+                match self
+                    .send_paced_datagram(pkt, frame_deadline, pace_frame)
+                    .await?
+                {
                     DatagramSendOutcome::Sent => {}
                     DatagramSendOutcome::TimedOut => {
                         self.telemetry
