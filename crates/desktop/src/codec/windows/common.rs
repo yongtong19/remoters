@@ -8,7 +8,10 @@ use std::{
 
 use anyhow::{Context, Result};
 use gpui::ID3D11Device;
-use remoters_core::{session::CursorShape, video::Codec};
+use remoters_core::{
+    session::{CursorImage, CursorShape, CursorUpdate, MAX_CURSOR_DIMENSION},
+    video::Codec,
+};
 use windows::Win32::{
     Foundation::{
         CloseHandle, ERROR_DEVICE_NOT_CONNECTED, HANDLE, HMODULE, LPARAM, POINT, RECT, TRUE,
@@ -26,7 +29,11 @@ use windows::Win32::{
             CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1,
             IDXGIOutput1,
         },
-        Gdi::{EnumDisplayMonitors, HDC, HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromPoint},
+        Gdi::{
+            BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject,
+            EnumDisplayMonitors, GetDC, GetDIBits, GetObjectW, HBITMAP, HDC, HGDIOBJ, HMONITOR,
+            MONITOR_DEFAULTTONULL, MonitorFromPoint, ReleaseDC,
+        },
     },
     Media::MediaFoundation::{
         IMFActivate, IMFDXGIDeviceManager, MF_VERSION, MFCreateDXGIDeviceManager,
@@ -45,9 +52,9 @@ use windows::Win32::{
         },
     },
     UI::WindowsAndMessaging::{
-        CURSOR_SHOWING, CURSORINFO, GetCursorInfo, HCURSOR, IDC_ARROW, IDC_CROSS, IDC_HAND,
-        IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-        LoadCursorW,
+        CURSOR_SHOWING, CURSORINFO, GetCursorInfo, GetIconInfo, HCURSOR, HICON, ICONINFO,
+        IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS,
+        IDC_SIZENWSE, IDC_SIZEWE, LoadCursorW,
     },
 };
 use windows_core::{BOOL, GUID, Interface, PCSTR, PCWSTR};
@@ -56,6 +63,8 @@ use super::{nvenc, nvenc_ffi};
 
 pub struct CursorDetector {
     standard: Vec<(HCURSOR, CursorShape)>,
+    last_handle: usize,
+    last_update: CursorUpdate,
 }
 
 impl CursorDetector {
@@ -78,25 +87,195 @@ impl CursorDetector {
                 standard.push((handle, shape));
             }
         }
-        Self { standard }
+        Self {
+            standard,
+            last_handle: 0,
+            last_update: CursorUpdate::new(CursorShape::Arrow),
+        }
     }
 
-    pub fn poll(&self) -> CursorShape {
+    pub fn poll(&mut self) -> CursorUpdate {
         let mut info = CURSORINFO {
             cbSize: std::mem::size_of::<CURSORINFO>() as u32,
             ..Default::default()
         };
         if unsafe { GetCursorInfo(&mut info) }.is_err() {
-            return CursorShape::Arrow;
+            return CursorUpdate::new(CursorShape::Arrow);
         }
         if (info.flags.0 & CURSOR_SHOWING.0) == 0 {
-            return CursorShape::Hidden;
+            self.last_handle = 0;
+            self.last_update = CursorUpdate::new(CursorShape::Hidden);
+            return self.last_update.clone();
         }
-        self.standard
+        if let Some(shape) = self
+            .standard
             .iter()
             .find_map(|&(handle, shape)| (handle == info.hCursor).then_some(shape))
-            .unwrap_or(CursorShape::Arrow)
+        {
+            self.last_handle = info.hCursor.0 as usize;
+            self.last_update = CursorUpdate::new(shape);
+            return self.last_update.clone();
+        }
+        let raw_handle = info.hCursor.0 as usize;
+        if raw_handle != 0 && raw_handle == self.last_handle {
+            return self.last_update.clone();
+        }
+        let update = extract_hcursor_update(info.hCursor)
+            .unwrap_or_else(|| CursorUpdate::new(CursorShape::Arrow));
+        self.last_handle = raw_handle;
+        self.last_update = update.clone();
+        update
     }
+}
+
+struct DeletedBitmap(HBITMAP);
+
+impl Drop for DeletedBitmap {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(self.0.0));
+            }
+        }
+    }
+}
+
+fn read_dib_bgra(hdc: HDC, bitmap: HBITMAP, width: u32, height: u32) -> Option<Vec<u8>> {
+    let mut bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: i32::try_from(width).ok()?,
+            biHeight: -(i32::try_from(height).ok()?),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let len = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    let mut buf = vec![0u8; len];
+    let lines = unsafe {
+        GetDIBits(
+            hdc,
+            bitmap,
+            0,
+            height,
+            Some(buf.as_mut_ptr().cast()),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        )
+    };
+    (lines != 0).then_some(buf)
+}
+
+fn extract_hcursor_update(hcursor: HCURSOR) -> Option<CursorUpdate> {
+    if hcursor.is_invalid() {
+        return None;
+    }
+    let mut icon_info = ICONINFO::default();
+    unsafe { GetIconInfo(HICON(hcursor.0), &mut icon_info) }.ok()?;
+    let _mask_guard = DeletedBitmap(icon_info.hbmMask);
+    let _color_guard = DeletedBitmap(icon_info.hbmColor);
+
+    let hdc = unsafe { GetDC(None) };
+    if hdc.is_invalid() {
+        return None;
+    }
+
+    let result = if !icon_info.hbmColor.is_invalid() {
+        let mut bm = BITMAP::default();
+        let copied = unsafe {
+            GetObjectW(
+                HGDIOBJ(icon_info.hbmColor.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            )
+        };
+        if copied == 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+            None
+        } else {
+            let width = bm.bmWidth as u32;
+            let height = bm.bmHeight as u32;
+            read_dib_bgra(hdc, icon_info.hbmColor, width, height).map(|color_bgra| {
+                let has_alpha = color_bgra.chunks_exact(4).any(|px| px[3] != 0);
+                let mask_bgra = if !has_alpha && !icon_info.hbmMask.is_invalid() {
+                    read_dib_bgra(hdc, icon_info.hbmMask, width, height)
+                } else {
+                    None
+                };
+                let mut rgba = Vec::with_capacity(color_bgra.len());
+                for (i, px) in color_bgra.chunks_exact(4).enumerate() {
+                    let alpha = if has_alpha {
+                        px[3]
+                    } else if let Some(mask) = &mask_bgra {
+                        if mask[i * 4] == 0 { 255 } else { 0 }
+                    } else {
+                        255
+                    };
+                    rgba.extend_from_slice(&[px[2], px[1], px[0], alpha]);
+                }
+                (width, height, rgba)
+            })
+        }
+    } else if !icon_info.hbmMask.is_invalid() {
+        let mut bm = BITMAP::default();
+        let copied = unsafe {
+            GetObjectW(
+                HGDIOBJ(icon_info.hbmMask.0),
+                std::mem::size_of::<BITMAP>() as i32,
+                Some((&mut bm as *mut BITMAP).cast()),
+            )
+        };
+        if copied == 0 || bm.bmWidth <= 0 || bm.bmHeight < 2 {
+            None
+        } else {
+            let width = bm.bmWidth as u32;
+            let full_height = bm.bmHeight as u32;
+            let height = full_height / 2;
+            read_dib_bgra(hdc, icon_info.hbmMask, width, full_height).map(|mask_bgra| {
+                let plane_bytes = width as usize * height as usize * 4;
+                let and_plane = &mask_bgra[..plane_bytes];
+                let xor_plane = &mask_bgra[plane_bytes..plane_bytes * 2];
+                let mut rgba = Vec::with_capacity(plane_bytes);
+                for (and_px, xor_px) in and_plane.chunks_exact(4).zip(xor_plane.chunks_exact(4)) {
+                    let and_white = and_px[0] != 0;
+                    let xor_white = xor_px[0] != 0;
+                    match (and_white, xor_white) {
+                        (false, false) => rgba.extend_from_slice(&[0, 0, 0, 255]),
+                        (false, true) => rgba.extend_from_slice(&[255, 255, 255, 255]),
+                        (true, false) => rgba.extend_from_slice(&[0, 0, 0, 0]),
+                        (true, true) => rgba.extend_from_slice(&[255, 255, 255, 255]),
+                    }
+                }
+                (width, height, rgba)
+            })
+        }
+    } else {
+        None
+    };
+
+    unsafe {
+        let _ = ReleaseDC(None, hdc);
+    }
+
+    let (width, height, rgba) = result?;
+    if crate::codec::is_fully_transparent_rgba(&rgba) {
+        return Some(CursorUpdate::new(CursorShape::Hidden));
+    }
+    let (cw, ch, chx, chy, scaled_rgba) = crate::codec::downscale_cursor_rgba(
+        width,
+        height,
+        icon_info.xHotspot,
+        icon_info.yHotspot,
+        &rgba,
+        MAX_CURSOR_DIMENSION,
+    );
+    let image = CursorImage::new(cw, ch, chx, chy, scaled_rgba).ok()?;
+    CursorUpdate::with_custom(CursorShape::Arrow, image).ok()
 }
 
 // D3D11_VIDEO_PROCESSOR_COLOR_SPACE bitfield:

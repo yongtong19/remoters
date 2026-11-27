@@ -170,3 +170,174 @@ uint8_t remoters_macos_cursor_shape(void) {
         }
     }
 }
+
+bool remoters_macos_cursor_poll(
+    uint8_t *out_shape,
+    bool *out_has_custom,
+    uint16_t *out_w,
+    uint16_t *out_h,
+    uint16_t *out_hx,
+    uint16_t *out_hy,
+    uint8_t *out_rgba,
+    size_t out_rgba_cap
+) {
+    if (!out_shape || !out_has_custom || !out_w || !out_h || !out_hx || !out_hy) {
+        return false;
+    }
+    *out_shape = REMOTERS_CURSOR_ARROW;
+    *out_has_custom = false;
+    *out_w = 0;
+    *out_h = 0;
+    *out_hx = 0;
+    *out_hy = 0;
+
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (!CGCursorIsVisible()) {
+        *out_shape = REMOTERS_CURSOR_HIDDEN;
+        return true;
+    }
+#pragma clang diagnostic pop
+
+    @autoreleasepool {
+        @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            NSCursor *current = [NSCursor currentSystemCursor];
+#pragma clang diagnostic pop
+            if (!current) {
+                return true;
+            }
+            uint64_t hash = 0;
+            size_t len = 0;
+            if (!cursor_signature(current, &hash, &len)) {
+                return true;
+            }
+
+            pthread_mutex_lock(&g_cursor_lock);
+            ensure_cursor_table_locked();
+            bool matched_std = false;
+            uint8_t std_shape = REMOTERS_CURSOR_ARROW;
+            for (size_t i = 0; i < g_table_len; ++i) {
+                if (g_table[i].len == len && g_table[i].hash == hash) {
+                    matched_std = true;
+                    std_shape = g_table[i].shape;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_cursor_lock);
+
+            if (matched_std) {
+                *out_shape = std_shape;
+                return true;
+            }
+
+            NSImage *image = current.image;
+            if (!image || !out_rgba || out_rgba_cap == 0) {
+                return true;
+            }
+            NSSize pt_size = image.size;
+            if (pt_size.width < 1.0 || pt_size.height < 1.0) {
+                return true;
+            }
+            NSRect proposed = NSMakeRect(0, 0, pt_size.width, pt_size.height);
+            CGImageRef cg = [image CGImageForProposedRect:&proposed context:nil hints:nil];
+            if (!cg) {
+                return true;
+            }
+
+            size_t raw_w = CGImageGetWidth(cg);
+            size_t raw_h = CGImageGetHeight(cg);
+            if (raw_w == 0 || raw_h == 0) {
+                raw_w = (size_t)llround(pt_size.width);
+                raw_h = (size_t)llround(pt_size.height);
+            }
+            if (raw_w == 0 || raw_h == 0) {
+                return true;
+            }
+            double scale = 1.0;
+            if (raw_w > 128 || raw_h > 128) {
+                double sx = 128.0 / (double)raw_w;
+                double sy = 128.0 / (double)raw_h;
+                scale = sx < sy ? sx : sy;
+            }
+            uint32_t dst_w = (uint32_t)llround((double)raw_w * scale);
+            uint32_t dst_h = (uint32_t)llround((double)raw_h * scale);
+            if (dst_w < 1) dst_w = 1;
+            if (dst_w > 128) dst_w = 128;
+            if (dst_h < 1) dst_h = 1;
+            if (dst_h > 128) dst_h = 128;
+
+            size_t needed = (size_t)dst_w * (size_t)dst_h * 4;
+            if (needed > out_rgba_cap) {
+                return true;
+            }
+
+            memset(out_rgba, 0, needed);
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            if (!cs) {
+                return true;
+            }
+            CGContextRef ctx = CGBitmapContextCreate(
+                out_rgba,
+                dst_w,
+                dst_h,
+                8,
+                (size_t)dst_w * 4,
+                cs,
+                (CGBitmapInfo)kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big
+            );
+            CGColorSpaceRelease(cs);
+            if (!ctx) {
+                return true;
+            }
+            CGContextDrawImage(ctx, CGRectMake(0, 0, dst_w, dst_h), cg);
+            CGContextRelease(ctx);
+
+            bool any_opaque = false;
+            for (size_t i = 0; i < needed; i += 4) {
+                uint8_t a = out_rgba[i + 3];
+                if (a != 0) {
+                    any_opaque = true;
+                    if (a < 255) {
+                        uint32_t inv_a = 255U;
+                        uint32_t r = ((uint32_t)out_rgba[i] * inv_a + a / 2U) / a;
+                        uint32_t g = ((uint32_t)out_rgba[i + 1] * inv_a + a / 2U) / a;
+                        uint32_t b = ((uint32_t)out_rgba[i + 2] * inv_a + a / 2U) / a;
+                        out_rgba[i] = (uint8_t)(r > 255U ? 255U : r);
+                        out_rgba[i + 1] = (uint8_t)(g > 255U ? 255U : g);
+                        out_rgba[i + 2] = (uint8_t)(b > 255U ? 255U : b);
+                    }
+                } else {
+                    out_rgba[i] = 0;
+                    out_rgba[i + 1] = 0;
+                    out_rgba[i + 2] = 0;
+                }
+            }
+            if (!any_opaque) {
+                *out_shape = REMOTERS_CURSOR_HIDDEN;
+                return true;
+            }
+
+            NSPoint hot = current.hotSpot;
+            double hx_f = (hot.x / pt_size.width) * (double)dst_w;
+            double hy_f = (hot.y / pt_size.height) * (double)dst_h;
+            long hx = llround(hx_f);
+            long hy = llround(hy_f);
+            if (hx < 0) hx = 0;
+            if (hx >= (long)dst_w) hx = (long)dst_w - 1;
+            if (hy < 0) hy = 0;
+            if (hy >= (long)dst_h) hy = (long)dst_h - 1;
+
+            *out_has_custom = true;
+            *out_w = (uint16_t)dst_w;
+            *out_h = (uint16_t)dst_h;
+            *out_hx = (uint16_t)hx;
+            *out_hy = (uint16_t)hy;
+            return true;
+        } @catch (NSException *exception) {
+            (void)exception;
+            return true;
+        }
+    }
+}

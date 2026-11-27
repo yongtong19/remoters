@@ -2,7 +2,7 @@ use super::Strings;
 
 pub(super) const STRINGS: Strings = Strings {
     // Top bar & multi-session tab bar
-    app_name: "Remoters",
+    app_name: "Remote.rs",
     lan_vpn_chip: "局域网 · VPN",
     home_tab: "主页",
     new_session: "新建连接",
@@ -37,8 +37,8 @@ pub(super) const STRINGS: Strings = Strings {
     status_listening: "监听中",
     title_share_this_device: "共享此设备",
     title_connect_to_device: "连接到设备",
-    title_create_account: "创建你的 Remoters 账号",
-    title_sign_in_remoters: "登录 Remoters",
+    title_create_account: "创建你的 Remote.rs 账号",
+    title_sign_in_remoters: "登录 Remote.rs",
     device_fallback: "设备",
 
     // Connect panel & stream quality options
@@ -47,6 +47,7 @@ pub(super) const STRINGS: Strings = Strings {
     pairing_code_placeholder: "粘贴主机配对码",
     display_resolution: "显示分辨率",
     display_resolution_hint: "当主机使用自适应虚拟显示器时生效。",
+    advanced_options: "高级选项",
     stream_quality: "串流画质",
     connect_btn: "连接",
     view_only: "仅观看",
@@ -109,10 +110,16 @@ pub(super) const STRINGS: Strings = Strings {
     session_viewing: "观看中",
     session_disconnected: "已断开连接。",
     control_pill: "控制",
+    hide_control_bar: "隐藏控制中心",
+    show_control_bar: "显示控制中心",
+    switch_session: "切换会话",
     take_control: "接管控制",
     release_input: "释放输入",
     stats: "串流统计",
     quality: "画质",
+    cursor_mode: "光标模式",
+    cursor_mode_local: "本地",
+    cursor_mode_host: "远程原生",
     resolution: "分辨率",
     max_fps: "最大帧率",
     pin_stats_overlay: "固定性能浮窗",

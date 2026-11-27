@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    net::{SocketAddr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -13,9 +13,13 @@ use anyhow::{Context, Result};
 use remoters_core::{
     Input,
     session::{
-        AuxSender, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, ClipboardData, CursorShape,
+        AudioFrame, AuxSender, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, ClipboardData,
         CursorUpdate, HostInput, HostSession, PendingHostSession, ReceivedFile, SessionHost,
         StreamPreference,
+        webrtc::{
+            IncomingWebRtcOffer, PendingWebRtcPeer, WebRtcAuxSender, WebRtcHostSession,
+            WebRtcOfferError, WebRtcOfferFormat, WebRtcOfferResponse,
+        },
     },
     video::{AccessUnit, Codec, Format},
 };
@@ -132,6 +136,10 @@ impl Host {
         };
         let address = host.address()?;
         let code = host.pairing_code();
+        let webrtc_signaling = {
+            let _entered = runtime.enter();
+            crate::webrtc_http::start_signaling_server(address, code.clone())
+        };
         let (clipboard, mut outgoing_clipboard) = mpsc::channel::<ClipboardData>(16);
         let control_mode_state = Arc::new(AtomicU8::new(control_mode.as_u8()));
         let worker_control_mode = control_mode_state.clone();
@@ -144,9 +152,17 @@ impl Host {
             .name("lan-host".into())
             .spawn(move || {
                 runtime.block_on(async {
+                    let (_webrtc_http_server, mut webrtc_rx) = match webrtc_signaling {
+                        Some((server, rx)) => (Some(server), Some(rx)),
+                        None => (None, None),
+                    };
+                    let webrtc_candidates =
+                        crate::webrtc_http::collect_candidate_ipv4s(*address.ip());
                     #[cfg(target_os = "linux")]
                     let mut wayland_portal =
-                        if crate::platform::wayland_portal::is_wayland_session() {
+                        if crate::platform::wayland_portal::is_wayland_session()
+                            && !matches!(target, HostDisplayTarget::Virtual(_))
+                        {
                             match crate::platform::wayland_portal::WaylandPortalSession::open(
                                 !view_only,
                             )
@@ -247,7 +263,7 @@ impl Host {
                                                                 peer_id,
                                                                 addr,
                                                                 can_control,
-                                                                session,
+                                                                session: PeerSession::Quic(session),
                                                             })
                                                             .await;
                                                     }
@@ -261,6 +277,29 @@ impl Host {
                                         }
                                         Err(error) => {
                                             eprintln!("Accept failed during active broadcast: {error:#}");
+                                        }
+                                    }
+                                }
+                                webrtc_offer = recv_optional_webrtc(&mut webrtc_rx) => {
+                                    match webrtc_offer {
+                                        Some(incoming) => {
+                                            let mode = HostControlMode::from_u8(
+                                                worker_control_mode.load(Ordering::Acquire),
+                                            );
+                                            handle_active_webrtc_offer(
+                                                incoming,
+                                                broadcast,
+                                                *address.ip(),
+                                                &webrtc_candidates,
+                                                view_only,
+                                                mode,
+                                                &mut next_peer_id,
+                                                &event,
+                                            )
+                                            .await;
+                                        }
+                                        None => {
+                                            webrtc_rx = None;
                                         }
                                     }
                                 }
@@ -318,6 +357,19 @@ impl Host {
                                                 HostInput::FileReceived(file) => {
                                                     if !view_only {
                                                         event(HostEvent::FileReceived(file));
+                                                    }
+                                                }
+                                                HostInput::HostCursorEmbedded(embedded) => {
+                                                    if allow_control {
+                                                        let media = broadcast.media();
+                                                        media
+                                                            .encoder
+                                                            .cursor_control()
+                                                            .set_embedded(embedded);
+                                                        media
+                                                            .encoder
+                                                            .keyframe_trigger()
+                                                            .request();
                                                     }
                                                 }
                                             }
@@ -391,13 +443,20 @@ impl Host {
                             continue;
                         }
 
-                        // Idle state: no viewers connected yet. Wait for the first viewer.
+                        // Idle state: no viewers connected yet. Wait for the first viewer (QUIC or WebRTC).
                         while attached_rx.try_recv().is_ok() {}
-                        let result = tokio::select! {
+                        let first_viewer = tokio::select! {
                             _ = &mut stopped => break,
                             accepted = pending_rx.recv() => match accepted {
-                                Some(result) => result,
+                                Some(result) => FirstViewer::Quic(result),
                                 None => break,
+                            },
+                            incoming = recv_optional_webrtc(&mut webrtc_rx) => match incoming {
+                                Some(offer) => FirstViewer::WebRtc(offer),
+                                None => {
+                                    webrtc_rx = None;
+                                    continue;
+                                }
                             },
                         };
                         while outgoing_clipboard.try_recv().is_ok() {}
@@ -415,8 +474,8 @@ impl Host {
                         {
                             wayland_portal = Some(Arc::new(portal));
                         }
-                        match result {
-                            Ok(pending) => {
+                        match first_viewer {
+                            FirstViewer::Quic(Ok(pending)) => {
                                 let mode = HostControlMode::from_u8(
                                     worker_control_mode.load(Ordering::Acquire),
                                 );
@@ -451,8 +510,62 @@ impl Host {
                                     }
                                 }
                             }
-                            Err(error) => {
+                            FirstViewer::Quic(Err(error)) => {
                                 event(HostEvent::Finished(Err(error)));
+                            }
+                            FirstViewer::WebRtc(incoming) => {
+                                let pending = match crate::webrtc_http::parse_webrtc_offer(
+                                    incoming.peer_address,
+                                    &incoming.request,
+                                ) {
+                                    Ok(pending) => pending,
+                                    Err(err) => {
+                                        let _ = incoming.reply.send(Err(err));
+                                        continue;
+                                    }
+                                };
+                                let mode = HostControlMode::from_u8(
+                                    worker_control_mode.load(Ordering::Acquire),
+                                );
+                                let privacy_enabled = worker_privacy_screen.load(Ordering::Acquire);
+                                let peer_id = next_peer_id;
+                                next_peer_id += 1;
+                                let init = tokio::select! {
+                                    _ = &mut stopped => break,
+                                    res = start_first_webrtc_broadcast(
+                                        pending,
+                                        *address.ip(),
+                                        &webrtc_candidates,
+                                        peer_id,
+                                        target,
+                                        view_only,
+                                        mode,
+                                        privacy_enabled,
+                                        #[cfg(target_os = "linux")]
+                                        &mut wayland_portal,
+                                    ) => res,
+                                };
+                                match init {
+                                    Ok((answer_sdp, format, can_control, mut broadcast)) => {
+                                        broadcast.sync_privacy_screen(
+                                            worker_privacy_screen.load(Ordering::Acquire),
+                                        );
+                                        broadcast.emit_peers(&event);
+                                        let _ = incoming.reply.send(Ok(WebRtcOfferResponse {
+                                            sdp: answer_sdp,
+                                            format: WebRtcOfferFormat::from_format(format),
+                                            can_control,
+                                        }));
+                                        active = Some(broadcast);
+                                    }
+                                    Err(error) => {
+                                        let _ = incoming.reply.send(Err(
+                                            WebRtcOfferError::unavailable(format!("{error:#}")),
+                                        ));
+                                        emit_empty_peers(&event);
+                                        event(HostEvent::Finished(Err(error)));
+                                    }
+                                }
                             }
                         }
                     }
@@ -480,6 +593,73 @@ fn emit_empty_peers(event: &impl Fn(HostEvent)) {
     });
 }
 
+enum FirstViewer {
+    Quic(Result<PendingHostSession>),
+    WebRtc(IncomingWebRtcOffer),
+}
+
+async fn recv_optional_webrtc(
+    rx: &mut Option<mpsc::Receiver<IncomingWebRtcOffer>>,
+) -> Option<IncomingWebRtcOffer> {
+    match rx.as_mut() {
+        Some(receiver) => receiver.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_active_webrtc_offer(
+    incoming: IncomingWebRtcOffer,
+    broadcast: &mut ActiveBroadcast,
+    bind_ip: Ipv4Addr,
+    candidates: &[Ipv4Addr],
+    host_view_only: bool,
+    mode: HostControlMode,
+    next_peer_id: &mut u64,
+    event: &impl Fn(HostEvent),
+) {
+    if let Err(err) = crate::webrtc_http::check_active_broadcast_compatible(
+        broadcast.format,
+        &incoming.request.sdp,
+    ) {
+        let _ = incoming.reply.send(Err(err));
+        return;
+    }
+    let (can_control, becomes_controller) =
+        resolve_new_peer_access(host_view_only, mode, broadcast.controller_id.is_some());
+    let addr = incoming.peer_address;
+    let pending = PendingWebRtcPeer::new(incoming.request.sdp, addr, StreamPreference::default());
+    match pending
+        .start(bind_ip, candidates, broadcast.format, !can_control)
+        .await
+    {
+        Ok((answer_sdp, session)) => {
+            let peer_id = *next_peer_id;
+            *next_peer_id += 1;
+            if becomes_controller {
+                broadcast.controller_id = Some(peer_id);
+            }
+            broadcast.add_peer(PeerAttached {
+                peer_id,
+                addr,
+                can_control,
+                session: PeerSession::WebRtc(session),
+            });
+            broadcast.emit_peers(event);
+            let _ = incoming.reply.send(Ok(WebRtcOfferResponse {
+                sdp: answer_sdp,
+                format: WebRtcOfferFormat::from_format(broadcast.format),
+                can_control,
+            }));
+        }
+        Err(error) => {
+            let _ = incoming
+                .reply
+                .send(Err(WebRtcOfferError::conflict(format!("{error:#}"))));
+        }
+    }
+}
+
 enum CaptureSource {
     Monitor(Monitor),
     #[cfg(target_os = "linux")]
@@ -491,17 +671,60 @@ enum PeerEvent {
     Closed(u64, Result<()>),
 }
 
+#[derive(Clone)]
+enum PeerAux {
+    Quic(AuxSender),
+    WebRtc(WebRtcAuxSender),
+}
+
+impl PeerAux {
+    fn send_cursor(&self, update: CursorUpdate) {
+        if let Self::Quic(aux) = self {
+            let _ = aux.send_cursor(update);
+        }
+    }
+
+    fn send_audio(&self, frame: AudioFrame) {
+        match self {
+            Self::Quic(aux) => {
+                let _ = aux.send_audio(frame);
+            }
+            Self::WebRtc(aux) => {
+                let _ = aux.send_audio(frame);
+            }
+        }
+    }
+
+    async fn send_clipboard(&self, data: &ClipboardData) {
+        match self {
+            Self::Quic(aux) => {
+                let _ = aux.send_clipboard(data).await;
+            }
+            Self::WebRtc(aux) => {
+                if let ClipboardData::Text(text) = data {
+                    aux.send_clipboard_text(text.clone());
+                }
+            }
+        }
+    }
+}
+
+enum PeerSession {
+    Quic(HostSession),
+    WebRtc(WebRtcHostSession),
+}
+
 struct PeerAttached {
     peer_id: u64,
     addr: SocketAddr,
     can_control: bool,
-    session: HostSession,
+    session: PeerSession,
 }
 
 struct PeerHandle {
     addr: SocketAddr,
     can_control: bool,
-    aux: AuxSender,
+    aux: PeerAux,
     video_tx: mpsc::Sender<AccessUnit>,
     video_task: TokioJoinHandle<()>,
     input_task: TokioJoinHandle<()>,
@@ -528,7 +751,7 @@ struct ActiveBroadcast {
     virtual_display: Option<display::VirtualDisplay>,
     privacy_target: PrivacyTarget,
     privacy_screen: Option<PrivacyScreenGuard>,
-    aux_peers: Arc<StdMutex<Vec<AuxSender>>>,
+    aux_peers: Arc<StdMutex<Vec<PeerAux>>>,
     peer_events_tx: mpsc::Sender<PeerEvent>,
     peer_events_rx: mpsc::Receiver<PeerEvent>,
     peer_order: Vec<u64>,
@@ -568,43 +791,80 @@ impl ActiveBroadcast {
             can_control,
             session,
         } = attached;
-        let aux = session.aux_sender();
-        if let Some(shape) = self.media().cursor_watcher.latest_shape() {
-            let _ = aux.send_cursor(CursorUpdate::new(shape));
-        }
-        let (mut video, mut inputs) = session.split();
         let (video_tx, mut video_rx) = mpsc::channel::<AccessUnit>(PEER_VIDEO_QUEUE_CAPACITY);
         let close_tx = self.peer_events_tx.clone();
-        let video_task = tokio::spawn(async move {
-            let mut outcome = Ok(());
-            while let Some(unit) = video_rx.recv().await {
-                if let Err(error) = video.send(&unit).await {
-                    outcome = Err(error);
-                    break;
-                }
-            }
-            let _ = close_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
-        });
-
         let input_tx = self.peer_events_tx.clone();
-        let input_task = tokio::spawn(async move {
-            let outcome = loop {
-                match inputs.next_input().await {
-                    Ok(Some(item)) => {
-                        if input_tx
-                            .send(PeerEvent::Input(peer_id, item))
-                            .await
-                            .is_err()
-                        {
-                            break Ok(());
+        let (aux, video_task, input_task) = match session {
+            PeerSession::Quic(session) => {
+                let aux = PeerAux::Quic(session.aux_sender());
+                if let Some(update) = self.media().cursor_watcher.latest_cursor() {
+                    aux.send_cursor(update);
+                }
+                let (mut video, mut inputs) = session.split();
+                let video_task = tokio::spawn(async move {
+                    let mut outcome = Ok(());
+                    while let Some(unit) = video_rx.recv().await {
+                        if let Err(error) = video.send(&unit).await {
+                            outcome = Err(error);
+                            break;
                         }
                     }
-                    Ok(None) => break Ok(()),
-                    Err(error) => break Err(error),
-                }
-            };
-            let _ = input_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
-        });
+                    let _ = close_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
+                });
+                let input_task = tokio::spawn(async move {
+                    let outcome = loop {
+                        match inputs.next_input().await {
+                            Ok(Some(item)) => {
+                                if input_tx
+                                    .send(PeerEvent::Input(peer_id, item))
+                                    .await
+                                    .is_err()
+                                {
+                                    break Ok(());
+                                }
+                            }
+                            Ok(None) => break Ok(()),
+                            Err(error) => break Err(error),
+                        }
+                    };
+                    let _ = input_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
+                });
+                (aux, video_task, input_task)
+            }
+            PeerSession::WebRtc(session) => {
+                let aux = PeerAux::WebRtc(session.aux_sender());
+                let (mut video, mut inputs) = session.split();
+                let video_task = tokio::spawn(async move {
+                    let mut outcome = Ok(());
+                    while let Some(unit) = video_rx.recv().await {
+                        if let Err(error) = video.send(&unit).await {
+                            outcome = Err(error);
+                            break;
+                        }
+                    }
+                    let _ = close_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
+                });
+                let input_task = tokio::spawn(async move {
+                    let outcome = loop {
+                        match inputs.next_input().await {
+                            Ok(Some(item)) => {
+                                if input_tx
+                                    .send(PeerEvent::Input(peer_id, item))
+                                    .await
+                                    .is_err()
+                                {
+                                    break Ok(());
+                                }
+                            }
+                            Ok(None) => break Ok(()),
+                            Err(error) => break Err(error),
+                        }
+                    };
+                    let _ = input_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
+                });
+                (aux, video_task, input_task)
+            }
+        };
 
         self.peer_order.push(peer_id);
         self.peers.insert(
@@ -636,7 +896,7 @@ impl ActiveBroadcast {
     }
 
     fn sync_aux_peers(&self) {
-        let list: Vec<AuxSender> = self
+        let list: Vec<PeerAux> = self
             .peer_order
             .iter()
             .filter_map(|id| self.peers.get(id).map(|peer| peer.aux.clone()))
@@ -700,7 +960,7 @@ impl ActiveBroadcast {
                 let aux = peer.aux.clone();
                 let payload = data.clone();
                 tokio::spawn(async move {
-                    let _ = aux.send_clipboard(&payload).await;
+                    aux.send_clipboard(&payload).await;
                 });
             }
         }
@@ -770,19 +1030,24 @@ async fn teardown_broadcast(
     drop(broadcast.virtual_display.take());
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-async fn start_first_broadcast(
-    pending: PendingHostSession,
-    peer_id: u64,
+struct PreparedBroadcastMedia {
+    format: Format,
+    capture_source: CaptureSource,
+    virtual_display: Option<display::VirtualDisplay>,
+    encoder: Encoder,
+    #[cfg(target_os = "macos")]
+    audio_rx: std::sync::mpsc::Receiver<Vec<i16>>,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(unused_mut, unused_variables))]
+async fn prepare_broadcast_media(
+    pref: StreamPreference,
     target: HostDisplayTarget,
     view_only: bool,
-    control_mode: HostControlMode,
-    privacy_screen: bool,
     #[cfg(target_os = "linux")] wayland_portal: &mut Option<
         Arc<crate::platform::wayland_portal::WaylandPortalSession>,
     >,
-) -> Result<ActiveBroadcast> {
-    let pref = pending.stream_preference();
+) -> std::result::Result<PreparedBroadcastMedia, (anyhow::Error, &'static [u8])> {
     let requested_codec = codec::resolve_host_codec(pref.codec, pref.supported_codecs);
     let requested_hdr = codec::resolve_hdr_enabled(requested_codec, pref.hdr);
     let (format, mut capture_source, virtual_display) = {
@@ -805,8 +1070,12 @@ async fn start_first_broadcast(
                         {
                             Some(portal) => portal,
                             None => {
-                                pending.reject(b"display unavailable");
-                                anyhow::bail!("Wayland screen sharing portal is unavailable.");
+                                return Err((
+                                    anyhow::anyhow!(
+                                        "Wayland screen sharing portal is unavailable."
+                                    ),
+                                    b"display unavailable",
+                                ));
                             }
                         };
                         let (w, h, base_fps) = crate::platform::linux::linux_primary_display_spec()
@@ -831,23 +1100,19 @@ async fn start_first_broadcast(
                             fps,
                             requested_codec,
                             requested_hdr,
-                        )?;
+                        )
+                        .map_err(|err| (err, b"invalid display format".as_slice()))?;
                         (format, CaptureSource::Wayland(portal), None)
                     }
                     HostDisplayTarget::Virtual(resolution) => {
                         let mut spec = match resolution {
-                            VirtualResolution::Adaptive => pending
-                                .display_preference()
+                            VirtualResolution::Adaptive => pref
+                                .display
                                 .map(VirtualSpec::from_preference)
                                 .unwrap_or(VirtualSpec::DEFAULT_FALLBACK),
                             VirtualResolution::Fixed(spec) => {
-                                match VirtualSpec::sanitized(spec.width, spec.height, spec.fps) {
-                                    Ok(spec) => spec,
-                                    Err(error) => {
-                                        pending.reject(b"invalid display format");
-                                        return Err(error);
-                                    }
-                                }
+                                VirtualSpec::sanitized(spec.width, spec.height, spec.fps)
+                                    .map_err(|err| (err, b"invalid display format".as_slice()))?
                             }
                         };
                         if let Some(cap) = pref.max_fps {
@@ -865,12 +1130,10 @@ async fn start_first_broadcast(
                         let (virtual_display, actual_w, actual_h, actual_fps) = match applied {
                             Ok(Ok(tuple)) => tuple,
                             Ok(Err(error)) => {
-                                pending.reject(b"virtual display unavailable");
-                                return Err(error);
+                                return Err((error, b"virtual display unavailable"));
                             }
                             Err(error) => {
-                                pending.reject(b"virtual display failed");
-                                return Err(error.into());
+                                return Err((error.into(), b"virtual display failed"));
                             }
                         };
                         tokio::time::sleep(Duration::from_millis(250)).await;
@@ -887,8 +1150,7 @@ async fn start_first_broadcast(
                                 }
                                 Err(error) => {
                                     drop(virtual_display);
-                                    pending.reject(b"display unavailable");
-                                    return Err(error);
+                                    return Err((error, b"display unavailable"));
                                 }
                             };
                         let fps = resolve_virtual_stream_fps(spec.fps, actual_fps, pref.max_fps);
@@ -898,7 +1160,8 @@ async fn start_first_broadcast(
                             fps,
                             requested_codec,
                             requested_hdr,
-                        )?;
+                        )
+                        .map_err(|err| (err, b"invalid display format".as_slice()))?;
                         (
                             format,
                             CaptureSource::Wayland(portal),
@@ -912,13 +1175,8 @@ async fn start_first_broadcast(
         } else {
             match target {
                 HostDisplayTarget::Fixed { display_id, format } => {
-                    let monitor = match display::monitor_by_id(display_id) {
-                        Ok(monitor) => monitor,
-                        Err(error) => {
-                            pending.reject(b"display unavailable");
-                            return Err(error);
-                        }
-                    };
+                    let monitor = display::monitor_by_id(display_id)
+                        .map_err(|err| (err, b"display unavailable".as_slice()))?;
                     let fps = match pref.max_fps {
                         Some(cap) => format.frames_per_second.min(cap.clamp(30, 120)),
                         None => format.frames_per_second,
@@ -930,44 +1188,33 @@ async fn start_first_broadcast(
                         frames_per_second: fps,
                         hdr: requested_hdr,
                     };
-                    if let Err(error) = format.validate() {
-                        pending.reject(b"invalid display format");
-                        return Err(error);
-                    }
+                    format
+                        .validate()
+                        .map_err(|err| (err, b"invalid display format".as_slice()))?;
                     (format, CaptureSource::Monitor(monitor), None)
                 }
                 HostDisplayTarget::Virtual(resolution) => {
                     let mut spec = match resolution {
-                        VirtualResolution::Adaptive => pending
-                            .display_preference()
+                        VirtualResolution::Adaptive => pref
+                            .display
                             .map(VirtualSpec::from_preference)
                             .unwrap_or(VirtualSpec::DEFAULT_FALLBACK),
                         VirtualResolution::Fixed(spec) => {
-                            match VirtualSpec::sanitized(spec.width, spec.height, spec.fps) {
-                                Ok(spec) => spec,
-                                Err(error) => {
-                                    pending.reject(b"invalid display format");
-                                    return Err(error);
-                                }
-                            }
+                            VirtualSpec::sanitized(spec.width, spec.height, spec.fps)
+                                .map_err(|err| (err, b"invalid display format".as_slice()))?
                         }
                     };
                     if let Some(cap) = pref.max_fps {
                         spec.fps = spec.fps.min(u32::from(cap.clamp(30, 120)));
                     }
-                    let format = match codec::virtual_format_with_hdr(
+                    let format = codec::virtual_format_with_hdr(
                         spec.width,
                         spec.height,
                         spec.fps as u16,
                         requested_codec,
                         requested_hdr,
-                    ) {
-                        Ok(format) => format,
-                        Err(error) => {
-                            pending.reject(b"invalid display format");
-                            return Err(error);
-                        }
-                    };
+                    )
+                    .map_err(|err| (err, b"invalid display format".as_slice()))?;
                     let created = tokio::task::spawn_blocking(move || {
                         let (monitor, virtual_display) = display::create_virtual(spec)?;
                         Ok::<_, anyhow::Error>((monitor.id()?, virtual_display))
@@ -977,17 +1224,14 @@ async fn start_first_broadcast(
                         Ok(Ok((id, virtual_display))) => match display::monitor_by_id(id) {
                             Ok(monitor) => (monitor, virtual_display),
                             Err(error) => {
-                                pending.reject(b"virtual display unavailable");
-                                return Err(error);
+                                return Err((error, b"virtual display unavailable"));
                             }
                         },
                         Ok(Err(error)) => {
-                            pending.reject(b"virtual display unavailable");
-                            return Err(error);
+                            return Err((error, b"virtual display unavailable"));
                         }
                         Err(error) => {
-                            pending.reject(b"virtual display failed");
-                            return Err(error.into());
+                            return Err((error.into(), b"virtual display failed"));
                         }
                     };
                     #[cfg(target_os = "linux")]
@@ -1039,8 +1283,8 @@ async fn start_first_broadcast(
                     {
                         Ok(fresh) => fresh,
                         Err(open_err) => {
-                            pending.reject(b"encoder unavailable");
-                            return Err(open_err);
+                            drop(virtual_display);
+                            return Err((open_err, b"encoder unavailable".as_slice()));
                         }
                     };
                 let arc = Arc::new(fresh);
@@ -1049,29 +1293,56 @@ async fn start_first_broadcast(
                 match try_start_encoder(&capture_source, format, pref) {
                     Ok(pair) => pair,
                     Err(retry_err) => {
-                        pending.reject(b"encoder unavailable");
-                        return Err(retry_err);
+                        drop(capture_source);
+                        if let Some(failed_portal) = wayland_portal.take() {
+                            failed_portal.shutdown().await;
+                        }
+                        if virtual_display.is_some() {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        drop(virtual_display);
+                        return Err((retry_err, b"encoder unavailable".as_slice()));
                     }
                 }
             } else {
-                pending.reject(b"encoder unavailable");
-                return Err(first_error);
+                return Err((first_error, b"encoder unavailable"));
             }
             #[cfg(not(target_os = "linux"))]
             {
-                pending.reject(b"encoder unavailable");
-                return Err(first_error);
+                return Err((first_error, b"encoder unavailable"));
             }
         }
     };
 
-    let (can_control, becomes_controller) = resolve_new_peer_access(view_only, control_mode, false);
-    let peer_view_only = !can_control;
-    let receive_dir = (!peer_view_only).then(crate::clipboard::remote_receive_dir);
-    let addr = pending.peer_address();
-    let session = pending
-        .start_with_options(format, Some(peer_view_only), receive_dir)
-        .await?;
+    Ok(PreparedBroadcastMedia {
+        format,
+        capture_source,
+        virtual_display,
+        encoder,
+        #[cfg(target_os = "macos")]
+        audio_rx,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_broadcast(
+    prepared: PreparedBroadcastMedia,
+    peer_id: u64,
+    addr: SocketAddr,
+    can_control: bool,
+    becomes_controller: bool,
+    session: PeerSession,
+    view_only: bool,
+    privacy_screen: bool,
+) -> Result<ActiveBroadcast> {
+    let PreparedBroadcastMedia {
+        format,
+        capture_source,
+        virtual_display,
+        encoder,
+        #[cfg(target_os = "macos")]
+        audio_rx,
+    } = prepared;
 
     let captured_display_id = match &capture_source {
         CaptureSource::Monitor(monitor) => monitor.id().ok(),
@@ -1107,7 +1378,7 @@ async fn start_first_broadcast(
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone();
         for aux in senders {
-            let _ = aux.send_audio(frame.clone());
+            aux.send_audio(frame.clone());
         }
     });
     #[cfg(target_os = "macos")]
@@ -1145,6 +1416,101 @@ async fn start_first_broadcast(
         session,
     });
     Ok(broadcast)
+}
+
+async fn start_first_broadcast(
+    pending: PendingHostSession,
+    peer_id: u64,
+    target: HostDisplayTarget,
+    view_only: bool,
+    control_mode: HostControlMode,
+    privacy_screen: bool,
+    #[cfg(target_os = "linux")] wayland_portal: &mut Option<
+        Arc<crate::platform::wayland_portal::WaylandPortalSession>,
+    >,
+) -> Result<ActiveBroadcast> {
+    let pref = pending.stream_preference();
+    let prepared = match prepare_broadcast_media(
+        pref,
+        target,
+        view_only,
+        #[cfg(target_os = "linux")]
+        wayland_portal,
+    )
+    .await
+    {
+        Ok(prepared) => prepared,
+        Err((error, reason)) => {
+            pending.reject(reason);
+            return Err(error);
+        }
+    };
+    let (can_control, becomes_controller) = resolve_new_peer_access(view_only, control_mode, false);
+    let peer_view_only = !can_control;
+    let receive_dir = (!peer_view_only).then(crate::clipboard::remote_receive_dir);
+    let addr = pending.peer_address();
+    let session = pending
+        .start_with_options(prepared.format, Some(peer_view_only), receive_dir)
+        .await?;
+    finalize_broadcast(
+        prepared,
+        peer_id,
+        addr,
+        can_control,
+        becomes_controller,
+        PeerSession::Quic(session),
+        view_only,
+        privacy_screen,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn start_first_webrtc_broadcast(
+    pending: PendingWebRtcPeer,
+    bind_ip: Ipv4Addr,
+    candidates: &[Ipv4Addr],
+    peer_id: u64,
+    target: HostDisplayTarget,
+    view_only: bool,
+    control_mode: HostControlMode,
+    privacy_screen: bool,
+    #[cfg(target_os = "linux")] wayland_portal: &mut Option<
+        Arc<crate::platform::wayland_portal::WaylandPortalSession>,
+    >,
+) -> Result<(String, Format, bool, ActiveBroadcast)> {
+    let pref = pending.stream_preference();
+    let prepared = prepare_broadcast_media(
+        pref,
+        target,
+        view_only,
+        #[cfg(target_os = "linux")]
+        wayland_portal,
+    )
+    .await
+    .map_err(|(error, _)| error)?;
+    let format = prepared.format;
+    anyhow::ensure!(
+        !format.hdr && pending.supports_codec(format.codec),
+        "Encoder selected {:?} (hdr={}), which is unsupported by the browser WebRTC offer.",
+        format.codec,
+        format.hdr
+    );
+    let (can_control, becomes_controller) = resolve_new_peer_access(view_only, control_mode, false);
+    let addr = pending.peer_address();
+    let (answer_sdp, session) = pending
+        .start(bind_ip, candidates, format, !can_control)
+        .await?;
+    let broadcast = finalize_broadcast(
+        prepared,
+        peer_id,
+        addr,
+        can_control,
+        becomes_controller,
+        PeerSession::WebRtc(session),
+        view_only,
+        privacy_screen,
+    )?;
+    Ok((answer_sdp, format, can_control, broadcast))
 }
 
 fn try_start_encoder(
@@ -1281,12 +1647,12 @@ pub(crate) fn allows_peer_input(
 
 struct CursorWatcher {
     stop: Arc<AtomicBool>,
-    latest: Arc<StdMutex<Option<CursorShape>>>,
+    latest: Arc<StdMutex<Option<CursorUpdate>>>,
     worker: Option<JoinHandle<()>>,
 }
 
 impl CursorWatcher {
-    fn start(aux_peers: Arc<StdMutex<Vec<AuxSender>>>) -> Result<Self> {
+    fn start(aux_peers: Arc<StdMutex<Vec<PeerAux>>>) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let worker_stop = stop.clone();
         let latest = Arc::new(StdMutex::new(None));
@@ -1294,21 +1660,23 @@ impl CursorWatcher {
         let worker = thread::Builder::new()
             .name("host-cursor".into())
             .spawn(move || {
-                let detector = codec::CursorDetector::new();
-                let mut last: Option<CursorShape> = None;
+                #[allow(unused_mut)]
+                let mut detector = codec::CursorDetector::new();
+                let mut last: Option<CursorUpdate> = None;
                 while !worker_stop.load(Ordering::Acquire) {
-                    let shape = detector.poll();
-                    if last != Some(shape) {
-                        last = Some(shape);
+                    let update = detector.poll();
+                    if last.as_ref() != Some(&update) {
+                        last = Some(update.clone());
                         *worker_latest
                             .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(shape);
+                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                            Some(update.clone());
                         let senders = aux_peers
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .clone();
                         for aux in senders {
-                            let _ = aux.send_cursor(CursorUpdate::new(shape));
+                            aux.send_cursor(update.clone());
                         }
                     }
                     thread::park_timeout(Duration::from_millis(20));
@@ -1321,11 +1689,11 @@ impl CursorWatcher {
         })
     }
 
-    fn latest_shape(&self) -> Option<CursorShape> {
-        *self
-            .latest
+    fn latest_cursor(&self) -> Option<CursorUpdate> {
+        self.latest
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 }
 

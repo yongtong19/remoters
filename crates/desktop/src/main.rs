@@ -18,6 +18,7 @@ mod privacy;
 mod sharing;
 mod ui;
 mod viewer;
+mod webrtc_http;
 
 pub(crate) use app::{ActiveTab, Desktop, MenuDrag, Role, SessionTab, SessionTabStatus, Viewer};
 
@@ -43,7 +44,7 @@ fn main() {
             app.open_window(
                 WindowOptions {
                     titlebar: Some(gpui::TitlebarOptions {
-                        title: Some("Remoters".into()),
+                        title: Some("Remote.rs".into()),
                         traffic_light_position: Some(gpui::point(px(9.), px(14.))),
                         ..TitleBar::title_bar_options()
                     }),
@@ -52,11 +53,18 @@ fn main() {
                     ..Default::default()
                 },
                 move |window, app| {
+                    ui::sync_theme(Some(window), app);
+                    window
+                        .observe_window_appearance(|window, cx| {
+                            ui::sync_theme(Some(window), cx);
+                            window.refresh();
+                        })
+                        .detach();
                     let desktop = app.new(|cx| Desktop::new(window, &startup, cx));
                     app.new(|cx| Root::new(desktop, window, cx))
                 },
             )
-            .expect("open the Remoters window");
+            .expect("open the Remote.rs window");
             #[cfg(target_os = "macos")]
             platform::install_drag_handlers();
             app.activate(true);

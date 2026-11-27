@@ -34,6 +34,19 @@ unsafe extern "C" {
         allow_repeat: i32,
     ) -> i32;
     fn remoters_pw_release_frame(s: *mut RemotersPwStream);
+    fn remoters_pw_set_embed_cursor(s: *mut RemotersPwStream, embed: i32);
+    fn remoters_pw_get_cursor(
+        s: *mut RemotersPwStream,
+        last_cursor_seq: *mut u64,
+        out_visible: *mut bool,
+        out_w: *mut u32,
+        out_h: *mut u32,
+        out_hx: *mut i32,
+        out_hy: *mut i32,
+        out_rgba: *mut u8,
+        out_rgba_cap: usize,
+        out_rgba_len: *mut usize,
+    ) -> i32;
     fn remoters_pw_stop(s: *mut RemotersPwStream);
 }
 
@@ -103,7 +116,63 @@ pub(super) enum PwAcquireResult<'a> {
 }
 
 #[cfg(target_os = "linux")]
+pub(super) enum PwCursorEvent {
+    Unchanged,
+    Hidden,
+    Image {
+        width: u32,
+        height: u32,
+        hotspot_x: i32,
+        hotspot_y: i32,
+        len: usize,
+    },
+}
+
+#[cfg(target_os = "linux")]
 impl PwCaptureHandle {
+    pub(super) fn set_embed_cursor(&self, embed: bool) {
+        unsafe { remoters_pw_set_embed_cursor(self.0, i32::from(embed)) };
+    }
+
+    pub(super) fn poll_cursor(&self, last_seq: &mut u64, rgba_buf: &mut Vec<u8>) -> PwCursorEvent {
+        let mut visible = false;
+        let mut width = 0u32;
+        let mut height = 0u32;
+        let mut hx = 0i32;
+        let mut hy = 0i32;
+        let mut len = 0usize;
+        if rgba_buf.len() < 256 * 256 * 4 {
+            rgba_buf.resize(256 * 256 * 4, 0);
+        }
+        let status = unsafe {
+            remoters_pw_get_cursor(
+                self.0,
+                last_seq,
+                &mut visible,
+                &mut width,
+                &mut height,
+                &mut hx,
+                &mut hy,
+                rgba_buf.as_mut_ptr(),
+                rgba_buf.len(),
+                &mut len,
+            )
+        };
+        if status != 1 {
+            return PwCursorEvent::Unchanged;
+        }
+        if !visible || width == 0 || height == 0 || len == 0 {
+            return PwCursorEvent::Hidden;
+        }
+        PwCursorEvent::Image {
+            width,
+            height,
+            hotspot_x: hx,
+            hotspot_y: hy,
+            len,
+        }
+    }
+
     pub(super) fn acquire_frame<'a>(
         &'a self,
         last_seq: &mut u64,

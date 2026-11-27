@@ -2,7 +2,7 @@ use super::Strings;
 
 pub(super) const STRINGS: Strings = Strings {
     // Top bar & multi-session tab bar
-    app_name: "Remoters",
+    app_name: "Remote.rs",
     lan_vpn_chip: "LAN · VPN",
     home_tab: "홈",
     new_session: "새 연결",
@@ -37,8 +37,8 @@ pub(super) const STRINGS: Strings = Strings {
     status_listening: "대기 중",
     title_share_this_device: "이 기기 공유",
     title_connect_to_device: "기기에 연결",
-    title_create_account: "Remoters 계정 만들기",
-    title_sign_in_remoters: "Remoters 로그인",
+    title_create_account: "Remote.rs 계정 만들기",
+    title_sign_in_remoters: "Remote.rs 로그인",
     device_fallback: "기기",
 
     // Connect panel & stream quality options
@@ -47,6 +47,7 @@ pub(super) const STRINGS: Strings = Strings {
     pairing_code_placeholder: "호스트 코드 붙여넣기",
     display_resolution: "디스플레이 해상도",
     display_resolution_hint: "호스트가 적응형 가상 디스플레이를 사용할 때 적용됩니다.",
+    advanced_options: "고급 옵션",
     stream_quality: "스트림 품질",
     connect_btn: "연결",
     view_only: "보기 전용",
@@ -109,10 +110,16 @@ pub(super) const STRINGS: Strings = Strings {
     session_viewing: "보는 중",
     session_disconnected: "연결이 끊겼습니다.",
     control_pill: "제어",
+    hide_control_bar: "제어 막대 숨기기",
+    show_control_bar: "제어 막대 표시",
+    switch_session: "세션 전환",
     take_control: "제어 시작",
     release_input: "입력 해제",
     stats: "스트림 통계",
     quality: "품질",
+    cursor_mode: "커서 모드",
+    cursor_mode_local: "로컬",
+    cursor_mode_host: "원격 네이티브",
     resolution: "해상도",
     max_fps: "최대 FPS",
     pin_stats_overlay: "통계 오버레이 고정",

@@ -45,7 +45,8 @@ use windows::Win32::{
 use windows_core::Interface;
 
 use crate::codec::{
-    BitrateControl, decode_bitrate_override, effective_bitrate, encode_bitrate_override,
+    BitrateControl, CursorControl, decode_bitrate_override, effective_bitrate,
+    encode_bitrate_override,
 };
 
 use super::{
@@ -111,6 +112,7 @@ pub struct Encoder {
     request: Arc<AtomicBool>,
     wake: Arc<CaptureWake>,
     bitrate_override: Arc<AtomicU32>,
+    embed_cursor: Arc<AtomicBool>,
     pub units: mpsc::Receiver<Result<AccessUnit>>,
 }
 
@@ -137,9 +139,11 @@ impl Encoder {
         let request = Arc::new(AtomicBool::new(true));
         let wake = Arc::new(CaptureWake::new()?);
         let bitrate_override = Arc::new(AtomicU32::new(encode_bitrate_override(bitrate_mbps)));
+        let embed_cursor = Arc::new(AtomicBool::new(false));
         let worker_request = request.clone();
         let worker_wake = wake.clone();
         let worker_bitrate = bitrate_override.clone();
+        let worker_embed_cursor = embed_cursor.clone();
         let (output, units) = mpsc::channel(2);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         thread::Builder::new()
@@ -154,6 +158,7 @@ impl Encoder {
                     &worker_wake,
                     bitrate_mbps,
                     &worker_bitrate,
+                    worker_embed_cursor,
                     &output,
                     &mut ready,
                 ) {
@@ -171,6 +176,7 @@ impl Encoder {
             request,
             wake,
             bitrate_override,
+            embed_cursor,
             units,
         })
     }
@@ -189,6 +195,10 @@ impl Encoder {
 
     pub fn bitrate_control(&self) -> BitrateControl {
         BitrateControl::from_raw(self.bitrate_override.clone())
+    }
+
+    pub fn cursor_control(&self) -> CursorControl {
+        CursorControl::from_raw(self.embed_cursor.clone())
     }
 }
 
@@ -321,11 +331,14 @@ struct NativeEncoder {
     converter: SurfaceConverter,
     gpu: VideoDevice,
     wake: Arc<CaptureWake>,
+    monitor: HMONITOR,
     pace_timer: Option<OwnedHandle>,
     _timer_resolution: TimerResolutionGuard,
     format: Format,
     use_p010: bool,
     bitrate_override: Arc<AtomicU32>,
+    embed_cursor: Arc<AtomicBool>,
+    applied_embed_cursor: bool,
     active_bitrate: u32,
     duration: i64,
     last_capture_stamp: Option<i64>,
@@ -469,10 +482,12 @@ fn try_init_dda(
 }
 
 impl NativeEncoder {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         format: Format,
         bitrate: u32,
         bitrate_override: Arc<AtomicU32>,
+        embed_cursor: Arc<AtomicBool>,
         monitor_id: Option<u32>,
         center: (i32, i32),
         wake: Arc<CaptureWake>,
@@ -489,8 +504,9 @@ impl NativeEncoder {
         let force_wgc = std::env::var("REMOTERS_WIN_CAPTURE")
             .ok()
             .is_some_and(|v| v.eq_ignore_ascii_case("wgc"));
+        let initial_embed_cursor = embed_cursor.load(Ordering::Acquire);
 
-        let (gpu, backend, use_p010, capture) = if !force_wgc {
+        let (gpu, backend, use_p010, capture) = if !force_wgc && !initial_embed_cursor {
             match try_init_dda(
                 monitor,
                 format.codec,
@@ -521,7 +537,8 @@ impl NativeEncoder {
                         &wake,
                         log_enabled,
                     )?;
-                    let wgc = WgcCapture::start(monitor, &gpu, &wake, format.hdr)?;
+                    let wgc =
+                        WgcCapture::start(monitor, &gpu, &wake, format.hdr, embed_cursor.clone())?;
                     (gpu, backend, use_p010, CaptureBackend::Wgc(wgc))
                 }
             }
@@ -538,7 +555,7 @@ impl NativeEncoder {
                 &wake,
                 log_enabled,
             )?;
-            let wgc = WgcCapture::start(monitor, &gpu, &wake, format.hdr)?;
+            let wgc = WgcCapture::start(monitor, &gpu, &wake, format.hdr, embed_cursor.clone())?;
             (gpu, backend, use_p010, CaptureBackend::Wgc(wgc))
         };
 
@@ -560,11 +577,14 @@ impl NativeEncoder {
             converter: SurfaceConverter::new(width, height, use_p010),
             gpu,
             wake,
+            monitor,
             pace_timer,
             _timer_resolution: timer_resolution,
             format,
             use_p010,
             bitrate_override,
+            embed_cursor,
+            applied_embed_cursor: initial_embed_cursor,
             active_bitrate: bitrate,
             duration: 10_000_000 / i64::from(fps.max(1)),
             last_capture_stamp: None,
@@ -612,10 +632,39 @@ impl NativeEncoder {
         }
     }
 
+    fn sync_cursor_capture_mode(&mut self) {
+        let want_embed = self.embed_cursor.load(Ordering::Acquire);
+        if want_embed == self.applied_embed_cursor {
+            return;
+        }
+        self.applied_embed_cursor = want_embed;
+        if want_embed && matches!(self.capture, CaptureBackend::Dda(_)) {
+            match WgcCapture::start(
+                self.monitor,
+                &self.gpu,
+                &self.wake,
+                self.format.hdr,
+                self.embed_cursor.clone(),
+            ) {
+                Ok(wgc) => {
+                    self.capture = CaptureBackend::Wgc(wgc);
+                    self.keyframe = true;
+                    if self.log_enabled {
+                        eprintln!("[remoters:win] switched capture=wgc for native host cursor");
+                    }
+                }
+                Err(err) => {
+                    eprintln!("[remoters:win] WGC cursor switch failed ({err:#}); staying on DDA");
+                }
+            }
+        }
+    }
+
     fn prepare_frame(
         &mut self,
         pace_remaining: &mut Option<Duration>,
     ) -> Result<Option<PreparedFrame>> {
+        self.sync_cursor_capture_mode();
         *pace_remaining = None;
         if let Some(acquired) = self.capture.acquire()? {
             let submit_start_100ns = query_qpc_100ns();
@@ -1014,6 +1063,7 @@ fn capture(
     wake: &Arc<CaptureWake>,
     bitrate_mbps: Option<u16>,
     bitrate_override: &Arc<AtomicU32>,
+    embed_cursor: Arc<AtomicBool>,
     output: &mpsc::Sender<Result<AccessUnit>>,
     ready: &mut Option<std::sync::mpsc::SyncSender<Result<()>>>,
 ) -> Result<()> {
@@ -1024,6 +1074,7 @@ fn capture(
         format,
         bitrate,
         bitrate_override.clone(),
+        embed_cursor,
         monitor_id,
         center,
         wake.clone(),

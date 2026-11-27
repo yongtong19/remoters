@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use anyhow::{Result, ensure};
@@ -46,6 +46,90 @@ impl BitrateControl {
     pub fn raw(&self) -> Arc<AtomicU32> {
         self.0.clone()
     }
+}
+
+#[derive(Clone)]
+pub struct CursorControl(Arc<AtomicBool>);
+
+impl CursorControl {
+    pub(crate) fn from_raw(raw: Arc<AtomicBool>) -> Self {
+        Self(raw)
+    }
+
+    pub fn set_embedded(&self, embedded: bool) {
+        self.0.store(embedded, Ordering::Release);
+    }
+
+    #[allow(dead_code)]
+    pub fn is_embedded(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Converts packed 32-bit RGBA pixel data to BGRA for GPUI's `RenderImage`.
+pub fn rgba_bytes_to_bgra(rgba: &[u8]) -> Vec<u8> {
+    let mut bgra = rgba.to_vec();
+    for px in bgra.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    bgra
+}
+
+/// Returns `true` when every pixel in an RGBA buffer has `alpha == 0`.
+#[allow(dead_code)]
+pub fn is_fully_transparent_rgba(rgba: &[u8]) -> bool {
+    rgba.chunks_exact(4).all(|px| px[3] == 0)
+}
+
+/// Proportionally scales an RGBA cursor bitmap and hotspot so neither side exceeds `max_dim`.
+#[allow(dead_code)]
+pub fn downscale_cursor_rgba(
+    width: u32,
+    height: u32,
+    hx: u32,
+    hy: u32,
+    rgba: &[u8],
+    max_dim: u16,
+) -> (u16, u16, u16, u16, Vec<u8>) {
+    let max_d = u32::from(max_dim.max(1));
+    let expected = usize::try_from(width)
+        .ok()
+        .and_then(|w| usize::try_from(height).ok().map(|h| w * h * 4))
+        .unwrap_or(0);
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return (1, 1, 0, 0, vec![0, 0, 0, 0]);
+    }
+    if width <= max_d && height <= max_d {
+        return (
+            width as u16,
+            height as u16,
+            hx.min(width - 1) as u16,
+            hy.min(height - 1) as u16,
+            rgba[..expected].to_vec(),
+        );
+    }
+    let scale = (f64::from(max_d) / f64::from(width)).min(f64::from(max_d) / f64::from(height));
+    let dst_w = ((f64::from(width) * scale).round() as u32).clamp(1, max_d);
+    let dst_h = ((f64::from(height) * scale).round() as u32).clamp(1, max_d);
+    let mut out = vec![0u8; (dst_w * dst_h * 4) as usize];
+    for dy in 0..dst_h {
+        let sy = ((dy * height) / dst_h).min(height - 1);
+        for dx in 0..dst_w {
+            let sx = ((dx * width) / dst_w).min(width - 1);
+            let si = ((sy * width + sx) * 4) as usize;
+            let di = ((dy * dst_w + dx) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+        }
+    }
+    let scaled_hx = ((hx.min(width - 1) * dst_w) / width).min(dst_w - 1);
+    let scaled_hy = ((hy.min(height - 1) * dst_h) / height).min(dst_h - 1);
+    (
+        dst_w as u16,
+        dst_h as u16,
+        scaled_hx as u16,
+        scaled_hy as u16,
+        out,
+    )
 }
 
 pub(crate) fn encode_bitrate_override(mbps: Option<u16>) -> u32 {
@@ -548,5 +632,29 @@ mod tests {
         assert!(!resolve_hdr_enabled_with(Codec::H264, true, true));
         assert!(!resolve_hdr_enabled_with(Codec::Av1, false, true));
         assert!(!resolve_hdr_enabled_with(Codec::Av1, true, false));
+    }
+
+    #[test]
+    fn cursor_helpers_detect_transparency_swap_bgra_and_downscale_with_hotspot() {
+        assert!(super::is_fully_transparent_rgba(&[
+            255, 255, 255, 0, 10, 20, 30, 0
+        ]));
+        assert!(!super::is_fully_transparent_rgba(&[
+            0, 0, 0, 0, 10, 20, 30, 1
+        ]));
+
+        assert_eq!(
+            super::rgba_bytes_to_bgra(&[10, 20, 30, 40, 1, 2, 3, 255]),
+            vec![30, 20, 10, 40, 3, 2, 1, 255]
+        );
+
+        let mut big = vec![0u8; 256 * 128 * 4];
+        // Mark pixel at (128, 64) with distinct color
+        let idx = (64 * 256 + 128) * 4;
+        big[idx..idx + 4].copy_from_slice(&[12, 34, 56, 255]);
+        let (w, h, hx, hy, scaled) = super::downscale_cursor_rgba(256, 128, 128, 64, &big, 128);
+        assert_eq!((w, h, hx, hy), (128, 64, 64, 32));
+        let sidx = (32 * 128 + 64) * 4;
+        assert_eq!(&scaled[sidx..sidx + 4], &[12, 34, 56, 255]);
     }
 }

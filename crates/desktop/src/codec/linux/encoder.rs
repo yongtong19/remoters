@@ -41,6 +41,7 @@ impl KeyframeTrigger {
 pub struct Encoder {
     request: Arc<AtomicBool>,
     bitrate_override: Arc<AtomicU32>,
+    embed_cursor: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     pub units: mpsc::Receiver<Result<AccessUnit>>,
     worker: Option<JoinHandle<()>>,
@@ -68,6 +69,7 @@ impl Encoder {
         let bitrate_override = Arc::new(AtomicU32::new(crate::codec::encode_bitrate_override(
             bitrate_mbps,
         )));
+        let embed_cursor = Arc::new(AtomicBool::new(false));
         let worker_request = request.clone();
         let worker_stop = stop.clone();
         let worker_bitrate = bitrate_override.clone();
@@ -100,6 +102,7 @@ impl Encoder {
         Ok(Self {
             request,
             bitrate_override,
+            embed_cursor,
             stop,
             units,
             worker: Some(worker),
@@ -120,9 +123,11 @@ impl Encoder {
         let bitrate_override = Arc::new(AtomicU32::new(crate::codec::encode_bitrate_override(
             bitrate_mbps,
         )));
+        let embed_cursor = Arc::new(AtomicBool::new(false));
         let worker_request = request.clone();
         let worker_stop = stop.clone();
         let worker_bitrate = bitrate_override.clone();
+        let worker_embed_cursor = embed_cursor.clone();
         let (output, units) = mpsc::channel(8);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
         let worker = thread::Builder::new()
@@ -134,6 +139,7 @@ impl Encoder {
                     portal,
                     bitrate_mbps,
                     &worker_bitrate,
+                    &worker_embed_cursor,
                     &worker_request,
                     &worker_stop,
                     &output,
@@ -152,6 +158,7 @@ impl Encoder {
         Ok(Self {
             request,
             bitrate_override,
+            embed_cursor,
             stop,
             units,
             worker: Some(worker),
@@ -166,6 +173,10 @@ impl Encoder {
 
     pub fn bitrate_control(&self) -> crate::codec::BitrateControl {
         crate::codec::BitrateControl::from_raw(self.bitrate_override.clone())
+    }
+
+    pub fn cursor_control(&self) -> crate::codec::CursorControl {
+        crate::codec::CursorControl::from_raw(self.embed_cursor.clone())
     }
 }
 

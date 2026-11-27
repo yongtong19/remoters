@@ -10,42 +10,70 @@ use gpui_component::{
 use crate::{Desktop, i18n, platform::display::DisplaySource, sharing::HostControlMode};
 
 use super::{
-    theme::{BORDER, INK, SURFACE},
-    widgets::{card, field, muted, segmented_control, status_capsule, subtle_chip},
+    theme::{Palette, refresh_icon},
+    widgets::{field, muted, segmented_control},
 };
 
 impl Desktop {
-    pub(super) fn share_panel(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn share_panel(&self, narrow: bool, p: Palette, cx: &mut Context<Self>) -> Div {
         let s = i18n::tr();
         let virtual_selected =
             self.display.read(cx).selected_value().copied() == Some(DisplaySource::Virtual);
-        let form = card()
+        let form = div()
             .w_full()
-            .max_w(px(760.))
-            .gap_4()
+            .max_w(px(380.))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div()
+                    .text_size(px(20.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(p.ink))
+                    .child(s.title_share_this_device),
+            )
             .child(
                 div()
                     .flex()
-                    .gap_3()
+                    .gap(px(10.))
                     .when(narrow, |fields| fields.flex_col())
                     .child(field(
                         s.local_or_vpn_ip,
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(Select::new(&self.local_ip).large().flex_1().min_w_0())
-                            .child(Button::new("refresh").label(s.refresh).large().on_click(
-                                cx.listener(|desktop, _, window, cx| {
-                                    desktop.refresh_addresses(window, cx)
-                                }),
-                            )),
+                            .gap(px(6.))
+                            .child(
+                                Select::new(&self.local_ip)
+                                    .h(px(30.))
+                                    .text_size(px(13.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .bg(rgb(p.input_bg)),
+                            )
+                            .child(
+                                Button::new("refresh")
+                                    .ghost()
+                                    .small()
+                                    .icon(refresh_icon())
+                                    .tooltip(s.refresh)
+                                    .on_click(cx.listener(|desktop, _, window, cx| {
+                                        desktop.refresh_addresses(window, cx)
+                                    })),
+                            ),
+                        p,
                     ))
                     .child(
-                        div()
-                            .w(px(92.))
-                            .flex_none()
-                            .child(field(s.port, Input::new(&self.port).large().w_full())),
+                        div().w(px(80.)).flex_none().child(field(
+                            s.port,
+                            Input::new(&self.port)
+                                .h(px(30.))
+                                .text_size(px(13.))
+                                .w_full()
+                                .bg(rgb(p.input_bg)),
+                            p,
+                        )),
                     ),
             )
             .child(field(
@@ -53,22 +81,28 @@ impl Desktop {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(6.))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Select::new(&self.display).large().w_full()),
+                        div().flex_1().min_w_0().child(
+                            Select::new(&self.display)
+                                .h(px(30.))
+                                .text_size(px(13.))
+                                .w_full()
+                                .bg(rgb(p.input_bg)),
+                        ),
                     )
                     .child(
                         Button::new("refresh-displays")
+                            .ghost()
+                            .small()
                             .flex_none()
-                            .label(s.refresh)
-                            .large()
+                            .icon(refresh_icon())
+                            .tooltip(s.refresh)
                             .on_click(cx.listener(|desktop, _, window, cx| {
                                 desktop.refresh_displays(window, cx)
                             })),
                     ),
+                p,
             ))
             .when(virtual_selected, |form| {
                 let hint = if cfg!(target_os = "windows") {
@@ -81,16 +115,24 @@ impl Desktop {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
-                        .child(Select::new(&self.virtual_resolution).large().w_full())
-                        .child(muted(hint)),
+                        .gap(px(4.))
+                        .child(
+                            Select::new(&self.virtual_resolution)
+                                .h(px(30.))
+                                .max_w(px(300.))
+                                .text_size(px(13.))
+                                .w_full()
+                                .bg(rgb(p.input_bg)),
+                        )
+                        .child(muted(hint, p)),
+                    p,
                 ))
             })
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(4.))
                     .child(
                         Checkbox::new("view-only")
                             .checked(self.view_only)
@@ -100,13 +142,13 @@ impl Desktop {
                                 cx.notify();
                             })),
                     )
-                    .child(muted(s.view_only_hint).ml(px(23.))),
+                    .child(muted(s.view_only_hint, p).ml(px(23.))),
             )
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(4.))
                     .child(
                         Checkbox::new("privacy-screen")
                             .checked(self.privacy_screen)
@@ -115,7 +157,7 @@ impl Desktop {
                                 desktop.set_privacy_screen(*value, cx);
                             })),
                     )
-                    .child(muted(s.privacy_screen_hint).ml(px(23.))),
+                    .child(muted(s.privacy_screen_hint, p).ml(px(23.))),
             )
             .when(!self.view_only, |form| {
                 let modes = [
@@ -127,41 +169,49 @@ impl Desktop {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(px(4.))
                         .child(segmented_control(
                             "host-control-mode",
                             &modes,
                             self.host_control_mode,
                             false,
+                            p,
                             |desktop, next, _, cx| {
                                 desktop.host_control_mode = next;
                                 cx.notify();
                             },
                             cx,
                         ))
-                        .child(muted(s.control_mode_hint)),
+                        .child(muted(s.control_mode_hint, p)),
+                    p,
                 ))
             })
-            .children(self.notice())
+            .children(self.notice(p))
             .child(
                 div()
-                    .pt_1()
+                    .pt(px(4.))
                     .flex()
                     .items_center()
-                    .justify_end()
-                    .gap_2()
+                    .justify_start()
                     .child(
                         Button::new("start-sharing")
                             .primary()
-                            .px_5()
-                            .label(s.start_sharing)
+                            .small()
+                            .h(px(30.))
+                            .px(px(14.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(s.start_sharing),
+                            )
                             .on_click(cx.listener(|desktop, _, _, cx| desktop.share(cx))),
                     ),
             );
-        div().w_full().flex().flex_col().gap_4().child(form)
+        div().w_full().flex().flex_col().child(form)
     }
 
-    pub(super) fn invitation(&self, _narrow: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn invitation(&self, _narrow: bool, p: Palette, cx: &mut Context<Self>) -> Div {
         let s = i18n::tr();
         let sharing = self.sharing.as_ref().expect("active sharing panel");
         let address = sharing.host.address.to_string();
@@ -179,6 +229,11 @@ impl Desktop {
         };
         let peer_count = sharing.peers.len();
         let connected = peer_count > 0;
+        let status_text = if connected {
+            i18n::fmt_connected_devices(peer_count)
+        } else {
+            s.waiting_for_guest.to_string()
+        };
         let connected_ips: Vec<String> = sharing
             .peers
             .iter()
@@ -193,83 +248,90 @@ impl Desktop {
                 }
             })
             .collect();
-        let form = card()
+
+        let mut meta_parts = vec![sharing.display_summary.clone()];
+        if let Some((w, h, fps)) = sharing.active_format {
+            meta_parts.push(format!("{w}×{h} @ {fps} Hz"));
+        }
+        if let Some(label) = self.privacy_screen_status_label() {
+            meta_parts.push(label.to_string());
+        }
+        if sharing._beacon.is_some() {
+            meta_parts.push(s.discoverable_on_lan.to_string());
+        }
+
+        let form = div()
             .w_full()
-            .max_w(px(760.))
-            .gap_4()
+            .max_w(px(460.))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(s.invitation),
-                    )
+                    .flex_col()
+                    .gap(px(6.))
                     .child(
                         div()
                             .flex()
                             .items_center()
+                            .justify_between()
                             .gap_2()
-                            .flex_wrap()
-                            .children(self.privacy_screen_status_label().map(subtle_chip))
-                            .when(sharing._beacon.is_some(), |row| {
-                                row.child(subtle_chip(s.discoverable_on_lan))
-                            })
-                            .child(status_capsule(
-                                &if connected {
-                                    i18n::fmt_connected_devices(peer_count)
-                                } else {
-                                    s.waiting_for_guest.to_string()
-                                },
-                                connected,
-                            )),
-                    ),
-            )
-            .when(!connected_ips.is_empty(), |card| {
-                card.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1p5()
-                        .flex_wrap()
-                        .children(connected_ips.iter().map(|ip| subtle_chip(ip))),
-                )
-            })
-            .child(field(
-                s.display,
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .flex_wrap()
-                    .p_3()
-                    .rounded(px(10.))
-                    .bg(rgb(SURFACE))
-                    .border_1()
-                    .border_color(rgb(BORDER))
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.ink))
+                                    .child(s.invitation),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div().size(px(6.)).rounded_full().bg(rgb(if connected {
+                                            p.online
+                                        } else {
+                                            p.subtle
+                                        })),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(if connected {
+                                                p.online
+                                            } else {
+                                                p.muted
+                                            }))
+                                            .child(status_text),
+                                    ),
+                            ),
+                    )
                     .child(
                         div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(INK))
-                            .child(sharing.display_summary.clone()),
+                            .text_xs()
+                            .text_color(rgb(p.muted))
+                            .child(meta_parts.join(" · ")),
                     )
-                    .children(
-                        sharing
-                            .active_format
-                            .map(|(w, h, fps)| subtle_chip(&format!("{w} × {h} @ {fps} Hz"))),
-                    ),
-            ))
+                    .when(!connected_ips.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .text_xs()
+                                .font_family("monospace")
+                                .text_color(rgb(p.muted))
+                                .child(connected_ips.join(" · ")),
+                        )
+                    }),
+            )
             .child(invite_field(
                 s.host_address,
                 address,
+                p,
                 Button::new("copy-address")
+                    .ghost()
                     .small()
                     .icon(IconName::Copy)
                     .label(s.copy)
@@ -278,10 +340,11 @@ impl Desktop {
             .child(invite_field(
                 s.pairing_code,
                 code,
+                p,
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(4.))
                     .child(
                         Button::new("reveal-code")
                             .ghost()
@@ -299,6 +362,7 @@ impl Desktop {
                     )
                     .child(
                         Button::new("copy-code")
+                            .ghost()
                             .small()
                             .icon(IconName::Copy)
                             .label(s.copy)
@@ -309,14 +373,9 @@ impl Desktop {
             ))
             .child(
                 div()
-                    .p_3()
-                    .rounded(px(10.))
-                    .bg(rgb(SURFACE))
-                    .border_1()
-                    .border_color(rgb(BORDER))
                     .flex()
                     .flex_col()
-                    .gap_1()
+                    .gap(px(4.))
                     .child(
                         Checkbox::new("active-privacy-screen")
                             .checked(self.privacy_screen)
@@ -325,28 +384,40 @@ impl Desktop {
                                 desktop.set_privacy_screen(*value, cx);
                             })),
                     )
-                    .child(muted(s.privacy_screen_hint).ml(px(23.))),
+                    .child(muted(s.privacy_screen_hint, p).ml(px(23.))),
             )
-            .children(self.notice())
+            .children(self.notice(p))
             .child(
                 div()
-                    .pt_3()
+                    .pt(px(14.))
                     .border_t_1()
-                    .border_color(rgb(BORDER))
+                    .border_color(rgb(p.border))
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(muted(if self.view_only {
-                        s.view_only_access
-                    } else if self.host_control_mode == HostControlMode::SingleController {
-                        s.single_controller_access
-                    } else {
-                        s.collaborative_control_access
-                    }))
+                    .gap_3()
+                    .child(muted(
+                        if self.view_only {
+                            s.view_only_access
+                        } else if self.host_control_mode == HostControlMode::SingleController {
+                            s.single_controller_access
+                        } else {
+                            s.collaborative_control_access
+                        },
+                        p,
+                    ))
                     .child(
                         Button::new("stop-sharing")
                             .danger()
-                            .label(s.stop_sharing)
+                            .small()
+                            .h(px(30.))
+                            .px(px(14.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(s.stop_sharing),
+                            )
                             .on_click(cx.listener(|desktop, _, _, cx| {
                                 desktop.sharing = None;
                                 desktop.reveal = false;
@@ -356,7 +427,7 @@ impl Desktop {
                             })),
                     ),
             );
-        div().w_full().flex().flex_col().gap_4().child(form)
+        div().w_full().flex().flex_col().child(form)
     }
 
     fn copy_invite(&mut self, pairing: bool, cx: &mut Context<Self>) {
@@ -374,25 +445,27 @@ impl Desktop {
     }
 }
 
-fn invite_field(label: &str, value: String, controls: impl IntoElement) -> Div {
+fn invite_field(label: &str, value: String, p: Palette, controls: impl IntoElement) -> Div {
     field(
         label,
         div()
             .flex()
             .flex_col()
-            .gap_2()
-            .p_3()
-            .rounded(px(10.))
-            .bg(rgb(SURFACE))
+            .gap(px(8.))
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(rgb(p.input_bg))
             .border_1()
-            .border_color(rgb(BORDER))
+            .border_color(rgb(p.border))
             .child(
                 div()
                     .text_size(px(13.))
                     .font_family("monospace")
+                    .text_color(rgb(p.ink))
                     .overflow_hidden()
                     .child(value),
             )
             .child(div().flex().justify_end().child(controls)),
+        p,
     )
 }

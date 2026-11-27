@@ -127,6 +127,7 @@ impl WgcCapture {
         gpu: &VideoDevice,
         wake: &Arc<CaptureWake>,
         hdr: bool,
+        embed_cursor: Arc<AtomicBool>,
     ) -> Result<Self> {
         let initial_format = if hdr {
             DXGI_FORMAT_R16G16B16A16_FLOAT
@@ -167,6 +168,7 @@ impl WgcCapture {
                     encode_device,
                     encode_context,
                     hdr,
+                    embed_cursor,
                     worker_state,
                     worker_stop,
                     worker_stop_event,
@@ -235,6 +237,7 @@ fn wgc_worker(
     encode_device: ID3D11Device,
     encode_context: ID3D11DeviceContext,
     hdr: bool,
+    embed_cursor: Arc<AtomicBool>,
     state: Arc<Mutex<WgcSlotState>>,
     stop: Arc<AtomicBool>,
     stop_event: Arc<OwnedHandle>,
@@ -253,6 +256,7 @@ fn wgc_worker(
         DirectXPixelFormat,
         SizeInt32,
         Arc<OwnedHandle>,
+        bool,
     )> {
         let monitor = HMONITOR(monitor_raw as *mut std::ffi::c_void);
         let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()
@@ -308,7 +312,8 @@ fn wgc_worker(
             Ok(())
         }))?;
         let session = pool.CreateCaptureSession(&item)?;
-        let _ = session.SetIsCursorCaptureEnabled(false);
+        let initial_cursor_captured = embed_cursor.load(Ordering::Acquire);
+        let _ = session.SetIsCursorCaptureEnabled(initial_cursor_captured);
         session.StartCapture()?;
         Ok((
             session,
@@ -318,25 +323,39 @@ fn wgc_worker(
             pixel_format,
             capture_size,
             arrived,
+            initial_cursor_captured,
         ))
     })();
 
-    let (session, pool, token, capture_device, pixel_format, mut capture_size, arrived) =
-        match setup {
-            Ok(parts) => {
-                let _ = ready_tx.send(Ok(()));
-                parts
-            }
-            Err(err) => {
-                let _ = ready_tx.send(Err(err));
-                return;
-            }
-        };
+    let (
+        session,
+        pool,
+        token,
+        capture_device,
+        pixel_format,
+        mut capture_size,
+        arrived,
+        mut cursor_captured,
+    ) = match setup {
+        Ok(parts) => {
+            let _ = ready_tx.send(Ok(()));
+            parts
+        }
+        Err(err) => {
+            let _ = ready_tx.send(Err(err));
+            return;
+        }
+    };
 
     let mut last_capture = 0i64;
     let mut has_desktop_yet = false;
 
     while !stop.load(Ordering::Acquire) {
+        let want_cursor = embed_cursor.load(Ordering::Acquire);
+        if want_cursor != cursor_captured {
+            cursor_captured = want_cursor;
+            let _ = session.SetIsCursorCaptureEnabled(cursor_captured);
+        }
         let step = (|| -> Result<bool> {
             let mut newest: Option<Direct3D11CaptureFrame> = None;
             let mut arrived_100ns = 0i64;

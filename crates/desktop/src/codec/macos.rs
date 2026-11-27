@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::SyncSender,
     },
     thread,
@@ -10,7 +10,7 @@ use std::{
 
 use anyhow::{Result, ensure};
 use remoters_core::{
-    session::CursorShape,
+    session::{CursorImage, CursorShape, CursorUpdate, MAX_CURSOR_DIMENSION},
     video::{AccessUnit, Codec, Format},
 };
 use screencapturekit::{
@@ -24,7 +24,16 @@ use super::apple::HardwareEncoder;
 use crate::audio::AudioChunker;
 
 unsafe extern "C" {
-    fn remoters_macos_cursor_shape() -> u8;
+    fn remoters_macos_cursor_poll(
+        out_shape: *mut u8,
+        out_has_custom: *mut bool,
+        out_w: *mut u16,
+        out_h: *mut u16,
+        out_hx: *mut u16,
+        out_hy: *mut u16,
+        out_rgba: *mut u8,
+        out_rgba_cap: usize,
+    ) -> bool;
     fn remoters_macos_extract_audio(
         sample_buffer: *mut std::ffi::c_void,
         callback: unsafe extern "C" fn(*mut std::ffi::c_void, *const i16, usize),
@@ -32,37 +41,56 @@ unsafe extern "C" {
     ) -> bool;
 }
 
-pub struct CursorDetector;
+pub struct CursorDetector {
+    rgba_scratch: Mutex<Vec<u8>>,
+}
 
 impl CursorDetector {
     pub fn new() -> Self {
-        Self
+        let cap = usize::from(MAX_CURSOR_DIMENSION) * usize::from(MAX_CURSOR_DIMENSION) * 4;
+        Self {
+            rgba_scratch: Mutex::new(vec![0u8; cap]),
+        }
     }
 
-    pub fn poll(&self) -> CursorShape {
-        match unsafe { remoters_macos_cursor_shape() } {
-            0 => CursorShape::Arrow,
-            1 => CursorShape::IBeam,
-            2 => CursorShape::Crosshair,
-            3 => CursorShape::ClosedHand,
-            4 => CursorShape::OpenHand,
-            5 => CursorShape::PointingHand,
-            6 => CursorShape::ResizeLeft,
-            7 => CursorShape::ResizeRight,
-            8 => CursorShape::ResizeLeftRight,
-            9 => CursorShape::ResizeUp,
-            10 => CursorShape::ResizeDown,
-            11 => CursorShape::ResizeUpDown,
-            12 => CursorShape::ResizeUpLeftDownRight,
-            13 => CursorShape::ResizeUpRightDownLeft,
-            14 => CursorShape::IBeamVertical,
-            15 => CursorShape::OperationNotAllowed,
-            16 => CursorShape::DragLink,
-            17 => CursorShape::DragCopy,
-            18 => CursorShape::ContextualMenu,
-            19 => CursorShape::Hidden,
-            _ => CursorShape::Arrow,
+    pub fn poll(&self) -> CursorUpdate {
+        let mut scratch = self
+            .rgba_scratch
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut shape_byte = 0u8;
+        let mut has_custom = false;
+        let mut w = 0u16;
+        let mut h = 0u16;
+        let mut hx = 0u16;
+        let mut hy = 0u16;
+        let ok = unsafe {
+            remoters_macos_cursor_poll(
+                &mut shape_byte,
+                &mut has_custom,
+                &mut w,
+                &mut h,
+                &mut hx,
+                &mut hy,
+                scratch.as_mut_ptr(),
+                scratch.len(),
+            )
+        };
+        if !ok {
+            return CursorUpdate::new(CursorShape::Arrow);
         }
+        let shape = CursorShape::from_byte(shape_byte).unwrap_or(CursorShape::Arrow);
+        if has_custom && w >= 1 && h >= 1 && w <= MAX_CURSOR_DIMENSION && h <= MAX_CURSOR_DIMENSION
+        {
+            let needed = usize::from(w) * usize::from(h) * 4;
+            if needed <= scratch.len()
+                && let Ok(image) = CursorImage::new(w, h, hx, hy, scratch[..needed].to_vec())
+                && let Ok(update) = CursorUpdate::with_custom(shape, image)
+            {
+                return update;
+            }
+        }
+        CursorUpdate::new(shape)
     }
 }
 
@@ -248,6 +276,7 @@ impl KeyframeTrigger {
 pub struct Encoder {
     feed: Arc<Feed>,
     bitrate_override: Arc<AtomicU32>,
+    embed_cursor: Arc<AtomicBool>,
     pub units: mpsc::Receiver<Result<AccessUnit>>,
 }
 
@@ -278,6 +307,8 @@ impl Encoder {
         let bitrate_override =
             Arc::new(AtomicU32::new(super::encode_bitrate_override(bitrate_mbps)));
         let capture_bitrate = bitrate_override.clone();
+        let embed_cursor = Arc::new(AtomicBool::new(false));
+        let capture_embed_cursor = embed_cursor.clone();
         let (output, units) = mpsc::channel(2);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         thread::Builder::new()
@@ -292,6 +323,7 @@ impl Encoder {
                     audio_tx,
                     bitrate_mbps,
                     capture_bitrate,
+                    capture_embed_cursor,
                     &mut ready,
                 ) {
                     if let Some(ready_tx) = ready.take() {
@@ -307,6 +339,7 @@ impl Encoder {
         Ok(Self {
             feed,
             bitrate_override,
+            embed_cursor,
             units,
         })
     }
@@ -319,6 +352,10 @@ impl Encoder {
 
     pub fn bitrate_control(&self) -> super::BitrateControl {
         super::BitrateControl::from_raw(self.bitrate_override.clone())
+    }
+
+    pub fn cursor_control(&self) -> super::CursorControl {
+        super::CursorControl::from_raw(self.embed_cursor.clone())
     }
 }
 
@@ -398,11 +435,15 @@ fn attach_audio_handler(stream: &mut SCStream, sender: SyncSender<Vec<i16>>) -> 
     Ok(())
 }
 
-fn build_stream_config(format: Format, with_audio: bool) -> SCStreamConfiguration {
+fn build_stream_config(
+    format: Format,
+    with_audio: bool,
+    shows_cursor: bool,
+) -> SCStreamConfiguration {
     let mut config = SCStreamConfiguration::new()
         .with_width(u32::from(format.width))
         .with_height(u32::from(format.height))
-        .with_shows_cursor(false)
+        .with_shows_cursor(shows_cursor)
         .with_pixel_format(if format.hdr {
             PixelFormat::l10r
         } else {
@@ -488,6 +529,7 @@ fn maybe_refresh_privacy_filter(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture(
     format: Format,
     display_id: u32,
@@ -496,6 +538,7 @@ fn capture(
     audio_tx: Option<SyncSender<Vec<i16>>>,
     bitrate_mbps: Option<u16>,
     bitrate_override: Arc<AtomicU32>,
+    embed_cursor: Arc<AtomicBool>,
     ready: &mut Option<std::sync::mpsc::SyncSender<Result<()>>>,
 ) -> Result<()> {
     ensure!(
@@ -505,33 +548,34 @@ fn capture(
     let (filter, initial_filter_gen) = build_display_content_filter(display_id, true)?;
     let initial_bitrate = super::effective_bitrate(format, bitrate_mbps);
     let mut encoder = HardwareEncoder::new(format, initial_bitrate)?;
+    let initial_shows_cursor = embed_cursor.load(Ordering::Acquire);
 
-    let stream = if let Some(sender) = audio_tx {
-        let config = build_stream_config(format, true);
+    let (stream, stream_has_audio) = if let Some(sender) = audio_tx {
+        let config = build_stream_config(format, true, initial_shows_cursor);
         let mut with_audio_stream = SCStream::new(&filter, &config)?;
         attach_screen_handler(&mut with_audio_stream, feed.clone())?;
         if let Err(error) = attach_audio_handler(&mut with_audio_stream, sender) {
             eprintln!("macOS system audio handler failed; continuing video only: {error}");
         }
         match with_audio_stream.start_capture() {
-            Ok(()) => with_audio_stream,
+            Ok(()) => (with_audio_stream, true),
             Err(error) => {
                 eprintln!(
                     "macOS system audio stream failed to start; retrying video only: {error}"
                 );
-                let video_only = build_stream_config(format, false);
+                let video_only = build_stream_config(format, false, initial_shows_cursor);
                 let mut fallback_stream = SCStream::new(&filter, &video_only)?;
                 attach_screen_handler(&mut fallback_stream, feed.clone())?;
                 fallback_stream.start_capture()?;
-                fallback_stream
+                (fallback_stream, false)
             }
         }
     } else {
-        let config = build_stream_config(format, false);
+        let config = build_stream_config(format, false, initial_shows_cursor);
         let mut video_stream = SCStream::new(&filter, &config)?;
         attach_screen_handler(&mut video_stream, feed.clone())?;
         video_stream.start_capture()?;
-        video_stream
+        (video_stream, false)
     };
 
     if let Some(ready_tx) = ready.take() {
@@ -542,6 +586,9 @@ fn capture(
         &stream,
         display_id,
         initial_filter_gen,
+        stream_has_audio,
+        initial_shows_cursor,
+        &embed_cursor,
         format,
         initial_bitrate,
         &bitrate_override,
@@ -558,6 +605,9 @@ fn send_frames(
     stream: &SCStream,
     display_id: u32,
     initial_filter_gen: u64,
+    stream_has_audio: bool,
+    initial_shows_cursor: bool,
+    embed_cursor: &AtomicBool,
     format: Format,
     initial_bitrate: u32,
     bitrate_override: &AtomicU32,
@@ -572,6 +622,7 @@ fn send_frames(
     let mut recover = true;
     let mut active_bitrate = initial_bitrate;
     let mut applied_filter_gen = initial_filter_gen;
+    let mut applied_shows_cursor = initial_shows_cursor;
     let mut stats = crate::metrics::EncodeStats::new();
     maybe_refresh_privacy_filter(stream, display_id, &mut applied_filter_gen, &mut recover);
     while !output.is_closed() {
@@ -594,6 +645,16 @@ fn send_frames(
                     &mut applied_filter_gen,
                     &mut recover,
                 );
+                let target_shows_cursor = embed_cursor.load(Ordering::Acquire);
+                if target_shows_cursor != applied_shows_cursor {
+                    let cfg = build_stream_config(format, stream_has_audio, target_shows_cursor);
+                    if let Err(err) = stream.update_configuration(&cfg) {
+                        eprintln!("macOS ScreenCaptureKit cursor mode update failed: {err}");
+                    } else {
+                        applied_shows_cursor = target_shows_cursor;
+                        recover = true;
+                    }
+                }
                 let now = Instant::now();
                 if retained.is_some() {
                     if !pacer.should_emit_keepalive(now) {
@@ -612,6 +673,16 @@ fn send_frames(
             }
         };
         maybe_refresh_privacy_filter(stream, display_id, &mut applied_filter_gen, &mut recover);
+        let target_shows_cursor = embed_cursor.load(Ordering::Acquire);
+        if target_shows_cursor != applied_shows_cursor {
+            let cfg = build_stream_config(format, stream_has_audio, target_shows_cursor);
+            if let Err(err) = stream.update_configuration(&cfg) {
+                eprintln!("macOS ScreenCaptureKit cursor mode update failed: {err}");
+            } else {
+                applied_shows_cursor = target_shows_cursor;
+                recover = true;
+            }
+        }
         if output.is_closed() {
             break;
         }

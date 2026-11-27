@@ -16,7 +16,7 @@ use remoters_core::{
     GamepadState, Input, Point,
     network::Pairing,
     session::{
-        ClipboardData, CursorShape, DisplayPreference, SessionAuxiliary, StreamPreference,
+        ClipboardData, CursorUpdate, DisplayPreference, SessionAuxiliary, StreamPreference,
         ViewerSession,
     },
     video::{Codec, ReceivedFrame, nal_units, obu},
@@ -68,7 +68,7 @@ impl FramePacingMode {
 
 pub enum Event {
     Ready(bool),
-    Cursor(CursorShape),
+    Cursor(CursorUpdate),
     Clipboard(ClipboardData),
     Transfer {
         message: String,
@@ -82,6 +82,7 @@ pub enum Event {
 enum Command {
     Input(Input),
     SetBitrate(Option<u16>),
+    SetHostCursorEmbedded(bool),
     Clipboard(ClipboardData),
     SendFiles(Vec<(String, PathBuf)>),
 }
@@ -665,6 +666,10 @@ impl Connection {
             .sink
             .send(Command::SetBitrate(mbps.map(|m| m.clamp(5, 150))));
     }
+
+    pub fn set_host_cursor_embedded(&self, embedded: bool) {
+        let _ = self.sink.send(Command::SetHostCursorEmbedded(embedded));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -790,7 +795,7 @@ async fn run(
 
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_cursor = CursorShape::Arrow;
+    let mut last_cursor: Option<CursorUpdate> = None;
     let loop_result: Result<()> = loop {
         let can_recv_video = decode_queue.has_space();
         tokio::select! {
@@ -806,6 +811,12 @@ async fn run(
                         if let Err(error) = session.set_bitrate_mbps(mbps).await {
                             break Err(error);
                         }
+                    }
+                    Some(Command::SetHostCursorEmbedded(embedded)) => {
+                        let aux = aux_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = aux.send_cursor_mode(embedded).await;
+                        });
                     }
                     Some(Command::Clipboard(data)) => {
                         let aux = aux_tx.clone();
@@ -884,13 +895,13 @@ async fn run(
                         wake.notify_one();
                     }
                     Some(SessionAuxiliary::Cursor(update)) => {
-                        if update.shape != last_cursor {
-                            last_cursor = update.shape;
-                            let _ = events.send(Event::Cursor(update.shape));
+                        if last_cursor.as_ref() != Some(&update) {
+                            last_cursor = Some(update.clone());
+                            let _ = events.send(Event::Cursor(update));
                             wake.notify_one();
                         }
                     }
-                    Some(SessionAuxiliary::FileReceived(_)) => {}
+                    Some(SessionAuxiliary::FileReceived(_) | SessionAuxiliary::HostCursorEmbedded(_)) => {}
                     None => aux_open = false,
                 }
             }

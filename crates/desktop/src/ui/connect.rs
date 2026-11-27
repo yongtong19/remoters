@@ -1,23 +1,24 @@
-use gpui::{Context, Div, FontWeight, div, prelude::*, px, rgb};
+use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px, rgb};
 use gpui_component::{
     Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     input::Input,
     select::Select,
 };
+use remoters_core::session::CodecPreference;
 
-use crate::{Desktop, i18n};
+use crate::{Desktop, i18n, platform::display::ViewerResolution};
 
 use super::{
     theme::{
-        ACCENT, BORDER, INK, MUTED, SURFACE, bitrate_options, codec_options, dynamic_range_options,
-        fps_options, frame_pacing_options,
+        Palette, bitrate_options, codec_options, dynamic_range_options, fps_options,
+        frame_pacing_options,
     },
-    widgets::{card, field, muted, quality_control_row, segmented_control, subtle_chip},
+    widgets::{field, muted, quality_control_row, segmented_control},
 };
 
 impl Desktop {
-    pub(super) fn connect_panel(&self, _narrow: bool, cx: &mut Context<Self>) -> Div {
+    pub(super) fn connect_panel(&self, _narrow: bool, p: Palette, cx: &mut Context<Self>) -> Div {
         let s = i18n::tr();
         let selected_address = self.address.read(cx).value().trim().to_string();
         let selected_host = self
@@ -25,223 +26,349 @@ impl Desktop {
             .iter()
             .find(|host| host.address.to_string() == selected_address);
 
-        let form_card = card()
+        let form = div()
             .w_full()
-            .max_w(px(760.))
-            .p_0()
-            .overflow_hidden()
-            .when_some(selected_host, |card_el, host| {
-                card_el.child(
-                    div()
-                        .px_5()
-                        .py_3()
-                        .border_b_1()
-                        .border_color(rgb(BORDER))
-                        .bg(rgb(SURFACE))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_3()
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .text_size(px(14.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(rgb(INK))
-                                        .truncate()
-                                        .child(host.host_name.clone()),
-                                )
-                                .child(
-                                    div().text_xs().text_color(rgb(MUTED)).truncate().child(
-                                        format!("{} · {}", host.platform, host.display_label),
-                                    ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap_2()
-                                .when(host.view_only, |row| row.child(subtle_chip(s.view_only)))
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .font_family("monospace")
-                                        .text_color(rgb(ACCENT))
-                                        .child(host.address.to_string()),
-                                ),
-                        ),
-                )
-            })
+            .max_w(px(460.))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
             .child(
                 div()
-                    .p_5()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(20.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.ink))
+                            .child(
+                                selected_host
+                                    .map(|host| host.host_name.clone())
+                                    .unwrap_or_else(|| s.title_connect_to_device.to_string()),
+                            ),
+                    )
+                    .when_some(selected_host, |header, host| {
+                        let meta = if host.view_only {
+                            format!("{} · {} · {}", host.platform, host.address, s.view_only)
+                        } else {
+                            format!("{} · {}", host.platform, host.address)
+                        };
+                        header.child(
+                            div()
+                                .text_xs()
+                                .font_family("monospace")
+                                .text_color(rgb(p.muted))
+                                .truncate()
+                                .child(meta),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.))
                     .child(field(
                         s.host_address,
-                        Input::new(&self.address).large().w_full(),
+                        Input::new(&self.address)
+                            .h(px(30.))
+                            .max_w(px(240.))
+                            .text_size(px(13.))
+                            .w_full()
+                            .bg(rgb(p.input_bg)),
+                        p,
                     ))
                     .child(field(
                         s.pairing_code,
-                        Input::new(&self.code).large().w_full(),
-                    ))
-                    .child(field(
-                        s.display_resolution,
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(Select::new(&self.viewer_resolution).large().w_full())
-                            .child(muted(s.display_resolution_hint)),
-                    ))
-                    .child(field(s.stream_quality, self.connect_quality_block(cx)))
-                    .children(self.notice())
+                        Input::new(&self.code)
+                            .h(px(30.))
+                            .max_w(px(360.))
+                            .text_size(px(13.))
+                            .w_full()
+                            .bg(rgb(p.input_bg)),
+                        p,
+                    )),
+            )
+            .children(self.notice(p))
+            .child(
+                div()
+                    .pt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_start()
                     .child(
-                        div()
-                            .pt_1()
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .gap_2()
+                        Button::new("connect")
+                            .primary()
+                            .small()
+                            .h(px(30.))
+                            .px(px(14.))
                             .child(
-                                Button::new("connect")
-                                    .primary()
-                                    .px_5()
-                                    .icon(IconName::ArrowRight)
-                                    .label(s.connect_btn)
-                                    .on_click(cx.listener(|desktop, _, window, cx| {
-                                        desktop.connect(window, cx)
-                                    })),
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(s.connect_btn),
+                            )
+                            .on_click(
+                                cx.listener(|desktop, _, window, cx| desktop.connect(window, cx)),
                             ),
                     ),
             )
             .child(
                 div()
-                    .px_5()
-                    .py_3()
+                    .pt(px(16.))
                     .border_t_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(SURFACE))
+                    .border_color(rgb(p.border))
+                    .child(self.advanced_stream_options("connect", p, cx)),
+            );
+
+        div().w_full().flex().flex_col().child(form)
+    }
+
+    pub(crate) fn advanced_stream_options(
+        &self,
+        id_prefix: &'static str,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let s = i18n::tr();
+        let open = self.advanced_options_open;
+        let summary = self.advanced_options_summary(cx);
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(format!("{id_prefix}-advanced-toggle")))
+                    .w_full()
+                    .cursor_pointer()
+                    .py(px(4.))
                     .flex()
-                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap_3()
-                    .child(feature_item(IconName::Copy, s.feature_clipboard))
-                    .child(feature_item(IconName::FolderOpen, s.feature_drag_downloads))
-                    .child(feature_item(IconName::Maximize, s.feature_adaptive_display))
-                    .child(feature_item(IconName::Globe, s.feature_lan_vpn)),
-            );
-
-        div().w_full().flex().flex_col().gap_5().child(form_card)
+                    .on_click(cx.listener(|desktop, _, _, cx| {
+                        desktop.advanced_options_open = !desktop.advanced_options_open;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(if open { p.ink } else { p.muted }))
+                                    .child(s.advanced_options),
+                            )
+                            .child(
+                                Icon::new(if open {
+                                    IconName::ChevronUp
+                                } else {
+                                    IconName::ChevronDown
+                                })
+                                .size(px(12.))
+                                .text_color(rgb(p.subtle)),
+                            ),
+                    )
+                    .when(!open, |row| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_right()
+                                .text_xs()
+                                .text_color(rgb(p.subtle))
+                                .truncate()
+                                .child(summary),
+                        )
+                    }),
+            )
+            .when(open, |container| {
+                container.child(
+                    div()
+                        .w_full()
+                        .pt(px(14.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(field(
+                            s.display_resolution,
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    Select::new(&self.viewer_resolution)
+                                        .h(px(30.))
+                                        .max_w(px(300.))
+                                        .text_size(px(13.))
+                                        .w_full()
+                                        .bg(rgb(p.input_bg)),
+                                )
+                                .child(muted(s.display_resolution_hint, p)),
+                            p,
+                        ))
+                        .child(field(
+                            s.stream_quality,
+                            self.connect_quality_block(id_prefix, p, cx),
+                            p,
+                        )),
+                )
+            })
     }
 
-    fn connect_quality_block(&self, cx: &mut Context<Self>) -> Div {
+    fn advanced_options_summary(&self, cx: &Context<Self>) -> String {
+        let s = i18n::tr();
+        let resolution = match self
+            .viewer_resolution
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or(ViewerResolution::MatchLocal)
+        {
+            ViewerResolution::MatchLocal => s.match_this_display.to_string(),
+            ViewerResolution::Fixed(spec) => format!("{}×{}", spec.width, spec.height),
+            ViewerResolution::HostDefault => s.host_default.to_string(),
+        };
+        let codec = match self.codec_preference {
+            CodecPreference::Auto => s.opt_auto,
+            CodecPreference::Av1 => "AV1",
+            CodecPreference::Hevc => "HEVC",
+            CodecPreference::H264 => "H.264",
+        };
+        let mut parts = vec![resolution, codec.to_string()];
+        if self.hdr_enabled {
+            parts.push("HDR".to_string());
+        }
+        if let Some(fps) = self.fps_cap {
+            parts.push(format!("{fps} Hz"));
+        }
+        if let Some(mbps) = self.bitrate_mbps {
+            parts.push(format!("{mbps} Mbps"));
+        }
+        parts.join(" · ")
+    }
+
+    fn connect_quality_block(
+        &self,
+        id_prefix: &'static str,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let s = i18n::tr();
         let codecs = codec_options();
         let dynamic_ranges = dynamic_range_options();
         let fps = fps_options();
         let bitrates = bitrate_options();
         let pacings = frame_pacing_options();
+        let (codec_id, hdr_id, fps_id, bitrate_id, pacing_id) = if id_prefix == "device" {
+            (
+                "device-codec",
+                "device-hdr",
+                "device-fps",
+                "device-bitrate",
+                "device-pacing",
+            )
+        } else {
+            (
+                "connect-codec",
+                "connect-hdr",
+                "connect-fps",
+                "connect-bitrate",
+                "connect-pacing",
+            )
+        };
         div()
             .w_full()
-            .rounded(px(10.))
-            .bg(rgb(SURFACE))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .px_3()
-            .py(px(10.))
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(10.))
             .child(quality_control_row(
                 s.codec,
                 segmented_control(
-                    "connect-codec",
+                    codec_id,
                     &codecs,
                     self.codec_preference,
                     false,
+                    p,
                     |desktop, next, _, cx| {
                         desktop.codec_preference = next;
                         cx.notify();
                     },
                     cx,
                 ),
+                p,
             ))
             .child(quality_control_row(
                 s.dynamic_range,
                 segmented_control(
-                    "connect-hdr",
+                    hdr_id,
                     &dynamic_ranges,
                     self.hdr_enabled,
                     false,
+                    p,
                     |desktop, next, _, cx| {
                         desktop.hdr_enabled = next;
                         cx.notify();
                     },
                     cx,
                 ),
+                p,
             ))
             .child(quality_control_row(
                 s.frame_rate,
                 segmented_control(
-                    "connect-fps",
+                    fps_id,
                     &fps,
                     self.fps_cap,
                     false,
+                    p,
                     |desktop, next, _, cx| {
                         desktop.fps_cap = next;
                         cx.notify();
                     },
                     cx,
                 ),
+                p,
             ))
             .child(quality_control_row(
                 s.bitrate,
                 segmented_control(
-                    "connect-bitrate",
+                    bitrate_id,
                     &bitrates,
                     self.bitrate_mbps,
                     false,
+                    p,
                     |desktop, next, _, cx| {
                         desktop.bitrate_mbps = next;
                         cx.notify();
                     },
                     cx,
                 ),
+                p,
             ))
             .child(quality_control_row(
                 s.frame_pacing,
                 segmented_control(
-                    "connect-pacing",
+                    pacing_id,
                     &pacings,
                     self.frame_pacing,
                     false,
+                    p,
                     |desktop, next, _, cx| {
                         desktop.frame_pacing = next;
                         cx.notify();
                     },
                     cx,
                 ),
+                p,
             ))
     }
-}
-
-fn feature_item(icon: IconName, label: &str) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_1()
-        .text_xs()
-        .text_color(rgb(MUTED))
-        .child(Icon::new(icon).size(px(13.)).text_color(rgb(MUTED)))
-        .child(label.to_string())
 }

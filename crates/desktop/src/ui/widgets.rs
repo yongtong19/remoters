@@ -2,38 +2,27 @@ use gpui::{Context, Div, FontWeight, Window, div, prelude::*, px, rgb, rgba};
 
 use crate::{Desktop, metrics::SessionTelemetry};
 
-use super::theme::{
-    ACCENT, ACCENT_LIGHT, BORDER, CANVAS, DANGER, INK, MUTED, ONLINE, SIDEBAR, SUBTLE, SURFACE,
-};
+use super::theme::{Palette, SESSION_ACCENT, SESSION_INK};
 
 impl Desktop {
-    pub(crate) fn notice(&self) -> Option<Div> {
+    pub(crate) fn notice(&self, p: Palette) -> Option<Div> {
         self.status.as_ref().map(|(message, error)| {
             div()
                 .w_full()
-                .rounded(px(9.))
+                .rounded(px(8.))
                 .px_3()
                 .py_2()
                 .text_size(px(13.))
-                .bg(rgb(if *error { 0xFFECEA } else { ACCENT_LIGHT }))
-                .text_color(rgb(if *error { DANGER } else { ACCENT }))
+                .bg(rgb(if *error { p.danger_light } else { p.surface }))
+                .border_1()
+                .border_color(rgb(if *error { p.danger_border() } else { p.border }))
+                .text_color(rgb(if *error { p.danger } else { p.ink }))
                 .child(message.clone())
         })
     }
 }
 
-pub(crate) fn platform_letter(platform: &str) -> &'static str {
-    let lower = platform.to_ascii_lowercase();
-    if lower.contains("win") {
-        "W"
-    } else if lower.contains("mac") {
-        "M"
-    } else {
-        "L"
-    }
-}
-
-pub(super) fn quality_control_row(label: &str, control: Div) -> Div {
+pub(super) fn quality_control_row(label: &str, control: Div, p: Palette) -> Div {
     div()
         .w_full()
         .flex()
@@ -45,7 +34,7 @@ pub(super) fn quality_control_row(label: &str, control: Div) -> Div {
             div()
                 .text_xs()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(INK))
+                .text_color(rgb(p.muted))
                 .child(label.to_string()),
         )
         .child(control)
@@ -56,15 +45,62 @@ pub(super) fn segmented_control<T: Copy + Eq + 'static>(
     options: &[(&'static str, T)],
     selected: T,
     compact: bool,
+    p: Palette,
+    on_select: impl Fn(&mut Desktop, T, &mut Window, &mut Context<Desktop>) + Clone + 'static,
+    cx: &mut Context<Desktop>,
+) -> Div {
+    segmented_control_inner(
+        id_prefix,
+        options,
+        selected,
+        compact,
+        Some(p),
+        on_select,
+        cx,
+    )
+}
+
+pub(super) fn segmented_control_themed<T: Copy + Eq + 'static>(
+    id_prefix: &'static str,
+    options: &[(&'static str, T)],
+    selected: T,
+    compact: bool,
+    dark_hud: bool,
+    on_select: impl Fn(&mut Desktop, T, &mut Window, &mut Context<Desktop>) + Clone + 'static,
+    cx: &mut Context<Desktop>,
+) -> Div {
+    segmented_control_inner(
+        id_prefix,
+        options,
+        selected,
+        compact,
+        (!dark_hud).then_some(Palette::LIGHT),
+        on_select,
+        cx,
+    )
+}
+
+fn segmented_control_inner<T: Copy + Eq + 'static>(
+    id_prefix: &'static str,
+    options: &[(&'static str, T)],
+    selected: T,
+    compact: bool,
+    palette: Option<Palette>,
     on_select: impl Fn(&mut Desktop, T, &mut Window, &mut Context<Desktop>) + Clone + 'static,
     cx: &mut Context<Desktop>,
 ) -> Div {
     let mut track = div()
         .p(px(2.))
         .rounded(px(8.))
-        .bg(rgb(SIDEBAR))
+        .bg(match palette {
+            Some(p) => rgb(p.surface).into(),
+            None => rgba(0x0A0C10B0),
+        })
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(match palette {
+            Some(p) => rgb(p.border).into(),
+            None => rgba(0xFFFFFF18),
+        })
         .flex()
         .items_center()
         .gap(px(2.));
@@ -81,7 +117,7 @@ pub(super) fn segmented_control<T: Copy + Eq + 'static>(
             .id((id_prefix, index))
             .cursor_pointer()
             .rounded(px(6.))
-            .py(px(if compact { 4. } else { 5. }))
+            .py(px(if compact { 4. } else { 4. }))
             .px(px(if compact {
                 if wide_last { 8. } else { 4. }
             } else {
@@ -96,17 +132,36 @@ pub(super) fn segmented_control<T: Copy + Eq + 'static>(
             } else {
                 FontWeight::MEDIUM
             })
-            .text_color(rgb(if active { ACCENT } else { MUTED }))
-            .when(active, |el| {
-                el.bg(rgb(CANVAS))
+            .text_color(match palette {
+                Some(p) => rgb(if active { p.ink } else { p.muted }).into(),
+                None => {
+                    if active {
+                        rgb(SESSION_INK).into()
+                    } else {
+                        rgba(0xFFFFFF99)
+                    }
+                }
+            })
+            .when(active, |el| match palette {
+                Some(p) => el
+                    .bg(rgb(p.canvas))
                     .border_1()
-                    .border_color(rgb(BORDER))
-                    .shadow_xs()
+                    .border_color(rgb(p.border))
+                    .shadow_xs(),
+                None => el
+                    .bg(rgb(SESSION_ACCENT))
+                    .border_1()
+                    .border_color(rgb(SESSION_ACCENT)),
             })
             .when(!active, |el| {
                 el.border_1()
                     .border_color(rgba(0x00000000))
-                    .hover(|style| style.text_color(rgb(INK)))
+                    .hover(move |style| {
+                        style.text_color(match palette {
+                            Some(p) => rgb(p.ink),
+                            None => rgb(SESSION_INK),
+                        })
+                    })
             })
             .on_click(cx.listener(move |desktop, _, window, cx| {
                 callback(desktop, value, window, cx);
@@ -165,27 +220,14 @@ pub(crate) fn quality_mode_label(stats: &SessionTelemetry) -> String {
     }
 }
 
-pub(crate) fn card() -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .min_w_0()
-        .rounded(px(14.))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .bg(rgb(CANVAS))
-        .shadow_xs()
-        .p_5()
-}
-
-pub(crate) fn muted(message: impl Into<gpui::SharedString>) -> Div {
+pub(crate) fn muted(message: impl Into<gpui::SharedString>, p: Palette) -> Div {
     div()
         .text_size(px(12.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(p.muted))
         .child(message.into())
 }
 
-pub(crate) fn field(label: &str, element: impl IntoElement) -> Div {
+pub(crate) fn field(label: &str, element: impl IntoElement, p: Palette) -> Div {
     div()
         .flex()
         .flex_col()
@@ -194,49 +236,12 @@ pub(crate) fn field(label: &str, element: impl IntoElement) -> Div {
         .w_full()
         .child(
             div()
-                .text_size(px(13.))
+                .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(INK))
+                .text_color(rgb(p.muted))
                 .child(label.to_string()),
         )
         .child(element)
-}
-
-pub(crate) fn status_capsule(label: &str, online: bool) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .rounded_full()
-        .py(px(3.))
-        .px(px(9.))
-        .bg(rgb(if online { INK } else { SIDEBAR }))
-        .border_1()
-        .border_color(rgb(if online { INK } else { BORDER }))
-        .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(if online { CANVAS } else { MUTED }))
-        .child(
-            div()
-                .size(px(6.))
-                .rounded_full()
-                .bg(rgb(if online { ONLINE } else { SUBTLE })),
-        )
-        .child(label.to_string())
-}
-
-pub(crate) fn subtle_chip(label: &str) -> Div {
-    div()
-        .rounded_full()
-        .px(px(9.))
-        .py(px(3.))
-        .bg(rgb(SURFACE))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(MUTED))
-        .child(label.to_string())
 }
 
 pub(super) fn monitor_mark(width: f32, height: f32, tint: u32) -> Div {

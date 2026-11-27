@@ -7,42 +7,37 @@ use gpui_component::{
 
 use crate::{
     Desktop, i18n,
-    ui::{
-        BORDER, CANVAS, DANGER, INK, MUTED, SIDEBAR, SIDEBAR_ACTIVE, SURFACE, card, field, muted,
-    },
+    ui::{Palette, field, muted},
 };
 
 use super::state::{AccountSelection, AuthMode};
 
 impl Desktop {
-    pub(super) fn account_auth_panel(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn account_auth_panel(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let s = i18n::tr();
         let is_register = self.account.auth_mode == AuthMode::Register;
         let busy = self.account.auth_busy;
 
         let sign_in_tab = ButtonCustomVariant::new(cx)
-            .color(rgb(if !is_register { CANVAS } else { SURFACE }).into())
-            .foreground(rgb(if !is_register { INK } else { MUTED }).into())
-            .hover(rgb(CANVAS).into())
-            .active(rgb(SIDEBAR_ACTIVE).into());
+            .color(rgb(if !is_register { p.canvas } else { p.surface }).into())
+            .foreground(rgb(if !is_register { p.ink } else { p.muted }).into())
+            .hover(rgb(p.canvas).into())
+            .active(rgb(p.surface_active).into());
         let register_tab = ButtonCustomVariant::new(cx)
-            .color(rgb(if is_register { CANVAS } else { SURFACE }).into())
-            .foreground(rgb(if is_register { INK } else { MUTED }).into())
-            .hover(rgb(CANVAS).into())
-            .active(rgb(SIDEBAR_ACTIVE).into());
+            .color(rgb(if is_register { p.canvas } else { p.surface }).into())
+            .foreground(rgb(if is_register { p.ink } else { p.muted }).into())
+            .hover(rgb(p.canvas).into())
+            .active(rgb(p.surface_active).into());
 
-        let form_card = card()
+        let form = div()
             .w_full()
-            .max_w(px(640.))
-            .p_0()
-            .overflow_hidden()
+            .max_w(px(340.))
+            .mx_auto()
+            .flex()
+            .flex_col()
+            .gap(px(20.))
             .child(
                 div()
-                    .px_5()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(SURFACE))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -53,31 +48,31 @@ impl Desktop {
                             .flex_1()
                             .flex()
                             .flex_col()
-                            .gap(px(2.))
+                            .gap(px(4.))
                             .child(
                                 div()
-                                    .text_size(px(14.))
+                                    .text_size(px(20.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(INK))
+                                    .text_color(rgb(p.ink))
                                     .child(if is_register {
                                         s.create_account
                                     } else {
                                         s.sign_in
                                     }),
                             )
-                            .child(muted(s.auth_subtitle)),
+                            .child(muted(s.auth_subtitle, p)),
                     )
                     .child(
                         div()
                             .flex_none()
-                            .p(px(3.))
-                            .rounded(px(9.))
-                            .bg(rgb(SIDEBAR))
+                            .p(px(2.))
+                            .rounded(px(8.))
+                            .bg(rgb(p.surface))
                             .border_1()
-                            .border_color(rgb(BORDER))
+                            .border_color(rgb(p.border))
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap(px(2.))
                             .child(
                                 Button::new("auth-mode-signin")
                                     .custom(sign_in_tab)
@@ -106,22 +101,36 @@ impl Desktop {
             )
             .child(
                 div()
-                    .p_5()
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap(px(14.))
                     .child(field(
                         s.server_url,
-                        Input::new(&self.account.server_url).large().w_full(),
+                        Input::new(&self.account.server_url)
+                            .h(px(30.))
+                            .text_size(px(13.))
+                            .w_full()
+                            .bg(rgb(p.input_bg)),
+                        p,
                     ))
                     .child(field(
                         s.username,
-                        Input::new(&self.account.username).large().w_full(),
+                        Input::new(&self.account.username)
+                            .h(px(30.))
+                            .text_size(px(13.))
+                            .w_full()
+                            .bg(rgb(p.input_bg)),
+                        p,
                     ))
                     .when(is_register, |form| {
                         form.child(field(
                             s.display_name,
-                            Input::new(&self.account.display_name).large().w_full(),
+                            Input::new(&self.account.display_name)
+                                .h(px(30.))
+                                .text_size(px(13.))
+                                .w_full()
+                                .bg(rgb(p.input_bg)),
+                            p,
                         ))
                     })
                     .child(field(
@@ -131,10 +140,13 @@ impl Desktop {
                             .items_center()
                             .gap_2()
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .child(Input::new(&self.account.password).large().w_full()),
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.account.password)
+                                        .h(px(30.))
+                                        .text_size(px(13.))
+                                        .w_full()
+                                        .bg(rgb(p.input_bg)),
+                                ),
                             )
                             .child(
                                 Button::new("auth-toggle-password")
@@ -154,30 +166,36 @@ impl Desktop {
                                         cx.notify();
                                     })),
                             ),
+                        p,
                     ))
                     .when_some(self.account.auth_error.as_ref(), |form, error| {
                         form.child(
                             div()
                                 .w_full()
-                                .rounded(px(9.))
+                                .rounded(px(8.))
                                 .px_3()
                                 .py_2()
                                 .text_size(px(13.))
-                                .bg(rgb(0xFFECEA))
-                                .text_color(rgb(DANGER))
+                                .bg(rgb(p.danger_light))
+                                .border_1()
+                                .border_color(rgb(p.danger_border()))
+                                .text_color(rgb(p.danger))
                                 .child(error.clone()),
                         )
                     })
                     .child(
                         div()
-                            .pt_1()
+                            .pt(px(4.))
                             .flex()
                             .items_center()
                             .justify_end()
                             .gap_2()
                             .child(
                                 Button::new("auth-cancel")
-                                    .label(s.cancel)
+                                    .ghost()
+                                    .small()
+                                    .h(px(30.))
+                                    .child(div().text_size(px(13.)).child(s.cancel))
                                     .disabled(busy)
                                     .on_click(cx.listener(|desktop, _, _, cx| {
                                         desktop.account.selection = AccountSelection::None;
@@ -188,24 +206,27 @@ impl Desktop {
                             .child(
                                 Button::new("auth-submit")
                                     .primary()
-                                    .px_5()
+                                    .small()
+                                    .h(px(30.))
+                                    .px(px(14.))
                                     .disabled(busy)
-                                    .icon(if busy {
-                                        IconName::LoaderCircle
-                                    } else {
-                                        IconName::ArrowRight
-                                    })
-                                    .label(if busy {
-                                        if is_register {
-                                            s.creating_account
-                                        } else {
-                                            s.signing_in
-                                        }
-                                    } else if is_register {
-                                        s.create_account
-                                    } else {
-                                        s.sign_in
-                                    })
+                                    .when(busy, |btn| btn.icon(IconName::LoaderCircle))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(if busy {
+                                                if is_register {
+                                                    s.creating_account
+                                                } else {
+                                                    s.signing_in
+                                                }
+                                            } else if is_register {
+                                                s.create_account
+                                            } else {
+                                                s.sign_in
+                                            }),
+                                    )
                                     .on_click(cx.listener(|desktop, _, _, cx| {
                                         desktop.account.submit_auth(cx);
                                     })),
@@ -213,6 +234,6 @@ impl Desktop {
                     ),
             );
 
-        div().w_full().flex().flex_col().gap_4().child(form_card)
+        div().w_full().flex().flex_col().child(form)
     }
 }

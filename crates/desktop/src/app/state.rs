@@ -77,15 +77,30 @@ pub(crate) struct SessionReconnectParams {
     pub(crate) fps_cap: Option<u16>,
 }
 
+#[derive(Clone)]
+pub(crate) struct CustomCursorRender {
+    pub(crate) image: Arc<gpui::RenderImage>,
+    pub(crate) width: u16,
+    pub(crate) height: u16,
+    pub(crate) hotspot_x: u16,
+    pub(crate) hotspot_y: u16,
+}
+
 pub(crate) struct Viewer {
     pub(crate) address: SocketAddrV4,
     pub(crate) connection: viewer::Connection,
     pub(crate) can_control: bool,
     pub(crate) auto_control_armed: bool,
+    pub(crate) paused_by_user: bool,
+    pub(crate) blur_suspended: bool,
     pub(crate) frame: Option<platform::VideoFrame>,
     pub(crate) remote_cursor: CursorShape,
+    pub(crate) remote_cursor_image: Option<CustomCursorRender>,
+    pub(crate) host_cursor_mode: bool,
+    pub(crate) local_cursor_pos: Option<gpui::Point<gpui::Pixels>>,
     pub(crate) audio_muted: bool,
     pub(crate) quality_expanded: bool,
+    pub(crate) sessions_expanded: bool,
     pub(crate) resolution: ViewerResolution,
     pub(crate) fps_cap: Option<u16>,
     pub(crate) active_bitrate_mbps: Option<u16>,
@@ -98,6 +113,10 @@ pub(crate) struct Viewer {
     pub(crate) stats_hud_open: bool,
     pub(crate) menu_pos: Option<(f32, f32)>,
     pub(crate) menu_drag: Option<MenuDrag>,
+    pub(crate) pill_hovered: bool,
+    pub(crate) pill_active_at: Instant,
+    pub(crate) pill_dimmed: bool,
+    pub(crate) control_bar_hidden: bool,
 }
 
 pub(crate) struct SessionTab {
@@ -155,11 +174,14 @@ pub(crate) struct Desktop {
     pub(crate) screen_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) pressed_buttons: HashSet<Button>,
     pub(crate) modifiers: [bool; 4],
+    pub(crate) platform_chord_keys: HashSet<u16>,
     pub(crate) last_sent_move: Option<Point>,
     pub(crate) last_clipboard_hash: Option<u64>,
     pub(crate) status: Option<(String, bool)>,
     pub(crate) reveal: bool,
     pub(crate) locale_menu_open: bool,
+    pub(crate) advanced_options_open: bool,
+    pub(crate) fullscreen_bar_revealed: bool,
     pub(crate) account: AccountState,
     pub(crate) wake: Arc<Notify>,
 }
@@ -234,8 +256,31 @@ impl Desktop {
             .map(DiscoveryScanner::hosts)
             .unwrap_or_default();
         cx.observe_window_activation(window, |desktop, window, cx| {
-            if desktop.is_controlling() && !window.is_window_active() {
-                desktop.release(window, cx);
+            if !window.is_window_active() {
+                if desktop.is_controlling() {
+                    desktop.suspend_for_blur(window, cx);
+                }
+            } else {
+                let mut restored = false;
+                if let Some(tab) = desktop.active_session_mut()
+                    && tab.closed_notice.is_none()
+                    && should_restore_control_on_focus(
+                        tab.viewer.can_control,
+                        tab.viewer.paused_by_user,
+                        tab.viewer.blur_suspended,
+                        tab.viewer.auto_control_armed,
+                    )
+                {
+                    tab.viewer.controlling = true;
+                    tab.viewer.blur_suspended = false;
+                    tab.viewer.auto_control_armed = false;
+                    restored = true;
+                }
+                if restored {
+                    window.focus(&desktop.remote_focus);
+                    cx.notify();
+                }
+                desktop.sync_clipboard(cx);
             }
         })
         .detach();
@@ -275,12 +320,24 @@ impl Desktop {
                             }
                         }
                     }
-                    if ticks.is_multiple_of(3)
-                        && let Some(tab) = desktop.active_session_mut()
-                        && (tab.viewer.session_menu_open || tab.viewer.stats_hud_open)
-                    {
-                        tab.viewer.telemetry = tab.viewer.connection.telemetry();
-                        changed = true;
+                    if let Some(tab) = desktop.active_session_mut() {
+                        if tab.closed_notice.is_none()
+                            && !tab.viewer.control_bar_hidden
+                            && !tab.viewer.session_menu_open
+                            && !tab.viewer.pill_hovered
+                            && tab.viewer.menu_drag.is_none()
+                            && !tab.viewer.pill_dimmed
+                            && tab.viewer.pill_active_at.elapsed() >= Duration::from_millis(2500)
+                        {
+                            tab.viewer.pill_dimmed = true;
+                            changed = true;
+                        }
+                        if ticks.is_multiple_of(3)
+                            && (tab.viewer.session_menu_open || tab.viewer.stats_hud_open)
+                        {
+                            tab.viewer.telemetry = tab.viewer.connection.telemetry();
+                            changed = true;
+                        }
                     }
                     if ticks.is_multiple_of(3)
                         && desktop.active_tab == ActiveTab::Home
@@ -334,11 +391,14 @@ impl Desktop {
             screen_bounds: Default::default(),
             pressed_buttons: HashSet::new(),
             modifiers: [false; 4],
+            platform_chord_keys: HashSet::new(),
             last_sent_move: None,
             last_clipboard_hash: None,
             status: None,
             reveal: false,
             locale_menu_open: false,
+            advanced_options_open: false,
+            fullscreen_bar_revealed: false,
             account,
             wake,
         };
@@ -531,6 +591,15 @@ pub(crate) fn privacy_screen_status_label(
     })
 }
 
+pub(crate) fn should_restore_control_on_focus(
+    can_control: bool,
+    paused_by_user: bool,
+    blur_suspended: bool,
+    auto_control_armed: bool,
+) -> bool {
+    can_control && !paused_by_user && (blur_suspended || auto_control_armed)
+}
+
 pub(crate) fn update_reconnect_params(
     params: &mut SessionReconnectParams,
     next_resolution: Option<ViewerResolution>,
@@ -599,7 +668,7 @@ mod tests {
         ActiveTab, SessionReconnectParams, build_reconnect_stream_preference,
         build_stream_preference, effective_audio_muted, find_live_session_by_target,
         next_active_tab_after_close, privacy_screen_status_label, session_target_key,
-        update_reconnect_params,
+        should_restore_control_on_focus, update_reconnect_params,
     };
     use crate::{
         i18n::{Locale, with_locale_for_test},
@@ -878,5 +947,18 @@ mod tests {
 
         // Closed active tab stays muted.
         assert!(effective_audio_muted(3, false, true, ActiveTab::Session(3)));
+    }
+
+    #[test]
+    fn focus_restore_respects_user_pause_vs_blur_suspension() {
+        // Suspended by window blur -> refocusing restores control.
+        assert!(should_restore_control_on_focus(true, false, true, false));
+        // Initial connect auto-control armed -> refocusing restores control.
+        assert!(should_restore_control_on_focus(true, false, false, true));
+        // Explicitly paused by user (Ctrl+Alt+Esc or Release input) -> stays paused on refocus.
+        assert!(!should_restore_control_on_focus(true, true, false, false));
+        assert!(!should_restore_control_on_focus(true, true, true, true));
+        // View-only viewer never restores control.
+        assert!(!should_restore_control_on_focus(false, false, true, true));
     }
 }

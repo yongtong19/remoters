@@ -3,17 +3,18 @@ use gpui::{
     point, prelude::*, px, rgb, rgba, size,
 };
 use gpui_component::{
-    IconName,
-    button::{Button, ButtonVariants},
+    Icon, IconName,
+    button::{Button, ButtonCustomVariant, ButtonVariants},
 };
 use remoters_core::session::CursorShape;
 
-use crate::{Desktop, SessionTab, i18n};
+use crate::{ActiveTab, Desktop, SessionTab, i18n};
 
 use super::{
     session_overlays::stats_hud,
     theme::{
-        ACCENT, CONTROL_MARGIN, DANGER, INK, PILL_H, PILL_W, SESSION_BACKGROUND, SUBTLE, TITLEBAR_H,
+        CONTROL_MARGIN, FULLSCREEN_BAR_H, PILL_H, PILL_W, SESSION_ACCENT, SESSION_BACKGROUND,
+        SESSION_DANGER, SESSION_INK, SESSION_SUBTLE, TITLEBAR_H,
     },
     widgets::monitor_mark,
 };
@@ -43,6 +44,7 @@ impl Desktop {
             viewer.menu_pos,
             panel_w,
             panel_h,
+            viewer.sessions_expanded,
             viewer.stats_section_open,
             viewer.quality_expanded,
         );
@@ -57,38 +59,54 @@ impl Desktop {
             .relative()
             .flex()
             .bg(rgb(SESSION_BACKGROUND))
-            .text_color(rgb(INK))
+            .text_color(rgb(SESSION_INK))
             .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
-                style.border_2().border_color(rgb(ACCENT))
+                style.border_2().border_color(rgb(SESSION_ACCENT))
             })
             .on_drop(cx.listener(|desktop, paths: &gpui::ExternalPaths, _, cx| {
                 desktop.drop_files(paths, cx)
             }))
             .on_mouse_move(
                 cx.listener(move |desktop, event: &gpui::MouseMoveEvent, _, cx| {
-                    let Some(viewer) = desktop.active_viewer_mut() else {
+                    if let Some(viewer) = desktop.active_viewer_mut()
+                        && let Some(mut drag) = viewer.menu_drag
+                    {
+                        let dx = f32::from(event.position.x) - drag.pointer_start.0;
+                        let dy = f32::from(event.position.y) - drag.pointer_start.1;
+                        if !drag.moved && (dx * dx + dy * dy) >= 16.0 {
+                            drag.moved = true;
+                            viewer.session_menu_open = false;
+                        }
+                        if drag.moved {
+                            viewer.menu_pos = Some(clamp_control_pos(
+                                drag.origin_start.0 + dx,
+                                drag.origin_start.1 + dy,
+                                panel_w,
+                                panel_h,
+                            ));
+                        }
+                        viewer.pill_active_at = std::time::Instant::now();
+                        viewer.pill_dimmed = false;
+                        viewer.menu_drag = Some(drag);
+                        cx.stop_propagation();
+                        cx.notify();
                         return;
-                    };
-                    let Some(mut drag) = viewer.menu_drag else {
+                    }
+                    if !fullscreen {
+                        if desktop.fullscreen_bar_revealed {
+                            desktop.fullscreen_bar_revealed = false;
+                            cx.notify();
+                        }
                         return;
-                    };
-                    let dx = f32::from(event.position.x) - drag.pointer_start.0;
-                    let dy = f32::from(event.position.y) - drag.pointer_start.1;
-                    if !drag.moved && (dx * dx + dy * dy) >= 16.0 {
-                        drag.moved = true;
-                        viewer.session_menu_open = false;
                     }
-                    if drag.moved {
-                        viewer.menu_pos = Some(clamp_control_pos(
-                            drag.origin_start.0 + dx,
-                            drag.origin_start.1 + dy,
-                            panel_w,
-                            panel_h,
-                        ));
+                    let y = f32::from(event.position.y);
+                    if !desktop.fullscreen_bar_revealed && y <= 8.0 {
+                        desktop.fullscreen_bar_revealed = true;
+                        cx.notify();
+                    } else if desktop.fullscreen_bar_revealed && y > 52.0 {
+                        desktop.fullscreen_bar_revealed = false;
+                        cx.notify();
                     }
-                    viewer.menu_drag = Some(drag);
-                    cx.stop_propagation();
-                    cx.notify();
                 }),
             )
             .on_mouse_up(
@@ -115,7 +133,11 @@ impl Desktop {
                     .child(monitor_mark(
                         28.,
                         18.,
-                        if *is_error { DANGER } else { SUBTLE },
+                        if *is_error {
+                            SESSION_DANGER
+                        } else {
+                            SESSION_SUBTLE
+                        },
                     ))
                     .child(
                         div()
@@ -129,12 +151,22 @@ impl Desktop {
                             .max_w(px(440.))
                             .text_xs()
                             .text_center()
-                            .text_color(rgb(if *is_error { DANGER } else { SUBTLE }))
+                            .text_color(rgb(if *is_error {
+                                SESSION_DANGER
+                            } else {
+                                SESSION_SUBTLE
+                            }))
                             .child(message.clone()),
                     )
                     .child(
                         Button::new(("close-closed-tab", tab_id))
-                            .primary()
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(rgb(SESSION_INK).into())
+                                    .foreground(rgb(SESSION_BACKGROUND).into())
+                                    .hover(rgb(0xE4E4E7).into())
+                                    .active(rgb(0xD4D4D8).into()),
+                            )
                             .icon(IconName::Close)
                             .label(i18n::tr().close_tab)
                             .on_click(cx.listener(move |desktop, _, window, cx| {
@@ -151,8 +183,8 @@ impl Desktop {
                     .items_center()
                     .justify_center()
                     .gap_3()
-                    .text_color(rgb(SUBTLE))
-                    .child(monitor_mark(22., 14., SUBTLE))
+                    .text_color(rgb(SESSION_SUBTLE))
+                    .child(monitor_mark(22., 14., SESSION_SUBTLE))
                     .child(i18n::tr().waiting_for_remote_display)
                     .into_any_element()
             })
@@ -172,6 +204,7 @@ impl Desktop {
             .when(tab.closed_notice.is_none(), |panel| {
                 panel.child(self.session_menu(viewer, fullscreen, layout, panel_w, panel_h, cx))
             })
+            .when(fullscreen, |panel| panel.child(self.fullscreen_top_bar(cx)))
             .when_some(
                 viewer.transfer_notice.as_ref(),
                 |panel, (message, error, _, _)| {
@@ -193,17 +226,173 @@ impl Desktop {
                                     .shadow_md()
                                     .border_1()
                                     .border_color(rgba(if *error {
-                                        0xFF3B304D
+                                        0xC92A2A66
                                     } else {
-                                        0x00000018
+                                        0xFFFFFF22
                                     }))
-                                    .bg(rgba(if *error { 0xFFF2F0F2 } else { 0xFAFAFCF0 }))
-                                    .text_color(rgb(if *error { DANGER } else { INK }))
+                                    .bg(rgba(if *error { 0x2A1215E8 } else { 0x141922E0 }))
+                                    .text_color(rgb(if *error { 0xFCA5A5 } else { 0xF8F9FB }))
                                     .child(message.clone()),
                             ),
                     )
                 },
             )
+    }
+
+    fn fullscreen_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+        if !self.fullscreen_bar_revealed {
+            return div()
+                .id("fullscreen-top-edge-strip")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(8.))
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .mt(px(3.))
+                        .w(px(56.))
+                        .h(px(3.))
+                        .rounded_full()
+                        .bg(rgba(0xFFFFFF4D)),
+                )
+                .into_any_element();
+        }
+        let t = i18n::tr();
+        let home_active = self.active_tab == ActiveTab::Home;
+        let session_tabs: Vec<AnyElement> = self
+            .sessions
+            .iter()
+            .map(|tab| self.session_tab_pill_dark_hud(tab, cx))
+            .collect();
+
+        div()
+            .id("fullscreen-tab-bar")
+            .occlude()
+            .cursor(CursorStyle::Arrow)
+            .absolute()
+            .top(px(8.))
+            .left(px(14.))
+            .right(px(14.))
+            .h(px(FULLSCREEN_BAR_H))
+            .px(px(10.))
+            .rounded(px(8.))
+            .bg(rgba(0x141922E0))
+            .border_1()
+            .border_color(rgba(0xFFFFFF22))
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("fs-tab-home")
+                            .h(px(26.))
+                            .flex_none()
+                            .cursor_pointer()
+                            .rounded(px(6.))
+                            .px(px(9.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_xs()
+                            .font_weight(if home_active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(SESSION_INK))
+                            .when(home_active, |el| {
+                                el.bg(rgb(SESSION_ACCENT))
+                                    .hover(|style| style.bg(rgb(SESSION_ACCENT)))
+                            })
+                            .when(!home_active, |el| {
+                                el.bg(rgba(0xFFFFFF12))
+                                    .hover(|style| style.bg(rgba(0xFFFFFF22)))
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|desktop, _, window, cx| {
+                                desktop.activate_tab(ActiveTab::Home, window, cx);
+                            }))
+                            .child(
+                                Icon::new(IconName::LayoutDashboard)
+                                    .size(px(13.))
+                                    .text_color(rgb(SESSION_INK)),
+                            )
+                            .child(t.home_tab),
+                    )
+                    .children(session_tabs)
+                    .child(
+                        div()
+                            .id("fs-tab-new")
+                            .size(px(26.))
+                            .flex_none()
+                            .cursor_pointer()
+                            .rounded(px(6.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(rgba(0xFFFFFFCC))
+                            .hover(|style| style.bg(rgba(0xFFFFFF1F)).text_color(rgb(SESSION_INK)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|desktop, _, window, cx| {
+                                desktop.open_new_session_tab(window, cx);
+                            }))
+                            .child(Icon::new(IconName::Plus).size(px(13.))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("fs-exit-fullscreen")
+                    .h(px(26.))
+                    .flex_none()
+                    .cursor_pointer()
+                    .rounded(px(6.))
+                    .px(px(9.))
+                    .bg(rgba(0xFFFFFF14))
+                    .hover(|style| style.bg(rgba(0xFFFFFF24)))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF22))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_xs()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(SESSION_INK))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|desktop, _, window, cx| {
+                        desktop.fullscreen_bar_revealed = false;
+                        desktop.screen_bounds.set(None);
+                        if window.is_fullscreen() {
+                            window.toggle_fullscreen();
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        Icon::new(IconName::Minimize)
+                            .size(px(12.))
+                            .text_color(rgb(SESSION_INK)),
+                    )
+                    .child(t.exit_fullscreen),
+            )
+            .into_any_element()
     }
 
     fn finish_control_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -213,6 +402,8 @@ impl Desktop {
         let Some(drag) = viewer.menu_drag.take() else {
             return;
         };
+        viewer.pill_active_at = std::time::Instant::now();
+        viewer.pill_dimmed = false;
         if !drag.moved {
             viewer.session_menu_open = !viewer.session_menu_open;
             if viewer.session_menu_open {
@@ -236,10 +427,25 @@ impl Desktop {
         let surface = frame.surface.clone();
         let dimensions = (frame.width as f32, frame.height as f32);
         let capture_bounds = self.screen_bounds.clone();
-        let cursor_style = if viewer.controlling && viewer.menu_drag.is_none() {
-            cursor_style_for(viewer.remote_cursor)
+        let show_custom_cursor = viewer.controlling
+            && viewer.menu_drag.is_none()
+            && !viewer.host_cursor_mode
+            && viewer.remote_cursor_image.is_some()
+            && viewer.local_cursor_pos.is_some();
+        let cursor_style = effective_cursor_style(
+            viewer.controlling,
+            viewer.menu_drag.is_some(),
+            viewer.host_cursor_mode,
+            show_custom_cursor,
+            viewer.remote_cursor,
+        );
+        let custom_cursor = if show_custom_cursor {
+            viewer
+                .remote_cursor_image
+                .clone()
+                .zip(viewer.local_cursor_pos)
         } else {
-            CursorStyle::Arrow
+            None
         };
         let mut surface = div()
             .id("remote-screen")
@@ -288,6 +494,24 @@ impl Desktop {
                                     false,
                                 );
                             }
+                            if let Some((cursor, pos)) = custom_cursor {
+                                let draw_scale = scale.clamp(0.5, 2.0);
+                                let cw = f32::from(cursor.width) * draw_scale;
+                                let ch = f32::from(cursor.height) * draw_scale;
+                                let hx = f32::from(cursor.hotspot_x) * draw_scale;
+                                let hy = f32::from(cursor.hotspot_y) * draw_scale;
+                                let cursor_bounds = Bounds::new(
+                                    point(pos.x - px(hx), pos.y - px(hy)),
+                                    size(px(cw), px(ch)),
+                                );
+                                let _ = window.paint_image(
+                                    cursor_bounds,
+                                    gpui::Corners::default(),
+                                    cursor.image,
+                                    0,
+                                    false,
+                                );
+                            }
                         }
                     },
                 )
@@ -308,15 +532,38 @@ impl Desktop {
                     desktop.change_modifiers(event.modifiers, window, cx)
                 },
             ))
+            .on_hover(cx.listener(|desktop, hovered: &bool, _, cx| {
+                if !*hovered
+                    && let Some(viewer) = desktop.active_viewer_mut()
+                    && viewer.local_cursor_pos.take().is_some()
+                    && !viewer.host_cursor_mode
+                    && viewer.remote_cursor_image.is_some()
+                {
+                    cx.notify();
+                }
+            }))
             .on_mouse_move(
                 cx.listener(|desktop, event: &gpui::MouseMoveEvent, window, cx| {
-                    if let Some(viewer) = desktop.active_viewer()
+                    let mut redraw_cursor = false;
+                    let mut send_at = None;
+                    if let Some(viewer) = desktop.active_viewer_mut()
                         && viewer.controlling
                         && viewer.menu_drag.is_none()
-                        && let Some(at) =
-                            desktop.coordinates(event.position, !desktop.pressed_buttons.is_empty())
                     {
+                        let moved = viewer.local_cursor_pos != Some(event.position);
+                        viewer.local_cursor_pos = Some(event.position);
+                        if moved && !viewer.host_cursor_mode && viewer.remote_cursor_image.is_some()
+                        {
+                            redraw_cursor = true;
+                        }
+                        send_at = desktop
+                            .coordinates(event.position, !desktop.pressed_buttons.is_empty());
+                    }
+                    if let Some(at) = send_at {
                         desktop.send(remoters_core::Input::Move(at), window, cx);
+                    }
+                    if redraw_cursor {
+                        cx.notify();
                     }
                 }),
             )
@@ -366,6 +613,7 @@ fn layout_control_pill(
     pos: Option<(f32, f32)>,
     panel_w: f32,
     panel_h: f32,
+    sessions_open: bool,
     stats_open: bool,
     quality_open: bool,
 ) -> ControlLayout {
@@ -378,8 +626,10 @@ fn layout_control_pill(
         None => default,
     };
     let align_right = pill_x + PILL_W / 2.0 >= panel_w / 2.0;
-    let estimated_menu_h =
-        286.0 + if stats_open { 160.0 } else { 0.0 } + if quality_open { 340.0 } else { 0.0 };
+    let estimated_menu_h = 320.0
+        + if sessions_open { 140.0 } else { 0.0 }
+        + if stats_open { 160.0 } else { 0.0 }
+        + if quality_open { 340.0 } else { 0.0 };
     let open_above = pill_y + PILL_H + 6.0 + estimated_menu_h > panel_h - CONTROL_MARGIN
         && pill_y > panel_h / 2.0;
     ControlLayout {
@@ -418,6 +668,22 @@ pub(super) fn sync_linux_video_atlas(viewer: Option<&crate::Viewer>, window: &mu
     });
 }
 
+pub(crate) fn effective_cursor_style(
+    controlling: bool,
+    menu_dragging: bool,
+    host_cursor_mode: bool,
+    show_custom_cursor: bool,
+    shape: CursorShape,
+) -> CursorStyle {
+    if !controlling || menu_dragging {
+        CursorStyle::Arrow
+    } else if host_cursor_mode || show_custom_cursor {
+        CursorStyle::None
+    } else {
+        cursor_style_for(shape)
+    }
+}
+
 pub(crate) fn cursor_style_for(shape: CursorShape) -> CursorStyle {
     match shape {
         CursorShape::Arrow => CursorStyle::Arrow,
@@ -451,8 +717,33 @@ mod tests {
     use remoters_core::session::CursorShape;
 
     use super::{
-        CONTROL_MARGIN, PILL_H, PILL_W, clamp_control_pos, cursor_style_for, layout_control_pill,
+        CONTROL_MARGIN, PILL_H, PILL_W, clamp_control_pos, cursor_style_for,
+        effective_cursor_style, layout_control_pill,
     };
+
+    #[test]
+    fn effective_cursor_style_respects_host_native_and_custom_bitmap_modes() {
+        assert_eq!(
+            effective_cursor_style(false, false, true, true, CursorShape::IBeam),
+            CursorStyle::Arrow
+        );
+        assert_eq!(
+            effective_cursor_style(true, true, false, false, CursorShape::IBeam),
+            CursorStyle::Arrow
+        );
+        assert_eq!(
+            effective_cursor_style(true, false, true, false, CursorShape::Arrow),
+            CursorStyle::None
+        );
+        assert_eq!(
+            effective_cursor_style(true, false, false, true, CursorShape::Arrow),
+            CursorStyle::None
+        );
+        assert_eq!(
+            effective_cursor_style(true, false, false, false, CursorShape::Crosshair),
+            CursorStyle::Crosshair
+        );
+    }
 
     #[test]
     fn maps_every_cursor_shape_to_gpui_cursor_style() {
@@ -499,7 +790,7 @@ mod tests {
 
     #[test]
     fn control_pill_layout_defaults_clamps_and_flips_by_quadrant() {
-        let def = layout_control_pill(None, 1110.0, 665.0, true, false);
+        let def = layout_control_pill(None, 1110.0, 665.0, false, true, false);
         assert!((def.pill_x - (1110.0 - PILL_W - 14.0)).abs() < 0.01);
         assert_eq!(def.pill_y, CONTROL_MARGIN);
         assert!(def.align_right);
@@ -509,8 +800,15 @@ mod tests {
         assert_eq!(clamped.0, CONTROL_MARGIN);
         assert!((clamped.1 - (665.0 - PILL_H - CONTROL_MARGIN)).abs() < 0.01);
 
-        let left_bottom = layout_control_pill(Some((24.0, 600.0)), 1110.0, 665.0, true, true);
+        let left_bottom = layout_control_pill(Some((24.0, 600.0)), 1110.0, 665.0, true, true, true);
         assert!(!left_bottom.align_right);
         assert!(left_bottom.open_above);
+
+        let expanded_sessions =
+            layout_control_pill(Some((24.0, 385.0)), 1110.0, 760.0, true, false, false);
+        let collapsed_sessions =
+            layout_control_pill(Some((24.0, 385.0)), 1110.0, 760.0, false, false, false);
+        assert!(expanded_sessions.open_above);
+        assert!(!collapsed_sessions.open_above);
     }
 }

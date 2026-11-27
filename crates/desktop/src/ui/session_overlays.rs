@@ -7,11 +7,8 @@ use crate::{
 };
 
 use super::{
-    theme::{
-        ACCENT, BORDER, CANVAS, INK, MUTED, SIDEBAR, SUBTLE, SURFACE, bitrate_options, fps_options,
-        frame_pacing_options,
-    },
-    widgets::{format_bitrate_choice, quality_mode_label, segmented_control},
+    theme::{SESSION_ACCENT, SESSION_INK, bitrate_options, fps_options, frame_pacing_options},
+    widgets::{format_bitrate_choice, quality_mode_label, segmented_control_themed},
 };
 
 pub(super) fn stats_inset(stats: &SessionTelemetry) -> Div {
@@ -21,10 +18,10 @@ pub(super) fn stats_inset(stats: &SessionTelemetry) -> Div {
         .my(px(3.))
         .px(px(10.))
         .py(px(8.))
-        .rounded(px(10.))
-        .bg(rgba(0x00000008))
+        .rounded(px(6.))
+        .bg(rgba(0xFFFFFF0A))
         .border_1()
-        .border_color(rgba(0x0000000D))
+        .border_color(rgba(0xFFFFFF18))
         .flex()
         .flex_col()
         .gap(px(5.))
@@ -100,10 +97,10 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
         .my(px(3.))
         .px(px(10.))
         .py(px(8.))
-        .rounded(px(10.))
-        .bg(rgb(SURFACE))
+        .rounded(px(6.))
+        .bg(rgba(0xFFFFFF0A))
         .border_1()
-        .border_color(rgb(BORDER))
+        .border_color(rgba(0xFFFFFF18))
         .flex()
         .flex_col()
         .gap(px(7.))
@@ -115,14 +112,19 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                 .justify_between()
                 .gap_2()
                 .text_xs()
-                .child(div().flex_none().text_color(rgb(MUTED)).child(s.stream))
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(rgba(0xFFFFFF99))
+                        .child(s.stream),
+                )
                 .child(
                     div()
                         .min_w_0()
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family("monospace")
-                        .text_color(rgb(INK))
+                        .text_color(rgb(SESSION_INK))
                         .truncate()
                         .child(quality_mode_label(&viewer.telemetry)),
                 ),
@@ -143,7 +145,7 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                             div()
                                 .flex_none()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgba(0xFFFFFF99))
                                 .child(s.resolution),
                         )
                         .child(
@@ -151,7 +153,7 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                                 .min_w_0()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(ACCENT))
+                                .text_color(rgb(0x7FA1FF))
                                 .truncate()
                                 .child(format_resolution_choice(viewer.resolution)),
                         ),
@@ -160,10 +162,10 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                     div()
                         .w_full()
                         .p(px(2.))
-                        .rounded(px(8.))
-                        .bg(rgb(SIDEBAR))
+                        .rounded(px(6.))
+                        .bg(rgba(0x0A0C10B0))
                         .border_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(rgba(0xFFFFFF18))
                         .flex()
                         .flex_col()
                         .gap(px(2.))
@@ -206,19 +208,25 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(s.max_fps))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(0xFFFFFF99))
+                                .child(s.max_fps),
+                        )
                         .child(
                             div()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(ACCENT))
+                                .text_color(rgb(0x7FA1FF))
                                 .child(format_fps_choice(viewer.fps_cap)),
                         ),
                 )
-                .child(segmented_control(
+                .child(segmented_control_themed(
                     "session-quality-fps",
                     &fps_choices,
                     viewer.fps_cap,
+                    true,
                     true,
                     |desktop, next, window, cx| {
                         desktop.set_active_fps_cap(next, window, cx);
@@ -237,19 +245,25 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(s.bitrate))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(0xFFFFFF99))
+                                .child(s.bitrate),
+                        )
                         .child(
                             div()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(ACCENT))
+                                .text_color(rgb(0x7FA1FF))
                                 .child(format_bitrate_choice(viewer.active_bitrate_mbps)),
                         ),
                 )
-                .child(segmented_control(
+                .child(segmented_control_themed(
                     "session-quality-bitrate",
                     &bitrates,
                     viewer.active_bitrate_mbps,
+                    true,
                     true,
                     |desktop, next, window, cx| {
                         desktop.set_active_bitrate_mbps(next, window, cx);
@@ -268,19 +282,25 @@ pub(super) fn quality_inset(viewer: &Viewer, cx: &mut Context<Desktop>) -> Div {
                         .items_center()
                         .justify_between()
                         .gap_2()
-                        .child(div().text_xs().text_color(rgb(MUTED)).child(s.frame_pacing))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgba(0xFFFFFF99))
+                                .child(s.frame_pacing),
+                        )
                         .child(
                             div()
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(ACCENT))
+                                .text_color(rgb(0x7FA1FF))
                                 .child(i18n::frame_pacing_label(viewer.frame_pacing)),
                         ),
                 )
-                .child(segmented_control(
+                .child(segmented_control_themed(
                     "session-quality-pacing",
                     &pacings,
                     viewer.frame_pacing,
+                    true,
                     true,
                     |desktop, next, window, cx| {
                         desktop.set_frame_pacing(next, window, cx);
@@ -319,7 +339,7 @@ fn resolution_pill(
         .w_full()
         .min_w_0()
         .cursor_pointer()
-        .rounded(px(6.))
+        .rounded(px(4.))
         .py(px(4.))
         .px(px(6.))
         .flex()
@@ -331,17 +351,20 @@ fn resolution_pill(
         } else {
             FontWeight::MEDIUM
         })
-        .text_color(rgb(if active { ACCENT } else { MUTED }))
+        .text_color(if active {
+            rgb(SESSION_INK)
+        } else {
+            rgba(0xFFFFFF99)
+        })
         .when(active, |el| {
-            el.bg(rgb(CANVAS))
+            el.bg(rgb(SESSION_ACCENT))
                 .border_1()
-                .border_color(rgb(BORDER))
-                .shadow_xs()
+                .border_color(rgb(SESSION_ACCENT))
         })
         .when(!active, |el| {
             el.border_1()
                 .border_color(rgba(0x00000000))
-                .hover(|style| style.text_color(rgb(INK)))
+                .hover(|style| style.text_color(rgb(SESSION_INK)))
         })
         .on_click(cx.listener(move |desktop, _, window, cx| {
             desktop.set_active_resolution(value, window, cx);
@@ -364,7 +387,7 @@ fn resolution_pill_row(
                 .flex_1()
                 .min_w_0()
                 .cursor_pointer()
-                .rounded(px(6.))
+                .rounded(px(4.))
                 .py(px(4.))
                 .px(px(4.))
                 .flex()
@@ -376,17 +399,20 @@ fn resolution_pill_row(
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(rgb(if active { ACCENT } else { MUTED }))
+                .text_color(if active {
+                    rgb(SESSION_INK)
+                } else {
+                    rgba(0xFFFFFF99)
+                })
                 .when(active, |el| {
-                    el.bg(rgb(CANVAS))
+                    el.bg(rgb(SESSION_ACCENT))
                         .border_1()
-                        .border_color(rgb(BORDER))
-                        .shadow_xs()
+                        .border_color(rgb(SESSION_ACCENT))
                 })
                 .when(!active, |el| {
                     el.border_1()
                         .border_color(rgba(0x00000000))
-                        .hover(|style| style.text_color(rgb(INK)))
+                        .hover(|style| style.text_color(rgb(SESSION_INK)))
                 })
                 .on_click(cx.listener(move |desktop, _, window, cx| {
                     desktop.set_active_resolution(value, window, cx);
@@ -407,11 +433,11 @@ pub(super) fn stats_hud(stats: &SessionTelemetry) -> Div {
         .gap(px(5.))
         .px(px(12.))
         .py(px(10.))
-        .rounded(px(12.))
+        .rounded(px(8.))
         .shadow_lg()
         .border_1()
-        .border_color(rgba(0x00000018))
-        .bg(rgba(0xFAFAFCDE))
+        .border_color(rgba(0xFFFFFF22))
+        .bg(rgba(0x141922E0))
         .child(
             div()
                 .flex()
@@ -421,10 +447,10 @@ pub(super) fn stats_hud(stats: &SessionTelemetry) -> Div {
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(INK))
+                        .text_color(rgb(SESSION_INK))
                         .child(s.live_stats),
                 )
-                .child(div().text_color(rgb(SUBTLE)).child(if stats.hdr {
+                .child(div().text_color(rgba(0xFFFFFF88)).child(if stats.hdr {
                     format!("{} · HDR · {}×{}", stats.codec, stats.width, stats.height)
                 } else {
                     format!("{} · {}×{}", stats.codec, stats.width, stats.height)
@@ -462,12 +488,12 @@ fn stats_row(label: &str, value: String) -> Div {
         .justify_between()
         .gap_2()
         .text_xs()
-        .child(div().text_color(rgb(MUTED)).child(label.to_string()))
+        .child(div().text_color(rgba(0xFFFFFF99)).child(label.to_string()))
         .child(
             div()
                 .font_weight(FontWeight::MEDIUM)
                 .font_family("monospace")
-                .text_color(rgb(INK))
+                .text_color(rgb(SESSION_INK))
                 .child(value),
         )
 }

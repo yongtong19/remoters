@@ -2,7 +2,7 @@ use super::Strings;
 
 pub(super) const STRINGS: Strings = Strings {
     // Top bar & multi-session tab bar
-    app_name: "Remoters",
+    app_name: "Remote.rs",
     lan_vpn_chip: "LAN · VPN",
     home_tab: "Inicio",
     new_session: "Nueva conexión",
@@ -37,8 +37,8 @@ pub(super) const STRINGS: Strings = Strings {
     status_listening: "Escuchando",
     title_share_this_device: "Compartir este dispositivo",
     title_connect_to_device: "Conectar a un dispositivo",
-    title_create_account: "Crea tu cuenta de Remoters",
-    title_sign_in_remoters: "Iniciar sesión en Remoters",
+    title_create_account: "Crea tu cuenta de Remote.rs",
+    title_sign_in_remoters: "Iniciar sesión en Remote.rs",
     device_fallback: "Dispositivo",
 
     // Connect panel & stream quality options
@@ -47,6 +47,7 @@ pub(super) const STRINGS: Strings = Strings {
     pairing_code_placeholder: "Pega el código del anfitrión",
     display_resolution: "Resolución de pantalla",
     display_resolution_hint: "Se aplica cuando el anfitrión usa una pantalla virtual adaptable.",
+    advanced_options: "Opciones avanzadas",
     stream_quality: "Calidad de transmisión",
     connect_btn: "Conectar",
     view_only: "Solo ver",
@@ -109,10 +110,16 @@ pub(super) const STRINGS: Strings = Strings {
     session_viewing: "Viendo",
     session_disconnected: "Desconectado.",
     control_pill: "Control",
+    hide_control_bar: "Ocultar barra de control",
+    show_control_bar: "Mostrar barra de control",
+    switch_session: "Cambiar sesión",
     take_control: "Tomar control",
     release_input: "Soltar entrada",
     stats: "Estadísticas",
     quality: "Calidad",
+    cursor_mode: "Modo de cursor",
+    cursor_mode_local: "Local",
+    cursor_mode_host: "Nativo remoto",
     resolution: "Resolución",
     max_fps: "FPS máx.",
     pin_stats_overlay: "Fijar estadísticas",

@@ -1,6 +1,6 @@
 use std::{
     net::{Ipv4Addr, SocketAddrV4},
-    sync::mpsc::channel,
+    sync::{Arc, mpsc::channel},
     thread,
     time::{Duration, Instant},
 };
@@ -74,10 +74,16 @@ impl Desktop {
             connection,
             can_control: false,
             auto_control_armed: true,
+            paused_by_user: false,
+            blur_suspended: false,
             frame: None,
             remote_cursor: CursorShape::Arrow,
+            remote_cursor_image: None,
+            host_cursor_mode: false,
+            local_cursor_pos: None,
             audio_muted,
             quality_expanded: false,
+            sessions_expanded: false,
             resolution: reconnect.resolution,
             fps_cap: reconnect.fps_cap,
             active_bitrate_mbps: bitrate_mbps,
@@ -90,6 +96,10 @@ impl Desktop {
             stats_hud_open: false,
             menu_pos: None,
             menu_drag: None,
+            pill_hovered: false,
+            pill_active_at: Instant::now(),
+            pill_dimmed: false,
+            control_bar_hidden: false,
         })
     }
 
@@ -208,9 +218,16 @@ impl Desktop {
         let stats_section_open = self.sessions[index].viewer.stats_section_open;
         let stats_hud_open = self.sessions[index].viewer.stats_hud_open;
         let quality_expanded = self.sessions[index].viewer.quality_expanded;
+        let sessions_expanded = self.sessions[index].viewer.sessions_expanded;
         let menu_pos = self.sessions[index].viewer.menu_pos;
-        let auto_control = self.sessions[index].viewer.controlling
-            || self.sessions[index].viewer.auto_control_armed;
+        let paused_by_user = self.sessions[index].viewer.paused_by_user;
+        let host_cursor_mode = self.sessions[index].viewer.host_cursor_mode;
+        let control_bar_hidden = self.sessions[index].viewer.control_bar_hidden;
+        let pill_active_at = self.sessions[index].viewer.pill_active_at;
+        let auto_control = !paused_by_user
+            && (self.sessions[index].viewer.controlling
+                || self.sessions[index].viewer.auto_control_armed
+                || self.sessions[index].viewer.blur_suspended);
 
         self.release_active_input();
 
@@ -221,9 +238,12 @@ impl Desktop {
             id,
             title,
             target_key,
-            viewer: old_viewer,
+            viewer: mut old_viewer,
             ..
         } = old_tab;
+        if let Some(old_cursor) = old_viewer.remote_cursor_image.take() {
+            let _ = window.drop_image(old_cursor.image);
+        }
         drop(old_viewer);
         thread::sleep(RECONNECT_SETTLE_DELAY);
 
@@ -237,10 +257,15 @@ impl Desktop {
         ) {
             Ok(mut viewer) => {
                 viewer.auto_control_armed = auto_control;
+                viewer.paused_by_user = paused_by_user;
+                viewer.host_cursor_mode = host_cursor_mode;
                 viewer.stats_section_open = stats_section_open;
                 viewer.stats_hud_open = stats_hud_open;
                 viewer.quality_expanded = quality_expanded;
+                viewer.sessions_expanded = sessions_expanded;
                 viewer.menu_pos = menu_pos;
+                viewer.control_bar_hidden = control_bar_hidden;
+                viewer.pill_active_at = pill_active_at;
                 self.sessions.insert(
                     index,
                     SessionTab {
@@ -341,9 +366,11 @@ impl Desktop {
             tab.viewer.controlling = false;
             tab.viewer.session_menu_open = false;
             tab.viewer.menu_drag = None;
+            tab.viewer.pill_hovered = false;
         }
         self.pressed_buttons.clear();
         self.modifiers = [false; 4];
+        self.platform_chord_keys.clear();
         self.last_sent_move = None;
         self.screen_bounds.set(None);
     }
@@ -372,21 +399,31 @@ impl Desktop {
         self.release_active_input();
         self.active_tab = next;
         self.last_clipboard_hash = None;
+        let mut should_sync_clipboard = false;
         if let ActiveTab::Session(id) = next {
             if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == id) {
                 tab.viewer.telemetry = tab.viewer.connection.telemetry();
+                should_sync_clipboard = tab.closed_notice.is_none() && tab.viewer.can_control;
                 if tab.closed_notice.is_none()
                     && tab.viewer.frame.is_some()
                     && tab.viewer.can_control
+                    && !tab.viewer.paused_by_user
                     && window.is_window_active()
                 {
                     tab.viewer.controlling = true;
                     tab.viewer.auto_control_armed = false;
+                    tab.viewer.blur_suspended = false;
                     window.focus(&self.remote_focus);
                 }
             }
-        } else if window.is_fullscreen() {
-            window.toggle_fullscreen();
+        } else {
+            self.fullscreen_bar_revealed = false;
+            if window.is_fullscreen() {
+                window.toggle_fullscreen();
+            }
+        }
+        if should_sync_clipboard {
+            self.sync_clipboard(cx);
         }
         self.sync_session_audio_mute();
         cx.notify();
@@ -417,25 +454,38 @@ impl Desktop {
         }
         let ids: Vec<u64> = self.sessions.iter().map(|tab| tab.id).collect();
         let next_tab = next_active_tab_after_close(&ids, index, self.active_tab);
-        self.sessions.remove(index);
+        let removed = self.sessions.remove(index);
+        if let Some(old_cursor) = removed.viewer.remote_cursor_image {
+            let _ = window.drop_image(old_cursor.image);
+        }
         self.active_tab = next_tab;
         if closing_active {
             self.last_clipboard_hash = None;
+            let mut should_sync_clipboard = false;
             if let ActiveTab::Session(next_id) = next_tab {
                 if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == next_id) {
                     tab.viewer.telemetry = tab.viewer.connection.telemetry();
+                    should_sync_clipboard = tab.closed_notice.is_none() && tab.viewer.can_control;
                     if tab.closed_notice.is_none()
                         && tab.viewer.frame.is_some()
                         && tab.viewer.can_control
+                        && !tab.viewer.paused_by_user
                         && window.is_window_active()
                     {
                         tab.viewer.controlling = true;
                         tab.viewer.auto_control_armed = false;
+                        tab.viewer.blur_suspended = false;
                         window.focus(&self.remote_focus);
                     }
                 }
-            } else if window.is_fullscreen() {
-                window.toggle_fullscreen();
+            } else {
+                self.fullscreen_bar_revealed = false;
+                if window.is_fullscreen() {
+                    window.toggle_fullscreen();
+                }
+            }
+            if should_sync_clipboard {
+                self.sync_clipboard(cx);
             }
         }
         self.sync_session_audio_mute();
@@ -695,13 +745,18 @@ impl Desktop {
                 match event {
                     viewer::Event::Ready(can_control) => {
                         tab.viewer.can_control = can_control;
+                        if tab.viewer.host_cursor_mode {
+                            tab.viewer.connection.set_host_cursor_embedded(true);
+                        }
                         if is_active
                             && can_control
-                            && tab.viewer.auto_control_armed
+                            && !tab.viewer.paused_by_user
+                            && (tab.viewer.auto_control_armed || tab.viewer.blur_suspended)
                             && window.is_window_active()
                         {
                             tab.viewer.controlling = true;
                             tab.viewer.auto_control_armed = false;
+                            tab.viewer.blur_suspended = false;
                             focus_remote = true;
                         }
                         if is_active {
@@ -710,12 +765,36 @@ impl Desktop {
                         clear_code_input = true;
                         changed = true;
                     }
-                    viewer::Event::Cursor(shape) => {
-                        if tab.viewer.remote_cursor != shape {
-                            tab.viewer.remote_cursor = shape;
-                            if is_active {
-                                changed = true;
-                            }
+                    viewer::Event::Cursor(update) => {
+                        let next_image = update.custom.as_ref().and_then(|custom| {
+                            let bgra = codec::rgba_bytes_to_bgra(&custom.rgba);
+                            let buffer = image::RgbaImage::from_raw(
+                                u32::from(custom.width),
+                                u32::from(custom.height),
+                                bgra,
+                            )?;
+                            let frame = image::Frame::new(buffer);
+                            Some(super::state::CustomCursorRender {
+                                image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![frame])),
+                                width: custom.width,
+                                height: custom.height,
+                                hotspot_x: custom.hotspot_x,
+                                hotspot_y: custom.hotspot_y,
+                            })
+                        });
+                        let had_image = tab.viewer.remote_cursor_image.is_some();
+                        if let Some(old_cursor) = tab.viewer.remote_cursor_image.take() {
+                            let _ = window.drop_image(old_cursor.image);
+                        }
+                        let shape_changed = tab.viewer.remote_cursor != update.shape;
+                        tab.viewer.remote_cursor = update.shape;
+                        tab.viewer.remote_cursor_image = next_image;
+                        if is_active
+                            && (shape_changed
+                                || had_image
+                                || tab.viewer.remote_cursor_image.is_some())
+                        {
+                            changed = true;
                         }
                     }
                     viewer::Event::Clipboard(data) => {
@@ -760,11 +839,13 @@ impl Desktop {
                     tab.viewer.telemetry = tab.viewer.connection.telemetry();
                     if is_active
                         && tab.viewer.can_control
-                        && tab.viewer.auto_control_armed
+                        && !tab.viewer.paused_by_user
+                        && (tab.viewer.auto_control_armed || tab.viewer.blur_suspended)
                         && window.is_window_active()
                     {
                         tab.viewer.controlling = true;
                         tab.viewer.auto_control_armed = false;
+                        tab.viewer.blur_suspended = false;
                     }
                     if is_active && tab.viewer.controlling {
                         focus_remote = true;
@@ -780,7 +861,9 @@ impl Desktop {
         if active_closed {
             self.pressed_buttons.clear();
             self.modifiers = [false; 4];
+            self.platform_chord_keys.clear();
             self.last_sent_move = None;
+            self.last_clipboard_hash = None;
             self.screen_bounds.set(None);
         }
         if mute_dirty {

@@ -2,7 +2,7 @@ use super::Strings;
 
 pub(super) const STRINGS: Strings = Strings {
     // Top bar & multi-session tab bar
-    app_name: "Remoters",
+    app_name: "Remote.rs",
     lan_vpn_chip: "LAN · VPN",
     home_tab: "Home",
     new_session: "New connection",
@@ -37,8 +37,8 @@ pub(super) const STRINGS: Strings = Strings {
     status_listening: "Listening",
     title_share_this_device: "Share this device",
     title_connect_to_device: "Connect to a device",
-    title_create_account: "Create your Remoters account",
-    title_sign_in_remoters: "Sign in to Remoters",
+    title_create_account: "Create your Remote.rs account",
+    title_sign_in_remoters: "Sign in to Remote.rs",
     device_fallback: "Device",
 
     // Connect panel & stream quality options
@@ -47,6 +47,7 @@ pub(super) const STRINGS: Strings = Strings {
     pairing_code_placeholder: "Paste the host’s code",
     display_resolution: "Display resolution",
     display_resolution_hint: "Applied when the host uses an adaptive virtual display.",
+    advanced_options: "Advanced options",
     stream_quality: "Stream quality",
     connect_btn: "Connect",
     view_only: "View only",
@@ -109,10 +110,16 @@ pub(super) const STRINGS: Strings = Strings {
     session_viewing: "Viewing",
     session_disconnected: "Disconnected.",
     control_pill: "Control",
+    hide_control_bar: "Hide control bar",
+    show_control_bar: "Show control bar",
+    switch_session: "Switch session",
     take_control: "Take control",
     release_input: "Release input",
     stats: "Stream statistics",
     quality: "Quality",
+    cursor_mode: "Cursor mode",
+    cursor_mode_local: "Local",
+    cursor_mode_host: "Host native",
     resolution: "Resolution",
     max_fps: "Max FPS",
     pin_stats_overlay: "Pin stats overlay",

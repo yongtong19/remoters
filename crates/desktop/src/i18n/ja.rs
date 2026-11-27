@@ -2,7 +2,7 @@ use super::Strings;
 
 pub(super) const STRINGS: Strings = Strings {
     // Top bar & multi-session tab bar
-    app_name: "Remoters",
+    app_name: "Remote.rs",
     lan_vpn_chip: "LAN · VPN",
     home_tab: "ホーム",
     new_session: "新規接続",
@@ -37,8 +37,8 @@ pub(super) const STRINGS: Strings = Strings {
     status_listening: "待機中",
     title_share_this_device: "このデバイスを共有",
     title_connect_to_device: "デバイスに接続",
-    title_create_account: "Remoters アカウントを作成",
-    title_sign_in_remoters: "Remoters にサインイン",
+    title_create_account: "Remote.rs アカウントを作成",
+    title_sign_in_remoters: "Remote.rs にサインイン",
     device_fallback: "デバイス",
 
     // Connect panel & stream quality options
@@ -47,6 +47,7 @@ pub(super) const STRINGS: Strings = Strings {
     pairing_code_placeholder: "ホストのコードを貼り付け",
     display_resolution: "画面解像度",
     display_resolution_hint: "ホストが適応型仮想ディスプレイを使用している場合に適用されます。",
+    advanced_options: "詳細設定",
     stream_quality: "ストリーム品質",
     connect_btn: "接続",
     view_only: "閲覧のみ",
@@ -109,10 +110,16 @@ pub(super) const STRINGS: Strings = Strings {
     session_viewing: "閲覧中",
     session_disconnected: "切断されました。",
     control_pill: "操作",
+    hide_control_bar: "コントロールバーを隠す",
+    show_control_bar: "コントロールバーを表示",
+    switch_session: "セッションを切り替え",
     take_control: "操作を開始",
     release_input: "入力を解放",
     stats: "ストリーム統計",
     quality: "品質",
+    cursor_mode: "カーソルモード",
+    cursor_mode_local: "ローカル",
+    cursor_mode_host: "ホストネイティブ",
     resolution: "解像度",
     max_fps: "最大 FPS",
     pin_stats_overlay: "統計オーバーレイを固定",

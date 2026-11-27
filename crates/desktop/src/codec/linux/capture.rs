@@ -19,7 +19,8 @@ use super::{
     encoder::{ActiveEncoder, EncoderProcess},
     ffmpeg_args::{EncoderArgsConfig, LinuxVideoBackend, probe_nvenc_codec},
     pipewire::{
-        LatestFrameSlot, PwAcquireResult, PwCaptureHandle, fourcc_to_pix_fmt, remoters_pw_start,
+        LatestFrameSlot, PwAcquireResult, PwCaptureHandle, PwCursorEvent, fourcc_to_pix_fmt,
+        remoters_pw_start,
     },
 };
 
@@ -28,18 +29,71 @@ const ENCODER_STARTUP_GRACE: Duration = Duration::from_secs(5);
 /// preventing rate-control/transport stalls without burning CPU at 60 fps.
 const WAYLAND_KEEPALIVE_INTERVAL: Duration = Duration::from_millis(200);
 
+struct WaylandCursorReset;
+
+impl Drop for WaylandCursorReset {
+    fn drop(&mut self) {
+        crate::platform::linux::clear_wayland_cursor();
+    }
+}
+
+fn sync_wayland_cursor(capture: &PwCaptureHandle, cursor_seq: &mut u64, rgba_buf: &mut Vec<u8>) {
+    match capture.poll_cursor(cursor_seq, rgba_buf) {
+        PwCursorEvent::Unchanged => {}
+        PwCursorEvent::Hidden => {
+            crate::platform::linux::set_wayland_cursor(remoters_core::session::CursorUpdate::new(
+                remoters_core::session::CursorShape::Hidden,
+            ));
+        }
+        PwCursorEvent::Image {
+            width,
+            height,
+            hotspot_x,
+            hotspot_y,
+            len,
+        } => {
+            let rgba = &rgba_buf[..len];
+            if crate::codec::is_fully_transparent_rgba(rgba) {
+                crate::platform::linux::set_wayland_cursor(
+                    remoters_core::session::CursorUpdate::new(
+                        remoters_core::session::CursorShape::Hidden,
+                    ),
+                );
+            } else {
+                let (cw, ch, hx, hy, scaled) = crate::codec::downscale_cursor_rgba(
+                    width,
+                    height,
+                    u32::try_from(hotspot_x.max(0)).unwrap_or(0),
+                    u32::try_from(hotspot_y.max(0)).unwrap_or(0),
+                    rgba,
+                    remoters_core::session::MAX_CURSOR_DIMENSION,
+                );
+                if let Ok(image) = remoters_core::session::CursorImage::new(cw, ch, hx, hy, scaled)
+                    && let Ok(update) = remoters_core::session::CursorUpdate::with_custom(
+                        remoters_core::session::CursorShape::Arrow,
+                        image,
+                    )
+                {
+                    crate::platform::linux::set_wayland_cursor(update);
+                }
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn wayland_capture_loop(
     format: Format,
     portal: Arc<crate::platform::wayland_portal::WaylandPortalSession>,
     initial_bitrate_mbps: Option<u16>,
     bitrate_override: &AtomicU32,
+    embed_cursor: &AtomicBool,
     request: &AtomicBool,
     stop: &AtomicBool,
     output: &mpsc::Sender<Result<AccessUnit>>,
     ready: &mut Option<std_mpsc::SyncSender<Result<()>>>,
 ) -> Result<()> {
-    let pw_fd: OwnedFd = portal.clone_pipewire_fd()?;
+    let pw_fd: OwnedFd = portal.take_or_open_pipewire_fd()?;
     let mut pw_w = 0u32;
     let mut pw_h = 0u32;
     let mut pw_fourcc = 0u32;
@@ -58,12 +112,18 @@ pub(super) fn wayland_capture_loop(
         "PipeWire Wayland screen capture stream failed to start."
     );
     let capture = PwCaptureHandle(stream_ptr);
+    let _cursor_reset = WaylandCursorReset;
+    let mut last_embed = embed_cursor.load(Ordering::Acquire);
+    capture.set_embed_cursor(last_embed);
+    let mut cursor_seq = 0u64;
+    let mut cursor_rgba_buf = Vec::new();
 
     let mut last_seq = 0u64;
     let initial_frame = match capture.acquire_frame(&mut last_seq, 1000, false) {
         PwAcquireResult::Frame(frame) => frame,
         _ => bail!("Failed to read initial PipeWire frame."),
     };
+    sync_wayland_cursor(&capture, &mut cursor_seq, &mut cursor_rgba_buf);
     pw_w = initial_frame.width;
     pw_h = initial_frame.height;
     let mut pix_fmt = fourcc_to_pix_fmt(initial_frame.fourcc);
@@ -152,6 +212,12 @@ pub(super) fn wayland_capture_loop(
     let read_timeout_ms = (1000 / u32::from(format.frames_per_second.max(1))).clamp(8, 33);
 
     while !stop.load(Ordering::Acquire) && !output.is_closed() {
+        let want_embed = embed_cursor.load(Ordering::Acquire);
+        if want_embed != last_embed {
+            last_embed = want_embed;
+            capture.set_embed_cursor(want_embed);
+            request.store(true, Ordering::Release);
+        }
         let keepalive_due = last_write.elapsed() >= WAYLAND_KEEPALIVE_INTERVAL;
         let keyframe_requested = request.load(Ordering::Acquire);
         let frame = match capture.acquire_frame(
@@ -160,9 +226,13 @@ pub(super) fn wayland_capture_loop(
             keepalive_due || keyframe_requested,
         ) {
             PwAcquireResult::Frame(frame) => frame,
-            PwAcquireResult::Timeout => continue,
+            PwAcquireResult::Timeout => {
+                sync_wayland_cursor(&capture, &mut cursor_seq, &mut cursor_rgba_buf);
+                continue;
+            }
             PwAcquireResult::Closed => break,
         };
+        sync_wayland_cursor(&capture, &mut cursor_seq, &mut cursor_rgba_buf);
 
         pw_w = frame.width;
         pw_h = frame.height;

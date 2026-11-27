@@ -154,6 +154,7 @@ pub struct Strings {
     pub pairing_code_placeholder: &'static str,
     pub display_resolution: &'static str,
     pub display_resolution_hint: &'static str,
+    pub advanced_options: &'static str,
     pub stream_quality: &'static str,
     pub connect_btn: &'static str,
     pub view_only: &'static str,
@@ -216,10 +217,16 @@ pub struct Strings {
     pub session_viewing: &'static str,
     pub session_disconnected: &'static str,
     pub control_pill: &'static str,
+    pub hide_control_bar: &'static str,
+    pub show_control_bar: &'static str,
+    pub switch_session: &'static str,
     pub take_control: &'static str,
     pub release_input: &'static str,
     pub stats: &'static str,
     pub quality: &'static str,
+    pub cursor_mode: &'static str,
+    pub cursor_mode_local: &'static str,
+    pub cursor_mode_host: &'static str,
     pub resolution: &'static str,
     pub max_fps: &'static str,
     pub pin_stats_overlay: &'static str,
@@ -687,6 +694,7 @@ mod tests {
             pairing_code_placeholder,
             display_resolution,
             display_resolution_hint,
+            advanced_options,
             stream_quality,
             connect_btn,
             view_only,
@@ -745,10 +753,16 @@ mod tests {
             session_viewing,
             session_disconnected,
             control_pill,
+            hide_control_bar,
+            show_control_bar,
+            switch_session,
             take_control,
             release_input,
             stats,
             quality,
+            cursor_mode,
+            cursor_mode_local,
+            cursor_mode_host,
             resolution,
             max_fps,
             pin_stats_overlay,
@@ -848,6 +862,7 @@ mod tests {
             pairing_code_placeholder,
             display_resolution,
             display_resolution_hint,
+            advanced_options,
             stream_quality,
             connect_btn,
             view_only,
@@ -906,10 +921,16 @@ mod tests {
             session_viewing,
             session_disconnected,
             control_pill,
+            hide_control_bar,
+            show_control_bar,
+            switch_session,
             take_control,
             release_input,
             stats,
             quality,
+            cursor_mode,
+            cursor_mode_local,
+            cursor_mode_host,
             resolution,
             max_fps,
             pin_stats_overlay,
@@ -1101,6 +1122,7 @@ mod tests {
             );
 
             let table = strings_for(loc);
+            assert_eq!(table.app_name, "Remote.rs");
             assert!(
                 homes.insert(table.home_tab),
                 "duplicate home_tab for {loc:?}"
@@ -1129,6 +1151,10 @@ mod tests {
                 assert_ne!(table.privacy_screen_armed, en.privacy_screen_armed);
                 assert_ne!(table.resolution, en.resolution);
                 assert_ne!(table.max_fps, en.max_fps);
+                assert_ne!(table.advanced_options, en.advanced_options);
+                assert_ne!(table.hide_control_bar, en.hide_control_bar);
+                assert_ne!(table.show_control_bar, en.show_control_bar);
+                assert_ne!(table.switch_session, en.switch_session);
             }
         }
 

@@ -1,10 +1,30 @@
-use std::sync::Arc;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 
 use anyhow::{Result, anyhow};
-use remoters_core::session::CursorShape;
+use remoters_core::session::{CursorShape, CursorUpdate};
 use xcap::Monitor;
 
 use crate::platform::VideoFrame;
+
+static WAYLAND_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
+static LATEST_WAYLAND_CURSOR: Mutex<Option<CursorUpdate>> = Mutex::new(None);
+
+pub fn set_wayland_cursor(update: CursorUpdate) {
+    WAYLAND_CURSOR_ACTIVE.store(true, Ordering::Release);
+    *LATEST_WAYLAND_CURSOR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(update);
+}
+
+pub fn clear_wayland_cursor() {
+    WAYLAND_CURSOR_ACTIVE.store(false, Ordering::Release);
+    *LATEST_WAYLAND_CURSOR
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+}
 
 pub fn make_video_frame(surface: Arc<gpui::RenderImage>, width: u32, height: u32) -> VideoFrame {
     VideoFrame {
@@ -52,23 +72,34 @@ impl CursorDetector {
         Self
     }
 
-    pub fn poll(&self) -> CursorShape {
+    pub fn poll(&mut self) -> CursorUpdate {
         if crate::platform::wayland_portal::is_embedded_cursor_active() {
-            CursorShape::Hidden
-        } else {
-            CursorShape::Arrow
+            return CursorUpdate::new(CursorShape::Hidden);
         }
+        if WAYLAND_CURSOR_ACTIVE.load(Ordering::Acquire) {
+            if let Some(update) = LATEST_WAYLAND_CURSOR
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+            {
+                return update;
+            }
+        }
+        CursorUpdate::new(CursorShape::Arrow)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use remoters_core::session::CursorShape;
+    use remoters_core::session::{CursorShape, CursorUpdate};
 
     use super::CursorDetector;
 
     #[test]
     fn cursor_detector_defaults_to_arrow_when_no_embedded_wayland_cursor_is_active() {
-        assert_eq!(CursorDetector::new().poll(), CursorShape::Arrow);
+        assert_eq!(
+            CursorDetector::new().poll(),
+            CursorUpdate::new(CursorShape::Arrow)
+        );
     }
 }
