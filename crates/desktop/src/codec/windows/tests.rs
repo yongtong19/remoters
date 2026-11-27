@@ -36,7 +36,10 @@ use super::{
     },
     mft_encoder::{mft_max_bitrate, mft_vbv_buffer_bytes},
     nvenc::NvencEncoder,
-    nvenc_ffi::{NV_ENC_PIC_TYPE_P, RfiOutcome},
+    nvenc_ffi::{
+        NV_ENC_PIC_TYPE_P, NVENC_RFI_AV1_MAX_REF_FRAMES, NVENC_RFI_FALLBACK_MAX_REF_FRAMES,
+        NVENC_RFI_MAX_REF_FRAMES, RfiOutcome,
+    },
     pipeline::{STATIC_KEEPALIVE_INTERVAL, next_clamped_sample_time},
 };
 
@@ -1008,10 +1011,32 @@ fn nvenc_rfi_hardware_invalidation_probe() {
             Ok(mut enc) => {
                 assert_eq!(enc.supports_rfi(), enc.config_summary().rfi_supported);
                 if !enc.supports_rfi() {
+                    assert_eq!(enc.config_summary().rfi_dpb_depth, 0);
+                    assert_eq!(enc.rfi_usable_dpb_window(), 0);
                     assert_eq!(enc.invalidate_frames_after(0), RfiOutcome::FallbackKeyframe);
                     println!("NVENC RFI unsupported for {codec:?} on this GPU (clean fallback).");
                     continue;
                 }
+
+                let dpb_depth = enc.config_summary().rfi_dpb_depth;
+                let usable_window = enc.rfi_usable_dpb_window();
+                match codec {
+                    Codec::H264 | Codec::Hevc => {
+                        assert!(
+                            dpb_depth == NVENC_RFI_MAX_REF_FRAMES
+                                || dpb_depth == NVENC_RFI_FALLBACK_MAX_REF_FRAMES,
+                            "expected H.264/HEVC RFI DPB depth {NVENC_RFI_MAX_REF_FRAMES} (or fallback {NVENC_RFI_FALLBACK_MAX_REF_FRAMES}), got {dpb_depth}"
+                        );
+                    }
+                    Codec::Av1 => {
+                        assert!(
+                            dpb_depth == NVENC_RFI_AV1_MAX_REF_FRAMES
+                                || dpb_depth == NVENC_RFI_FALLBACK_MAX_REF_FRAMES,
+                            "expected AV1 RFI DPB depth <= {NVENC_RFI_AV1_MAX_REF_FRAMES} (8 or fallback 6), got {dpb_depth}"
+                        );
+                    }
+                }
+                assert_eq!(usable_window, (dpb_depth as usize).saturating_sub(1));
 
                 // Encode 4 baseline frames: seq 0 (IDR), seq 1..=3 (P).
                 for i in 0..4u64 {
@@ -1093,30 +1118,90 @@ fn nvenc_rfi_hardware_invalidation_probe() {
                 .expect("NVENC follow-up encode should succeed");
                 assert!(got_followup);
 
-                // Advance past the 6-frame DPB window -> old seq 1 must trigger FallbackKeyframe.
-                for i in 6..=10u64 {
-                    let tex = if i % 2 == 0 { &tex0 } else { &tex1 };
+                // Verify deep-window RFI recovery at the full usable DPB boundary
+                // (10-frame gap for 12-slot H.264/HEVC = ~92 ms at 120 Hz; 6-frame gap for 8-slot AV1).
+                let deep_anchor = 5u64;
+                let max_gap = usable_window.saturating_sub(1);
+                let mut next_seq = deep_anchor + 1;
+                for _ in 0..max_gap {
+                    let tex = if next_seq % 2 == 0 { &tex0 } else { &tex1 };
                     enc.encode_texture(
                         tex,
                         DXGI_FORMAT_NV12.0,
-                        i as i64 * step,
+                        next_seq as i64 * step,
+                        step,
+                        false,
+                        |_, _, info| assert_eq!(info.seq, next_seq),
+                    )
+                    .expect("NVENC deep-window encode should succeed");
+                    next_seq += 1;
+                }
+                assert_eq!(
+                    enc.invalidate_frames_after(deep_anchor),
+                    RfiOutcome::Invalidated { count: max_gap }
+                );
+                let deep_recovery_seq = next_seq;
+                let mut got_deep_recovery = false;
+                enc.encode_texture(
+                    if deep_recovery_seq % 2 == 0 {
+                        &tex0
+                    } else {
+                        &tex1
+                    },
+                    DXGI_FORMAT_NV12.0,
+                    deep_recovery_seq as i64 * step,
+                    step,
+                    false,
+                    |bytes, _, info| {
+                        assert_eq!(info.seq, deep_recovery_seq);
+                        let unit = AccessUnit::from_annex_b(codec, info.seq, bytes.to_vec().into())
+                            .expect("NVENC deep-window RFI recovery P-frame should parse cleanly");
+                        assert!(!unit.is_random_access());
+                        assert_eq!(info.pic_type, NV_ENC_PIC_TYPE_P);
+                        assert!(info.rfi_recovery);
+                        got_deep_recovery = true;
+                    },
+                )
+                .expect("NVENC deep-window RFI recovery encode should succeed");
+                assert!(got_deep_recovery);
+                next_seq += 1;
+
+                // Advance past the full usable DPB window -> deep_recovery_seq must trigger FallbackKeyframe.
+                for _ in 0..usable_window {
+                    let tex = if next_seq % 2 == 0 { &tex0 } else { &tex1 };
+                    enc.encode_texture(
+                        tex,
+                        DXGI_FORMAT_NV12.0,
+                        next_seq as i64 * step,
                         step,
                         false,
                         |_, _, _| {},
                     )
                     .expect("NVENC window-advance encode should succeed");
+                    next_seq += 1;
                 }
+                let latest_seq = next_seq - 1;
+                assert_eq!(
+                    enc.invalidate_frames_after(deep_recovery_seq),
+                    RfiOutcome::FallbackKeyframe
+                );
                 assert_eq!(enc.invalidate_frames_after(1), RfiOutcome::FallbackKeyframe);
 
                 // Verify async in-flight frame is drained cleanly before nvEncInvalidateRefFrames.
                 if enc.is_async() {
                     assert!(
-                        enc.submit_texture(&tex1, DXGI_FORMAT_NV12.0, 11 * step, step, false)
-                            .expect("async submit before RFI should succeed")
+                        enc.submit_texture(
+                            &tex1,
+                            DXGI_FORMAT_NV12.0,
+                            next_seq as i64 * step,
+                            step,
+                            false
+                        )
+                        .expect("async submit before RFI should succeed")
                     );
                     assert_eq!(enc.in_flight_count(), 1);
                     assert_eq!(
-                        enc.invalidate_frames_after(10),
+                        enc.invalidate_frames_after(latest_seq),
                         RfiOutcome::Invalidated { count: 1 }
                     );
                     assert_eq!(enc.in_flight_count(), 0);
@@ -1125,7 +1210,7 @@ fn nvenc_rfi_hardware_invalidation_probe() {
                     enc.encode_texture(
                         &tex0,
                         DXGI_FORMAT_NV12.0,
-                        12 * step,
+                        (next_seq + 1) as i64 * step,
                         step,
                         false,
                         |bytes, _, info| {
@@ -1142,7 +1227,9 @@ fn nvenc_rfi_hardware_invalidation_probe() {
                     assert!(got_async_recovery);
                 }
 
-                println!("NVENC RFI hardware invalidation probe succeeded for {codec:?}.");
+                println!(
+                    "NVENC RFI hardware invalidation probe succeeded for {codec:?} (dpb_depth={dpb_depth}, usable_window={usable_window})."
+                );
             }
             Err(err) => {
                 println!("NVENC RFI probe skipped for {codec:?}: {err:#}");
@@ -1165,6 +1252,8 @@ fn nvenc_rfi_hardware_invalidation_probe() {
         ) {
             assert!(!enc.supports_rfi());
             assert!(!enc.config_summary().rfi_supported);
+            assert_eq!(enc.config_summary().rfi_dpb_depth, 0);
+            assert_eq!(enc.rfi_usable_dpb_window(), 0);
             assert_eq!(enc.invalidate_frames_after(0), RfiOutcome::FallbackKeyframe);
         }
     }

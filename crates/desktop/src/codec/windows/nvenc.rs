@@ -227,6 +227,7 @@ pub(super) struct NvencConfigSummary {
     pub p010: bool,
     pub async_encode: bool,
     pub rfi_supported: bool,
+    pub rfi_dpb_depth: u32,
 }
 
 pub(super) struct NvencEncoder {
@@ -626,6 +627,20 @@ fn initialize_session(
         "NVIDIA GPU does not support hardware NVENC encoding for {codec:?}."
     );
 
+    let caps_max_bframes = query_cap(
+        &lib.fns,
+        lib.versions,
+        encoder,
+        encode_guid,
+        NV_ENC_CAPS_NUM_MAX_BFRAMES,
+    );
+    let caps_multi_ref = query_cap(
+        &lib.fns,
+        lib.versions,
+        encoder,
+        encode_guid,
+        NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES,
+    ) != 0;
     let caps_10bit = query_cap(
         &lib.fns,
         lib.versions,
@@ -697,152 +712,85 @@ fn initialize_session(
         caps_single_slice_ir,
         fps,
     );
-    let mut rfi_config = NvencRfiConfig::resolve(want_rfi, caps_rfi, NVENC_RFI_MAX_REF_FRAMES);
+    let initial_rfi = NvencRfiConfig::resolve_for_codec(
+        want_rfi,
+        caps_rfi,
+        encode_guid,
+        NVENC_RFI_MAX_REF_FRAMES,
+    );
     let vbv_bits = nvenc_effective_vbv_bits(bitrate, fps, vbv_override_kb);
     let init_fn = lib
         .fns
         .nvEncInitializeEncoder
         .context("NVENC missing nvEncInitializeEncoder.")?;
 
-    let mut rc_name = initial_rc_name;
-    let mut rc_mode = initial_rc_mode;
-    let mut multipass_name = initial_multipass_name;
-    let mut multipass = initial_multipass;
-    let mut tuning_info = if rc_mode == NV_ENC_PARAMS_RC_VBR {
-        NV_ENC_TUNING_INFO_LOW_LATENCY
-    } else {
-        NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY
+    let attempts = nvenc_init_fallback_plan(
+        initial_rc_name,
+        initial_rc_mode,
+        initial_multipass_name,
+        initial_multipass,
+        initial_rfi,
+    );
+    let mut selected: Option<(
+        NvencInitAttempt,
+        Box<NV_ENC_CONFIG>,
+        NV_ENC_INITIALIZE_PARAMS,
+    )> = None;
+    let mut last_status = NV_ENC_SUCCESS;
+    for (idx, attempt) in attempts.iter().copied().enumerate() {
+        let (encode_config, mut init_params) = build_nvenc_config(
+            lib,
+            encoder,
+            codec,
+            encode_guid,
+            preset_guid,
+            attempt.tuning_info,
+            width,
+            height,
+            fps,
+            bitrate,
+            vbv_bits,
+            attempt.rc_mode,
+            attempt.multipass,
+            use_p010,
+            buffer_format,
+            intra_refresh,
+            attempt.rfi,
+            caps_custom_vbv,
+            enable_async,
+        )?;
+        let status = unsafe { init_fn(encoder, &mut init_params) };
+        if status == NV_ENC_SUCCESS {
+            selected = Some((attempt, encode_config, init_params));
+            break;
+        }
+        last_status = status;
+        if log_enabled && let Some(next) = attempts.get(idx + 1) {
+            eprintln!(
+                "[remoters:win] nvenc init failed with rc={} mp={} rfi={}({}) (status={status}); retrying rc={} mp={} rfi={}({})",
+                attempt.rc_name,
+                attempt.multipass_name,
+                attempt.rfi.enabled,
+                attempt.rfi.max_ref_frames,
+                next.rc_name,
+                next.multipass_name,
+                next.rfi.enabled,
+                next.rfi.max_ref_frames,
+            );
+        }
+    }
+
+    let (chosen, encode_config, init_params) = match selected {
+        Some(ok) => ok,
+        None => {
+            check_status(&lib.fns, encoder, last_status, "nvEncInitializeEncoder")?;
+            unreachable!("check_status returns Err when status != NV_ENC_SUCCESS");
+        }
     };
-
-    let (mut encode_config, mut init_params) = build_nvenc_config(
-        lib,
-        encoder,
-        codec,
-        encode_guid,
-        preset_guid,
-        tuning_info,
-        width,
-        height,
-        fps,
-        bitrate,
-        vbv_bits,
-        rc_mode,
-        multipass,
-        use_p010,
-        buffer_format,
-        intra_refresh,
-        rfi_config,
-        caps_custom_vbv,
-        enable_async,
-    )?;
-
-    let mut status = unsafe { init_fn(encoder, &mut init_params) };
-    if status != NV_ENC_SUCCESS && multipass != NV_ENC_MULTI_PASS_DISABLED {
-        if log_enabled {
-            eprintln!(
-                "[remoters:win] nvenc init failed with multipass={multipass_name} (status={status}); retrying multipass=off"
-            );
-        }
-        multipass_name = "off";
-        multipass = NV_ENC_MULTI_PASS_DISABLED;
-        let rebuilt = build_nvenc_config(
-            lib,
-            encoder,
-            codec,
-            encode_guid,
-            preset_guid,
-            tuning_info,
-            width,
-            height,
-            fps,
-            bitrate,
-            vbv_bits,
-            rc_mode,
-            multipass,
-            use_p010,
-            buffer_format,
-            intra_refresh,
-            rfi_config,
-            caps_custom_vbv,
-            enable_async,
-        )?;
-        encode_config = rebuilt.0;
-        init_params = rebuilt.1;
-        status = unsafe { init_fn(encoder, &mut init_params) };
-    }
-
-    if status != NV_ENC_SUCCESS && rc_mode == NV_ENC_PARAMS_RC_VBR {
-        if log_enabled {
-            eprintln!(
-                "[remoters:win] nvenc init failed with rc=vbr (status={status}); falling back to ultra_low_latency cbr"
-            );
-        }
-        rc_name = "cbr";
-        rc_mode = NV_ENC_PARAMS_RC_CBR;
-        multipass_name = "off";
-        multipass = NV_ENC_MULTI_PASS_DISABLED;
-        tuning_info = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
-        let rebuilt = build_nvenc_config(
-            lib,
-            encoder,
-            codec,
-            encode_guid,
-            preset_guid,
-            tuning_info,
-            width,
-            height,
-            fps,
-            bitrate,
-            vbv_bits,
-            rc_mode,
-            multipass,
-            use_p010,
-            buffer_format,
-            intra_refresh,
-            rfi_config,
-            caps_custom_vbv,
-            enable_async,
-        )?;
-        encode_config = rebuilt.0;
-        init_params = rebuilt.1;
-        status = unsafe { init_fn(encoder, &mut init_params) };
-    }
-
-    if status != NV_ENC_SUCCESS && rfi_config.enabled {
-        if log_enabled {
-            eprintln!(
-                "[remoters:win] nvenc init failed with rfi max_ref_frames={} (status={status}); retrying with rfi=false",
-                rfi_config.max_ref_frames
-            );
-        }
-        rfi_config = NvencRfiConfig::default();
-        let rebuilt = build_nvenc_config(
-            lib,
-            encoder,
-            codec,
-            encode_guid,
-            preset_guid,
-            tuning_info,
-            width,
-            height,
-            fps,
-            bitrate,
-            vbv_bits,
-            rc_mode,
-            multipass,
-            use_p010,
-            buffer_format,
-            intra_refresh,
-            rfi_config,
-            caps_custom_vbv,
-            enable_async,
-        )?;
-        encode_config = rebuilt.0;
-        init_params = rebuilt.1;
-        status = unsafe { init_fn(encoder, &mut init_params) };
-    }
-
-    check_status(&lib.fns, encoder, status, "nvEncInitializeEncoder")?;
+    let rc_name = chosen.rc_name;
+    let rc_mode = chosen.rc_mode;
+    let multipass_name = chosen.multipass_name;
+    let rfi_config = chosen.rfi;
 
     let create_bs = lib
         .fns
@@ -913,11 +861,12 @@ fn initialize_session(
         p010: use_p010,
         async_encode: enable_async,
         rfi_supported: rfi_config.enabled,
+        rfi_dpb_depth: rfi_config.max_ref_frames,
     };
 
     if log_enabled {
         eprintln!(
-            "[remoters:win] selected_encoder=nvenc api={} codec={codec:?} {}x{}@{}fps preset={} rc={} mp={} async={} rfi={}({}) p010={} vbv_kb={} ir={}({}/{}) dyn_br={}",
+            "[remoters:win] selected_encoder=nvenc api={} codec={codec:?} {}x{}@{}fps preset={} rc={} mp={} async={} rfi={}({}) p010={} vbv_kb={} ir={}({}/{}) dyn_br={} max_bframes={} multi_ref={}",
             summary.api_version,
             width,
             height,
@@ -927,13 +876,15 @@ fn initialize_session(
             summary.multipass,
             summary.async_encode,
             summary.rfi_supported,
-            rfi_config.max_ref_frames,
+            summary.rfi_dpb_depth,
             summary.p010,
             summary.vbv_kb,
             summary.intra_refresh,
             summary.ir_period,
             summary.ir_cnt,
             supports_dyn_bitrate,
+            caps_max_bframes,
+            caps_multi_ref,
         );
     }
 
@@ -1145,6 +1096,10 @@ impl NvencEncoder {
 
     pub(super) fn supports_rfi(&self) -> bool {
         self.config_summary.rfi_supported
+    }
+
+    pub(super) fn rfi_usable_dpb_window(&self) -> usize {
+        self.rfi_tracker.usable_dpb_window()
     }
 
     pub(super) fn is_async(&self) -> bool {

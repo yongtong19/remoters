@@ -929,16 +929,19 @@ impl NativeEncoder {
         // Drain all in-flight async frames first so their sequences are emitted
         // and recorded in RfiTracker and NVENC's DPB is completely consistent.
         self.drain_all_nvenc(out)?;
-        let outcome = match &mut self.backend {
-            EncoderBackend::Nvenc(nv) => nv.invalidate_frames_after(last_good_seq),
-            EncoderBackend::Mft(_) => RfiOutcome::FallbackKeyframe,
+        let (outcome, dpb_window) = match &mut self.backend {
+            EncoderBackend::Nvenc(nv) => (
+                nv.invalidate_frames_after(last_good_seq),
+                nv.rfi_usable_dpb_window(),
+            ),
+            EncoderBackend::Mft(_) => (RfiOutcome::FallbackKeyframe, 0),
         };
         match outcome {
             RfiOutcome::Invalidated { count } => {
                 self.urgent_rfi = true;
                 if self.log_enabled {
                     eprintln!(
-                        "[remoters:win] nvenc rfi invalidated={count} frames after last_good_seq={last_good_seq}"
+                        "[remoters:win] nvenc rfi invalidated={count} frames after last_good_seq={last_good_seq} dpb_window={dpb_window}"
                     );
                 }
             }
@@ -947,7 +950,7 @@ impl NativeEncoder {
                 self.keyframe = true;
                 if self.log_enabled {
                     eprintln!(
-                        "[remoters:win] nvenc rfi fallback_idr for last_good_seq={last_good_seq}"
+                        "[remoters:win] nvenc rfi fallback_idr for last_good_seq={last_good_seq} dpb_window={dpb_window}"
                     );
                 }
             }
