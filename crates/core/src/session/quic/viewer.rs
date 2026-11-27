@@ -1,4 +1,12 @@
-use std::{collections::BTreeMap, net::SocketAddrV4, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddrV4,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use anyhow::{Result, ensure};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, crypto::rustls::QuicClientConfig};
@@ -13,30 +21,50 @@ use super::{
     aux::{AuxSender, accept_aux_loop},
     aux_types::{AudioFrame, SessionAuxiliary, VIEWER_AUDIO_CHANNEL_CAPACITY},
     protocol::{
-        BITRATE_REQUEST, DisplayPreference, FRAME_HEADER, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE,
-        KEYFRAME_REQUEST, StreamPreference, encode_bitrate_mbps, parse_format,
+        BITRATE_REQUEST, DisplayPreference, FRAME_HEADER, FecFeedbackReport, HELLO_SIZE,
+        INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST, StreamPreference, encode_bitrate_mbps,
+        encode_fec_feedback, parse_format,
     },
     transport::{
         ALPN, CLOSE_NORMAL, CONNECT_TIMEOUT, FRAME_EXPIRED, FRAME_TIMEOUT, MAX_VIDEO_STREAMS,
-        REORDER_TIMEOUT, TransportStats, endpoint, normal_close, normal_read_close, transport,
-        write_control,
+        MinRttTracker, REORDER_TIMEOUT, TransportStats, endpoint, normal_close, normal_read_close,
+        transport, write_control,
     },
 };
 use crate::{
     Input,
     network::{self, Pairing},
-    session::fec::{FecReassembler, PushOutcome},
+    session::fec::{FecReassembler, FecReassemblerStats, PushOutcome},
     video::{Codec, Format, MAX_ACCESS_UNIT, ReceivedFrame, inspect},
 };
+
+const FEEDBACK_CHANNEL_CAPACITY: usize = 16;
+const FEC_FEEDBACK_INTERVAL: Duration = Duration::from_millis(200);
+const FEC_RECOVERY_FEEDBACK_MIN_INTERVAL: Duration = Duration::from_millis(50);
+
+#[derive(Default)]
+struct ViewerTransportTelemetry {
+    min_rtt: MinRttTracker,
+    fec_recovered_frames: AtomicU64,
+    fec_erased_frames: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ViewerFeedback {
+    Keyframe,
+    FecReport(FecFeedbackReport),
+}
 
 pub struct ViewerSession {
     _endpoint: Endpoint,
     pub(super) connection: Connection,
     pub(super) control: Arc<Mutex<SendStream>>,
+    telemetry: Arc<ViewerTransportTelemetry>,
     frames: mpsc::Receiver<ReceivedFrame>,
     aux: Option<mpsc::Receiver<SessionAuxiliary>>,
     audio: Option<mpsc::Receiver<AudioFrame>>,
     worker: Option<JoinHandle<Result<()>>>,
+    feedback_worker: Option<JoinHandle<()>>,
     aux_worker: Option<JoinHandle<Result<()>>>,
     format: Format,
     can_control: bool,
@@ -115,12 +143,16 @@ impl ViewerSession {
         let (output, frames) = mpsc::channel(3);
         let (aux_tx, aux_rx) = mpsc::channel(64);
         let (audio_tx, audio_rx) = mpsc::channel(VIEWER_AUDIO_CHANNEL_CAPACITY);
+        let (feedback_tx, feedback_rx) = mpsc::channel(FEEDBACK_CHANNEL_CAPACITY);
         let control = Arc::new(Mutex::new(control));
+        let telemetry = Arc::new(ViewerTransportTelemetry::default());
+        let feedback_worker = tokio::spawn(send_feedback_loop(control.clone(), feedback_rx));
         let worker = tokio::spawn(read_video(
             connection.clone(),
             format.codec,
             output,
-            control.clone(),
+            feedback_tx,
+            telemetry.clone(),
         ));
         let aux_worker = tokio::spawn(accept_aux_loop(
             connection.clone(),
@@ -134,10 +166,12 @@ impl ViewerSession {
             _endpoint: endpoint,
             connection,
             control,
+            telemetry,
             frames,
             aux: Some(aux_rx),
             audio: Some(audio_rx),
             worker: Some(worker),
+            feedback_worker: Some(feedback_worker),
             aux_worker: Some(aux_worker),
             format,
             can_control,
@@ -176,17 +210,37 @@ impl ViewerSession {
     }
 
     pub fn rtt(&self) -> Duration {
-        self.connection.rtt()
+        let rtt = self.connection.rtt();
+        self.telemetry.min_rtt.observe(rtt);
+        rtt
     }
 
     pub fn transport_stats(&self) -> TransportStats {
         let stats = self.connection.stats();
+        self.telemetry.min_rtt.observe(stats.path.rtt);
         TransportStats {
             rx_bytes: stats.udp_rx.bytes,
             tx_bytes: stats.udp_tx.bytes,
             rtt: stats.path.rtt,
             lost_packets: stats.path.lost_packets,
         }
+    }
+
+    pub fn min_rtt(&self) -> Option<Duration> {
+        self.telemetry.min_rtt.observe(self.connection.rtt());
+        self.telemetry.min_rtt.get()
+    }
+
+    pub fn congestion_events(&self) -> u64 {
+        self.connection.stats().path.congestion_events
+    }
+
+    pub fn fec_recovered_frames(&self) -> u64 {
+        self.telemetry.fec_recovered_frames.load(Ordering::Relaxed)
+    }
+
+    pub fn fec_erased_frames(&self) -> u64 {
+        self.telemetry.fec_erased_frames.load(Ordering::Relaxed)
     }
 
     pub async fn input(&mut self, input: Input) -> Result<()> {
@@ -240,6 +294,9 @@ impl Drop for ViewerSession {
         if let Some(worker) = &self.worker {
             worker.abort();
         }
+        if let Some(feedback_worker) = &self.feedback_worker {
+            feedback_worker.abort();
+        }
         if let Some(aux_worker) = &self.aux_worker {
             aux_worker.abort();
         }
@@ -284,11 +341,30 @@ async fn picture(mut stream: RecvStream) -> Result<Option<Picture>> {
     }))
 }
 
+async fn send_feedback_loop(
+    control: Arc<Mutex<SendStream>>,
+    mut rx: mpsc::Receiver<ViewerFeedback>,
+) {
+    while let Some(item) = rx.recv().await {
+        let res = match item {
+            ViewerFeedback::Keyframe => write_control(&control, &[KEYFRAME_REQUEST]).await,
+            ViewerFeedback::FecReport(report) => {
+                let packet = encode_fec_feedback(report);
+                write_control(&control, &packet).await
+            }
+        };
+        if res.is_err() {
+            break;
+        }
+    }
+}
+
 async fn read_video(
     connection: Connection,
     codec: Codec,
     output: mpsc::Sender<ReceivedFrame>,
-    feedback: Arc<Mutex<SendStream>>,
+    feedback: mpsc::Sender<ViewerFeedback>,
+    telemetry: Arc<ViewerTransportTelemetry>,
 ) -> Result<()> {
     let mut readers = JoinSet::new();
     let mut fec = FecReassembler::default();
@@ -297,6 +373,8 @@ async fn read_video(
     let mut synchronized = false;
     let mut missing_since = None::<Instant>;
     let mut last_request = None::<Instant>;
+    let mut last_reported_fec = FecReassemblerStats::default();
+    let mut last_fec_feedback = None::<Instant>;
     loop {
         let next_deadline = match (
             missing_since.map(|since| since + REORDER_TIMEOUT),
@@ -331,7 +409,7 @@ async fn read_video(
                     }
                     if evicted {
                         synchronized = false;
-                        request_keyframe(&feedback, &mut last_request).await?;
+                        request_keyframe(&feedback, &mut last_request);
                     }
                 }
                 Err(error) if normal_close(&error) => return Ok(()),
@@ -354,7 +432,7 @@ async fn read_video(
                     None if connection.close_reason().is_some_and(|error| normal_close(&error)) => {
                         return Ok(());
                     }
-                    None => request_keyframe(&feedback, &mut last_request).await?,
+                    None => request_keyframe(&feedback, &mut last_request),
                 }
             }
             _ = wait => {},
@@ -390,22 +468,79 @@ async fn read_video(
             }
             // Do not decode any inter-frame reference until a fresh keyframe arrives.
             synchronized = false;
-            request_keyframe(&feedback, &mut last_request).await?;
+            request_keyframe(&feedback, &mut last_request);
         }
         if fec.expire(std::time::Instant::now()) > 0 {
             synchronized = false;
-            request_keyframe(&feedback, &mut last_request).await?;
+            request_keyframe(&feedback, &mut last_request);
         }
+        publish_fec_telemetry(
+            &fec,
+            &telemetry,
+            &feedback,
+            &mut last_reported_fec,
+            &mut last_fec_feedback,
+        );
     }
 }
 
-async fn request_keyframe(
-    feedback: &Mutex<SendStream>,
-    last_request: &mut Option<Instant>,
-) -> Result<()> {
+fn request_keyframe(feedback: &mpsc::Sender<ViewerFeedback>, last_request: &mut Option<Instant>) {
     if last_request.is_none_or(|sent| sent.elapsed() >= Duration::from_millis(120)) {
-        write_control(feedback, &[KEYFRAME_REQUEST]).await?;
+        let _ = feedback.try_send(ViewerFeedback::Keyframe);
         *last_request = Some(Instant::now());
     }
-    Ok(())
+}
+
+fn publish_fec_telemetry(
+    fec: &FecReassembler,
+    telemetry: &ViewerTransportTelemetry,
+    feedback: &mpsc::Sender<ViewerFeedback>,
+    last_reported: &mut FecReassemblerStats,
+    last_sent: &mut Option<Instant>,
+) {
+    let stats = fec.stats();
+    telemetry
+        .fec_recovered_frames
+        .store(stats.recovered_frames, Ordering::Relaxed);
+    telemetry
+        .fec_erased_frames
+        .store(stats.erased_frames, Ordering::Relaxed);
+
+    let delta_recovered_frames = stats
+        .recovered_frames
+        .saturating_sub(last_reported.recovered_frames);
+    let delta_erased_frames = stats
+        .erased_frames
+        .saturating_sub(last_reported.erased_frames);
+    let delta_recovered_shards = stats
+        .recovered_shards
+        .saturating_sub(last_reported.recovered_shards);
+    let delta_data_shards = stats
+        .completed_data_shards
+        .saturating_sub(last_reported.completed_data_shards);
+
+    let has_loss_event = delta_erased_frames > 0 || delta_recovered_frames > 0;
+    let has_activity = has_loss_event || delta_data_shards > 0;
+    if !has_activity {
+        return;
+    }
+
+    let should_send = delta_erased_frames > 0
+        || (delta_recovered_frames > 0
+            && last_sent.is_none_or(|t| t.elapsed() >= FEC_RECOVERY_FEEDBACK_MIN_INTERVAL))
+        || last_sent.is_none_or(|t| t.elapsed() >= FEC_FEEDBACK_INTERVAL);
+    if !should_send {
+        return;
+    }
+
+    let report = FecFeedbackReport {
+        recovered_frames: delta_recovered_frames.min(u64::from(u16::MAX)) as u16,
+        erased_frames: delta_erased_frames.min(u64::from(u16::MAX)) as u16,
+        recovered_shards: delta_recovered_shards.min(u64::from(u16::MAX)) as u16,
+        total_data_shards: delta_data_shards.min(u64::from(u16::MAX)) as u16,
+    };
+    if feedback.try_send(ViewerFeedback::FecReport(report)).is_ok() {
+        *last_reported = stats;
+        *last_sent = Some(Instant::now());
+    }
 }

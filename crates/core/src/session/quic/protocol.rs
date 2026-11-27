@@ -8,6 +8,8 @@ pub(super) const FRAME_HEADER: usize = 20;
 pub(super) const KEYFRAME_REQUEST: u8 = 0;
 pub(super) const BITRATE_REQUEST: u8 = 1;
 pub(super) const INPUT_REQUEST: u8 = 2;
+pub(super) const FEC_FEEDBACK: u8 = 3;
+pub(super) const FEC_FEEDBACK_SIZE: usize = 8;
 const MIN_FPS_CAP: u16 = 30;
 const MAX_FPS_CAP: u16 = 120;
 const MIN_BITRATE_MBPS: u16 = 5;
@@ -282,6 +284,37 @@ pub(super) fn decode_bitrate_mbps(raw: u16) -> Result<Option<u16>> {
             Ok(Some(value))
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(super) struct FecFeedbackReport {
+    pub recovered_frames: u16,
+    pub erased_frames: u16,
+    pub recovered_shards: u16,
+    pub total_data_shards: u16,
+}
+
+pub(super) fn encode_fec_feedback(report: FecFeedbackReport) -> [u8; 1 + FEC_FEEDBACK_SIZE] {
+    let mut out = [0u8; 1 + FEC_FEEDBACK_SIZE];
+    out[0] = FEC_FEEDBACK;
+    out[1..3].copy_from_slice(&report.recovered_frames.to_be_bytes());
+    out[3..5].copy_from_slice(&report.erased_frames.to_be_bytes());
+    out[5..7].copy_from_slice(&report.recovered_shards.to_be_bytes());
+    out[7..9].copy_from_slice(&report.total_data_shards.to_be_bytes());
+    out
+}
+
+pub(super) fn decode_fec_feedback(bytes: &[u8]) -> Result<FecFeedbackReport> {
+    ensure!(
+        bytes.len() == FEC_FEEDBACK_SIZE,
+        "Invalid FEC feedback payload length."
+    );
+    Ok(FecFeedbackReport {
+        recovered_frames: u16::from_be_bytes([bytes[0], bytes[1]]),
+        erased_frames: u16::from_be_bytes([bytes[2], bytes[3]]),
+        recovered_shards: u16::from_be_bytes([bytes[4], bytes[5]]),
+        total_data_shards: u16::from_be_bytes([bytes[6], bytes[7]]),
+    })
 }
 
 pub(super) fn format_packet(format: Format, can_control: bool) -> [u8; 9] {

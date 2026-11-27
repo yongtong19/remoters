@@ -11,9 +11,13 @@ use super::{
     aux::AUX_AUDIO,
     aux_types::AudioSendQueue,
     protocol::{
-        BITRATE_REQUEST, decode_bitrate_mbps, encode_bitrate_mbps, format_packet, parse_format,
+        BITRATE_REQUEST, FecFeedbackReport, decode_bitrate_mbps, decode_fec_feedback,
+        encode_bitrate_mbps, encode_fec_feedback, format_packet, parse_format,
     },
-    transport::{bind_udp_socket, write_control},
+    transport::{
+        DATAGRAM_SEND_BUFFER_SIZE, MAX_DATAGRAM_BACKLOG_LIMIT, MIN_DATAGRAM_BACKLOG_LIMIT,
+        MinRttTracker, PacketPacer, bind_udp_socket, datagram_backlog_limit_bytes, write_control,
+    },
     *,
 };
 use crate::{
@@ -574,9 +578,9 @@ async fn quic_falls_back_to_uni_stream_for_oversized_frame() -> Result<()> {
         let (mut sender, mut receiver) =
             tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
 
-        // 320 KiB keyframe exceeds MAX_DATA_SHARDS (~180 * ~1150 B) and must fall back
-        // seamlessly to a unidirectional QUIC stream.
-        let giant_idr = synthetic_h264_frame(true, 320 * 1024, 11);
+        // 900 KiB pathological frame exceeds MAX_FEC_BLOCKS (~750 KiB at 1200 B MTU) and
+        // must fall back seamlessly to a unidirectional QUIC stream.
+        let giant_idr = synthetic_h264_frame(true, 900 * 1024, 11);
         let unit0 = AccessUnit::from_annex_b(Codec::H264, 0, giant_idr.clone().into())?
             .with_rtp_timestamp(90_000)
             .with_host_latency_us(2_500);
@@ -751,6 +755,248 @@ async fn quic_host_supports_concurrent_viewers_with_per_viewer_control_override(
         viewer2.disconnect().await;
         assert!(host1.next_input().await?.is_none());
         assert!(host2.next_input().await?.is_none());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[test]
+fn packet_pacer_paces_in_two_ms_bursts_at_target_gain() {
+    let t0 = std::time::Instant::now();
+    let mut pacer = PacketPacer::new(40_000_000, t0);
+    // 40 Mbps * 1.75 = 70 Mbps pacing rate -> 17.5 KiB per 2 ms burst.
+    assert_eq!(pacer.pacing_rate_bps(), 70_000_000);
+    let burst = pacer.burst_bytes();
+    assert!((16_000..=19_000).contains(&burst));
+
+    // Small frame fits completely inside initial burst with zero delay.
+    let mut now = t0;
+    for _ in 0..10 {
+        assert_eq!(pacer.take_or_delay(1200, now), Duration::ZERO);
+    }
+
+    // Draining the rest of the burst triggers a ~2 ms sleep to refill a fresh burst.
+    let mut delay = Duration::ZERO;
+    for _ in 0..10 {
+        delay = pacer.take_or_delay(1200, now);
+        if !delay.is_zero() {
+            break;
+        }
+    }
+    assert!(
+        delay >= Duration::from_micros(1_500) && delay <= Duration::from_millis(3),
+        "expected ~2 ms burst delay, got {delay:?}"
+    );
+    now += delay;
+    pacer.consume_after_sleep(1200, now);
+    // Immediately after refilling a fresh burst, subsequent packets ship without waiting.
+    assert_eq!(pacer.take_or_delay(1200, now), Duration::ZERO);
+
+    // Dynamic target bitrate update adjusts rate and burst smoothly.
+    pacer.set_target_bitrate_bps(80_000_000, now);
+    assert_eq!(pacer.pacing_rate_bps(), 140_000_000);
+    assert!(pacer.burst_bytes() > burst);
+}
+
+#[test]
+fn min_rtt_tracker_backlog_limit_and_fec_feedback_wire_round_trip() {
+    let tracker = MinRttTracker::default();
+    assert_eq!(tracker.get(), None);
+    tracker.observe(Duration::ZERO);
+    assert_eq!(tracker.get(), None);
+    tracker.observe(Duration::from_millis(12));
+    tracker.observe(Duration::from_millis(5));
+    tracker.observe(Duration::from_millis(9));
+    assert_eq!(tracker.get(), Some(Duration::from_millis(5)));
+
+    assert_eq!(
+        datagram_backlog_limit_bytes(10_000_000, 60),
+        MIN_DATAGRAM_BACKLOG_LIMIT
+    );
+    assert_eq!(
+        datagram_backlog_limit_bytes(150_000_000, 60),
+        MAX_DATAGRAM_BACKLOG_LIMIT
+    );
+    let mid = datagram_backlog_limit_bytes(50_000_000, 60);
+    assert!(mid >= MIN_DATAGRAM_BACKLOG_LIMIT && mid <= MAX_DATAGRAM_BACKLOG_LIMIT);
+
+    let report = FecFeedbackReport {
+        recovered_frames: 3,
+        erased_frames: 1,
+        recovered_shards: 14,
+        total_data_shards: 220,
+    };
+    let encoded = encode_fec_feedback(report);
+    assert_eq!(decode_fec_feedback(&encoded[1..]).unwrap(), report);
+    assert!(decode_fec_feedback(&encoded[1..5]).is_err());
+}
+
+#[tokio::test]
+async fn quic_delivers_large_keyframe_over_multiblock_fec_datagrams() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 3840,
+            height: 2160,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, format, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+
+        // 350 KiB 4K keyframe previously fell back to a HoL-blocking uni stream; with
+        // multi-block FEC it stays entirely on paced QUIC datagrams.
+        let large_idr = synthetic_h264_frame(true, 350 * 1024, 41);
+        let unit = AccessUnit::from_annex_b(Codec::H264, 0, large_idr.clone().into())?
+            .with_rtp_timestamp(90_000)
+            .with_host_latency_us(1_800);
+        let dgrams_before = sender.video.connection.stats().frame_tx.datagram;
+        assert!(
+            timeout(Duration::from_secs(2), sender.send(&unit))
+                .await
+                .expect("send timed out")?
+        );
+
+        let got = timeout(Duration::from_secs(2), receiver.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "recv timed out: tx_dgrams={}, rx_dgrams={}, lost={}, fec_erased={}, fec_recovered={}, dropped={}",
+                    sender.video.connection.stats().frame_tx.datagram - dgrams_before,
+                    receiver.connection.stats().frame_rx.datagram,
+                    sender.video.connection.stats().path.lost_packets,
+                    receiver.fec_erased_frames(),
+                    receiver.fec_recovered_frames(),
+                    sender.dropped_frames(),
+                )
+            })?
+            .expect("multi-block FEC keyframe");
+        assert_eq!(got.rtp_timestamp, 90_000);
+        assert_eq!(got.host_latency_us, 1_800);
+        assert_eq!(&*got.bytes, large_idr.as_slice());
+
+        let dgrams_after = sender.video.connection.stats().frame_tx.datagram;
+        assert!(
+            dgrams_after >= dgrams_before + 300,
+            "350 KiB keyframe should transmit via multi-block FEC datagrams (delta={})",
+            dgrams_after.saturating_sub(dgrams_before)
+        );
+        assert!(sender.min_rtt().is_some());
+        assert!(sender.datagram_backlog_bytes() <= DATAGRAM_SEND_BUFFER_SIZE);
+        assert!(sender.congestion_window_bytes() > 0);
+        assert_eq!(sender.dropped_frames(), 0);
+
+        receiver.disconnect().await;
+        assert!(sender.next_input().await?.is_none());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn quic_fec_feedback_updates_host_telemetry_and_adaptive_ratio() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, format, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+
+        let initial_ratio = sender.fec_parity_ratio();
+        let max_dgram = sender
+            .video
+            .connection
+            .max_datagram_size()
+            .expect("datagrams enabled");
+
+        // Send frame 0 missing m0 data shards -> viewer recovers via RS and sends FEC feedback.
+        let frame0 = synthetic_h264_frame(true, 30_000, 51);
+        let pkts0 =
+            fec::encode_frame_datagrams(0, 10_000, 600, &frame0, max_dgram)?.expect("frame0 fits");
+        let m0 = pkts0[0][26] as usize;
+        for pkt in pkts0.into_iter().skip(m0) {
+            sender.video.connection.send_datagram(pkt)?;
+        }
+        let got0 = receiver.recv().await?.expect("recovered frame 0");
+        assert_eq!(&*got0.bytes, frame0.as_slice());
+        assert_eq!(receiver.fec_recovered_frames(), 1);
+
+        // Wait briefly for the viewer's async FEC feedback message to reach the host.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while sender.fec_recovered_frames() < 1 && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(sender.fec_recovered_frames(), 1);
+        assert!(
+            sender.fec_parity_ratio() > initial_ratio,
+            "host adaptive FEC ratio should ramp up after shard recovery ({initial_ratio} -> {})",
+            sender.fec_parity_ratio()
+        );
+
+        receiver.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn quic_host_input_loop_stays_nonblocking_under_move_flood() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, format, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+
+        // Flood 200 move datagrams while the host is not draining next_input().
+        for i in 0..200u16 {
+            receiver
+                .input(crate::Input::Move(crate::Point { x: i, y: i }))
+                .await?;
+        }
+        // Immediately follow with reliable input and a bitrate update; reserved queue
+        // headroom + non-blocking try_send must deliver them without deadlocking read_input.
+        receiver.input(crate::Input::Release).await?;
+        receiver.set_bitrate_mbps(Some(60)).await?;
+
+        let mut saw_release = false;
+        let mut saw_bitrate = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !(saw_release && saw_bitrate) && tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(200), sender.next_input()).await {
+                Ok(Ok(Some(HostInput::Remote(crate::Input::Release)))) => saw_release = true,
+                Ok(Ok(Some(HostInput::Bitrate(Some(60))))) => saw_bitrate = true,
+                Ok(Ok(Some(_))) => {}
+                other => panic!("unexpected input result: {other:?}"),
+            }
+        }
+        assert!(
+            saw_release,
+            "reliable Input::Release must not be starved by move flood"
+        );
+        assert!(
+            saw_bitrate,
+            "Bitrate control message must not be starved by move flood"
+        );
+
+        receiver.disconnect().await;
         Ok::<_, anyhow::Error>(())
     })
     .await?

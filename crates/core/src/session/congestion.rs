@@ -89,6 +89,7 @@ pub struct RealtimeVideoController {
     loss_epoch_start: Option<Instant>,
     loss_epoch_bytes: u64,
     consecutive_loss_rounds: u32,
+    congestion_events: u64,
 }
 
 impl RealtimeVideoController {
@@ -106,7 +107,20 @@ impl RealtimeVideoController {
             loss_epoch_start: None,
             loss_epoch_bytes: 0,
             consecutive_loss_rounds: 0,
+            congestion_events: 0,
         }
+    }
+
+    /// Returns the lowest non-zero RTT sample observed by this controller.
+    #[allow(dead_code)]
+    pub fn min_rtt(&self) -> Option<Duration> {
+        self.min_rtt
+    }
+
+    /// Returns the number of congestion backoff epochs triggered on this controller.
+    #[allow(dead_code)]
+    pub fn congestion_events(&self) -> u64 {
+        self.congestion_events
     }
 
     fn loss_window_duration(&self) -> Duration {
@@ -220,6 +234,7 @@ impl Controller for RealtimeVideoController {
         if is_persistent_congestion {
             self.recovery_start = Some(now);
             self.consecutive_loss_rounds = self.consecutive_loss_rounds.saturating_add(1);
+            self.congestion_events = self.congestion_events.saturating_add(1);
             // Gentle 0.70x reduction even on persistent congestion, always respecting the
             // hard minimum floor so the next keyframe/burst never stalls.
             self.window = ((u128::from(self.window) * 70) / 100) as u64;
@@ -237,6 +252,7 @@ impl Controller for RealtimeVideoController {
 
         self.recovery_start = Some(now);
         self.consecutive_loss_rounds = self.consecutive_loss_rounds.saturating_add(1);
+        self.congestion_events = self.congestion_events.saturating_add(1);
 
         // Distinguish isolated Wi-Fi packet loss (1-2 packets in isolation) from
         // sustained congestion (multiple loss rounds, larger loss burst, or ECN).
@@ -326,6 +342,8 @@ mod tests {
         }
         let before_idle = cc.window();
         assert!(before_idle >= DEFAULT_INITIAL_WINDOW);
+        assert_eq!(cc.min_rtt(), Some(rtt));
+        assert_eq!(cc.congestion_events(), 0);
 
         // Simulate 15 seconds of static desktop silence (past BBR's 10s ProbeRtt trigger),
         // with occasional keepalive ACKs that do NOT produce a lower min_rtt.
@@ -384,6 +402,7 @@ mod tests {
         // double-penalize cwnd.
         cc.on_congestion_event(loss_time + Duration::from_millis(1), sent, false, 1200);
         assert_eq!(cc.window(), after_isolated);
+        assert_eq!(cc.congestion_events(), 1);
 
         // Subsequent ACKs smoothly recover back to initial_window even when app-limited.
         for i in 1..=120u64 {

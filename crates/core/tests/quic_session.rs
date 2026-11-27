@@ -1026,3 +1026,44 @@ async fn quic_delivers_live_cursor_mode_and_custom_cursor_updates() -> Result<()
     })
     .await?
 }
+
+#[tokio::test]
+async fn quic_exposes_host_and_viewer_transport_telemetry_without_breaking_stats() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, FORMAT, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+
+        sender.set_target_bitrate_bps(50_000_000);
+        let unit = AccessUnit::from_annex_b(Codec::H264, 0, KEYFRAME.into())?;
+        assert!(sender.send(&unit).await?);
+        assert!(receiver.recv().await?.is_some());
+
+        let host_stats = sender.transport_stats();
+        let viewer_stats = receiver.transport_stats();
+        assert!(host_stats.tx_bytes > 0);
+        assert!(viewer_stats.rx_bytes > 0);
+        assert!(sender.min_rtt().is_some());
+        assert!(receiver.min_rtt().is_some());
+        assert!(sender.congestion_window_bytes() > 0);
+        assert_eq!(sender.dropped_frames(), 0);
+        assert_eq!(sender.fec_recovered_frames(), 0);
+        assert_eq!(sender.fec_erased_frames(), 0);
+        assert_eq!(receiver.fec_recovered_frames(), 0);
+        assert_eq!(receiver.fec_erased_frames(), 0);
+        assert!((0.05..=0.50).contains(&sender.fec_parity_ratio()));
+        let _ = sender.datagram_backlog_bytes();
+        let _ = sender.congestion_events();
+        let _ = receiver.congestion_events();
+
+        let (video, mut inputs) = sender.split();
+        assert!(video.min_rtt().is_some());
+        assert_eq!(video.dropped_frames(), 0);
+        receiver.disconnect().await;
+        assert!(inputs.next_input().await?.is_none());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

@@ -1,11 +1,15 @@
 use std::{
     net::{SocketAddr, SocketAddrV4},
     path::PathBuf,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant as StdInstant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use bytes::Bytes;
 use quinn::{
     Connection, Endpoint, RecvStream, SendDatagramError, SendStream,
     crypto::rustls::QuicServerConfig,
@@ -15,7 +19,7 @@ use subtle::ConstantTimeEq;
 use tokio::{
     sync::{mpsc, watch},
     task::JoinHandle,
-    time::timeout,
+    time::{Instant as TokioInstant, sleep_until, timeout},
 };
 
 use super::{
@@ -24,13 +28,15 @@ use super::{
         AudioFrame, AudioSendQueue, ClipboardData, CursorUpdate, ReceivedFile, SessionAuxiliary,
     },
     protocol::{
-        BITRATE_REQUEST, DisplayPreference, FRAME_HEADER, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE,
-        KEYFRAME_REQUEST, StreamPreference, decode_bitrate_mbps, format_packet,
+        BITRATE_REQUEST, DisplayPreference, FEC_FEEDBACK, FEC_FEEDBACK_SIZE, FRAME_HEADER,
+        HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST, StreamPreference,
+        decode_bitrate_mbps, decode_fec_feedback, format_packet,
     },
     transport::{
-        ALPN, CLOSE_NORMAL, CLOSE_REJECTED, CONNECT_TIMEOUT, FEC_PACING_BURST_SHARDS,
-        FRAME_EXPIRED, TransportStats, VIDEO_WRITE_TIMEOUT, endpoint, normal_close,
-        normal_read_close, transport,
+        ALPN, CLOSE_NORMAL, CLOSE_REJECTED, CONNECT_TIMEOUT, DATAGRAM_SEND_BUFFER_SIZE,
+        FRAME_EXPIRED, MAX_PACING_TARGET_BPS, MIN_PACING_TARGET_BPS, MinRttTracker, PacketPacer,
+        TransportStats, VIDEO_WRITE_TIMEOUT, datagram_backlog_limit_bytes,
+        default_target_bitrate_bps, endpoint, normal_close, normal_read_close, transport,
     },
 };
 use crate::{
@@ -39,6 +45,10 @@ use crate::{
     session::fec,
     video::{AccessUnit, Format},
 };
+
+const HOST_INPUT_CHANNEL_CAPACITY: usize = 128;
+const HOST_INPUT_RELIABLE_RESERVE: usize = 32;
+const MAX_FRAME_PACING_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct SessionHost {
     endpoint: Endpoint,
@@ -208,7 +218,24 @@ impl PendingHostSession {
             .await?;
         reply.finish()?;
         self.finished = true;
-        let (incoming, input) = mpsc::channel(96);
+        let default_bitrate_bps = default_target_bitrate_bps(format);
+        let initial_bitrate_bps = self
+            .stream_preference
+            .target_bitrate_mbps
+            .map(|mbps| u64::from(mbps).saturating_mul(1_000_000))
+            .unwrap_or(default_bitrate_bps)
+            .clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
+        let now = StdInstant::now();
+        let telemetry = Arc::new(HostTransportTelemetry {
+            min_rtt: MinRttTracker::default(),
+            dropped_frames: AtomicU64::new(0),
+            fec_recovered_frames: AtomicU64::new(0),
+            fec_erased_frames: AtomicU64::new(0),
+            default_bitrate_bps,
+            target_bitrate_bps: AtomicU64::new(initial_bitrate_bps),
+            adaptive_fec: StdMutex::new(fec::AdaptiveFecController::new(now)),
+        });
+        let (incoming, input) = mpsc::channel(HOST_INPUT_CHANNEL_CAPACITY);
         let (requests, feedback) = mpsc::channel(1);
         let (aux_tx, aux_rx) = mpsc::channel(64);
         let (cursor_tx, cursor_rx) = watch::channel(None);
@@ -219,6 +246,7 @@ impl PendingHostSession {
             effective_view_only,
             incoming,
             requests.clone(),
+            telemetry.clone(),
         ));
         let aux_worker = tokio::spawn(accept_aux_loop(
             self.connection.clone(),
@@ -243,6 +271,8 @@ impl PendingHostSession {
                 requests,
                 cursor: cursor_tx,
                 audio: audio_queue,
+                telemetry,
+                pacer: PacketPacer::new(initial_bitrate_bps, now),
                 previous: None,
                 format,
             },
@@ -298,12 +328,30 @@ impl Drop for HostConnectionGuard {
     }
 }
 
+struct HostTransportTelemetry {
+    min_rtt: MinRttTracker,
+    dropped_frames: AtomicU64,
+    fec_recovered_frames: AtomicU64,
+    fec_erased_frames: AtomicU64,
+    default_bitrate_bps: u64,
+    target_bitrate_bps: AtomicU64,
+    adaptive_fec: StdMutex<fec::AdaptiveFecController>,
+}
+
+enum DatagramSendOutcome {
+    Sent,
+    TimedOut,
+    FallbackToStream,
+}
+
 pub struct HostVideoSender {
     _guard: Arc<HostConnectionGuard>,
     pub(super) connection: Connection,
     requests: mpsc::Sender<()>,
     cursor: watch::Sender<Option<CursorUpdate>>,
     audio: Arc<AudioSendQueue>,
+    telemetry: Arc<HostTransportTelemetry>,
+    pacer: PacketPacer,
     previous: Option<u64>,
     format: Format,
 }
@@ -333,16 +381,112 @@ impl HostVideoSender {
     }
 
     pub fn rtt(&self) -> Duration {
-        self.connection.rtt()
+        let rtt = self.connection.rtt();
+        self.telemetry.min_rtt.observe(rtt);
+        rtt
     }
 
     pub fn transport_stats(&self) -> TransportStats {
         let stats = self.connection.stats();
+        self.telemetry.min_rtt.observe(stats.path.rtt);
         TransportStats {
             rx_bytes: stats.udp_rx.bytes,
             tx_bytes: stats.udp_tx.bytes,
             rtt: stats.path.rtt,
             lost_packets: stats.path.lost_packets,
+        }
+    }
+
+    /// Returns the lowest non-zero RTT observed on this connection.
+    pub fn min_rtt(&self) -> Option<Duration> {
+        self.telemetry.min_rtt.observe(self.connection.rtt());
+        self.telemetry.min_rtt.get()
+    }
+
+    /// Returns the number of bytes currently queued in QUIC's datagram send buffer.
+    pub fn datagram_backlog_bytes(&self) -> usize {
+        DATAGRAM_SEND_BUFFER_SIZE.saturating_sub(self.connection.datagram_send_buffer_space())
+    }
+
+    /// Returns cumulative QUIC congestion events recorded on this path.
+    pub fn congestion_events(&self) -> u64 {
+        self.connection.stats().path.congestion_events
+    }
+
+    /// Returns the current QUIC congestion window in bytes.
+    pub fn congestion_window_bytes(&self) -> u64 {
+        self.connection.stats().path.cwnd
+    }
+
+    /// Returns cumulative frames skipped on the host due to datagram backlog or timeout.
+    pub fn dropped_frames(&self) -> u64 {
+        self.telemetry.dropped_frames.load(Ordering::Relaxed)
+    }
+
+    /// Returns cumulative frames recovered via 0-RTT RS FEC reported by the viewer.
+    pub fn fec_recovered_frames(&self) -> u64 {
+        self.telemetry.fec_recovered_frames.load(Ordering::Relaxed)
+    }
+
+    /// Returns cumulative unrecoverable FEC frames reported by the viewer.
+    pub fn fec_erased_frames(&self) -> u64 {
+        self.telemetry.fec_erased_frames.load(Ordering::Relaxed)
+    }
+
+    /// Returns the active adaptive FEC parity ratio (0.05..=0.50).
+    pub fn fec_parity_ratio(&self) -> f32 {
+        self.telemetry
+            .adaptive_fec
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .parity_ratio()
+    }
+
+    /// Updates the target video bitrate (bits/sec) used by the application-layer packet
+    /// pacer (~1.75x target in ~2 ms bursts) and datagram backlog threshold.
+    pub fn set_target_bitrate_bps(&self, bits_per_second: u64) {
+        let clamped = bits_per_second.clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
+        self.telemetry
+            .target_bitrate_bps
+            .store(clamped, Ordering::Relaxed);
+    }
+
+    async fn send_paced_datagram(
+        &mut self,
+        pkt: Bytes,
+        frame_deadline: TokioInstant,
+    ) -> Result<DatagramSendOutcome> {
+        let delay = self.pacer.take_or_delay(pkt.len(), StdInstant::now());
+        if !delay.is_zero() {
+            let wake_at = TokioInstant::now() + delay;
+            if wake_at >= frame_deadline {
+                return Ok(DatagramSendOutcome::TimedOut);
+            }
+            sleep_until(wake_at).await;
+            self.pacer.consume_after_sleep(pkt.len(), StdInstant::now());
+        }
+
+        let send_res = if self.connection.datagram_send_buffer_space() < pkt.len() {
+            let remaining = frame_deadline.saturating_duration_since(TokioInstant::now());
+            if remaining.is_zero() {
+                return Ok(DatagramSendOutcome::TimedOut);
+            }
+            match timeout(remaining, self.connection.send_datagram_wait(pkt)).await {
+                Ok(res) => res,
+                Err(_) => return Ok(DatagramSendOutcome::TimedOut),
+            }
+        } else {
+            self.connection.send_datagram(pkt)
+        };
+
+        match send_res {
+            Ok(()) => Ok(DatagramSendOutcome::Sent),
+            Err(
+                SendDatagramError::TooLarge
+                | SendDatagramError::Disabled
+                | SendDatagramError::UnsupportedByPeer,
+            ) => Ok(DatagramSendOutcome::FallbackToStream),
+            Err(SendDatagramError::ConnectionLost(error)) => Err(error.into()),
         }
     }
 
@@ -357,56 +501,80 @@ impl HostVideoSender {
             let _ = self.requests.try_send(());
             return Ok(false);
         }
+
+        let now = StdInstant::now();
+        let conn_stats = self.connection.stats();
+        self.telemetry.min_rtt.observe(conn_stats.path.rtt);
+        let parity_ratio = {
+            let mut fec_ctrl = self
+                .telemetry
+                .adaptive_fec
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            fec_ctrl.observe_transport_sample(
+                conn_stats.frame_tx.datagram,
+                conn_stats.path.lost_packets,
+                now,
+            );
+            fec_ctrl.parity_ratio()
+        };
+
+        let target_bps = self.telemetry.target_bitrate_bps.load(Ordering::Relaxed);
+        self.pacer.set_target_bitrate_bps(target_bps, now);
+
+        // Skip stale delta frames immediately when QUIC's datagram send queue already holds
+        // more than ~1 frame of backlog, and request a fresh recovery keyframe instead of
+        // building multi-hundred-ms queues.
+        let backlog = self.datagram_backlog_bytes();
+        let backlog_limit = datagram_backlog_limit_bytes(target_bps, self.format.frames_per_second);
+        if !unit.is_random_access() && backlog > backlog_limit {
+            self.telemetry
+                .dropped_frames
+                .fetch_add(1, Ordering::Relaxed);
+            let _ = self.requests.try_send(());
+            return Ok(false);
+        }
+
         let timestamp = unit.rtp_timestamp().unwrap_or_else(|| {
             unit.sequence.saturating_mul(90_000) / u64::from(self.format.frames_per_second)
         });
         let host_latency_us = unit.host_latency_us();
 
-        // Fast 0-RTT path: shard + GF(2^8) Reed-Solomon FEC over QUIC datagrams whenever
-        // the frame fits within the datagram shard budget. Oversized frames or unsupported
-        // peers fall through seamlessly to unidirectional QUIC streams below.
+        // Fast 0-RTT path: stream systematic data shards immediately before computing
+        // adaptive GF(2^8) Reed-Solomon parity shards (including multi-block keyframes).
+        // Oversized frames or unsupported peers fall through seamlessly to uni streams.
         if let Some(max_dgram) = self.connection.max_datagram_size()
-            && let Some(packets) = fec::encode_frame_datagrams(
+            && let Some(encoder) = fec::FecFrameEncoder::new(
                 unit.sequence,
                 timestamp,
                 host_latency_us,
                 unit.bytes(),
                 max_dgram,
+                parity_ratio,
             )?
         {
-            let total_shards = packets.len();
+            let est_wire_bytes = (unit.bytes().len() as f64) * (1.0 + f64::from(parity_ratio));
+            let paced_bytes_per_sec = ((target_bps as f64) * 1.75 / 8.0).max(1.0);
+            let expected_pacing = Duration::from_secs_f64(est_wire_bytes / paced_bytes_per_sec);
+            let frame_budget = VIDEO_WRITE_TIMEOUT
+                .max(expected_pacing.saturating_add(Duration::from_millis(80)))
+                .min(MAX_FRAME_PACING_TIMEOUT);
+            let frame_deadline = TokioInstant::now() + frame_budget;
             let mut fallback_to_stream = false;
-            for (idx, pkt) in packets.into_iter().enumerate() {
-                let send_res = if self.connection.datagram_send_buffer_space() < pkt.len() {
-                    match timeout(VIDEO_WRITE_TIMEOUT, self.connection.send_datagram_wait(pkt))
-                        .await
-                    {
-                        Ok(res) => res,
-                        Err(_) => {
-                            let _ = self.requests.try_send(());
-                            return Ok(false);
-                        }
+            for pkt in encoder.data_shards().chain(encoder.parity_shards()) {
+                match self.send_paced_datagram(pkt, frame_deadline).await? {
+                    DatagramSendOutcome::Sent => {}
+                    DatagramSendOutcome::TimedOut => {
+                        self.telemetry
+                            .dropped_frames
+                            .fetch_add(1, Ordering::Relaxed);
+                        let _ = self.requests.try_send(());
+                        return Ok(false);
                     }
-                } else {
-                    self.connection.send_datagram(pkt)
-                };
-                match send_res {
-                    Ok(()) => {
-                        if total_shards > FEC_PACING_BURST_SHARDS
-                            && (idx + 1) % FEC_PACING_BURST_SHARDS == 0
-                        {
-                            tokio::task::yield_now().await;
-                        }
-                    }
-                    Err(
-                        SendDatagramError::TooLarge
-                        | SendDatagramError::Disabled
-                        | SendDatagramError::UnsupportedByPeer,
-                    ) => {
+                    DatagramSendOutcome::FallbackToStream => {
                         fallback_to_stream = true;
                         break;
                     }
-                    Err(SendDatagramError::ConnectionLost(error)) => return Err(error.into()),
                 }
             }
             if !fallback_to_stream {
@@ -416,6 +584,9 @@ impl HostVideoSender {
         }
 
         let Ok(opened) = timeout(VIDEO_WRITE_TIMEOUT, self.connection.open_uni()).await else {
+            self.telemetry
+                .dropped_frames
+                .fetch_add(1, Ordering::Relaxed);
             let _ = self.requests.try_send(());
             return Ok(false);
         };
@@ -443,11 +614,17 @@ impl HostVideoSender {
                 if matches!(error.downcast_ref::<quinn::WriteError>(),
                     Some(quinn::WriteError::Stopped(code)) if *code == FRAME_EXPIRED) =>
             {
+                self.telemetry
+                    .dropped_frames
+                    .fetch_add(1, Ordering::Relaxed);
                 let _ = self.requests.try_send(());
                 Ok(false)
             }
             Ok(Err(error)) => Err(error),
             Err(_) => {
+                self.telemetry
+                    .dropped_frames
+                    .fetch_add(1, Ordering::Relaxed);
                 let _ = self.requests.try_send(());
                 Ok(false)
             }
@@ -541,6 +718,46 @@ impl HostSession {
         self.video.rtt()
     }
 
+    pub fn transport_stats(&self) -> TransportStats {
+        self.video.transport_stats()
+    }
+
+    pub fn min_rtt(&self) -> Option<Duration> {
+        self.video.min_rtt()
+    }
+
+    pub fn datagram_backlog_bytes(&self) -> usize {
+        self.video.datagram_backlog_bytes()
+    }
+
+    pub fn congestion_events(&self) -> u64 {
+        self.video.congestion_events()
+    }
+
+    pub fn congestion_window_bytes(&self) -> u64 {
+        self.video.congestion_window_bytes()
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.video.dropped_frames()
+    }
+
+    pub fn fec_recovered_frames(&self) -> u64 {
+        self.video.fec_recovered_frames()
+    }
+
+    pub fn fec_erased_frames(&self) -> u64 {
+        self.video.fec_erased_frames()
+    }
+
+    pub fn fec_parity_ratio(&self) -> f32 {
+        self.video.fec_parity_ratio()
+    }
+
+    pub fn set_target_bitrate_bps(&self, bits_per_second: u64) {
+        self.video.set_target_bitrate_bps(bits_per_second);
+    }
+
     pub async fn next_input(&mut self) -> Result<Option<HostInput>> {
         self.inputs.next_input().await
     }
@@ -550,12 +767,29 @@ impl HostSession {
     }
 }
 
+fn try_send_input(input: &mpsc::Sender<ControlInput>, event: ControlInput) -> bool {
+    match input.try_send(event) {
+        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
+        Err(mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
+fn try_send_move(input: &mpsc::Sender<ControlInput>, event: Input) -> bool {
+    // Keep headroom reserved in the bounded input queue so high-frequency mouse-move
+    // datagrams can never starve reliable clicks, keys, or bitrate control messages.
+    if input.capacity() <= HOST_INPUT_RELIABLE_RESERVE {
+        return !input.is_closed();
+    }
+    try_send_input(input, ControlInput::Remote(event))
+}
+
 async fn read_input(
     connection: Connection,
     mut control: RecvStream,
     view_only: bool,
     input: mpsc::Sender<ControlInput>,
     feedback: mpsc::Sender<()>,
+    telemetry: Arc<HostTransportTelemetry>,
 ) -> Result<()> {
     let mut buf = [0; 1 + INPUT_SIZE];
     let mut filled = 0;
@@ -583,6 +817,7 @@ async fn read_input(
                         KEYFRAME_REQUEST => 1,
                         BITRATE_REQUEST => 3,
                         INPUT_REQUEST => 1 + INPUT_SIZE,
+                        FEC_FEEDBACK => 1 + FEC_FEEDBACK_SIZE,
                         _ => bail!("Unknown QUIC control message: {kind}."),
                     };
                     if filled - offset < msg_len {
@@ -593,10 +828,49 @@ async fn read_input(
                     match kind {
                         KEYFRAME_REQUEST => {
                             let _ = feedback.try_send(());
+                            telemetry
+                                .adaptive_fec
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_keyframe_request(StdInstant::now());
                         }
                         BITRATE_REQUEST => {
                             let mbps = decode_bitrate_mbps(u16::from_be_bytes([msg[1], msg[2]]))?;
-                            input.send(ControlInput::Bitrate(mbps)).await?;
+                            let bps = mbps
+                                .map(|m| u64::from(m).saturating_mul(1_000_000))
+                                .unwrap_or(telemetry.default_bitrate_bps)
+                                .clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
+                            telemetry.target_bitrate_bps.store(bps, Ordering::Relaxed);
+                            if !try_send_input(&input, ControlInput::Bitrate(mbps)) {
+                                return Ok(());
+                            }
+                        }
+                        FEC_FEEDBACK => {
+                            let report = decode_fec_feedback(&msg[1..])?;
+                            telemetry.min_rtt.observe(connection.rtt());
+                            if report.recovered_frames > 0 {
+                                telemetry.fec_recovered_frames.fetch_add(
+                                    u64::from(report.recovered_frames),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            if report.erased_frames > 0 {
+                                telemetry.fec_erased_frames.fetch_add(
+                                    u64::from(report.erased_frames),
+                                    Ordering::Relaxed,
+                                );
+                            }
+                            telemetry
+                                .adaptive_fec
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_viewer_feedback(
+                                    report.recovered_frames,
+                                    report.erased_frames,
+                                    report.recovered_shards,
+                                    report.total_data_shards,
+                                    StdInstant::now(),
+                                );
                         }
                         INPUT_REQUEST => {
                             let packet = &msg[1..];
@@ -612,13 +886,15 @@ async fn read_input(
                                 "Invalid ordered input."
                             );
                             epoch = next;
-                            if !view_only {
-                                input.send(ControlInput::Remote(parsed)).await?;
+                            if !view_only && !try_send_input(&input, ControlInput::Remote(parsed)) {
+                                return Ok(());
                             }
                             if let Some((event_epoch, index, event)) = early {
                                 if event_epoch <= epoch { early = None; }
                                 if event_epoch == epoch && index > latest_movement && !view_only {
-                                    let _ = input.try_send(ControlInput::Remote(event));
+                                    if !try_send_move(&input, event) {
+                                        return Ok(());
+                                    }
                                     latest_movement = index;
                                 }
                             }
@@ -631,19 +907,21 @@ async fn read_input(
                     filled -= offset;
                 }
             }
-            datagram = connection.read_datagram(), if !view_only => {
+            datagram = connection.read_datagram() => {
                 let bytes = match datagram {
                     Ok(bytes) => bytes,
                     Err(error) if normal_close(&error) => return Ok(()),
                     Err(error) => return Err(error.into()),
                 };
-                if bytes.len() < 16 { continue; }
+                if view_only || bytes.len() < 16 { continue; }
                 let event_epoch = u64::from_be_bytes(bytes[..8].try_into()?);
                 let index = u64::from_be_bytes(bytes[8..16].try_into()?);
                 let Ok(event @ Input::Move(_)) = Input::parse(&bytes[16..]) else { continue };
                 if event_epoch < epoch || index <= latest_movement { continue; }
                 if event_epoch == epoch {
-                    let _ = input.try_send(ControlInput::Remote(event));
+                    if !try_send_move(&input, event) {
+                        return Ok(());
+                    }
                     latest_movement = index;
                 } else if early.is_none_or(|(_, previous, _)| previous < index) {
                     // A datagram can overtake its button press or release.

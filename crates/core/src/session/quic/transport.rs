@@ -1,7 +1,10 @@
 use std::{
     net::{SocketAddr, SocketAddrV4},
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -10,7 +13,10 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::{sync::Mutex, time::timeout};
 
 use super::protocol::FRAME_HEADER;
-use crate::{session::congestion::RealtimeVideoConfig, video::MAX_ACCESS_UNIT};
+use crate::{
+    session::congestion::RealtimeVideoConfig,
+    video::{Format, MAX_ACCESS_UNIT},
+};
 
 pub(super) const ALPN: &[u8] = b"remoters-desktop/7";
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -20,13 +26,33 @@ pub(super) const FRAME_TIMEOUT: Duration = Duration::from_millis(100);
 pub(super) const REORDER_TIMEOUT: Duration = Duration::from_millis(25);
 pub(super) const MAX_VIDEO_STREAMS: u32 = 8;
 pub(super) const MAX_BIDI_STREAMS: u32 = 8;
-pub(super) const DATAGRAM_BUFFER_SIZE: usize = 4 * 1024 * 1024;
+/// Datagram send buffer sized for ~2 video frames (384 KiB) to prevent multi-hundred-ms
+/// send queue bloat while still accommodating bursty keyframes.
+pub(super) const DATAGRAM_SEND_BUFFER_SIZE: usize = 384 * 1024;
+/// Datagram receive buffer sized for ~2–3 frames (512 KiB) so viewer draining keeps up
+/// with multi-block keyframes without unnecessary drops.
+pub(super) const DATAGRAM_RECV_BUFFER_SIZE: usize = 512 * 1024;
+/// Minimum/maximum datagram backlog threshold (~1 frame) above which stale delta frames
+/// are skipped rather than queued behind a congested send buffer.
+pub(super) const MIN_DATAGRAM_BACKLOG_LIMIT: usize = 64 * 1024;
+pub(super) const MAX_DATAGRAM_BACKLOG_LIMIT: usize = 192 * 1024;
 pub(super) const UDP_SOCKET_BUFFER_SIZES: [usize; 3] =
     [4 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024];
-pub(super) const FEC_PACING_BURST_SHARDS: usize = 32;
 pub(super) const CLOSE_NORMAL: VarInt = VarInt::from_u32(0);
 pub(super) const CLOSE_REJECTED: VarInt = VarInt::from_u32(1);
 pub(super) const FRAME_EXPIRED: VarInt = VarInt::from_u32(2);
+
+/// Pacing burst granularity (~2 ms) to avoid sub-millisecond timer wakeups while keeping
+/// Wi-Fi airtime bursts bounded.
+const PACING_BURST_DURATION: Duration = Duration::from_millis(2);
+/// Pacing gain: 1.75x target bitrate (within 1.5x–2.0x) so bursts drain promptly without
+/// blasting the NIC at line rate.
+const PACING_GAIN_NUM: u64 = 7;
+const PACING_GAIN_DEN: u64 = 4;
+pub(super) const MIN_PACING_TARGET_BPS: u64 = 5_000_000;
+pub(super) const MAX_PACING_TARGET_BPS: u64 = 200_000_000;
+const MIN_PACING_BURST_BYTES: usize = 4 * 1200;
+const MAX_PACING_BURST_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TransportStats {
@@ -34,6 +60,150 @@ pub struct TransportStats {
     pub tx_bytes: u64,
     pub rtt: Duration,
     pub lost_packets: u64,
+}
+
+/// Lock-free tracker for the minimum non-zero RTT observed on a QUIC connection.
+#[derive(Debug)]
+pub(super) struct MinRttTracker {
+    min_us: AtomicU64,
+}
+
+impl Default for MinRttTracker {
+    fn default() -> Self {
+        Self {
+            min_us: AtomicU64::new(u64::MAX),
+        }
+    }
+}
+
+impl MinRttTracker {
+    pub(super) fn observe(&self, rtt: Duration) {
+        if rtt.is_zero() {
+            return;
+        }
+        let us = rtt.as_micros().clamp(1, u128::from(u64::MAX - 1)) as u64;
+        self.min_us.fetch_min(us, Ordering::Relaxed);
+    }
+
+    pub(super) fn get(&self) -> Option<Duration> {
+        let us = self.min_us.load(Ordering::Relaxed);
+        (us != u64::MAX).then(|| Duration::from_micros(us))
+    }
+}
+
+/// Computes a sensible default target bitrate (bps) from the negotiated stream format
+/// when neither the viewer nor host ABR has set an explicit bitrate yet.
+pub(super) fn default_target_bitrate_bps(format: Format) -> u64 {
+    let pixels_per_sec = u64::from(format.width)
+        .saturating_mul(u64::from(format.height))
+        .saturating_mul(u64::from(format.frames_per_second));
+    let bps = if pixels_per_sec <= 1920 * 1080 * 60 {
+        30_000_000
+    } else if pixels_per_sec <= 2560 * 1440 * 60 {
+        50_000_000
+    } else if pixels_per_sec <= 3840 * 2160 * 60 {
+        80_000_000
+    } else {
+        120_000_000
+    };
+    bps.clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS)
+}
+
+/// Computes the datagram send-buffer backlog skip threshold (~1 frame, clamped to
+/// 64–192 KiB) for the given target bitrate and frame rate.
+pub(super) fn datagram_backlog_limit_bytes(target_bitrate_bps: u64, fps: u16) -> usize {
+    let fps = u64::from(fps.max(1));
+    let one_frame_bytes = (target_bitrate_bps / 8 / fps) as usize;
+    one_frame_bytes.clamp(MIN_DATAGRAM_BACKLOG_LIMIT, MAX_DATAGRAM_BACKLOG_LIMIT)
+}
+
+/// Application-layer token-bucket packet pacer emitting ~2 ms bursts at ~1.75x the
+/// active target bitrate so large keyframes do not saturate Wi-Fi TX queues at line rate.
+#[derive(Clone, Debug)]
+pub(super) struct PacketPacer {
+    target_bitrate_bps: u64,
+    rate_bytes_per_sec: f64,
+    burst_bytes: f64,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl PacketPacer {
+    pub(super) fn new(target_bitrate_bps: u64, now: Instant) -> Self {
+        let clamped = target_bitrate_bps.clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
+        let (rate_bytes_per_sec, burst_bytes) = Self::compute_params(clamped);
+        Self {
+            target_bitrate_bps: clamped,
+            rate_bytes_per_sec,
+            burst_bytes,
+            tokens: burst_bytes,
+            last_refill: now,
+        }
+    }
+
+    fn compute_params(target_bitrate_bps: u64) -> (f64, f64) {
+        let paced_bps = target_bitrate_bps.saturating_mul(PACING_GAIN_NUM) / PACING_GAIN_DEN;
+        let rate_bytes_per_sec = (paced_bps as f64) / 8.0;
+        let burst = (rate_bytes_per_sec * PACING_BURST_DURATION.as_secs_f64())
+            .clamp(MIN_PACING_BURST_BYTES as f64, MAX_PACING_BURST_BYTES as f64);
+        (rate_bytes_per_sec, burst)
+    }
+
+    pub(super) fn set_target_bitrate_bps(&mut self, target_bitrate_bps: u64, now: Instant) {
+        let clamped = target_bitrate_bps.clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
+        if clamped == self.target_bitrate_bps {
+            return;
+        }
+        self.refill(now);
+        let (rate_bytes_per_sec, burst_bytes) = Self::compute_params(clamped);
+        self.target_bitrate_bps = clamped;
+        self.rate_bytes_per_sec = rate_bytes_per_sec;
+        self.burst_bytes = burst_bytes;
+        self.tokens = self.tokens.min(self.burst_bytes);
+    }
+
+    #[cfg(test)]
+    pub(super) fn burst_bytes(&self) -> usize {
+        self.burst_bytes as usize
+    }
+
+    #[cfg(test)]
+    pub(super) fn pacing_rate_bps(&self) -> u64 {
+        (self.rate_bytes_per_sec * 8.0).round() as u64
+    }
+
+    fn refill(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.last_refill);
+        if !elapsed.is_zero() {
+            self.tokens = (self.tokens + elapsed.as_secs_f64() * self.rate_bytes_per_sec)
+                .min(self.burst_bytes);
+            self.last_refill = now;
+        }
+    }
+
+    /// Attempts to consume `bytes` tokens immediately.
+    ///
+    /// Returns `Duration::ZERO` if the packet can be sent immediately inside the current
+    /// burst, or the sleep duration required to accumulate a fresh ~2 ms burst before
+    /// sending.
+    pub(super) fn take_or_delay(&mut self, bytes: usize, now: Instant) -> Duration {
+        self.refill(now);
+        let needed = bytes as f64;
+        if self.tokens >= needed {
+            self.tokens -= needed;
+            return Duration::ZERO;
+        }
+        let target_tokens = self.burst_bytes.max(needed);
+        let deficit = (target_tokens - self.tokens).max(0.0);
+        Duration::from_secs_f64(deficit / self.rate_bytes_per_sec)
+    }
+
+    /// Consumes `bytes` tokens immediately after waking from the delay returned by
+    /// [`Self::take_or_delay`].
+    pub(super) fn consume_after_sleep(&mut self, bytes: usize, now: Instant) {
+        self.refill(now);
+        self.tokens -= bytes as f64;
+    }
 }
 
 pub(super) fn transport(server: bool) -> Arc<TransportConfig> {
@@ -48,8 +218,8 @@ pub(super) fn transport(server: bool) -> Arc<TransportConfig> {
         .stream_receive_window(((MAX_ACCESS_UNIT + FRAME_HEADER) as u32).into())
         .receive_window(((2 * MAX_ACCESS_UNIT) as u32).into())
         .send_window((2 * MAX_ACCESS_UNIT) as u64)
-        .datagram_receive_buffer_size(Some(DATAGRAM_BUFFER_SIZE))
-        .datagram_send_buffer_size(DATAGRAM_BUFFER_SIZE)
+        .datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER_SIZE))
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_SIZE)
         .keep_alive_interval(Some(Duration::from_secs(2)))
         .max_idle_timeout(Some(Duration::from_secs(10).try_into().unwrap()));
     if server {
