@@ -119,7 +119,6 @@ impl Desktop {
                         .child(
                             Select::new(&self.virtual_resolution)
                                 .h(px(30.))
-                                .max_w(px(300.))
                                 .text_size(px(13.))
                                 .w_full()
                                 .bg(rgb(p.input_bg)),

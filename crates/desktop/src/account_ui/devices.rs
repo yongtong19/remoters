@@ -110,11 +110,13 @@ impl Desktop {
             .gap(px(20.))
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap(px(6.))
                     .child(
                         div()
+                            .w_full()
                             .min_w_0()
                             .flex()
                             .items_center()
@@ -150,6 +152,7 @@ impl Desktop {
                     .child(
                         div()
                             .id("account-device-copy-address")
+                            .w_full()
                             .min_w_0()
                             .text_xs()
                             .font_family("monospace")
@@ -171,6 +174,7 @@ impl Desktop {
                     .when_some(display_info, |col, info| {
                         col.child(
                             div()
+                                .w_full()
                                 .min_w_0()
                                 .text_xs()
                                 .text_color(rgb(p.muted))

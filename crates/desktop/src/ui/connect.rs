@@ -35,6 +35,7 @@ impl Desktop {
             .gap(px(20.))
             .child(
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap(px(4.))
@@ -57,6 +58,8 @@ impl Desktop {
                         };
                         header.child(
                             div()
+                                .w_full()
+                                .min_w_0()
                                 .text_xs()
                                 .font_family("monospace")
                                 .text_color(rgb(p.muted))
@@ -74,7 +77,6 @@ impl Desktop {
                         s.host_address,
                         Input::new(&self.address)
                             .h(px(30.))
-                            .max_w(px(240.))
                             .text_size(px(13.))
                             .w_full()
                             .bg(rgb(p.input_bg)),
@@ -84,7 +86,6 @@ impl Desktop {
                         s.pairing_code,
                         Input::new(&self.code)
                             .h(px(30.))
-                            .max_w(px(360.))
                             .text_size(px(13.))
                             .w_full()
                             .bg(rgb(p.input_bg)),

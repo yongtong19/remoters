@@ -274,6 +274,7 @@ impl Desktop {
                         .child(
                             div()
                                 .min_w_0()
+                                .flex_1()
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(rgb(if selected { p.ink } else { p.muted }))
