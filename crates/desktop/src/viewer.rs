@@ -39,6 +39,12 @@ const BALANCED_MIN_TARGET_FRAMES: usize = 1;
 const BALANCED_MAX_TARGET_FRAMES: usize = 4;
 const BALANCED_MAX_PRIME_WAIT: Duration = Duration::from_millis(36);
 const BALANCED_TRIM_HYSTERESIS_VSYNCS: u8 = 6;
+const LOW_MOTION_SIZE_RATIO: f64 = 0.7;
+const FRAME_SIZE_EWMA_ALPHA: f64 = 0.05;
+const DRIFT_DEPTH_EWMA_ALPHA: f64 = 0.05;
+const DRIFT_IMBALANCE_EWMA_ALPHA: f64 = 0.02;
+const DRIFT_TRIM_EXCESS_THRESHOLD: f64 = 0.85;
+const DRIFT_TRIM_HYSTERESIS_VSYNCS: u8 = 12;
 const JITTER_RING_CAPACITY: usize = 256;
 const ARRIVAL_IDLE_RESET: Duration = Duration::from_millis(120);
 const MAX_COMMAND_QUEUE: usize = 512;
@@ -409,13 +415,90 @@ impl ArrivalJitterEstimator {
     }
 }
 
+trait FramePayloadSize {
+    fn encoded_bytes(&self) -> usize;
+}
+
+struct QueuedFrame<T> {
+    frame: T,
+    encoded_bytes: usize,
+}
+
+struct ClockDriftEstimator {
+    arrivals_since_vsync: u32,
+    smoothed_depth_excess: f64,
+    smoothed_imbalance: f64,
+    sustained_positive_vsyncs: u8,
+}
+
+impl ClockDriftEstimator {
+    fn new() -> Self {
+        Self {
+            arrivals_since_vsync: 0,
+            smoothed_depth_excess: 0.0,
+            smoothed_imbalance: 0.0,
+            sustained_positive_vsyncs: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.arrivals_since_vsync = 0;
+        self.smoothed_depth_excess = 0.0;
+        self.smoothed_imbalance = 0.0;
+        self.sustained_positive_vsyncs = 0;
+    }
+
+    fn record_arrival(&mut self) {
+        self.arrivals_since_vsync = self.arrivals_since_vsync.saturating_add(1);
+    }
+
+    fn observe_vsync(&mut self, queue_len: usize, target: usize) -> bool {
+        let arrivals = self.arrivals_since_vsync;
+        self.arrivals_since_vsync = 0;
+
+        let imbalance = arrivals as f64 - 1.0;
+        self.smoothed_imbalance = self.smoothed_imbalance * (1.0 - DRIFT_IMBALANCE_EWMA_ALPHA)
+            + imbalance * DRIFT_IMBALANCE_EWMA_ALPHA;
+
+        let depth_excess = queue_len as f64 - target as f64;
+        self.smoothed_depth_excess = self.smoothed_depth_excess * (1.0 - DRIFT_DEPTH_EWMA_ALPHA)
+            + depth_excess * DRIFT_DEPTH_EWMA_ALPHA;
+
+        if queue_len > target
+            && arrivals > 0
+            && self.smoothed_depth_excess >= DRIFT_TRIM_EXCESS_THRESHOLD
+            && self.smoothed_imbalance >= 0.0
+        {
+            self.sustained_positive_vsyncs = self.sustained_positive_vsyncs.saturating_add(1);
+            self.sustained_positive_vsyncs >= DRIFT_TRIM_HYSTERESIS_VSYNCS
+        } else {
+            self.sustained_positive_vsyncs = 0;
+            false
+        }
+    }
+
+    fn on_trim(&mut self) {
+        self.smoothed_depth_excess = (self.smoothed_depth_excess - 1.0).max(0.0);
+        self.sustained_positive_vsyncs = 0;
+    }
+}
+
 struct PresentQueue<T> {
-    queue: VecDeque<T>,
+    queue: VecDeque<QueuedFrame<T>>,
     cadence: Duration,
     jitter: ArrivalJitterEstimator,
+    drift: ClockDriftEstimator,
+    avg_frame_bytes: f64,
     priming: bool,
     prime_started: Option<Instant>,
     excess_vsyncs: u8,
+}
+
+impl<T: FramePayloadSize> PresentQueue<T> {
+    fn push(&mut self, frame: T, mode: FramePacingMode, now: Instant) -> (usize, bool) {
+        let encoded_bytes = frame.encoded_bytes();
+        self.push_with_size(frame, encoded_bytes, mode, now)
+    }
 }
 
 impl<T> PresentQueue<T> {
@@ -425,6 +508,8 @@ impl<T> PresentQueue<T> {
             queue: VecDeque::with_capacity(PRESENT_QUEUE_CAPACITY),
             cadence: Duration::from_nanos(1_000_000_000 / fps),
             jitter: ArrivalJitterEstimator::new(),
+            drift: ClockDriftEstimator::new(),
+            avg_frame_bytes: 0.0,
             priming: false,
             prime_started: None,
             excess_vsyncs: 0,
@@ -455,8 +540,27 @@ impl<T> PresentQueue<T> {
         }
     }
 
-    fn push(&mut self, frame: T, mode: FramePacingMode, now: Instant) -> (usize, bool) {
+    fn push_with_size(
+        &mut self,
+        frame: T,
+        encoded_bytes: usize,
+        mode: FramePacingMode,
+        now: Instant,
+    ) -> (usize, bool) {
         self.jitter.observe(now, self.cadence);
+        if encoded_bytes > 0 {
+            let size = encoded_bytes as f64;
+            if self.avg_frame_bytes == 0.0 {
+                self.avg_frame_bytes = size;
+            } else {
+                self.avg_frame_bytes = self.avg_frame_bytes * (1.0 - FRAME_SIZE_EWMA_ALPHA)
+                    + size * FRAME_SIZE_EWMA_ALPHA;
+            }
+        }
+        match mode {
+            FramePacingMode::LowestLatency => self.drift.reset(),
+            FramePacingMode::Balanced => self.drift.record_arrival(),
+        }
         let cap = match mode {
             FramePacingMode::LowestLatency => LOWEST_LATENCY_QUEUE_CAPACITY,
             FramePacingMode::Balanced => PRESENT_QUEUE_CAPACITY,
@@ -467,19 +571,49 @@ impl<T> PresentQueue<T> {
             dropped += 1;
         }
         let became_non_empty = self.queue.is_empty();
-        self.queue.push_back(frame);
+        self.queue.push_back(QueuedFrame {
+            frame,
+            encoded_bytes,
+        });
         (dropped, became_non_empty)
     }
 
-    fn pop_for_vsync(
-        &mut self,
-        mode: FramePacingMode,
-        now: Instant,
-    ) -> (Option<T>, usize, bool) {
+    fn evict_low_motion_or_oldest(&mut self) -> bool {
+        if self.queue.len() <= 1 {
+            return false;
+        }
+        // Never evict the latest frame (index len - 1). Among older candidates,
+        // prefer the smallest frame below 0.7 * avg_frame_bytes so trims hide
+        // inside low-motion frames while preserving chronological order.
+        let candidate_end = self.queue.len() - 1;
+        if self.avg_frame_bytes > 0.0 {
+            let threshold = self.avg_frame_bytes * LOW_MOTION_SIZE_RATIO;
+            let mut best: Option<(usize, usize)> = None;
+            for (idx, queued) in self.queue.iter().take(candidate_end).enumerate() {
+                if queued.encoded_bytes > 0 && (queued.encoded_bytes as f64) < threshold {
+                    match best {
+                        None => best = Some((idx, queued.encoded_bytes)),
+                        Some((_, best_bytes)) if queued.encoded_bytes < best_bytes => {
+                            best = Some((idx, queued.encoded_bytes));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some((idx, _)) = best {
+                self.queue.remove(idx);
+                return true;
+            }
+        }
+        self.queue.pop_front().is_some()
+    }
+
+    fn pop_for_vsync(&mut self, mode: FramePacingMode, now: Instant) -> (Option<T>, usize, bool) {
         if self.queue.is_empty() {
             self.priming = true;
             self.prime_started = None;
             self.excess_vsyncs = 0;
+            self.drift.reset();
             return (None, 0, false);
         }
         match mode {
@@ -487,17 +621,18 @@ impl<T> PresentQueue<T> {
                 self.priming = false;
                 self.prime_started = None;
                 self.excess_vsyncs = 0;
+                self.drift.reset();
                 let mut dropped = 0;
                 while self.queue.len() > LOWEST_LATENCY_QUEUE_CAPACITY {
                     self.queue.pop_front();
                     dropped += 1;
                 }
-                let frame = self.queue.pop_front();
+                let frame = self.queue.pop_front().map(|queued| queued.frame);
                 (frame, dropped, !self.queue.is_empty())
             }
             FramePacingMode::Balanced => {
                 let target = self.target_frames(mode);
-                if self.priming {
+                let just_primed = if self.priming {
                     let started = *self.prime_started.get_or_insert(now);
                     if self.queue.len() < target
                         && now.saturating_duration_since(started) < BALANCED_MAX_PRIME_WAIT
@@ -507,23 +642,40 @@ impl<T> PresentQueue<T> {
                     }
                     self.priming = false;
                     self.prime_started = None;
-                }
+                    self.drift.reset();
+                    true
+                } else {
+                    false
+                };
+                let drift_trim = if just_primed {
+                    false
+                } else {
+                    self.drift.observe_vsync(self.queue.len(), target)
+                };
                 let mut dropped = 0;
                 if self.queue.len() > target + 2 {
                     self.queue.pop_front();
                     dropped = 1;
                     self.excess_vsyncs = 0;
+                    self.drift.on_trim();
                 } else if self.queue.len() > target + 1 {
                     self.excess_vsyncs = self.excess_vsyncs.saturating_add(1);
-                    if self.excess_vsyncs >= BALANCED_TRIM_HYSTERESIS_VSYNCS {
-                        self.queue.pop_front();
-                        dropped = 1;
+                    if self.excess_vsyncs >= BALANCED_TRIM_HYSTERESIS_VSYNCS || drift_trim {
+                        if self.evict_low_motion_or_oldest() {
+                            dropped = 1;
+                        }
                         self.excess_vsyncs = 0;
+                        self.drift.on_trim();
                     }
                 } else {
                     self.excess_vsyncs = 0;
+                    if drift_trim && self.queue.len() > target && self.evict_low_motion_or_oldest()
+                    {
+                        dropped = 1;
+                        self.drift.on_trim();
+                    }
                 }
-                let frame = self.queue.pop_front();
+                let frame = self.queue.pop_front().map(|queued| queued.frame);
                 (frame, dropped, !self.queue.is_empty())
             }
         }
@@ -535,6 +687,11 @@ impl<T> PresentQueue<T> {
 
     fn len(&self) -> usize {
         self.queue.len()
+    }
+
+    #[cfg(test)]
+    fn avg_frame_bytes(&self) -> f64 {
+        self.avg_frame_bytes
     }
 }
 
@@ -577,6 +734,13 @@ struct PresentedFrame {
     decode_queue_wait: Duration,
     decoded_at: Instant,
     host_latency_us: u32,
+    encoded_bytes: usize,
+}
+
+impl FramePayloadSize for PresentedFrame {
+    fn encoded_bytes(&self) -> usize {
+        self.encoded_bytes
+    }
 }
 
 pub struct Connection {
@@ -892,6 +1056,7 @@ async fn run(
                         decode_stats.lock().unwrap().record_drop(flushed as u64);
                     }
                     let host_latency_us = frame.host_latency_us;
+                    let encoded_bytes = frame.bytes.len();
                     let started = Instant::now();
                     let decode_queue_wait = started.saturating_duration_since(received_at);
                     let decoded = decoder.decode(&frame)?;
@@ -905,6 +1070,7 @@ async fn run(
                             decode_queue_wait,
                             decoded_at: now,
                             host_latency_us,
+                            encoded_bytes,
                         };
                         let mode = FramePacingMode::from_u8(decode_pacing.load(Ordering::Acquire));
                         let (pacer_dropped, depth, target_frames) = {
@@ -1134,9 +1300,15 @@ mod tests {
     use remoters_core::{Button, GamepadState, Input, Point, video::Codec};
 
     use super::{
-        Command, DecodeQueue, FramePacingMode, PresentQueue, command_channel,
-        is_random_access_frame,
+        BALANCED_TRIM_HYSTERESIS_VSYNCS, Command, DecodeQueue, FramePacingMode, FramePayloadSize,
+        PresentQueue, command_channel, is_random_access_frame,
     };
+
+    impl FramePayloadSize for u32 {
+        fn encoded_bytes(&self) -> usize {
+            0
+        }
+    }
 
     fn pt(x: u16, y: u16) -> Point {
         Point { x, y }
@@ -1500,6 +1672,477 @@ mod tests {
         assert_eq!(
             total_sustained_drops, 1,
             "sustained backlog >= 6 vsyncs should trim once"
+        );
+    }
+
+    #[test]
+    fn present_queue_sustained_clock_skew_trims_cleanly_after_hysteresis() {
+        let t0 = Instant::now();
+        let mut queue = PresentQueue::<u32>::new(120);
+
+        // Host slightly faster than local display: 120.05 Hz vs 119.95 Hz (+0.10 Hz skew).
+        // One extra frame accumulates roughly every ~1,200 vsyncs (~10 s).
+        let host_period_ns: u64 = 8_329_863;
+        let vsync_period_ns: u64 = 8_336_807;
+
+        let mut next_host_ns: u64 = 4_000_000;
+        let mut next_frame_id: u32 = 1;
+        let mut last_presented: u32 = 0;
+        let mut drops_at_1500 = 0usize;
+        let mut total_drops = 0usize;
+        let mut max_queue_len = 0usize;
+
+        for v in 1..=3_000u64 {
+            let vsync_ns = v * vsync_period_ns;
+            while next_host_ns <= vsync_ns {
+                let (push_drops, _) = queue.push_with_size(
+                    next_frame_id,
+                    40_000,
+                    FramePacingMode::Balanced,
+                    t0 + Duration::from_nanos(next_host_ns),
+                );
+                assert_eq!(push_drops, 0);
+                next_frame_id += 1;
+                next_host_ns += host_period_ns;
+            }
+            max_queue_len = max_queue_len.max(queue.len());
+            let (frame, dropped, _) = queue.pop_for_vsync(
+                FramePacingMode::Balanced,
+                t0 + Duration::from_nanos(vsync_ns),
+            );
+            let id = frame.expect("sustained positive skew should never underrun");
+            assert!(
+                id > last_presented,
+                "presented frames must remain strictly chronological: {id} <= {last_presented}"
+            );
+            last_presented = id;
+            total_drops += dropped;
+            if v == 1_500 {
+                drops_at_1500 = total_drops;
+                assert!(
+                    queue.len() <= 1,
+                    "queue depth should settle back to <= 1 after drift trim, got {}",
+                    queue.len()
+                );
+            }
+        }
+
+        assert_eq!(queue.target_frames(FramePacingMode::Balanced), 1);
+        assert_eq!(
+            drops_at_1500, 1,
+            "first ~10s clock-skew wrap should trim cleanly by exactly 1 frame after hysteresis"
+        );
+        assert_eq!(
+            total_drops, 2,
+            "two ~10s clock-skew wraps over 25s should trim cleanly by 2 frames total"
+        );
+        assert!(
+            max_queue_len <= 2,
+            "clock-drift estimator should trim before backlog grows past target + 1 (max len {max_queue_len})"
+        );
+
+        // Matched clocks (120.00 Hz vs 120.00 Hz) with transient Wi-Fi arrival clumps must NOT
+        // falsely trigger clock-drift trims once the jitter target adapts.
+        let mut wifi = PresentQueue::<u32>::new(120);
+        let step = Duration::from_micros(8_333);
+        let mut t = t0;
+        let mut seq = 1u32;
+        // Teach jitter estimator ~24ms Wi-Fi clumps so target expands to >= 2.
+        for _ in 0..3 {
+            t += Duration::from_millis(24);
+            for offset in 0..3u64 {
+                wifi.push_with_size(
+                    seq,
+                    40_000,
+                    FramePacingMode::Balanced,
+                    t + Duration::from_millis(offset),
+                );
+                seq += 1;
+            }
+            for v in 0..3u64 {
+                let _ = wifi.pop_for_vsync(
+                    FramePacingMode::Balanced,
+                    t + Duration::from_millis(8 * (v + 1)),
+                );
+            }
+        }
+        let wifi_target = wifi.target_frames(FramePacingMode::Balanced);
+        assert!((2..=4).contains(&wifi_target));
+        // Empty queue enters priming, fills to target, and pops once to exit priming cleanly
+        // (steady-state pre-pop depth == wifi_target).
+        assert_eq!(
+            wifi.pop_for_vsync(FramePacingMode::Balanced, t + Duration::from_millis(40)),
+            (None, 0, false)
+        );
+        t += Duration::from_millis(50);
+        for _ in 0..wifi_target {
+            wifi.push_with_size(seq, 40_000, FramePacingMode::Balanced, t);
+            seq += 1;
+            t += Duration::from_millis(1);
+        }
+        let (primed_frame, primed_drops, _) = wifi.pop_for_vsync(FramePacingMode::Balanced, t);
+        assert!(primed_frame.is_some());
+        assert_eq!(primed_drops, 0);
+
+        let mut wifi_drops = 0usize;
+        // Alternate normal 1:1 ticks with transient clumps (pushing queue depth briefly to
+        // target + 1 / target + 2) balanced by matching stalls (zero net clock drift).
+        for _ in 0..10 {
+            for _ in 0..12 {
+                t += step;
+                wifi.push_with_size(seq, 40_000, FramePacingMode::Balanced, t);
+                seq += 1;
+                let (_, dropped, _) = wifi.pop_for_vsync(FramePacingMode::Balanced, t);
+                wifi_drops += dropped;
+            }
+            // Transient arrival clump: 2 frames arrive on one vsync (depth -> target + 1)
+            // for 2 vsyncs, then a 1-vsync stall restores depth to target.
+            t += step;
+            wifi.push_with_size(seq, 40_000, FramePacingMode::Balanced, t);
+            seq += 1;
+            wifi.push_with_size(
+                seq,
+                40_000,
+                FramePacingMode::Balanced,
+                t + Duration::from_micros(500),
+            );
+            seq += 1;
+            let (_, d1, _) =
+                wifi.pop_for_vsync(FramePacingMode::Balanced, t + Duration::from_millis(1));
+            wifi_drops += d1;
+
+            t += step;
+            wifi.push_with_size(seq, 40_000, FramePacingMode::Balanced, t);
+            seq += 1;
+            let (_, d2, _) = wifi.pop_for_vsync(FramePacingMode::Balanced, t);
+            wifi_drops += d2;
+
+            // Matching 1-vsync stall drains the clump back to target (zero net drift).
+            t += step;
+            let (_, d3, _) = wifi.pop_for_vsync(FramePacingMode::Balanced, t);
+            wifi_drops += d3;
+        }
+        assert_eq!(
+            wifi_drops, 0,
+            "transient zero-drift Wi-Fi clumps should not trigger clock-drift trims"
+        );
+    }
+
+    #[test]
+    fn present_queue_low_motion_trim_prefers_small_frame_and_preserves_order() {
+        let t0 = Instant::now();
+        let step = Duration::from_micros(8_333);
+
+        // Helper: warm up a clean Balanced queue (target=1) with 50 KiB high-motion frames.
+        let make_warmed_queue = |base_t: Instant| {
+            let mut q = PresentQueue::<u32>::new(120);
+            let mut t = base_t;
+            for i in 1..=20u32 {
+                t += step;
+                assert_eq!(
+                    q.push_with_size(i, 50_000, FramePacingMode::Balanced, t),
+                    (0, true)
+                );
+                let (frame, dropped, _) = q.pop_for_vsync(FramePacingMode::Balanced, t);
+                assert_eq!(frame, Some(i));
+                assert_eq!(dropped, 0);
+            }
+            assert_eq!(q.target_frames(FramePacingMode::Balanced), 1);
+            assert!(
+                (q.avg_frame_bytes() - 50_000.0).abs() < 1.0,
+                "expected avg_frame_bytes ~50000, got {}",
+                q.avg_frame_bytes()
+            );
+            (q, t)
+        };
+
+        // 1. Backlog trim (queue.len() == target + 2 for BALANCED_TRIM_HYSTERESIS_VSYNCS)
+        //    evicts the small/static middle frame instead of the oldest high-motion frame,
+        //    while preserving strict chronological order of remaining frames.
+        let (mut q, mut t) = make_warmed_queue(t0);
+        t += step;
+        q.push_with_size(100, 50_000, FramePacingMode::Balanced, t);
+        q.push_with_size(
+            101,
+            50_000,
+            FramePacingMode::Balanced,
+            t + Duration::from_micros(100),
+        );
+        q.push_with_size(
+            102,
+            50_000,
+            FramePacingMode::Balanced,
+            t + Duration::from_micros(200),
+        );
+
+        // Feed frames through the hysteresis window so right before the 6th vsync the queue
+        // holds [105 (50 KiB), 106 (8 KiB low-motion), 107 (52 KiB latest)].
+        let scheduled = [
+            (103u32, 50_000usize),
+            (104, 50_000),
+            (105, 50_000),
+            (106, 8_000),
+            (107, 52_000),
+        ];
+        let mut presented = Vec::new();
+        let mut trim_drops = 0usize;
+        for v in 0..usize::from(BALANCED_TRIM_HYSTERESIS_VSYNCS) {
+            if v > 0 {
+                t += step;
+                let (id, bytes) = scheduled[v - 1];
+                q.push_with_size(id, bytes, FramePacingMode::Balanced, t);
+            }
+            let (frame, dropped, _) =
+                q.pop_for_vsync(FramePacingMode::Balanced, t + Duration::from_micros(500));
+            presented.push(frame.unwrap());
+            trim_drops += dropped;
+        }
+        assert_eq!(trim_drops, 1, "should trim once on hysteresis vsync");
+        // Drain remaining frame(s) and verify 106 (small/low-motion) was evicted, not 105!
+        while q.has_pending() {
+            t += step;
+            let (frame, dropped, _) = q.pop_for_vsync(FramePacingMode::Balanced, t);
+            assert_eq!(dropped, 0);
+            presented.push(frame.unwrap());
+        }
+        assert_eq!(
+            presented,
+            vec![100, 101, 102, 103, 104, 105, 107],
+            "low-motion frame 106 should be evicted while preserving chronological order of high-motion frames"
+        );
+
+        // 2. When multiple non-latest low-motion frames exist, evict the smallest one
+        //    while preserving chronological order.
+        let mut multi = PresentQueue::<u32>::new(120);
+        let mut mt = t0;
+        // Establish target = 2 via 24ms clumps, warming avg_frame_bytes to 50 KiB.
+        for clump in 0..3u32 {
+            mt += Duration::from_millis(24);
+            for offset in 0..3u32 {
+                multi.push_with_size(
+                    clump * 10 + offset,
+                    50_000,
+                    FramePacingMode::Balanced,
+                    mt + Duration::from_millis(u64::from(offset)),
+                );
+            }
+            for v in 0..3u32 {
+                let _ = multi.pop_for_vsync(
+                    FramePacingMode::Balanced,
+                    mt + Duration::from_millis(8 * u64::from(v + 1)),
+                );
+            }
+        }
+        let multi_target = multi.target_frames(FramePacingMode::Balanced);
+        assert!(
+            (2..=4).contains(&multi_target),
+            "expected multi_target in 2..=4, got {multi_target}"
+        );
+        // Prime backlog of multi_target + 2 frames, then sustain for 6 vsyncs so that at
+        // the trim vsync the queue contains two low-motion non-latest frames (18 KiB and 6 KiB).
+        mt += Duration::from_millis(40);
+        let init_count = multi_target + 2;
+        for i in 0..init_count {
+            multi.push_with_size(
+                200 + i as u32,
+                50_000,
+                FramePacingMode::Balanced,
+                mt + Duration::from_micros(100 * i as u64),
+            );
+        }
+        let mut next_id = 200 + init_count as u32;
+        let mut small_a = 0u32;
+        let mut small_b = 0u32;
+        let mut multi_drops = 0usize;
+        let mut multi_presented = Vec::new();
+        for v in 0..usize::from(BALANCED_TRIM_HYSTERESIS_VSYNCS) {
+            if v > 0 {
+                mt += step;
+                let bytes = if v == usize::from(BALANCED_TRIM_HYSTERESIS_VSYNCS) - 3 {
+                    small_a = next_id;
+                    18_000
+                } else if v == usize::from(BALANCED_TRIM_HYSTERESIS_VSYNCS) - 2 {
+                    small_b = next_id;
+                    6_000
+                } else {
+                    50_000
+                };
+                multi.push_with_size(next_id, bytes, FramePacingMode::Balanced, mt);
+                next_id += 1;
+            }
+            let (frame, dropped, _) =
+                multi.pop_for_vsync(FramePacingMode::Balanced, mt + Duration::from_micros(500));
+            multi_presented.push(frame.unwrap());
+            multi_drops += dropped;
+        }
+        assert_eq!(multi_drops, 1);
+        while multi.has_pending() {
+            mt += step;
+            let (frame, dropped, _) = multi.pop_for_vsync(FramePacingMode::Balanced, mt);
+            assert_eq!(dropped, 0);
+            multi_presented.push(frame.unwrap());
+        }
+        assert!(
+            multi_presented.contains(&small_a),
+            "larger low-motion frame {small_a} should be kept when smaller {small_b} is available"
+        );
+        assert!(
+            !multi_presented.contains(&small_b),
+            "smallest low-motion frame {small_b} should be evicted"
+        );
+        assert!(
+            multi_presented.windows(2).all(|w| w[0] < w[1]),
+            "remaining frames must stay in strict chronological order: {multi_presented:?}"
+        );
+
+        // 3. If only the LATEST frame is low-motion, never evict the latest frame; fall back to oldest.
+        let (mut q_latest, mut tl) = make_warmed_queue(t0);
+        tl += step;
+        q_latest.push_with_size(300, 50_000, FramePacingMode::Balanced, tl);
+        q_latest.push_with_size(
+            301,
+            50_000,
+            FramePacingMode::Balanced,
+            tl + Duration::from_micros(100),
+        );
+        q_latest.push_with_size(
+            302,
+            50_000,
+            FramePacingMode::Balanced,
+            tl + Duration::from_micros(200),
+        );
+        let mut latest_presented = Vec::new();
+        let mut latest_drops = 0usize;
+        for v in 0..usize::from(BALANCED_TRIM_HYSTERESIS_VSYNCS) {
+            if v > 0 {
+                tl += step;
+                let id = 302 + v as u32;
+                let bytes = if v == usize::from(BALANCED_TRIM_HYSTERESIS_VSYNCS) - 1 {
+                    5_000 // latest frame at the trim vsync
+                } else {
+                    50_000
+                };
+                q_latest.push_with_size(id, bytes, FramePacingMode::Balanced, tl);
+            }
+            let (frame, dropped, _) =
+                q_latest.pop_for_vsync(FramePacingMode::Balanced, tl + Duration::from_micros(500));
+            latest_presented.push(frame.unwrap());
+            latest_drops += dropped;
+        }
+        assert_eq!(latest_drops, 1);
+        while q_latest.has_pending() {
+            tl += step;
+            let (frame, _, _) = q_latest.pop_for_vsync(FramePacingMode::Balanced, tl);
+            latest_presented.push(frame.unwrap());
+        }
+        // At v=5 queue held [305(50k), 306(50k), 307(5k)]. Oldest 305 evicted; 306 and latest 307 kept.
+        assert_eq!(latest_presented, vec![300, 301, 302, 303, 304, 306, 307]);
+
+        // 4. Hard cap (queue.len() > target + 2) always falls back to oldest (pop_front),
+        //    even when a small low-motion frame is present in the queue.
+        let (mut q_hard, mut th) = make_warmed_queue(t0);
+        th += step;
+        q_hard.push_with_size(400, 50_000, FramePacingMode::Balanced, th);
+        q_hard.push_with_size(
+            401,
+            5_000,
+            FramePacingMode::Balanced,
+            th + Duration::from_micros(100),
+        );
+        q_hard.push_with_size(
+            402,
+            50_000,
+            FramePacingMode::Balanced,
+            th + Duration::from_micros(200),
+        );
+        q_hard.push_with_size(
+            403,
+            50_000,
+            FramePacingMode::Balanced,
+            th + Duration::from_micros(300),
+        );
+        let (first, dropped, keep) =
+            q_hard.pop_for_vsync(FramePacingMode::Balanced, th + Duration::from_micros(500));
+        assert_eq!(
+            dropped, 1,
+            "hard cap (> target + 2) should drop immediately"
+        );
+        assert_eq!(
+            first,
+            Some(401),
+            "hard cap should evict oldest (400) and present 401"
+        );
+        assert!(keep);
+        let (second, d2, _) = q_hard.pop_for_vsync(FramePacingMode::Balanced, th + step);
+        let (third, d3, _) = q_hard.pop_for_vsync(FramePacingMode::Balanced, th + step * 2);
+        assert_eq!((second, d2, third, d3), (Some(402), 0, Some(403), 0));
+    }
+
+    #[test]
+    fn present_queue_small_queue_eviction_and_lowest_latency_untouched() {
+        let t0 = Instant::now();
+        let mut q = PresentQueue::<u32>::new(120);
+
+        // Small-queue eviction guards must never panic or evict the sole/latest frame.
+        assert!(!q.evict_low_motion_or_oldest());
+        assert_eq!(
+            q.push_with_size(1, 5_000, FramePacingMode::Balanced, t0),
+            (0, true)
+        );
+        assert!(!q.evict_low_motion_or_oldest());
+        assert_eq!(q.len(), 1);
+        assert_eq!(
+            q.push_with_size(
+                2,
+                50_000,
+                FramePacingMode::Balanced,
+                t0 + Duration::from_millis(8)
+            ),
+            (0, false)
+        );
+        assert!(q.evict_low_motion_or_oldest());
+        assert_eq!(
+            q.pop_for_vsync(FramePacingMode::Balanced, t0 + Duration::from_millis(16)),
+            (Some(2), 0, false)
+        );
+
+        // LowestLatency must remain strictly FIFO oldest-drop regardless of encoded_bytes.
+        let mut ll = PresentQueue::<u32>::new(120);
+        assert_eq!(
+            ll.push_with_size(10, 50_000, FramePacingMode::LowestLatency, t0),
+            (0, true)
+        );
+        assert_eq!(
+            ll.push_with_size(
+                11,
+                4_000,
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(1)
+            ),
+            (0, false)
+        );
+        assert_eq!(
+            ll.push_with_size(
+                12,
+                50_000,
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(2)
+            ),
+            (1, false)
+        );
+        assert_eq!(
+            ll.pop_for_vsync(
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(8)
+            ),
+            (Some(11), 0, true)
+        );
+        assert_eq!(
+            ll.pop_for_vsync(
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(16)
+            ),
+            (Some(12), 0, false)
         );
     }
 
