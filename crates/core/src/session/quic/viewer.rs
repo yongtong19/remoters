@@ -39,7 +39,7 @@ use crate::{
 };
 
 const FEEDBACK_CHANNEL_CAPACITY: usize = 16;
-const VIEWER_OUTPUT_CHANNEL_CAPACITY: usize = 12;
+const VIEWER_OUTPUT_CHANNEL_CAPACITY: usize = 30;
 const MAX_PENDING_REORDER_FRAMES: usize = 16;
 const FEC_FEEDBACK_INTERVAL: Duration = Duration::from_millis(200);
 const FEC_RECOVERY_FEEDBACK_MIN_INTERVAL: Duration = Duration::from_millis(50);

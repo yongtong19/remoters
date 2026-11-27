@@ -279,6 +279,7 @@ impl LiveViewerMetrics {
         }
     }
 
+    #[allow(dead_code)]
     pub fn record_slot_overwrite(&self) {
         self.dropped_slot_overwrite.fetch_add(1, Ordering::Relaxed);
     }

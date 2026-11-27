@@ -32,13 +32,14 @@ use crate::{
     platform::VideoFrame,
 };
 
-const DECODE_QUEUE_CAPACITY: usize = 6;
-const PRESENT_QUEUE_CAPACITY: usize = 6;
+const DECODE_QUEUE_CAPACITY: usize = 12;
+const PRESENT_QUEUE_CAPACITY: usize = 8;
 const LOWEST_LATENCY_QUEUE_CAPACITY: usize = 2;
 const BALANCED_MIN_TARGET_FRAMES: usize = 1;
 const BALANCED_MAX_TARGET_FRAMES: usize = 4;
-const BALANCED_MAX_PRIME_WAIT: Duration = Duration::from_millis(28);
-const JITTER_RING_CAPACITY: usize = 32;
+const BALANCED_MAX_PRIME_WAIT: Duration = Duration::from_millis(36);
+const BALANCED_TRIM_HYSTERESIS_VSYNCS: u8 = 6;
+const JITTER_RING_CAPACITY: usize = 256;
 const ARRIVAL_IDLE_RESET: Duration = Duration::from_millis(120);
 const MAX_COMMAND_QUEUE: usize = 512;
 const GAMEPAD_SOFT_LIMIT: usize = 96;
@@ -392,17 +393,18 @@ impl ArrivalJitterEstimator {
         }
     }
 
-    fn p95_ms(&self) -> f64 {
+    fn tail_excess_ms(&self) -> f64 {
         if self.len == 0 {
             return 0.0;
         }
         let mut sorted = [0u64; JITTER_RING_CAPACITY];
         sorted[..self.len].copy_from_slice(&self.excess_us[..self.len]);
         sorted[..self.len].sort_unstable();
-        let idx = (self.len * 95)
-            .div_ceil(100)
-            .saturating_sub(1)
-            .min(self.len - 1);
+        let idx = if self.len >= 8 {
+            self.len - 2
+        } else {
+            self.len - 1
+        };
         sorted[idx] as f64 / 1000.0
     }
 }
@@ -413,6 +415,7 @@ struct PresentQueue<T> {
     jitter: ArrivalJitterEstimator,
     priming: bool,
     prime_started: Option<Instant>,
+    excess_vsyncs: u8,
 }
 
 impl<T> PresentQueue<T> {
@@ -424,6 +427,7 @@ impl<T> PresentQueue<T> {
             jitter: ArrivalJitterEstimator::new(),
             priming: false,
             prime_started: None,
+            excess_vsyncs: 0,
         }
     }
 
@@ -437,7 +441,12 @@ impl<T> PresentQueue<T> {
             FramePacingMode::LowestLatency => 1,
             FramePacingMode::Balanced => {
                 let cadence_ms = (self.cadence.as_secs_f64() * 1000.0).max(1.0);
-                let buffered_ms = self.jitter.p95_ms().clamp(2.0, 30.0);
+                let jitter_ms = self.jitter.tail_excess_ms();
+                let buffered_ms = if jitter_ms > 3.0 {
+                    (jitter_ms + 2.0).min(34.0)
+                } else {
+                    jitter_ms.max(1.0)
+                };
                 (buffered_ms / cadence_ms).ceil().clamp(
                     BALANCED_MIN_TARGET_FRAMES as f64,
                     BALANCED_MAX_TARGET_FRAMES as f64,
@@ -470,12 +479,14 @@ impl<T> PresentQueue<T> {
         if self.queue.is_empty() {
             self.priming = true;
             self.prime_started = None;
+            self.excess_vsyncs = 0;
             return (None, 0, false);
         }
         match mode {
             FramePacingMode::LowestLatency => {
                 self.priming = false;
                 self.prime_started = None;
+                self.excess_vsyncs = 0;
                 let mut dropped = 0;
                 while self.queue.len() > LOWEST_LATENCY_QUEUE_CAPACITY {
                     self.queue.pop_front();
@@ -491,15 +502,26 @@ impl<T> PresentQueue<T> {
                     if self.queue.len() < target
                         && now.saturating_duration_since(started) < BALANCED_MAX_PRIME_WAIT
                     {
+                        self.excess_vsyncs = 0;
                         return (None, 0, true);
                     }
                     self.priming = false;
                     self.prime_started = None;
                 }
                 let mut dropped = 0;
-                if self.queue.len() > target + 1 {
+                if self.queue.len() > target + 2 {
                     self.queue.pop_front();
                     dropped = 1;
+                    self.excess_vsyncs = 0;
+                } else if self.queue.len() > target + 1 {
+                    self.excess_vsyncs = self.excess_vsyncs.saturating_add(1);
+                    if self.excess_vsyncs >= BALANCED_TRIM_HYSTERESIS_VSYNCS {
+                        self.queue.pop_front();
+                        dropped = 1;
+                        self.excess_vsyncs = 0;
+                    }
+                } else {
+                    self.excess_vsyncs = 0;
                 }
                 let frame = self.queue.pop_front();
                 (frame, dropped, !self.queue.is_empty())
@@ -1392,6 +1414,92 @@ mod tests {
                 prime_t + Duration::from_millis(28)
             ),
             (Some(103), 0, false)
+        );
+
+        // Periodic ~25ms pauses separated by ~100 clean frames stay remembered in Balanced mode.
+        let mut periodic = PresentQueue::new(120);
+        let mut pt_time = t0;
+        for cycle in 0..3u32 {
+            pt_time += Duration::from_millis(25);
+            periodic.push(cycle * 1000, FramePacingMode::Balanced, pt_time);
+            let _ = periodic.pop_for_vsync(FramePacingMode::Balanced, pt_time);
+            for f in 1..=100u32 {
+                pt_time += Duration::from_micros(8_333);
+                periodic.push(cycle * 1000 + f, FramePacingMode::Balanced, pt_time);
+                let _ = periodic.pop_for_vsync(FramePacingMode::Balanced, pt_time);
+            }
+        }
+        let periodic_target = periodic.target_frames(FramePacingMode::Balanced);
+        assert!(
+            (2..=4).contains(&periodic_target),
+            "expected Balanced target in 2..=4 for periodic 25ms Wi-Fi pauses, got {periodic_target}"
+        );
+
+        // Transient arrival clump up to target + 2 drains cleanly without dropping (< 6 vsyncs),
+        // while sustained backlog >= 6 consecutive vsyncs trims smoothly by 1 frame.
+        let mut hyst = PresentQueue::new(120);
+        let mut ht = t0;
+        for clump in 0..3u32 {
+            ht += Duration::from_millis(24);
+            for offset in 0..3u32 {
+                hyst.push(
+                    clump * 10 + offset,
+                    FramePacingMode::Balanced,
+                    ht + Duration::from_millis(offset.into()),
+                );
+            }
+            for v in 0..3u32 {
+                let _ = hyst.pop_for_vsync(
+                    FramePacingMode::Balanced,
+                    ht + Duration::from_millis(8 * (v + 1) as u64),
+                );
+            }
+        }
+        let hyst_target = hyst.target_frames(FramePacingMode::Balanced);
+        assert!((2..=4).contains(&hyst_target));
+        let clump_start = ht + Duration::from_millis(20);
+        for i in 0..(hyst_target + 2) {
+            let (dropped, _) = hyst.push(
+                500 + i as u32,
+                FramePacingMode::Balanced,
+                clump_start + Duration::from_millis(i as u64),
+            );
+            assert_eq!(dropped, 0);
+        }
+        for i in 0..3 {
+            let (frame, dropped, _) = hyst.pop_for_vsync(
+                FramePacingMode::Balanced,
+                clump_start + Duration::from_millis(8 * (i + 1) as u64),
+            );
+            assert_eq!(frame, Some(500 + i as u32));
+            assert_eq!(dropped, 0, "transient clump should not trim immediately");
+        }
+        while hyst.has_pending() {
+            let _ = hyst.pop_for_vsync(FramePacingMode::Balanced, clump_start + Duration::from_secs(1));
+        }
+        let sus_t = clump_start + Duration::from_secs(2);
+        for i in 0..(hyst_target + 2) {
+            hyst.push(600 + i as u32, FramePacingMode::Balanced, sus_t);
+        }
+        let mut total_sustained_drops = 0usize;
+        for v in 0..6u64 {
+            // Keep queue length pinned at target + 2 across consecutive vsyncs.
+            if v > 0 {
+                hyst.push(
+                    610 + v as u32,
+                    FramePacingMode::Balanced,
+                    sus_t + Duration::from_millis(8 * v),
+                );
+            }
+            let (_, dropped, _) = hyst.pop_for_vsync(
+                FramePacingMode::Balanced,
+                sus_t + Duration::from_millis(8 * v + 1),
+            );
+            total_sustained_drops += dropped;
+        }
+        assert_eq!(
+            total_sustained_drops, 1,
+            "sustained backlog >= 6 vsyncs should trim once"
         );
     }
 
