@@ -184,11 +184,17 @@ private fun RemotersMainScreen(
     fun launchWithPreferences(
         targetAddress: String,
         targetCode: String,
-        targetTitle: String = ""
+        targetTitle: String = "",
+        relayAccountServerUrl: String? = null,
+        relayAuthToken: String? = null,
+        relayDeviceId: String? = null
     ) {
         val normalizedAddr = normalizeHostAddress(targetAddress)
         val normalizedCode = targetCode.filterNot { it.isWhitespace() }
-        if (normalizedAddr.isBlank()) {
+        val hasRelayContext = !relayAccountServerUrl.isNullOrBlank() &&
+            !relayAuthToken.isNullOrBlank() &&
+            !relayDeviceId.isNullOrBlank()
+        if (normalizedAddr.isBlank() && !hasRelayContext) {
             connectError = context.getString(R.string.err_enter_host_address)
             selectedTab = HomeTab.Connect
             return
@@ -199,7 +205,9 @@ private fun RemotersMainScreen(
             return
         }
         connectError = null
-        prefs.saveLastAddress(normalizedAddr)
+        if (normalizedAddr.isNotBlank()) {
+            prefs.saveLastAddress(normalizedAddr)
+        }
         prefs.saveResolutionChoice(resolutionChoice.name)
         val (targetWidth, targetHeight) = resolutionChoice.resolveDimensions(nativeDisplaySize)
         val result = SessionManager.connectOrSwitch(
@@ -214,7 +222,10 @@ private fun RemotersMainScreen(
                 hdr = hdrEnabled,
                 maxFps = maxFps,
                 bitrateMbps = bitrateMbps,
-                framePacingMode = framePacingMode
+                framePacingMode = framePacingMode,
+                accountServerUrl = relayAccountServerUrl,
+                authToken = relayAuthToken,
+                deviceId = relayDeviceId
             )
         )
         onOpenSession(result.session.id)
@@ -263,7 +274,9 @@ private fun RemotersMainScreen(
             token = "",
             userId = "",
             username = "",
-            displayName = ""
+            displayName = "",
+            role = "member",
+            totpEnabled = false
         )
         devices = emptyList()
     }
@@ -364,6 +377,8 @@ private fun RemotersMainScreen(
 
                 HomeTab.Devices -> MyDevicesTab(
                     signedIn = accountSession.token.isNotBlank(),
+                    accountServerUrl = accountSession.serverUrl,
+                    authToken = accountSession.token,
                     devices = devices,
                     loading = devicesLoading,
                     error = devicesError,
@@ -392,16 +407,30 @@ private fun RemotersMainScreen(
                     onConnectDevice = { device ->
                         val hostAddr = device.hostAddress.orEmpty()
                         val code = device.pairingCode.orEmpty()
-                        if (hostAddr.isNotBlank() && code.isNotBlank()) {
-                            address = hostAddr
+                        if ((hostAddr.isNotBlank() || device.relayAvailable) && code.isNotBlank()) {
+                            if (hostAddr.isNotBlank()) {
+                                address = hostAddr
+                            }
                             pairingCode = code
                             selectedHostTitle = device.name
-                            launchWithPreferences(hostAddr, code, device.name)
+                            launchWithPreferences(
+                                targetAddress = hostAddr,
+                                targetCode = code,
+                                targetTitle = device.name,
+                                relayAccountServerUrl = accountSession.serverUrl,
+                                relayAuthToken = accountSession.token,
+                                relayDeviceId = device.deviceId
+                            )
                         } else {
                             address = hostAddr
                             selectedHostTitle = device.name
                             selectedTab = HomeTab.Connect
                             connectError = context.getString(R.string.err_device_missing_address_or_code)
+                        }
+                    },
+                    onDeviceUpdated = { updated ->
+                        devices = devices.map { existing ->
+                            if (existing.deviceId == updated.deviceId) updated else existing
                         }
                     },
                     onDeleteDevice = { device ->

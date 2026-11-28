@@ -1,4 +1,5 @@
 pub mod discovery;
+pub mod nat_relay;
 pub(crate) mod signaling;
 
 use std::{
@@ -23,6 +24,7 @@ const BASE62_ALPHABET: &[u8; 62] =
     b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 const BASE62_CODE_LEN: usize = 76;
 
+#[derive(Clone)]
 pub struct Pairing {
     fingerprint: [u8; 32],
     secret: [u8; 24],

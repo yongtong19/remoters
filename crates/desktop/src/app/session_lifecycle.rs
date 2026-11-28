@@ -129,10 +129,11 @@ impl Desktop {
             bitrate_mbps,
             display::resolve_viewer_preference,
         );
-        let connection = viewer::Connection::start_with_stream_preference(
+        let connection = viewer::Connection::start_with_stream_preference_and_relay(
             reconnect.address,
             pairing,
             stream_preference,
+            reconnect.relay_fallback.clone(),
             self.wake.clone(),
             window,
         )?;
@@ -183,6 +184,30 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<u64> {
+        self.open_or_focus_session_with_relay(
+            title,
+            target_key,
+            address,
+            pairing_code,
+            pairing,
+            None,
+            window,
+            cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn open_or_focus_session_with_relay(
+        &mut self,
+        title: String,
+        target_key: String,
+        address: SocketAddrV4,
+        pairing_code: String,
+        pairing: Pairing,
+        relay_fallback: Option<viewer::RelayFallbackContext>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<u64> {
         if let Some(index) = find_live_session_by_target(&self.sessions, &target_key, |tab| {
             (&tab.target_key, tab.closed_notice.is_some())
         }) {
@@ -208,6 +233,7 @@ impl Desktop {
             hdr_enabled: self.hdr_enabled,
             resolution,
             fps_cap: self.fps_cap,
+            relay_fallback,
         };
         let viewer = self.start_viewer_session(
             &reconnect,
@@ -400,12 +426,20 @@ impl Desktop {
             };
             let raw_code = device.pairing_code.as_deref().unwrap_or("");
             let target_key = session_target_key(target.address, raw_code);
-            self.open_or_focus_session(
+            let relay_fallback = self.account.runtime.auth_credentials().map(|(server_url, token)| {
+                viewer::RelayFallbackContext {
+                    server_url,
+                    token,
+                    device_id: device.device_id.clone(),
+                }
+            });
+            self.open_or_focus_session_with_relay(
                 title,
                 target_key,
                 target.address,
                 raw_code.to_string(),
                 target.pairing,
+                relay_fallback,
                 window,
                 cx,
             )
@@ -658,9 +692,14 @@ impl Desktop {
                 view_only: self.view_only,
                 display_label: sharing.display_summary.clone(),
                 suppress_heartbeat: false,
+                privacy_screen: self.privacy_screen,
+                viewer_count: sharing.peers.len() as u32,
+                service_mode: Some("desktop".to_owned()),
+                encoder: None,
             },
             _ => LocalSharingSnapshot {
                 suppress_heartbeat: self.should_suppress_idle_heartbeat(),
+                service_mode: Some("desktop".to_owned()),
                 ..Default::default()
             },
         };

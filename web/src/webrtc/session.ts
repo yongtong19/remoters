@@ -39,6 +39,10 @@ export interface SessionOptions {
   address: string;
   code: string;
   directHost: boolean;
+  authToken?: string;
+  guestToken?: string;
+  deviceId?: string;
+  forceViewOnly?: boolean;
   resolutionPreset: ResolutionPreset;
   codec: CodecChoice;
   maxFps: number | null;
@@ -67,6 +71,10 @@ export class WebRtcSession {
   public readonly address: string;
   public readonly code: string;
   public readonly directHost: boolean;
+  private readonly authToken?: string;
+  private readonly guestToken?: string;
+  private readonly deviceId?: string;
+  private readonly forceViewOnly: boolean;
 
   public resolutionPreset: ResolutionPreset;
   public codec: CodecChoice;
@@ -111,6 +119,10 @@ export class WebRtcSession {
     this.address = opts.address;
     this.code = opts.code;
     this.directHost = opts.directHost;
+    this.authToken = opts.authToken;
+    this.guestToken = opts.guestToken;
+    this.deviceId = opts.deviceId;
+    this.forceViewOnly = Boolean(opts.forceViewOnly);
     this.resolutionPreset = opts.resolutionPreset;
     this.codec = opts.codec;
     this.maxFps = opts.maxFps;
@@ -224,8 +236,12 @@ export class WebRtcSession {
       codec: this.codec,
       bitrate_mbps: this.bitrateMbps,
     };
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (!this.directHost) {
-      payload.address = this.address;
+      if (this.address) payload.address = this.address;
+      if (this.deviceId) payload.device_id = this.deviceId;
+      if (this.guestToken) payload.guest_token = this.guestToken;
+      if (this.authToken) headers.Authorization = `Bearer ${this.authToken}`;
     }
 
     this.log(
@@ -233,7 +249,7 @@ export class WebRtcSession {
     );
     const res = await fetch(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(payload),
     });
     const text = await res.text();
@@ -256,7 +272,7 @@ export class WebRtcSession {
       throw new Error('Signaling response missing SDP answer.');
     }
 
-    this.canControl = !!data.can_control;
+    this.canControl = !!data.can_control && !this.forceViewOnly;
     if (data.format) {
       this.stats.codec = String(data.format.codec || '—').toUpperCase();
       this.stats.width = data.format.width || 0;
@@ -417,7 +433,7 @@ export class WebRtcSession {
       if (ev.data instanceof ArrayBuffer) {
         const bytes = new Uint8Array(ev.data);
         if (bytes.length === 2 && bytes[0] === PROTO_READY) {
-          this.canControl = bytes[1] === 1;
+          this.canControl = bytes[1] === 1 && !this.forceViewOnly;
           this.status = 'live';
           this.log(`Host READY (can_control=${this.canControl})`);
           this.onUpdate();

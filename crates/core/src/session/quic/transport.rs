@@ -162,6 +162,13 @@ pub(super) fn endpoint(
     server: Option<quinn::ServerConfig>,
     address: SocketAddrV4,
 ) -> std::io::Result<Endpoint> {
+    endpoint_with_socket(server, bind_udp_socket(address)?)
+}
+
+pub(super) fn endpoint_with_socket(
+    server: Option<quinn::ServerConfig>,
+    socket: std::net::UdpSocket,
+) -> std::io::Result<Endpoint> {
     #[cfg(windows)]
     let runtime = super::windows_runtime::WindowsRuntime;
     #[cfg(not(windows))]
@@ -169,7 +176,23 @@ pub(super) fn endpoint(
     Endpoint::new(
         quinn::EndpointConfig::default(),
         server,
-        bind_udp_socket(address)?,
+        socket,
+        Arc::new(runtime),
+    )
+}
+
+pub(super) fn endpoint_with_abstract_socket(
+    server: Option<quinn::ServerConfig>,
+    socket: Arc<dyn quinn::AsyncUdpSocket>,
+) -> std::io::Result<Endpoint> {
+    #[cfg(windows)]
+    let runtime = super::windows_runtime::WindowsRuntime;
+    #[cfg(not(windows))]
+    let runtime = quinn::TokioRuntime;
+    Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        server,
+        socket,
         Arc::new(runtime),
     )
 }

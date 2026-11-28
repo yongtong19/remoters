@@ -216,4 +216,13 @@ pub(super) const STRINGS: Strings = Strings {
     rotate_pairing_code: "コードを更新",
     pairing_code_rotated: "ペアリングコードを更新しました。",
     peer_disconnected: "ビューアーを切断しました。",
+
+    // 2FA login & shared devices
+    totp_code: "確認コード (2FA)",
+    totp_code_placeholder: "6 桁のコード",
+    totp_required_hint: "認証アプリの 6 桁の確認コードを入力してください。",
+    err_enter_totp_code: "6 桁の確認コードを入力してください。",
+    shared_badge: "共有",
+    shared_devices: "共有されたデバイス",
+    shared_by_prefix: "共有元",
 };

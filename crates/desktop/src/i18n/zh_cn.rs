@@ -216,4 +216,13 @@ pub(super) const STRINGS: Strings = Strings {
     rotate_pairing_code: "刷新配对码",
     pairing_code_rotated: "已刷新配对码。",
     peer_disconnected: "已断开该访客连接。",
+
+    // 2FA login & shared devices
+    totp_code: "两步验证码 (2FA)",
+    totp_code_placeholder: "6 位验证码",
+    totp_required_hint: "请输入身份验证器应用中的 6 位动态验证码。",
+    err_enter_totp_code: "请输入 6 位两步验证码。",
+    shared_badge: "共享",
+    shared_devices: "共享给我的设备",
+    shared_by_prefix: "共享者",
 };

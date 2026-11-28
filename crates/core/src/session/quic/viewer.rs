@@ -28,13 +28,18 @@ use super::{
     },
     transport::{
         ALPN, CLOSE_NORMAL, CONNECT_TIMEOUT, FRAME_EXPIRED, FRAME_TIMEOUT, MAX_VIDEO_STREAMS,
-        MinRttTracker, REORDER_TIMEOUT, TransportStats, endpoint, normal_close, normal_read_close,
-        transport, write_control,
+        MinRttTracker, REORDER_TIMEOUT, TransportStats, endpoint, endpoint_with_abstract_socket,
+        endpoint_with_socket, normal_close, normal_read_close, transport, write_control,
     },
 };
 use crate::{
     Input,
-    network::{self, Pairing},
+    network::{
+        self, Pairing,
+        nat_relay::{
+            NegotiatedTransport, RelayConnectionConfig, TransportPath, negotiate_p2p_or_relay,
+        },
+    },
     session::{
         delay_cc::{DelayFeedback, DelayGradientEstimator},
         fec::{FecReassembler, FecReassemblerStats, PushOutcome},
@@ -106,7 +111,10 @@ pub struct ViewerSession {
     supports_rfi: bool,
     input_epoch: u64,
     movement: u64,
+    transport_path: TransportPath,
 }
+
+const DIRECT_FALLBACK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 impl ViewerSession {
     pub async fn connect(address: SocketAddrV4, pairing: Pairing) -> Result<Self> {
@@ -134,9 +142,115 @@ impl ViewerSession {
         pairing: Pairing,
         preference: StreamPreference,
     ) -> Result<Self> {
-        let encoded_preference = preference.encode()?;
+        Self::connect_direct_with_timeout(address, pairing, preference, CONNECT_TIMEOUT).await
+    }
+
+    /// Attempts direct LAN/VPN QUIC connections first; if all direct candidates fail and
+    /// `relay_config` is provided, negotiates simultaneous UDP hole-punching and falls back
+    /// seamlessly to an end-to-end encrypted `RelayFramedUdpSocket` QUIC connection.
+    pub async fn connect_with_relay_fallback(
+        direct_candidates: &[SocketAddrV4],
+        pairing: Pairing,
+        preference: StreamPreference,
+        relay_config: Option<RelayConnectionConfig>,
+    ) -> Result<Self> {
+        let mut last_error = None;
+        let direct_timeout = if relay_config.is_some() {
+            DIRECT_FALLBACK_PROBE_TIMEOUT
+        } else {
+            CONNECT_TIMEOUT
+        };
+        for &candidate in direct_candidates {
+            match Self::connect_direct_with_timeout(
+                candidate,
+                pairing.clone(),
+                preference,
+                direct_timeout,
+            )
+            .await
+            {
+                Ok(session) => return Ok(session),
+                Err(error) => last_error = Some(error),
+            }
+        }
+
+        let Some(mut relay_config) = relay_config else {
+            return Err(last_error.unwrap_or_else(|| {
+                anyhow::anyhow!("No direct address or relay configuration provided.")
+            }));
+        };
+        if relay_config.punch_shared_secret.is_none() {
+            relay_config.punch_shared_secret = Some(pairing.secret().to_vec());
+        }
+        let negotiated = negotiate_p2p_or_relay(&relay_config).await?;
+        let (endpoint, target_addr, transport_path) = match negotiated {
+            NegotiatedTransport::Direct {
+                socket, peer_addr, ..
+            } => (
+                endpoint_with_socket(None, socket)?,
+                peer_addr,
+                TransportPath::Direct(peer_addr),
+            ),
+            NegotiatedTransport::Relayed {
+                socket,
+                relay_addr,
+                virtual_peer_addr,
+                ..
+            } => (
+                endpoint_with_abstract_socket(None, socket)?,
+                virtual_peer_addr,
+                TransportPath::Relayed {
+                    relay_addr,
+                    virtual_peer_addr,
+                },
+            ),
+        };
+        Self::finish_connect(
+            endpoint,
+            target_addr,
+            None,
+            pairing,
+            preference,
+            CONNECT_TIMEOUT,
+            transport_path,
+        )
+        .await
+    }
+
+    pub fn transport_path(&self) -> TransportPath {
+        self.transport_path
+    }
+
+    async fn connect_direct_with_timeout(
+        address: SocketAddrV4,
+        pairing: Pairing,
+        preference: StreamPreference,
+        connect_timeout: Duration,
+    ) -> Result<Self> {
         let local = network::local_route(address)?;
-        let mut endpoint = endpoint(None, SocketAddrV4::new(local, 0))?;
+        let endpoint = endpoint(None, SocketAddrV4::new(local, 0))?;
+        Self::finish_connect(
+            endpoint,
+            address.into(),
+            Some((local, *address.ip())),
+            pairing,
+            preference,
+            connect_timeout,
+            TransportPath::Direct(address.into()),
+        )
+        .await
+    }
+
+    async fn finish_connect(
+        mut endpoint: Endpoint,
+        target_addr: SocketAddr,
+        direct_udp_route: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
+        pairing: Pairing,
+        preference: StreamPreference,
+        connect_timeout: Duration,
+        transport_path: TransportPath,
+    ) -> Result<Self> {
+        let encoded_preference = preference.encode()?;
         let provider = Arc::new(default_provider());
         let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -148,9 +262,9 @@ impl ViewerSession {
         config.transport_config(transport(false));
         endpoint.set_default_client_config(config);
         let (connection, control, format, can_control, udp_offer) =
-            timeout(CONNECT_TIMEOUT, async {
+            timeout(connect_timeout, async {
                 let connection = endpoint
-                    .connect(address.into(), "lan-remote.local")?
+                    .connect(target_addr, "lan-remote.local")?
                     .await?;
                 let (mut control, mut reply) = connection.open_bi().await?;
                 control.set_priority(10)?;
@@ -181,9 +295,11 @@ impl ViewerSession {
             })
             .await??;
         let supports_rfi = udp_offer.is_some_and(|offer| offer.supports_rfi);
-        let udp_video = udp_offer
-            .filter(|offer| offer.udp_port != 0)
-            .and_then(|offer| ViewerUdpVideoChannel::connect(local, *address.ip(), offer).ok());
+        let udp_video = direct_udp_route.and_then(|(local, remote)| {
+            udp_offer
+                .filter(|offer| offer.udp_port != 0)
+                .and_then(|offer| ViewerUdpVideoChannel::connect(local, remote, offer).ok())
+        });
         let (output, frames) = mpsc::channel(VIEWER_OUTPUT_CHANNEL_CAPACITY);
         let (aux_tx, aux_rx) = mpsc::channel(64);
         let (audio_tx, audio_rx) = mpsc::channel(VIEWER_AUDIO_CHANNEL_CAPACITY);
@@ -224,6 +340,7 @@ impl ViewerSession {
             supports_rfi,
             input_epoch: 0,
             movement: 0,
+            transport_path,
         })
     }
 

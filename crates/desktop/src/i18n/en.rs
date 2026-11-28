@@ -216,4 +216,13 @@ pub(super) const STRINGS: Strings = Strings {
     rotate_pairing_code: "Rotate code",
     pairing_code_rotated: "Pairing code rotated.",
     peer_disconnected: "Viewer disconnected.",
+
+    // 2FA login & shared devices
+    totp_code: "Verification code (2FA)",
+    totp_code_placeholder: "6-digit code",
+    totp_required_hint: "Enter the 6-digit code from your authenticator app.",
+    err_enter_totp_code: "Enter the 6-digit verification code.",
+    shared_badge: "Shared",
+    shared_devices: "Shared with me",
+    shared_by_prefix: "Shared by",
 };

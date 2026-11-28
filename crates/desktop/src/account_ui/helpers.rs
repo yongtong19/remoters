@@ -1,10 +1,96 @@
 use anyhow::{Context as _, Result, anyhow};
 use remoters_core::{
-    account::{AccountUser, DeviceRecord},
+    account::{ACCESS_ROLE_SHARED, AccountUser, DeviceRecord},
     network::{self, Pairing},
 };
 
 use super::state::{AccountConnectTarget, AccountSelection, DeviceStatusKind};
+
+/// Pure state machine for the two-factor (TOTP) login challenge flow.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct TotpLoginState {
+    pub required: bool,
+    pub prompt: Option<String>,
+}
+
+impl TotpLoginState {
+    pub fn on_totp_required(&mut self, message: String) {
+        self.required = true;
+        let trimmed = message.trim();
+        self.prompt = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_owned())
+        };
+    }
+
+    pub fn on_signed_in(&mut self) {
+        self.reset();
+    }
+
+    pub fn reset(&mut self) {
+        self.required = false;
+        self.prompt = None;
+    }
+
+    /// Validates the submitted TOTP input when 2FA has been requested by the server.
+    ///
+    /// Returns `Ok(None)` when no 2FA code is required yet, `Ok(Some(digits))` when a valid
+    /// 6-digit code was provided, or `Err(msg)` when 2FA is active and the input is invalid.
+    pub fn validate_submission(&self, raw_code: &str) -> std::result::Result<Option<String>, &'static str> {
+        if !self.required {
+            return Ok(None);
+        }
+        let cleaned: String = raw_code
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '-')
+            .collect();
+        if cleaned.len() == 6 && cleaned.bytes().all(|b| b.is_ascii_digit()) {
+            Ok(Some(cleaned))
+        } else {
+            Err(crate::i18n::tr().err_enter_totp_code)
+        }
+    }
+}
+
+pub fn is_shared_device(device: &DeviceRecord) -> bool {
+    device.access_role == ACCESS_ROLE_SHARED
+}
+
+pub fn device_group_label(device: &DeviceRecord) -> Option<&str> {
+    device
+        .group_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+}
+
+pub fn device_owner_label(device: &DeviceRecord) -> Option<String> {
+    if !is_shared_device(device) {
+        return None;
+    }
+    device
+        .owner_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(|u| format!("@{u}"))
+}
+
+pub fn partition_owned_and_shared_devices<'a>(
+    devices: &'a [DeviceRecord],
+) -> (Vec<&'a DeviceRecord>, Vec<&'a DeviceRecord>) {
+    let mut owned = Vec::new();
+    let mut shared = Vec::new();
+    for device in devices {
+        if is_shared_device(device) {
+            shared.push(device);
+        } else {
+            owned.push(device);
+        }
+    }
+    (owned, shared)
+}
 
 pub fn device_status_kind(device: &DeviceRecord) -> DeviceStatusKind {
     if !device.online {
@@ -61,6 +147,7 @@ pub fn connect_disabled_reason(device: &DeviceRecord) -> Option<String> {
         .map(|err| err.to_string())
 }
 
+#[allow(dead_code)]
 pub fn format_user_title(user: &AccountUser) -> String {
     user.display_name
         .as_deref()
@@ -70,6 +157,7 @@ pub fn format_user_title(user: &AccountUser) -> String {
         .unwrap_or_else(|| format!("@{}", user.username))
 }
 
+#[allow(dead_code)]
 pub fn format_user_subtitle(user: &AccountUser) -> String {
     format!("@{}", user.username)
 }
@@ -114,14 +202,18 @@ pub fn next_selection_after_removal(
 
 #[cfg(test)]
 mod tests {
-    use remoters_core::account::{AccountUser, DeviceRecord};
+    use remoters_core::account::{
+        ACCESS_ROLE_OWNER, ACCESS_ROLE_SHARED, AccountUser, DeviceRecord,
+    };
     use remoters_core::network::Pairing;
 
     use super::{
-        AccountSelection, DeviceStatusKind, connect_disabled_reason, device_can_connect,
-        device_status_kind, device_status_label, format_user_subtitle, format_user_title,
+        AccountSelection, DeviceStatusKind, TotpLoginState, connect_disabled_reason,
+        device_can_connect, device_group_label, device_owner_label, device_status_kind,
+        device_status_label, format_user_subtitle, format_user_title, is_shared_device,
         next_selection_after_removal, parse_device_connect_target,
-        reconcile_selection_with_devices, resolve_selected_device,
+        partition_owned_and_shared_devices, reconcile_selection_with_devices,
+        resolve_selected_device,
     };
 
     fn sample_device(
@@ -142,6 +234,9 @@ mod tests {
             display_label: "Virtual display · Match viewer".to_owned(),
             last_seen_unix_ms: 1_700_000_000_000,
             online,
+            access_role: ACCESS_ROLE_OWNER.to_owned(),
+            allow_file_transfer: true,
+            ..Default::default()
         }
     }
 
@@ -255,6 +350,7 @@ mod tests {
             username: "alice".to_owned(),
             display_name: Some("Alice Wang".to_owned()),
             created_at_unix_ms: 0,
+            ..Default::default()
         };
         assert_eq!(format_user_title(&with_name), "Alice Wang");
         assert_eq!(format_user_subtitle(&with_name), "@alice");
@@ -264,8 +360,64 @@ mod tests {
             username: "bob".to_owned(),
             display_name: Some("   ".to_owned()),
             created_at_unix_ms: 0,
+            ..Default::default()
         };
         assert_eq!(format_user_title(&without_name), "@bob");
         assert_eq!(format_user_subtitle(&without_name), "@bob");
+    }
+
+    #[test]
+    fn totp_login_state_machine_handles_challenge_validation_and_reset() {
+        crate::i18n::with_locale_for_test(crate::i18n::Locale::En, || {
+            let mut state = TotpLoginState::default();
+            assert!(!state.required);
+            assert_eq!(state.validate_submission(""), Ok(None));
+
+            state.on_totp_required("2FA code required.".to_owned());
+            assert!(state.required);
+            assert_eq!(state.prompt.as_deref(), Some("2FA code required."));
+            assert!(state.validate_submission("").is_err());
+            assert!(state.validate_submission("12345").is_err());
+            assert!(state.validate_submission("12345a").is_err());
+            assert_eq!(
+                state.validate_submission("123 456"),
+                Ok(Some("123456".to_owned()))
+            );
+            assert_eq!(
+                state.validate_submission("654-321"),
+                Ok(Some("654321".to_owned()))
+            );
+
+            state.on_signed_in();
+            assert!(!state.required);
+            assert!(state.prompt.is_none());
+            assert_eq!(state.validate_submission(""), Ok(None));
+        });
+    }
+
+    #[test]
+    fn shared_device_and_group_helpers_partition_cleanly() {
+        let mut owned = sample_device("own-1", true, true, Some("10.0.0.2:47821"), None);
+        owned.group_name = Some("  Studio  ".to_owned());
+
+        let mut shared = sample_device("shr-1", true, true, Some("10.0.0.3:47821"), None);
+        shared.access_role = ACCESS_ROLE_SHARED.to_owned();
+        shared.owner_username = Some("alice".to_owned());
+        shared.view_only = true;
+        shared.group_name = Some("Lab".to_owned());
+
+        assert!(!is_shared_device(&owned));
+        assert!(is_shared_device(&shared));
+        assert_eq!(device_group_label(&owned), Some("Studio"));
+        assert_eq!(device_group_label(&shared), Some("Lab"));
+        assert_eq!(device_owner_label(&owned), None);
+        assert_eq!(device_owner_label(&shared).as_deref(), Some("@alice"));
+
+        let list = vec![owned, shared];
+        let (owned_list, shared_list) = partition_owned_and_shared_devices(&list);
+        assert_eq!(owned_list.len(), 1);
+        assert_eq!(owned_list[0].device_id, "own-1");
+        assert_eq!(shared_list.len(), 1);
+        assert_eq!(shared_list[0].device_id, "shr-1");
     }
 }

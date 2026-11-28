@@ -16,6 +16,28 @@ pub(crate) fn read_jstring(env: &mut JNIEnv<'_>, value: &JString<'_>) -> Result<
     Ok(s.into())
 }
 
+pub(crate) fn read_nullable_jstring(
+    env: &mut JNIEnv<'_>,
+    value: &JString<'_>,
+) -> Result<Option<String>> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    let s = env
+        .get_string(value)
+        .context("Failed to read Java string.")?;
+    Ok(Some(s.into()))
+}
+
+pub(crate) fn read_optional_trimmed_jstring(
+    env: &mut JNIEnv<'_>,
+    value: &JString<'_>,
+) -> Result<Option<String>> {
+    Ok(read_nullable_jstring(env, value)?
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty()))
+}
+
 pub(crate) fn make_jstring(env: &mut JNIEnv<'_>, text: &str) -> jstring {
     match env.new_string(text) {
         Ok(s) => s.into_raw(),

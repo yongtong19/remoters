@@ -1,5 +1,6 @@
 use std::{
     collections::{HashMap, VecDeque},
+    net::{SocketAddr, SocketAddrV4},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -8,7 +9,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JClass, JObject, JString},
@@ -16,7 +17,11 @@ use jni::{
 };
 use remoters_core::{
     Input, Point,
-    network::{self, Pairing},
+    account::{AccountClient, RelayTicketRequest},
+    network::{
+        self, Pairing,
+        nat_relay::{RelayConnectionConfig, SignedRelayTicket, TransportPath},
+    },
     session::{StreamPreference, ViewerSession},
 };
 use tokio::sync::{Notify, oneshot};
@@ -28,7 +33,7 @@ use crate::{
     },
     jni_bridge::{
         call_on_audio_pcm, call_on_closed, call_on_ready, call_on_stats_json, call_on_video_frame,
-        read_jstring,
+        read_jstring, read_optional_trimmed_jstring,
     },
     types::{StatsAccumulator, TransportSnapshot},
 };
@@ -36,6 +41,120 @@ use crate::{
 const STATS_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_COMMAND_QUEUE: usize = 512;
 const GAMEPAD_SOFT_LIMIT: usize = 96;
+const DIRECT_CONNECT_BEFORE_RELAY_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SessionRelayFallbackConfig {
+    pub(crate) account_server_url: String,
+    pub(crate) auth_token: String,
+    pub(crate) device_id: String,
+}
+
+pub(crate) fn parse_relay_fallback_config(
+    account_server_url: Option<&str>,
+    auth_token: Option<&str>,
+    device_id: Option<&str>,
+) -> Option<SessionRelayFallbackConfig> {
+    let account_server_url = account_server_url?.trim();
+    let auth_token = auth_token?.trim();
+    let device_id = device_id?.trim();
+    if account_server_url.is_empty() || auth_token.is_empty() || device_id.is_empty() {
+        return None;
+    }
+    Some(SessionRelayFallbackConfig {
+        account_server_url: account_server_url.to_owned(),
+        auth_token: auth_token.to_owned(),
+        device_id: device_id.to_owned(),
+    })
+}
+
+pub(crate) fn parse_session_target(
+    address_raw: Option<&str>,
+    relay_fallback: Option<&SessionRelayFallbackConfig>,
+) -> Result<Option<SocketAddrV4>> {
+    let trimmed = address_raw.map(str::trim).unwrap_or_default();
+    if trimmed.is_empty() {
+        if relay_fallback.is_some() {
+            return Ok(None);
+        }
+        return Err(anyhow!("Enter a host address."));
+    }
+    match network::endpoint(trimmed) {
+        Ok(addr) => Ok(Some(addr)),
+        Err(_) if relay_fallback.is_some() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+async fn connect_viewer_session(
+    direct_addr: Option<SocketAddrV4>,
+    pairing: Pairing,
+    preference: StreamPreference,
+    relay_fallback: Option<SessionRelayFallbackConfig>,
+) -> Result<ViewerSession> {
+    let Some(ctx) = relay_fallback else {
+        let addr = direct_addr.ok_or_else(|| anyhow!("Missing host address."))?;
+        return ViewerSession::connect_with_stream_preference(addr, pairing, preference).await;
+    };
+
+    let direct_err = if let Some(addr) = direct_addr {
+        match tokio::time::timeout(
+            DIRECT_CONNECT_BEFORE_RELAY_TIMEOUT,
+            ViewerSession::connect_with_stream_preference(addr, pairing.clone(), preference),
+        )
+        .await
+        {
+            Ok(Ok(session)) => return Ok(session),
+            Ok(Err(error)) => Some(error),
+            Err(_) => Some(anyhow!("Direct connection to {addr} timed out.")),
+        }
+    } else {
+        None
+    };
+
+    let relay_result: Result<ViewerSession> = async {
+        let client = AccountClient::new(&ctx.account_server_url)?;
+        let ticket_resp = client
+            .request_relay_ticket(
+                Some(&ctx.auth_token),
+                &ctx.device_id,
+                &RelayTicketRequest::default(),
+            )
+            .await
+            .context("Failed to request NAT relay ticket from account server")?;
+        let viewer_ticket: SignedRelayTicket = serde_json::from_str(&ticket_resp.viewer_ticket)
+            .context("Invalid viewer_ticket JSON from account server")?;
+        let relay_addr = if let Ok(addr) = ticket_resp.relay_addr.trim().parse::<SocketAddr>() {
+            addr
+        } else {
+            tokio::net::lookup_host(ticket_resp.relay_addr.trim())
+                .await
+                .with_context(|| format!("Resolve relay host `{}`", ticket_resp.relay_addr))?
+                .next()
+                .ok_or_else(|| anyhow!("No address resolved for relay `{}`", ticket_resp.relay_addr))?
+        };
+        let host_candidates: Vec<SocketAddr> = ticket_resp
+            .host_candidates
+            .iter()
+            .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+            .collect();
+        let relay_config = RelayConnectionConfig::new(relay_addr, viewer_ticket)
+            .with_peer_candidates(host_candidates);
+        ViewerSession::connect_with_relay_fallback(&[], pairing, preference, Some(relay_config))
+            .await
+    }
+    .await;
+
+    match relay_result {
+        Ok(session) => Ok(session),
+        Err(relay_err) => match direct_err {
+            Some(direct_err) => Err(anyhow!(
+                "{direct_err:#} (relay fallback unavailable: {relay_err:#})"
+            )),
+            None => Err(relay_err),
+        },
+    }
+}
 
 static SESSIONS: OnceLock<Mutex<HashMap<jlong, Arc<SessionController>>>> = OnceLock::new();
 static NEXT_HANDLE: AtomicI64 = AtomicI64::new(1);
@@ -246,9 +365,10 @@ fn with_session(handle: jlong, f: impl FnOnce(&SessionController)) {
 fn run_session_worker(
     jvm: JavaVM,
     callback: GlobalRef,
-    address: std::net::SocketAddrV4,
+    address: Option<SocketAddrV4>,
     pairing: Pairing,
     preference: StreamPreference,
+    relay_fallback: Option<SessionRelayFallbackConfig>,
     mut commands: CommandReceiver,
     audio_muted: Arc<AtomicBool>,
     mut stop_rx: oneshot::Receiver<()>,
@@ -268,10 +388,11 @@ fn run_session_worker(
         rt.block_on(async {
             let mut session = tokio::select! {
                 _ = &mut stop_rx => return Ok(()),
-                result = ViewerSession::connect_with_stream_preference(address, pairing, preference) => result?,
+                result = connect_viewer_session(address, pairing, preference, relay_fallback) => result?,
             };
 
             let format = session.format();
+            let relayed = matches!(session.transport_path(), TransportPath::Relayed { .. });
             call_on_ready(&mut env, callback.as_obj(), !session.can_control(), format.hdr);
             let mut audio_rx = session.take_audio_receiver();
             let mut audio_open = audio_rx.is_some();
@@ -330,6 +451,7 @@ fn run_session_worker(
                                 supports_rfi: session.supports_rfi(),
                                 fec_recovered_frames: session.fec_recovered_frames(),
                                 fec_erased_frames: session.fec_erased_frames(),
+                                relayed,
                             },
                         );
                         call_on_stats_json(&mut env, callback.as_obj(), &json);
@@ -369,13 +491,11 @@ fn run_session_worker(
     }
 }
 
-#[unsafe(no_mangle)]
 #[allow(clippy::too_many_arguments)]
-pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_sessionStart<'local>(
-    mut env: JNIEnv<'local>,
-    _class: JClass<'local>,
-    address: JString<'local>,
-    code: JString<'local>,
+fn start_session_internal<'local>(
+    env: &mut JNIEnv<'local>,
+    address: &JString<'local>,
+    code: &JString<'local>,
     width: jint,
     height: jint,
     codec_pref: jint,
@@ -383,22 +503,23 @@ pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_sessi
     hdr: jboolean,
     max_fps: jint,
     bitrate_mbps: jint,
-    callback: JObject<'local>,
+    relay_fallback: Option<SessionRelayFallbackConfig>,
+    callback: &JObject<'local>,
 ) -> jlong {
     if callback.is_null() {
         return 0;
     }
 
     let setup: Result<(
-        std::net::SocketAddrV4,
+        Option<SocketAddrV4>,
         Pairing,
         StreamPreference,
         JavaVM,
         GlobalRef,
     )> = (|| {
-        let address_str = read_jstring(&mut env, &address)?;
-        let code_str = read_jstring(&mut env, &code)?;
-        let addr = network::endpoint(&address_str)?;
+        let address_str = read_optional_trimmed_jstring(env, address)?;
+        let code_str = read_jstring(env, code)?;
+        let addr = parse_session_target(address_str.as_deref(), relay_fallback.as_ref())?;
         let pairing = Pairing::parse(&code_str)?;
         let preference = build_stream_preference(
             width,
@@ -411,7 +532,7 @@ pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_sessi
         )?;
         let jvm = env.get_java_vm().context("Failed to acquire JavaVM.")?;
         let global_cb = env
-            .new_global_ref(&callback)
+            .new_global_ref(callback)
             .context("Failed to retain SessionCallback.")?;
         Ok((addr, pairing, preference, jvm, global_cb))
     })();
@@ -420,7 +541,7 @@ pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_sessi
         Ok(parsed) => parsed,
         Err(error) => {
             let msg = format!("{error:#}");
-            call_on_closed(&mut env, &callback, Some(&msg));
+            call_on_closed(env, callback, Some(&msg));
             return 0;
         }
     };
@@ -449,6 +570,7 @@ pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_sessi
                 addr,
                 pairing,
                 preference,
+                relay_fallback,
                 cmd_rx,
                 audio_muted,
                 stop_rx,
@@ -459,11 +581,101 @@ pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_sessi
     if let Err(error) = spawn_result {
         let _ = sessions().lock().map(|mut map| map.remove(&handle));
         let msg = format!("Failed to start viewer thread: {error}");
-        call_on_closed(&mut env, &callback, Some(&msg));
+        call_on_closed(env, callback, Some(&msg));
         return 0;
     }
 
     handle
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_sessionStart<'local>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    address: JString<'local>,
+    code: JString<'local>,
+    width: jint,
+    height: jint,
+    codec_pref: jint,
+    supported_codecs: jint,
+    hdr: jboolean,
+    max_fps: jint,
+    bitrate_mbps: jint,
+    callback: JObject<'local>,
+) -> jlong {
+    start_session_internal(
+        &mut env,
+        &address,
+        &code,
+        width,
+        height,
+        codec_pref,
+        supported_codecs,
+        hdr,
+        max_fps,
+        bitrate_mbps,
+        None,
+        &callback,
+    )
+}
+
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_sessionStartWithRelay<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    address: JString<'local>,
+    code: JString<'local>,
+    width: jint,
+    height: jint,
+    codec_pref: jint,
+    supported_codecs: jint,
+    hdr: jboolean,
+    max_fps: jint,
+    bitrate_mbps: jint,
+    account_server_url: JString<'local>,
+    auth_token: JString<'local>,
+    device_id: JString<'local>,
+    callback: JObject<'local>,
+) -> jlong {
+    if callback.is_null() {
+        return 0;
+    }
+    let relay_fallback = match (|| -> Result<Option<SessionRelayFallbackConfig>> {
+        let url = read_optional_trimmed_jstring(&mut env, &account_server_url)?;
+        let token = read_optional_trimmed_jstring(&mut env, &auth_token)?;
+        let dev = read_optional_trimmed_jstring(&mut env, &device_id)?;
+        Ok(parse_relay_fallback_config(
+            url.as_deref(),
+            token.as_deref(),
+            dev.as_deref(),
+        ))
+    })() {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            let msg = format!("{error:#}");
+            call_on_closed(&mut env, &callback, Some(&msg));
+            return 0;
+        }
+    };
+
+    start_session_internal(
+        &mut env,
+        &address,
+        &code,
+        width,
+        height,
+        codec_pref,
+        supported_codecs,
+        hdr,
+        max_fps,
+        bitrate_mbps,
+        relay_fallback,
+        &callback,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -798,5 +1010,51 @@ mod tests {
         assert!(audio_muted.load(Ordering::Relaxed));
         controller.set_audio_muted(false);
         assert!(!audio_muted.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn relay_fallback_config_and_target_parsing() {
+        assert_eq!(parse_relay_fallback_config(None, None, None), None);
+        assert_eq!(
+            parse_relay_fallback_config(Some("http://10.0.2.2:8787"), Some(""), Some("dev-1")),
+            None
+        );
+        let cfg = parse_relay_fallback_config(
+            Some("  http://10.0.2.2:8787  "),
+            Some(" tok_abc "),
+            Some(" dev-1 "),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg,
+            SessionRelayFallbackConfig {
+                account_server_url: "http://10.0.2.2:8787".into(),
+                auth_token: "tok_abc".into(),
+                device_id: "dev-1".into(),
+            }
+        );
+
+        // Direct-only requires a valid address.
+        assert!(parse_session_target(None, None).is_err());
+        assert!(parse_session_target(Some("not-an-ip"), None).is_err());
+        let direct = parse_session_target(Some("192.168.1.50:47821"), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.to_string(), "192.168.1.50:47821");
+
+        // Relay-enabled permits empty/unparseable direct address (falls back directly to relay).
+        assert_eq!(parse_session_target(None, Some(&cfg)).unwrap(), None);
+        assert_eq!(parse_session_target(Some(""), Some(&cfg)).unwrap(), None);
+        assert_eq!(
+            parse_session_target(Some("invalid-host"), Some(&cfg)).unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_session_target(Some("192.168.1.50:47821"), Some(&cfg))
+                .unwrap()
+                .unwrap()
+                .to_string(),
+            "192.168.1.50:47821"
+        );
     }
 }

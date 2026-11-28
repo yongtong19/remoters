@@ -11,7 +11,10 @@ use crate::{
 };
 
 use super::{
-    helpers::{connect_disabled_reason, device_can_connect, device_status_label},
+    helpers::{
+        connect_disabled_reason, device_can_connect, device_group_label, device_owner_label,
+        device_status_label, is_shared_device,
+    },
     state::AccountSelection,
 };
 
@@ -59,6 +62,9 @@ impl Desktop {
     ) -> Div {
         let s = i18n::tr();
         let is_this_device = device.device_id == self.account.local_device_id();
+        let shared = is_shared_device(device);
+        let group_label = device_group_label(device).map(ToOwned::to_owned);
+        let owner_label = device_owner_label(device);
         let status_label = device_status_label(device);
         let can_connect = device_can_connect(device);
         let disabled_reason = connect_disabled_reason(device);
@@ -84,8 +90,16 @@ impl Desktop {
         if is_this_device {
             meta_parts.push(s.this_device.to_owned());
         }
+        if let Some(owner) = owner_label {
+            meta_parts.push(format!("{} {owner}", s.shared_by_prefix));
+        }
         if device.sharing && device.view_only {
             meta_parts.push(s.view_only.to_owned());
+        }
+        if let Some(metrics) = device.metrics.as_ref()
+            && let Some(encoder) = metrics.encoder.as_deref().filter(|e| !e.trim().is_empty())
+        {
+            meta_parts.push(encoder.to_owned());
         }
         let meta_line = meta_parts.join(" · ");
 
@@ -135,7 +149,7 @@ impl Desktop {
                             .flex_1()
                             .flex()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(8.))
                             .child(
                                 div()
                                     .flex_none()
@@ -177,7 +191,47 @@ impl Desktop {
                                     .text_color(rgb(p.ink))
                                     .truncate()
                                     .child(device.name.clone()),
-                            ),
+                            )
+                            .when_some(group_label, |hdr, group| {
+                                hdr.child(
+                                    div()
+                                        .flex_none()
+                                        .h(px(22.))
+                                        .px(px(8.))
+                                        .rounded_full()
+                                        .bg(rgb(p.surface))
+                                        .border_1()
+                                        .border_color(rgb(p.border))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.muted))
+                                        .child(group),
+                                )
+                            })
+                            .when(shared, |hdr| {
+                                hdr.child(
+                                    div()
+                                        .flex_none()
+                                        .h(px(22.))
+                                        .px(px(8.))
+                                        .rounded_full()
+                                        .bg(rgb(p.surface))
+                                        .border_1()
+                                        .border_color(rgb(p.border))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.muted))
+                                        .child(if device.view_only {
+                                            s.view_only
+                                        } else {
+                                            s.shared_badge
+                                        }),
+                                )
+                            }),
                     )
                     .child(
                         div()
@@ -195,20 +249,22 @@ impl Desktop {
                                         desktop.account.runtime.refresh_devices();
                                     })),
                             )
-                            .child(
-                                Button::new("account-device-remove")
-                                    .custom(remove_style)
-                                    .small()
-                                    .h(px(28.))
-                                    .child(div().text_xs().child(s.remove))
-                                    .on_click(cx.listener(move |desktop, _, _, cx| {
-                                        desktop
-                                            .account
-                                            .runtime
-                                            .delete_device(device_id_for_remove.clone());
-                                        cx.notify();
-                                    })),
-                            ),
+                            .when(!shared, |actions| {
+                                actions.child(
+                                    Button::new("account-device-remove")
+                                        .custom(remove_style)
+                                        .small()
+                                        .h(px(28.))
+                                        .child(div().text_xs().child(s.remove))
+                                        .on_click(cx.listener(move |desktop, _, _, cx| {
+                                            desktop
+                                                .account
+                                                .runtime
+                                                .delete_device(device_id_for_remove.clone());
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     ),
             )
             .child(screen_preview_card(

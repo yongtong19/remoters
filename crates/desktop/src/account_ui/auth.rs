@@ -17,6 +17,14 @@ impl Desktop {
         let s = i18n::tr();
         let is_register = self.account.auth_mode == AuthMode::Register;
         let busy = self.account.auth_busy;
+        let show_totp = !is_register && self.account.totp_state.required;
+        let totp_hint = self
+            .account
+            .totp_state
+            .prompt
+            .as_deref()
+            .unwrap_or(s.totp_required_hint)
+            .to_owned();
 
         let sign_in_tab = ButtonCustomVariant::new(cx)
             .color(rgb(if !is_register { p.canvas } else { p.surface }).into())
@@ -91,9 +99,10 @@ impl Desktop {
                                     .small()
                                     .label(s.create_account)
                                     .disabled(busy)
-                                    .on_click(cx.listener(|desktop, _, _, cx| {
+                                    .on_click(cx.listener(|desktop, _, window, cx| {
                                         desktop.account.auth_mode = AuthMode::Register;
                                         desktop.account.auth_error = None;
+                                        desktop.account.reset_totp(window, cx);
                                         cx.notify();
                                     })),
                             ),
@@ -168,6 +177,25 @@ impl Desktop {
                             ),
                         p,
                     ))
+                    .when(show_totp, |form| {
+                        form.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(field(
+                                    s.totp_code,
+                                    Input::new(&self.account.totp_code)
+                                        .h(px(30.))
+                                        .text_size(px(13.))
+                                        .font_family("monospace")
+                                        .w_full()
+                                        .bg(rgb(p.input_bg)),
+                                    p,
+                                ))
+                                .child(muted(totp_hint, p)),
+                        )
+                    })
                     .when_some(self.account.auth_error.as_ref(), |form, error| {
                         form.child(
                             div()
@@ -197,9 +225,10 @@ impl Desktop {
                                     .h(px(30.))
                                     .child(div().text_size(px(13.)).child(s.cancel))
                                     .disabled(busy)
-                                    .on_click(cx.listener(|desktop, _, _, cx| {
+                                    .on_click(cx.listener(|desktop, _, window, cx| {
                                         desktop.account.selection = AccountSelection::None;
                                         desktop.account.auth_error = None;
+                                        desktop.account.reset_totp(window, cx);
                                         cx.notify();
                                     })),
                             )

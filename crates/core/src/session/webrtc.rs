@@ -281,6 +281,7 @@ pub struct PendingWebRtcPeer {
     offer_sdp: String,
     peer_address: SocketAddr,
     stream_preference: StreamPreference,
+    view_only: bool,
 }
 
 impl PendingWebRtcPeer {
@@ -293,7 +294,17 @@ impl PendingWebRtcPeer {
             offer_sdp,
             peer_address,
             stream_preference,
+            view_only: false,
         }
+    }
+
+    pub fn with_view_only(mut self, view_only: bool) -> Self {
+        self.view_only = view_only;
+        self
+    }
+
+    pub fn view_only(&self) -> bool {
+        self.view_only
     }
 
     pub fn peer_address(&self) -> SocketAddr {
@@ -346,8 +357,14 @@ impl PendingWebRtcPeer {
         let (requests, feedback) = mpsc::channel(1);
         let (events_tx, events_rx) = mpsc::channel(96);
         let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
-        let connection =
-            peer.publish_async(format, requests.clone(), events_tx, audio_rx, !view_only);
+        let effective_view_only = view_only || self.view_only;
+        let connection = peer.publish_async(
+            format,
+            requests.clone(),
+            events_tx,
+            audio_rx,
+            !effective_view_only,
+        );
 
         Ok((
             answer_sdp,
@@ -534,7 +551,7 @@ pub struct WebRtcStaticAsset {
     pub body: &'static [u8],
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct WebRtcOfferRequest {
     pub code: String,
     pub sdp: String,
@@ -548,6 +565,8 @@ pub struct WebRtcOfferRequest {
     pub codec: Option<String>,
     #[serde(default)]
     pub bitrate_mbps: Option<u16>,
+    #[serde(default)]
+    pub view_only: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1447,5 +1466,25 @@ mod tests {
             .expect("authenticated preview fetch succeeds");
         assert_eq!(fetched, sample_png);
         drop(server);
+    }
+
+    #[test]
+    fn webrtc_offer_request_and_pending_peer_honor_per_offer_view_only() {
+        let default_req: super::WebRtcOfferRequest =
+            serde_json::from_str(r#"{"code":"abc","sdp":"v=0"}"#).unwrap();
+        assert!(!default_req.view_only);
+
+        let restricted_req: super::WebRtcOfferRequest =
+            serde_json::from_str(r#"{"code":"abc","sdp":"v=0","view_only":true}"#).unwrap();
+        assert!(restricted_req.view_only);
+
+        let peer = PendingWebRtcPeer::new(
+            "v=0".into(),
+            SocketAddr::from((Ipv4Addr::LOCALHOST, 12345)),
+            StreamPreference::default(),
+        );
+        assert!(!peer.view_only());
+        let restricted_peer = peer.with_view_only(true);
+        assert!(restricted_peer.view_only());
     }
 }

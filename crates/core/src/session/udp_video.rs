@@ -1273,11 +1273,13 @@ impl HostUdpVideoChannel {
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn gso_batches_sent(&self) -> u64 {
         self.pacer_shared.gso_batches_sent.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn gso_fallback_active(&self) -> bool {
         self.pacer_shared
             .gso_fallback_active

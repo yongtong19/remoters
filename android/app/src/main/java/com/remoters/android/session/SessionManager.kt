@@ -34,8 +34,16 @@ data class SessionLaunchRequest(
     val hdr: Boolean = false,
     val maxFps: Int = 0,
     val bitrateMbps: Int = 0,
-    val framePacingMode: VideoDecoder.FramePacingMode = VideoDecoder.FramePacingMode.LOWEST_LATENCY
-)
+    val framePacingMode: VideoDecoder.FramePacingMode = VideoDecoder.FramePacingMode.LOWEST_LATENCY,
+    val accountServerUrl: String? = null,
+    val authToken: String? = null,
+    val deviceId: String? = null
+) {
+    val hasRelayFallback: Boolean
+        get() = !accountServerUrl.isNullOrBlank() &&
+            !authToken.isNullOrBlank() &&
+            !deviceId.isNullOrBlank()
+}
 
 data class ManagedSessionSnapshot(
     val nativeHandle: Long = 0L,
@@ -155,18 +163,36 @@ private class AndroidNativeAdapter : SessionNativeAdapter {
         request: SessionLaunchRequest,
         supportedCodecs: Int,
         callback: SessionCallback
-    ): Long = NativeBridge.sessionStart(
-        request.address,
-        request.code,
-        request.width,
-        request.height,
-        request.codecPref,
-        supportedCodecs,
-        request.hdr,
-        request.maxFps,
-        request.bitrateMbps,
-        callback
-    )
+    ): Long = if (request.hasRelayFallback) {
+        NativeBridge.sessionStartWithRelay(
+            request.address,
+            request.code,
+            request.width,
+            request.height,
+            request.codecPref,
+            supportedCodecs,
+            request.hdr,
+            request.maxFps,
+            request.bitrateMbps,
+            request.accountServerUrl,
+            request.authToken,
+            request.deviceId,
+            callback
+        )
+    } else {
+        NativeBridge.sessionStart(
+            request.address,
+            request.code,
+            request.width,
+            request.height,
+            request.codecPref,
+            supportedCodecs,
+            request.hdr,
+            request.maxFps,
+            request.bitrateMbps,
+            callback
+        )
+    }
 
     override fun sessionStop(handle: Long) = NativeBridge.sessionStop(handle)
     override fun sessionSetBitrate(handle: Long, bitrateMbps: Int) =
@@ -248,7 +274,10 @@ class ManagedSession internal constructor(
     val code: String,
     val videoDecoder: SessionVideoEngine,
     val audioPlayer: SessionAudioEngine,
-    initialSnapshot: ManagedSessionSnapshot
+    initialSnapshot: ManagedSessionSnapshot,
+    val accountServerUrl: String? = null,
+    val authToken: String? = null,
+    val deviceId: String? = null
 ) {
     private val _state = MutableStateFlow(initialSnapshot)
     val state: StateFlow<ManagedSessionSnapshot> = _state.asStateFlow()
@@ -387,7 +416,10 @@ class SessionCoordinator(
                     canControl = true,
                     hdr = normalizedRequest.hdr,
                     connectionState = SessionConnectionState.CONNECTING
-                )
+                ),
+                accountServerUrl = normalizedRequest.accountServerUrl?.trim()?.ifBlank { null },
+                authToken = normalizedRequest.authToken?.trim()?.ifBlank { null },
+                deviceId = normalizedRequest.deviceId?.trim()?.ifBlank { null }
             )
             video.setOnOutputFormatChangedListener { decodedW, decodedH ->
                 if (created.closedLocally.get() || decodedW <= 0 || decodedH <= 0) return@setOnOutputFormatChangedListener
@@ -413,7 +445,7 @@ class SessionCoordinator(
             sessionToStart = created
         }
 
-        if (normalizedAddress.isBlank() || normalizedCode.isBlank()) {
+        if ((normalizedAddress.isBlank() && !normalizedRequest.hasRelayFallback) || normalizedCode.isBlank()) {
             sessionToStart.updateState {
                 it.copy(
                     connectionState = SessionConnectionState.CLOSED,
@@ -472,7 +504,10 @@ class SessionCoordinator(
                 hdr = snapshot.hdr,
                 maxFps = maxFps,
                 bitrateMbps = snapshot.bitrateMbps,
-                framePacingMode = snapshot.framePacingMode
+                framePacingMode = snapshot.framePacingMode,
+                accountServerUrl = session.accountServerUrl,
+                authToken = session.authToken,
+                deviceId = session.deviceId
             )
 
             session.updateState {

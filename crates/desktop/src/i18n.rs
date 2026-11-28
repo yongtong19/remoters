@@ -323,6 +323,15 @@ pub struct Strings {
     pub rotate_pairing_code: &'static str,
     pub pairing_code_rotated: &'static str,
     pub peer_disconnected: &'static str,
+
+    // 2FA login & shared devices
+    pub totp_code: &'static str,
+    pub totp_code_placeholder: &'static str,
+    pub totp_required_hint: &'static str,
+    pub err_enter_totp_code: &'static str,
+    pub shared_badge: &'static str,
+    pub shared_devices: &'static str,
+    pub shared_by_prefix: &'static str,
 }
 
 pub fn locale() -> Locale {
@@ -932,6 +941,13 @@ mod tests {
             rotate_pairing_code,
             pairing_code_rotated,
             peer_disconnected,
+            totp_code,
+            totp_code_placeholder,
+            totp_required_hint,
+            err_enter_totp_code,
+            shared_badge,
+            shared_devices,
+            shared_by_prefix,
         } = *s;
 
         vec![
@@ -1133,6 +1149,13 @@ mod tests {
             rotate_pairing_code,
             pairing_code_rotated,
             peer_disconnected,
+            totp_code,
+            totp_code_placeholder,
+            totp_required_hint,
+            err_enter_totp_code,
+            shared_badge,
+            shared_devices,
+            shared_by_prefix,
         ]
     }
 

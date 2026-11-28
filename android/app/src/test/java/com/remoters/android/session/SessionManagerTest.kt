@@ -461,4 +461,37 @@ class SessionManagerTest {
         assertEquals(1L, snap.videoTelemetry.droppedQueue)
         assertEquals(2L, snap.videoTelemetry.droppedPacer)
     }
+
+    @Test
+    fun propagatesRelayFallbackCredentialsAcrossConnectAndReconfigure() {
+        val (coordinator, native, _) = createCoordinator()
+        coordinator.attachForeground(null)
+
+        val result = coordinator.connectOrSwitch(
+            SessionLaunchRequest(
+                title = "Remote Office Mac",
+                address = "",
+                code = "RELAY-CODE",
+                accountServerUrl = "http://10.0.2.2:8787",
+                authToken = "tok_mobile",
+                deviceId = "dev-office-1"
+            )
+        )
+        assertFalse(result.reusedExisting)
+        assertEquals(SessionConnectionState.CONNECTING, result.session.connectionState)
+        assertEquals("http://10.0.2.2:8787", result.session.accountServerUrl)
+        assertEquals("tok_mobile", result.session.authToken)
+        assertEquals("dev-office-1", result.session.deviceId)
+
+        val started = native.startedRequests.last()
+        assertTrue(started.hasRelayFallback)
+        assertEquals("dev-office-1", started.deviceId)
+
+        assertTrue(coordinator.reconfigureStream(result.session.id, 1920, 1080, 60))
+        val reconfigured = native.startedRequests.last()
+        assertTrue(reconfigured.hasRelayFallback)
+        assertEquals("http://10.0.2.2:8787", reconfigured.accountServerUrl)
+        assertEquals("tok_mobile", reconfigured.authToken)
+        assertEquals("dev-office-1", reconfigured.deviceId)
+    }
 }

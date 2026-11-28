@@ -14,7 +14,10 @@ use quinn::{
     Connection, Endpoint, RecvStream, SendDatagramError, SendStream,
     crypto::rustls::QuicServerConfig,
 };
-use rustls::crypto::ring::default_provider;
+use rustls::{
+    crypto::ring::default_provider,
+    pki_types::{CertificateDer, PrivateKeyDer},
+};
 use subtle::ConstantTimeEq;
 use tokio::{
     sync::{mpsc, watch},
@@ -38,12 +41,18 @@ use super::{
         ALPN, CLOSE_NORMAL, CLOSE_REJECTED, CONNECT_TIMEOUT, DATAGRAM_SEND_BUFFER_SIZE,
         FRAME_EXPIRED, MAX_PACING_TARGET_BPS, MIN_PACING_TARGET_BPS, MinRttTracker, PacketPacer,
         TransportStats, VIDEO_WRITE_TIMEOUT, datagram_backlog_limit_bytes,
-        default_target_bitrate_bps, endpoint, normal_close, normal_read_close, transport,
+        default_target_bitrate_bps, endpoint, endpoint_with_abstract_socket, endpoint_with_socket,
+        normal_close, normal_read_close, transport,
     },
 };
 use crate::{
     Input,
-    network::{self, Pairing},
+    network::{
+        self, Pairing,
+        nat_relay::{
+            NegotiatedTransport, RelayConnectionConfig, TransportPath, negotiate_p2p_or_relay,
+        },
+    },
     session::{
         delay_cc::HostDelayState,
         fec,
@@ -59,10 +68,14 @@ const MAX_FRAME_PACING_TIMEOUT: Duration = Duration::from_millis(500);
 pub struct SessionHost {
     endpoint: Endpoint,
     pairing: Pairing,
+    certificate: CertificateDer<'static>,
+    private_key: PrivateKeyDer<'static>,
     format: Option<Format>,
     view_only: bool,
     supports_rfi: bool,
     udp_video_enabled: bool,
+    allow_public_peers: bool,
+    transport_path: TransportPath,
 }
 
 impl SessionHost {
@@ -75,6 +88,60 @@ impl SessionHost {
         Self::bind_internal(address, None, view_only)
     }
 
+    /// Binds a host endpoint that attempts direct P2P UDP hole-punching and falls back
+    /// to an end-to-end encrypted `RelayFramedUdpSocket` over the configured UDP relay.
+    pub async fn bind_with_relay(
+        format: Format,
+        view_only: bool,
+        relay_config: RelayConnectionConfig,
+    ) -> Result<Self> {
+        format.validate()?;
+        let (pairing, certificate, private_key) = Pairing::identity()?;
+        Self::bind_relay_with_identity(
+            pairing,
+            certificate,
+            private_key,
+            Some(format),
+            view_only,
+            false,
+            relay_config,
+        )
+        .await
+    }
+
+    /// Dynamic-format variant of [`SessionHost::bind_with_relay`].
+    pub async fn bind_dynamic_with_relay(
+        view_only: bool,
+        relay_config: RelayConnectionConfig,
+    ) -> Result<Self> {
+        let (pairing, certificate, private_key) = Pairing::identity()?;
+        Self::bind_relay_with_identity(
+            pairing,
+            certificate,
+            private_key,
+            None,
+            view_only,
+            false,
+            relay_config,
+        )
+        .await
+    }
+
+    /// Spawns a relay / NAT-traversed host listener that reuses this host's existing
+    /// pairing code, pinned TLS certificate, format, and policy flags.
+    pub async fn bind_relay_peer(&self, relay_config: RelayConnectionConfig) -> Result<Self> {
+        Self::bind_relay_with_identity(
+            self.pairing.clone(),
+            self.certificate.clone(),
+            self.private_key.clone_key(),
+            self.format,
+            self.view_only,
+            self.supports_rfi,
+            relay_config,
+        )
+        .await
+    }
+
     pub fn with_rfi_support(mut self, supports_rfi: bool) -> Self {
         self.supports_rfi = supports_rfi;
         self
@@ -83,6 +150,26 @@ impl SessionHost {
     pub fn with_udp_video_enabled(mut self, enabled: bool) -> Self {
         self.udp_video_enabled = enabled;
         self
+    }
+
+    pub fn transport_path(&self) -> TransportPath {
+        self.transport_path
+    }
+
+    fn build_server_config(
+        certificate: CertificateDer<'static>,
+        key: PrivateKeyDer<'static>,
+    ) -> Result<quinn::ServerConfig> {
+        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])?
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], key)?;
+        tls.alpn_protocols = vec![ALPN.to_vec()];
+        let mut config =
+            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
+        config.transport_config(transport(true));
+        config.migration(false);
+        Ok(config)
     }
 
     fn bind_internal(
@@ -95,23 +182,71 @@ impl SessionHost {
             "Use a private, shared VPN (100.64.0.0/10), link-local, or loopback IPv4 address."
         );
         let (pairing, certificate, key) = Pairing::identity()?;
-        let mut tls = rustls::ServerConfig::builder_with_provider(Arc::new(default_provider()))
-            .with_protocol_versions(&[&rustls::version::TLS13])?
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], key)?;
-        tls.alpn_protocols = vec![ALPN.to_vec()];
-        let mut config =
-            quinn::ServerConfig::with_crypto(Arc::new(QuicServerConfig::try_from(tls)?));
-        config.transport_config(transport(true));
-        config.migration(false);
+        let config = Self::build_server_config(certificate.clone(), key.clone_key())?;
         let endpoint = endpoint(Some(config), address)?;
+        let local_addr = endpoint.local_addr()?;
         Ok(Self {
             endpoint,
             pairing,
+            certificate,
+            private_key: key,
             format,
             view_only,
             supports_rfi: false,
             udp_video_enabled: true,
+            allow_public_peers: false,
+            transport_path: TransportPath::Direct(local_addr),
+        })
+    }
+
+    async fn bind_relay_with_identity(
+        pairing: Pairing,
+        certificate: CertificateDer<'static>,
+        private_key: PrivateKeyDer<'static>,
+        format: Option<Format>,
+        view_only: bool,
+        supports_rfi: bool,
+        mut relay_config: RelayConnectionConfig,
+    ) -> Result<Self> {
+        if relay_config.punch_shared_secret.is_none() {
+            relay_config.punch_shared_secret = Some(pairing.secret().to_vec());
+        }
+        let negotiated = negotiate_p2p_or_relay(&relay_config).await?;
+        let server_config =
+            Self::build_server_config(certificate.clone(), private_key.clone_key())?;
+        let (endpoint, transport_path, udp_video_enabled) = match negotiated {
+            NegotiatedTransport::Direct {
+                socket, peer_addr, ..
+            } => (
+                endpoint_with_socket(Some(server_config), socket)?,
+                TransportPath::Direct(peer_addr),
+                false,
+            ),
+            NegotiatedTransport::Relayed {
+                socket,
+                relay_addr,
+                virtual_peer_addr,
+                ..
+            } => (
+                endpoint_with_abstract_socket(Some(server_config), socket)?,
+                TransportPath::Relayed {
+                    relay_addr,
+                    virtual_peer_addr,
+                },
+                false,
+            ),
+        };
+        Ok(Self {
+            endpoint,
+            pairing,
+            certificate,
+            private_key,
+            format,
+            view_only,
+            supports_rfi,
+            udp_video_enabled,
+            allow_public_peers: true,
+            transport_path,
         })
     }
 
@@ -127,13 +262,16 @@ impl SessionHost {
     }
 
     pub async fn accept_pending(&self) -> Result<PendingHostSession> {
-        let local_ip = *self.address()?.ip();
+        let local_ip = match self.endpoint.local_addr()? {
+            SocketAddr::V4(address) => *address.ip(),
+            SocketAddr::V6(_) => Ipv4Addr::LOCALHOST,
+        };
         let incoming = self
             .endpoint
             .accept()
             .await
             .context("QUIC listener closed.")?;
-        if !network::is_allowed_peer(incoming.remote_address()) {
+        if !self.allow_public_peers && !network::is_allowed_peer(incoming.remote_address()) {
             incoming.refuse();
             bail!(
                 "The QUIC peer must use a private, shared VPN, link-local, or loopback IPv4 address."

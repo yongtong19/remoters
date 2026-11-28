@@ -250,11 +250,10 @@ fn parse_webrtc_offer_with_host_hevc(
             .with_supported_codecs(supported_codecs)
             .with_hdr(false);
 
-    Ok(PendingWebRtcPeer::new(
-        req.sdp.clone(),
-        peer_address,
-        stream_preference,
-    ))
+    Ok(
+        PendingWebRtcPeer::new(req.sdp.clone(), peer_address, stream_preference)
+            .with_view_only(req.view_only),
+    )
 }
 
 /// Checks whether a newly arriving browser WebRTC viewer can join an already-active broadcast.
@@ -317,6 +316,7 @@ mod tests {
             max_fps: Some(60),
             codec: codec.map(str::to_owned),
             bitrate_mbps: Some(50),
+            view_only: false,
         }
     }
 
@@ -483,5 +483,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(explicit.stream_preference().target_bitrate_mbps, Some(50));
+        assert!(!explicit.view_only());
+
+        let mut view_only_req = sample_req(OFFER_H264_AND_HEVC, Some("auto"));
+        view_only_req.view_only = true;
+        let parsed_view_only =
+            parse_webrtc_offer_with_host_hevc(peer, &view_only_req, true).unwrap();
+        assert!(parsed_view_only.view_only());
     }
 }

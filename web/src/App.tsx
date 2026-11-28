@@ -3,14 +3,19 @@ import {
   AccountUser,
   ApiError,
   DeviceRecord,
-  detectServerMode,
+  GuestRedeemResponse,
+  fetchHealthInfo,
   fetchMe,
+  fetchRelayInfo,
+  isOwnedDevice,
   listDevices,
   login,
   logout,
   register,
   removeDevice,
+  requestHostApproval,
 } from './api';
+import { GuestLanding } from './components/GuestLanding';
 import {
   AuthFormState,
   ConnectFormState,
@@ -84,7 +89,17 @@ export const App: React.FC = () => {
 
   const t = useCallback((key: StringKey) => translate(locale, key), [locale]);
 
+  const [guestCode, setGuestCode] = useState<string | null>(() => {
+    const params = new URLSearchParams(window.location.search);
+    const code = params.get('guest');
+    return code && code.trim() ? code.trim() : null;
+  });
+
   const [serverMode, setServerMode] = useState<boolean>(true);
+  const [registrationMode, setRegistrationMode] = useState<string>('open');
+  const [relayEnabled, setRelayEnabled] = useState<boolean>(false);
+  const [relayAddr, setRelayAddr] = useState<string | null>(null);
+
   const [activeTab, setActiveTab] = useState<'home' | number>('home');
   const [homeSection, setHomeSection] = useState<HomeSection>('devices');
   const [selectedDeviceId, setSelectedDeviceId] = useState<string | null>(null);
@@ -99,12 +114,16 @@ export const App: React.FC = () => {
   const [user, setUser] = useState<AccountUser | null>(null);
   const [devices, setDevices] = useState<DeviceRecord[]>([]);
   const [devicesError, setDevicesError] = useState<string>('');
+  const [approvalNotice, setApprovalNotice] = useState<string>('');
 
   const [authForm, setAuthForm] = useState<AuthFormState>({
     mode: 'signin',
     username: '',
     displayName: '',
     password: '',
+    totpCode: '',
+    totpRequired: false,
+    inviteCode: '',
     showPassword: false,
     busy: false,
     error: '',
@@ -178,22 +197,47 @@ export const App: React.FC = () => {
     [clearAuth]
   );
 
-  // Boot: detect serverMode vs standalone host + verify saved token
+  const refreshCurrentUser = useCallback(async () => {
+    if (!token) return;
+    try {
+      const me = await fetchMe(token);
+      setUser(me);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        clearAuth();
+      }
+    }
+  }, [token, clearAuth]);
+
+  // Boot: detect serverMode, registration mode, relay info, and verify saved token
   useEffect(() => {
     let cancelled = false;
     (async () => {
-      const isServer = await detectServerMode();
+      const health = await fetchHealthInfo();
       if (cancelled) return;
-      setServerMode(isServer);
+      setServerMode(health.serverMode);
+      setRegistrationMode(health.registration_mode || 'open');
+      setRelayEnabled(Boolean(health.relay_enabled));
+
       const params = new URLSearchParams(window.location.search);
-      if (!isServer) {
+      if (!health.serverMode) {
         setHomeSection('connect');
         return;
       }
+
+      if (health.relay_enabled) {
+        const rInfo = await fetchRelayInfo();
+        if (!cancelled) {
+          setRelayEnabled(Boolean(rInfo.enabled));
+          setRelayAddr(rInfo.relay_addr ?? null);
+        }
+      }
+
       if (params.get('address') || params.get('code')) {
         setHomeSection('connect');
       }
-      if (token) {
+
+      if (token && !guestCode) {
         try {
           const me = await fetchMe(token);
           if (cancelled) return;
@@ -214,14 +258,14 @@ export const App: React.FC = () => {
 
   // Periodic device list sync when signed in on Home
   useEffect(() => {
-    if (!serverMode || !user || !token || activeTab !== 'home') return;
+    if (!serverMode || !user || !token || activeTab !== 'home' || guestCode) return;
     const id = window.setInterval(() => {
       if (!document.hidden) {
         void refreshDevicesList(token);
       }
     }, 15000);
     return () => window.clearInterval(id);
-  }, [serverMode, user, token, activeTab, refreshDevicesList]);
+  }, [serverMode, user, token, activeTab, guestCode, refreshDevicesList]);
 
   // Body dark background class while in-session
   useEffect(() => {
@@ -269,19 +313,23 @@ export const App: React.FC = () => {
     address: string;
     code: string;
     directHost: boolean;
+    authToken?: string;
+    guestToken?: string;
+    deviceId?: string;
+    forceViewOnly?: boolean;
   }) => {
     const cleanAddr = opts.address.trim();
     const cleanCode = opts.code.trim();
-    if (!opts.directHost && !cleanAddr) {
+    if (!opts.directHost && !cleanAddr && !opts.deviceId) {
       setConnectForm((prev) => ({ ...prev, notice: t('errEnterAddress'), noticeIsError: true }));
       return;
     }
-    if (!cleanCode) {
+    if (!cleanCode && !opts.guestToken && !opts.deviceId) {
       setConnectForm((prev) => ({ ...prev, notice: t('errEnterCode'), noticeIsError: true }));
       return;
     }
     setConnectForm((prev) => ({ ...prev, notice: '', noticeIsError: false }));
-    if (cleanAddr) {
+    if (cleanAddr && !opts.guestToken) {
       try {
         localStorage.setItem(LS_LAST_ADDR, cleanAddr);
       } catch {
@@ -294,6 +342,10 @@ export const App: React.FC = () => {
       address: cleanAddr,
       code: cleanCode,
       directHost: opts.directHost,
+      authToken: opts.authToken,
+      guestToken: opts.guestToken,
+      deviceId: opts.deviceId,
+      forceViewOnly: opts.forceViewOnly,
       resolutionPreset: connectForm.resolutionPreset,
       codec: connectForm.codec,
       maxFps: connectForm.maxFps,
@@ -308,7 +360,9 @@ export const App: React.FC = () => {
     void session.connect();
   };
 
-  const handleConnectDevice = (device: DeviceRecord) => {
+  const handleConnectDevice = async (device: DeviceRecord) => {
+    setDevicesError('');
+    setApprovalNotice('');
     if (!device.online) {
       setDevicesError(t('errDeviceOffline'));
       return;
@@ -321,7 +375,29 @@ export const App: React.FC = () => {
       setDevicesError(t('errDeviceNoAddress'));
       return;
     }
-    if (!device.pairing_code || !device.pairing_code.trim()) {
+
+    // Shared device with require_approval needs host approval first
+    if (!isOwnedDevice(device) && device.require_approval && token) {
+      setApprovalNotice(t('waitingHostApproval'));
+      try {
+        const approval = await requestHostApproval(device.device_id, {
+          token,
+          viewerLabel: user ? `@${user.username}` : 'Viewer',
+        });
+        setApprovalNotice('');
+        if (!approval.approved) {
+          setDevicesError(approval.reason || t('hostApprovalDenied'));
+          return;
+        }
+      } catch (err) {
+        setApprovalNotice('');
+        setDevicesError(err instanceof Error ? err.message : String(err));
+        return;
+      }
+    }
+
+    const cleanCode = (device.pairing_code || '').trim();
+    if (!cleanCode && isOwnedDevice(device)) {
       setConnectForm((prev) => ({
         ...prev,
         address: device.host_address!.trim(),
@@ -332,12 +408,51 @@ export const App: React.FC = () => {
       setHomeSection('connect');
       return;
     }
+
     startSession({
       title: device.name || device.host_address,
       address: device.host_address.trim(),
-      code: device.pairing_code.trim(),
+      code: cleanCode,
       directHost: false,
+      authToken: token || undefined,
+      deviceId: device.device_id,
+      forceViewOnly: device.view_only,
     });
+  };
+
+  const handleStartGuestSession = (redeem: GuestRedeemResponse) => {
+    startSession({
+      title: redeem.device_name || 'Guest',
+      address: (redeem.host_address || '').trim(),
+      code: (redeem.pairing_code || '').trim(),
+      directHost: false,
+      guestToken: redeem.guest_token,
+      deviceId: redeem.device_id,
+      forceViewOnly: redeem.view_only || redeem.permission === 'view_only',
+    });
+  };
+
+  const handleExitGuestMode = () => {
+    setGuestCode(null);
+    try {
+      const url = new URL(window.location.href);
+      url.searchParams.delete('guest');
+      window.history.replaceState({}, '', url.pathname + url.search);
+    } catch {
+      // ignore
+    }
+    if (token && !user) {
+      void fetchMe(token)
+        .then((me) => {
+          setUser(me);
+          return refreshDevicesList(token);
+        })
+        .catch(() => clearAuth());
+    }
+  };
+
+  const handleDeviceUpdated = (updated: DeviceRecord) => {
+    setDevices((prev) => prev.map((d) => (d.device_id === updated.device_id ? updated : d)));
   };
 
   const handleDeleteDevice = async (deviceId: string) => {
@@ -368,8 +483,8 @@ export const App: React.FC = () => {
     try {
       const authSess =
         authForm.mode === 'register'
-          ? await register(username, authForm.password, authForm.displayName)
-          : await login(username, authForm.password);
+          ? await register(username, authForm.password, authForm.displayName, authForm.inviteCode)
+          : await login(username, authForm.password, authForm.totpCode);
       setToken(authSess.token);
       setUser(authSess.user);
       try {
@@ -377,15 +492,32 @@ export const App: React.FC = () => {
       } catch {
         // ignore
       }
-      setAuthForm((prev) => ({ ...prev, password: '', busy: false, error: '' }));
+      setAuthForm((prev) => ({
+        ...prev,
+        password: '',
+        totpCode: '',
+        totpRequired: false,
+        inviteCode: '',
+        busy: false,
+        error: '',
+      }));
       setHomeSection('devices');
       await refreshDevicesList(authSess.token);
     } catch (err) {
-      setAuthForm((prev) => ({
-        ...prev,
-        busy: false,
-        error: err instanceof Error ? err.message : String(err),
-      }));
+      if (err instanceof ApiError && err.totpRequired) {
+        setAuthForm((prev) => ({
+          ...prev,
+          busy: false,
+          totpRequired: true,
+          error: err.message,
+        }));
+      } else {
+        setAuthForm((prev) => ({
+          ...prev,
+          busy: false,
+          error: err instanceof Error ? err.message : String(err),
+        }));
+      }
     }
   };
 
@@ -420,6 +552,7 @@ export const App: React.FC = () => {
         locale={locale}
         t={t}
         serverMode={serverMode}
+        guestMode={Boolean(guestCode)}
         activeTab={activeTab}
         sessions={sessions}
         onSelectHome={() => {
@@ -449,24 +582,41 @@ export const App: React.FC = () => {
           onSaveQualityPref={(patch) => handleUpdateConnectForm(patch)}
           onCloseTab={() => handleCloseSession(activeSession.id)}
         />
+      ) : guestCode ? (
+        <GuestLanding
+          t={t}
+          guestCode={guestCode}
+          connectForm={connectForm}
+          onUpdateConnectForm={handleUpdateConnectForm}
+          onStartGuestSession={handleStartGuestSession}
+          onExitGuestMode={handleExitGuestMode}
+        />
       ) : (
         <HomeWorkspace
           t={t}
           serverMode={serverMode}
+          registrationMode={registrationMode}
+          relayEnabled={relayEnabled}
+          relayAddr={relayAddr}
           section={homeSection}
           selectedDeviceId={selectedDeviceId}
+          token={token}
           user={user}
           devices={devices}
           devicesError={devicesError}
+          approvalNotice={approvalNotice}
           connectForm={connectForm}
           authForm={authForm}
           onSelectSection={(sec, devId) => {
             setHomeSection(sec);
             setSelectedDeviceId(devId ?? null);
             setDevicesError('');
+            setApprovalNotice('');
           }}
           onRefreshDevices={() => void refreshDevicesList(token)}
-          onConnectDevice={handleConnectDevice}
+          onRefreshUser={refreshCurrentUser}
+          onDeviceUpdated={handleDeviceUpdated}
+          onConnectDevice={(d) => void handleConnectDevice(d)}
           onDeleteDevice={(id) => void handleDeleteDevice(id)}
           onUpdateConnectForm={handleUpdateConnectForm}
           onSubmitConnect={() =>
@@ -477,6 +627,7 @@ export const App: React.FC = () => {
               address: connectForm.address,
               code: connectForm.code,
               directHost: !serverMode,
+              authToken: serverMode && token ? token : undefined,
             })
           }
           onUpdateAuthForm={(patch) => setAuthForm((prev) => ({ ...prev, ...patch }))}

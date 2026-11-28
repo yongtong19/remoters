@@ -367,11 +367,7 @@ impl Host {
                                                     );
                                                 }
                                                 HostInput::Bitrate(mbps) => {
-                                                    if !view_only
-                                                        && (mode == HostControlMode::Collaborative
-                                                            || broadcast.controller_id
-                                                                == Some(peer_id))
-                                                    {
+                                                    if allow_control {
                                                         let next_bps = broadcast
                                                             .abr
                                                             .set_manual_override(
@@ -388,12 +384,12 @@ impl Host {
                                                     }
                                                 }
                                                 HostInput::Clipboard(data) => {
-                                                    if !view_only {
+                                                    if allow_control {
                                                         event(HostEvent::Clipboard(data));
                                                     }
                                                 }
                                                 HostInput::FileReceived(file) => {
-                                                    if !view_only {
+                                                    if allow_control {
                                                         event(HostEvent::FileReceived(file));
                                                     }
                                                 }
@@ -673,10 +669,12 @@ async fn handle_active_webrtc_offer(
         let _ = incoming.reply.send(Err(err));
         return;
     }
+    let effective_view_only = host_view_only || incoming.request.view_only;
     let (can_control, becomes_controller) =
-        resolve_new_peer_access(host_view_only, mode, broadcast.controller_id.is_some());
+        resolve_new_peer_access(effective_view_only, mode, broadcast.controller_id.is_some());
     let addr = incoming.peer_address;
-    let pending = PendingWebRtcPeer::new(incoming.request.sdp, addr, StreamPreference::default());
+    let pending = PendingWebRtcPeer::new(incoming.request.sdp, addr, StreamPreference::default())
+        .with_view_only(incoming.request.view_only);
     match pending
         .start(bind_ip, candidates, broadcast.format, !can_control)
         .await
@@ -2263,7 +2261,9 @@ async fn start_first_webrtc_broadcast(
         format.codec,
         format.hdr
     );
-    let (can_control, becomes_controller) = resolve_new_peer_access(view_only, control_mode, false);
+    let effective_view_only = view_only || pending.view_only();
+    let (can_control, becomes_controller) =
+        resolve_new_peer_access(effective_view_only, control_mode, false);
     let addr = pending.peer_address();
     let (answer_sdp, session) = pending
         .start(bind_ip, candidates, format, !can_control)
@@ -2652,6 +2652,31 @@ mod tests {
             Some(1),
             1,
             true
+        ));
+
+        // Per-offer view-only WebRTC peer cannot control or inject input even when host allows control.
+        let host_view_only = false;
+        let offer_view_only = true;
+        let (peer_can_control, becomes_controller) = resolve_new_peer_access(
+            host_view_only || offer_view_only,
+            HostControlMode::Collaborative,
+            false,
+        );
+        assert!(!peer_can_control);
+        assert!(!becomes_controller);
+        assert!(!allows_peer_input(
+            host_view_only,
+            HostControlMode::Collaborative,
+            None,
+            42,
+            peer_can_control,
+        ));
+        assert!(!allows_peer_input(
+            host_view_only,
+            HostControlMode::SingleController,
+            Some(42),
+            42,
+            peer_can_control,
         ));
     }
 

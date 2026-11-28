@@ -6,6 +6,7 @@ interface TopBarProps {
   locale: LocaleCode;
   t: (key: StringKey) => string;
   serverMode: boolean;
+  guestMode?: boolean;
   activeTab: 'home' | number;
   sessions: WebRtcSession[];
   onSelectHome: () => void;
@@ -19,6 +20,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   locale,
   t,
   serverMode: _serverMode,
+  guestMode = false,
   activeTab,
   sessions,
   onSelectHome,
@@ -47,7 +49,7 @@ export const TopBar: React.FC<TopBarProps> = ({
     <header className="topbar">
       <div className="topbar-left">
         <div
-          className={`topbar-brand-slot ${activeTab === 'home' ? 'with-sidebar' : 'compact'} ${sessions.length > 0 ? 'has-sessions' : ''}`}
+          className={`topbar-brand-slot ${activeTab === 'home' && !guestMode ? 'with-sidebar' : 'compact'} ${sessions.length > 0 ? 'has-sessions' : ''}`}
         >
           <button
             type="button"
@@ -66,7 +68,7 @@ export const TopBar: React.FC<TopBarProps> = ({
           className={`tab-pill ${activeTab === 'home' ? 'active' : ''}`}
           onClick={onSelectHome}
         >
-          <span>{t('homeTab')}</span>
+          <span>{guestMode ? t('guestLandingBadge') : t('homeTab')}</span>
         </button>
 
         {sessions.map((sess) => {
@@ -110,26 +112,28 @@ export const TopBar: React.FC<TopBarProps> = ({
           );
         })}
 
-        <button
-          type="button"
-          className="tab-add-btn"
-          title={t('newSession')}
-          aria-label={t('newSession')}
-          onClick={onNewConnection}
-        >
-          <svg
-            width="13"
-            height="13"
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            strokeWidth="2"
-            strokeLinecap="round"
-            strokeLinejoin="round"
+        {!guestMode && (
+          <button
+            type="button"
+            className="tab-add-btn"
+            title={t('newSession')}
+            aria-label={t('newSession')}
+            onClick={onNewConnection}
           >
-            <path d="M12 5v14M5 12h14" />
-          </svg>
-        </button>
+            <svg
+              width="13"
+              height="13"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M12 5v14M5 12h14" />
+            </svg>
+          </button>
+        )}
       </div>
 
       <div className="topbar-right">

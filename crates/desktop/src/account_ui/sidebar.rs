@@ -10,7 +10,10 @@ use crate::{
     ui::{Palette, os_icon, refresh_icon},
 };
 
-use super::state::AccountSelection;
+use super::{
+    helpers::{device_group_label, is_shared_device, partition_owned_and_shared_devices},
+    state::AccountSelection,
+};
 
 impl Desktop {
     pub fn account_sidebar_section(&self, p: Palette, cx: &mut Context<Self>) -> Div {
@@ -124,9 +127,30 @@ impl Desktop {
                     .child(s.syncing_devices)
                     .into_any_element()
             } else {
-                let mut rows = Vec::with_capacity(self.account.devices.len());
-                for (index, device) in self.account.devices.iter().enumerate() {
-                    rows.push(self.account_device_row(index, device, p, cx));
+                let (owned, shared) = partition_owned_and_shared_devices(&self.account.devices);
+                let mut rows: Vec<AnyElement> =
+                    Vec::with_capacity(self.account.devices.len() + usize::from(!shared.is_empty()));
+                let mut row_idx = 0usize;
+                for device in owned {
+                    rows.push(self.account_device_row(row_idx, device, p, cx));
+                    row_idx += 1;
+                }
+                if !shared.is_empty() {
+                    rows.push(
+                        div()
+                            .px(px(10.))
+                            .pt(px(8.))
+                            .pb(px(2.))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.subtle))
+                            .child(s.shared_devices)
+                            .into_any_element(),
+                    );
+                    for device in shared {
+                        rows.push(self.account_device_row(row_idx, device, p, cx));
+                        row_idx += 1;
+                    }
                 }
                 div()
                     .flex()
@@ -144,6 +168,7 @@ impl Desktop {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let s = crate::i18n::tr();
         let selected = matches!(
             &self.account.selection,
             AccountSelection::Device(id) if id == &device.device_id
@@ -151,6 +176,15 @@ impl Desktop {
         let device_id = device.device_id.clone();
         let host_address = device.host_address.clone();
         let pairing_code = device.pairing_code.clone();
+        let shared = is_shared_device(device);
+        let group = device_group_label(device).map(ToOwned::to_owned);
+        let badge_text = if shared && device.view_only {
+            Some(s.view_only)
+        } else if shared {
+            Some(s.shared_badge)
+        } else {
+            None
+        };
         let icon_color = if selected {
             p.ink
         } else if device.online {
@@ -219,28 +253,67 @@ impl Desktop {
                         div()
                             .min_w_0()
                             .flex_1()
-                            .text_size(px(13.))
-                            .font_weight(if selected {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(rgb(if selected || device.online {
-                                p.ink
-                            } else {
-                                p.muted
-                            }))
-                            .truncate()
-                            .child(device.name.clone()),
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .font_weight(if selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(rgb(if selected || device.online {
+                                        p.ink
+                                    } else {
+                                        p.muted
+                                    }))
+                                    .truncate()
+                                    .child(device.name.clone()),
+                            )
+                            .when_some(group, |col, group_label| {
+                                col.child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(p.subtle))
+                                        .truncate()
+                                        .child(group_label),
+                                )
+                            }),
                     ),
             )
             .child(
                 div()
-                    .size(px(6.))
                     .flex_none()
-                    .rounded_full()
-                    .bg(rgb(if device.online { p.online } else { p.subtle }))
-                    .when(!device.online, |dot| dot.opacity(0.45)),
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .when_some(badge_text, |right, label| {
+                        right.child(
+                            div()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(rgb(p.surface))
+                                .border_1()
+                                .border_color(rgb(p.border))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.muted))
+                                .child(label),
+                        )
+                    })
+                    .child(
+                        div()
+                            .size(px(6.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(rgb(if device.online { p.online } else { p.subtle }))
+                            .when(!device.online, |dot| dot.opacity(0.45)),
+                    ),
             )
             .into_any_element()
     }

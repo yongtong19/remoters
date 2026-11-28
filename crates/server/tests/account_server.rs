@@ -58,12 +58,9 @@ async fn health_endpoint_works() {
 #[tokio::test]
 async fn sqlite_in_memory_store_works() {
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
-    let server = AccountServer::bind(ServerConfig {
-        bind,
-        database: DatabaseConfig::parse(":memory:").unwrap(),
-    })
-    .await
-    .unwrap();
+    let server = AccountServer::bind(ServerConfig::in_memory(bind))
+        .await
+        .unwrap();
     assert_eq!(server.store().backend_name(), "sqlite");
 
     let client = AccountClient::new(format!("http://{}", server.local_addr())).unwrap();
@@ -83,6 +80,7 @@ async fn sqlite_in_memory_store_works() {
                 sharing: true,
                 view_only: false,
                 display_label: "Built-in".into(),
+                ..Default::default()
             },
         )
         .await
@@ -210,6 +208,7 @@ async fn device_heartbeat_sorting_online_offline_and_delete() {
                 sharing: false,
                 view_only: false,
                 display_label: String::new(),
+                ..Default::default()
             },
         )
         .await
@@ -229,6 +228,7 @@ async fn device_heartbeat_sorting_online_offline_and_delete() {
                 sharing: true,
                 view_only: true,
                 display_label: "Main display · 2560 × 1440".into(),
+                ..Default::default()
             },
         )
         .await
@@ -249,6 +249,7 @@ async fn device_heartbeat_sorting_online_offline_and_delete() {
                 sharing: true,
                 view_only: false,
                 display_label: "Virtual display".into(),
+                ..Default::default()
             },
         )
         .await
@@ -266,6 +267,7 @@ async fn device_heartbeat_sorting_online_offline_and_delete() {
                 sharing: true,
                 view_only: false,
                 display_label: "Primary".into(),
+                ..Default::default()
             },
         )
         .await
@@ -351,6 +353,7 @@ async fn persistence_across_server_restart_and_storage_end_to_end() {
                 sharing: true,
                 view_only: false,
                 display_label: "Main display".into(),
+                ..Default::default()
             },
         )
         .await
@@ -393,12 +396,9 @@ async fn postgres_end_to_end_when_configured() {
     };
     let bind: SocketAddr = "127.0.0.1:0".parse().unwrap();
     let database = DatabaseConfig::parse(&pg_url).unwrap();
-    let server = AccountServer::bind(ServerConfig {
-        bind,
-        database: database.clone(),
-    })
-    .await
-    .unwrap();
+    let mut cfg = ServerConfig::in_memory(bind);
+    cfg.database = database;
+    let server = AccountServer::bind(cfg).await.unwrap();
     assert_eq!(server.store().backend_name(), "postgres");
 
     let client = AccountClient::new(format!("http://{}", server.local_addr())).unwrap();
@@ -432,6 +432,7 @@ async fn postgres_end_to_end_when_configured() {
                 sharing: true,
                 view_only: false,
                 display_label: "Primary".into(),
+                ..Default::default()
             },
         )
         .await
@@ -462,17 +463,32 @@ async fn raw_http_request(
     path: &str,
     body: Option<&str>,
 ) -> (u16, String, String) {
+    raw_http_request_with_auth(addr, method, path, None, body).await
+}
+
+async fn raw_http_request_with_auth(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+    body: Option<&str>,
+) -> (u16, String, String) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
     let payload = body.unwrap_or("");
+    let auth_header = bearer
+        .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
+        .unwrap_or_default();
     let req = if body.is_some() {
         format!(
-            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_header}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         )
     } else {
-        format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_header}Connection: close\r\n\r\n"
+        )
     };
     stream.write_all(req.as_bytes()).await.unwrap();
 
@@ -538,15 +554,31 @@ async fn static_pwa_assets_served_with_expected_mime_types() {
 }
 
 #[tokio::test]
-async fn webrtc_offer_proxy_rejects_public_ips_and_invalid_addresses() {
+async fn webrtc_offer_proxy_requires_auth_and_rejects_public_ips_and_invalid_addresses() {
     let dir = TempDir::new("webrtc-ssrf");
-    let (server, _client) = spawn_server(dir.file("ssrf.db")).await;
+    let (server, client) = spawn_server(dir.file("ssrf.db")).await;
     let addr = server.local_addr();
 
-    // Public IPv4 must be rejected with 403 Forbidden (SSRF protection).
+    // Anonymous request must be rejected with 401 by default.
     let public_body = r#"{"address":"8.8.8.8:47821","code":"abc","sdp":"v=0\r\n"}"#;
-    let (status, content_type, resp_body) =
+    let (status, _, _) =
         raw_http_request(addr, "POST", "/api/v1/webrtc/offer", Some(public_body)).await;
+    assert_eq!(status, 401, "anonymous WebRTC proxy request must return 401");
+
+    let session = client
+        .register("ssrf_tester", "password-1234", None)
+        .await
+        .unwrap();
+
+    // Authenticated public IPv4 must be rejected with 403 Forbidden (SSRF protection).
+    let (status, content_type, resp_body) = raw_http_request_with_auth(
+        addr,
+        "POST",
+        "/api/v1/webrtc/offer",
+        Some(&session.token),
+        Some(public_body),
+    )
+    .await;
     assert_eq!(
         status, 403,
         "expected 403 for public IP, got {status}: {resp_body}"
@@ -555,20 +587,38 @@ async fn webrtc_offer_proxy_rejects_public_ips_and_invalid_addresses() {
 
     // Non-CGNAT 100.x public IP must also be rejected with 403.
     let non_cgnat = r#"{"address":"100.128.0.1:47821","code":"abc","sdp":"v=0\r\n"}"#;
-    let (status, _, _) =
-        raw_http_request(addr, "POST", "/api/v1/webrtc/offer", Some(non_cgnat)).await;
+    let (status, _, _) = raw_http_request_with_auth(
+        addr,
+        "POST",
+        "/api/v1/webrtc/offer",
+        Some(&session.token),
+        Some(non_cgnat),
+    )
+    .await;
     assert_eq!(status, 403);
 
     // Invalid address must be rejected with 400 Bad Request.
     let bad_addr = r#"{"address":"not-an-ip:47821","code":"abc","sdp":"v=0\r\n"}"#;
-    let (status, _, _) =
-        raw_http_request(addr, "POST", "/api/v1/webrtc/offer", Some(bad_addr)).await;
+    let (status, _, _) = raw_http_request_with_auth(
+        addr,
+        "POST",
+        "/api/v1/webrtc/offer",
+        Some(&session.token),
+        Some(bad_addr),
+    )
+    .await;
     assert_eq!(status, 400);
 
     // Port 65535 without explicit signaling_port overflows port + 1 -> 400.
     let overflow_port = r#"{"address":"127.0.0.1:65535","code":"abc","sdp":"v=0\r\n"}"#;
-    let (status, _, _) =
-        raw_http_request(addr, "POST", "/api/v1/webrtc/offer", Some(overflow_port)).await;
+    let (status, _, _) = raw_http_request_with_auth(
+        addr,
+        "POST",
+        "/api/v1/webrtc/offer",
+        Some(&session.token),
+        Some(overflow_port),
+    )
+    .await;
     assert_eq!(status, 400);
 
     server.shutdown().await;
@@ -579,7 +629,7 @@ async fn webrtc_offer_proxy_forwards_to_local_signaling_host() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let dir = TempDir::new("webrtc-proxy");
-    let (server, _client) = spawn_server(dir.file("proxy.db")).await;
+    let (server, client) = spawn_server(dir.file("proxy.db")).await;
     let server_addr = server.local_addr();
 
     // Bind a mock host signaling listener on 127.0.0.1:<mock_port>.
@@ -587,6 +637,29 @@ async fn webrtc_offer_proxy_forwards_to_local_signaling_host() {
     let mock_port = mock_listener.local_addr().unwrap().port();
     assert!(mock_port > 1);
     let quic_port = mock_port - 1;
+
+    // Register owner and heartbeat the device with its loopback host_address so auth passes.
+    let owner = client
+        .register("proxy_owner", "password-1234", None)
+        .await
+        .unwrap();
+    client
+        .heartbeat(
+            &owner.token,
+            &DeviceHeartbeat {
+                device_id: "local-host".into(),
+                name: "Local-Host".into(),
+                platform: "macOS".into(),
+                host_address: Some(format!("127.0.0.1:{quic_port}")),
+                pairing_code: Some("fixture-pair-code".into()),
+                sharing: true,
+                view_only: false,
+                display_label: "Main".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
 
     let mock_task = tokio::spawn(async move {
         let (mut sock, _) = mock_listener.accept().await.unwrap();
@@ -640,10 +713,11 @@ async fn webrtc_offer_proxy_forwards_to_local_signaling_host() {
     let offer_req = format!(
         r#"{{"address":"127.0.0.1:{quic_port}","code":"fixture-pair-code","sdp":"v=0\r\ns=offer\r\n","width":2560,"height":1440,"max_fps":120,"codec":"h264","bitrate_mbps":50}}"#
     );
-    let (status, content_type, body) = raw_http_request(
+    let (status, content_type, body) = raw_http_request_with_auth(
         server_addr,
         "POST",
         "/api/v1/webrtc/offer",
+        Some(&owner.token),
         Some(&offer_req),
     )
     .await;

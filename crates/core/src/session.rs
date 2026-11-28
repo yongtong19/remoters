@@ -13,6 +13,7 @@ pub use quic::{
     CursorUpdate, DisplayPreference, HostInput, HostInputReceiver, HostSession, HostVideoSender,
     KeyframeRequestBreakdown, MAX_AUDIO_SAMPLES, MAX_CLIPBOARD_IMAGE_BYTES,
     MAX_CLIPBOARD_TEXT_BYTES, MAX_CURSOR_DIMENSION, MAX_FILE_TRANSFER_BYTES, PendingHostSession,
-    ReceivedFile, RecoveryRequest, SessionAuxiliary, SessionHost, StreamPreference, TransportStats,
-    ViewerSession, negotiate_codec, sanitize_relative_path, unique_destination,
+    ReceivedFile, RecoveryRequest, RelayConnectionConfig, SessionAuxiliary, SessionHost,
+    StreamPreference, TransportPath, TransportStats, ViewerSession, negotiate_codec,
+    sanitize_relative_path, unique_destination,
 };

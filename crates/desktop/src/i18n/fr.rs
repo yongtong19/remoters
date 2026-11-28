@@ -216,4 +216,13 @@ pub(super) const STRINGS: Strings = Strings {
     rotate_pairing_code: "Renouveler",
     pairing_code_rotated: "Code de jumelage renouvelé.",
     peer_disconnected: "Client déconnecté.",
+
+    // 2FA login & shared devices
+    totp_code: "Code de vérification (2FA)",
+    totp_code_placeholder: "Code à 6 chiffres",
+    totp_required_hint: "Saisissez le code à 6 chiffres de votre application d’authentification.",
+    err_enter_totp_code: "Saisissez le code de vérification à 6 chiffres.",
+    shared_badge: "Partagé",
+    shared_devices: "Partagés avec moi",
+    shared_by_prefix: "Partagé par",
 };

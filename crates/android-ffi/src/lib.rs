@@ -5,10 +5,33 @@ mod session;
 mod types;
 
 pub use account::{
+    Java_com_remoters_android_nativebridge_NativeBridge_accountChangePassword,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountCreateDeviceShare,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountCreateGuestInvite,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountCreateRegistrationInvite,
     Java_com_remoters_android_nativebridge_NativeBridge_accountDeleteDevice,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountDisableTotp,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountEnableTotp,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountListAuditLogs,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountListDeviceShares,
     Java_com_remoters_android_nativebridge_NativeBridge_accountListDevices,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountListGuestInvites,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountListRegistrationInvites,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountListSessions,
     Java_com_remoters_android_nativebridge_NativeBridge_accountLogin,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountLoginWithTotp,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountLogout,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountMe,
     Java_com_remoters_android_nativebridge_NativeBridge_accountRegister,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountRegisterWithInvite,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountRevokeDeviceShare,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountRevokeGuestInvite,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountRevokeRegistrationInvite,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountRevokeSession,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountSendDeviceCommand,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountSendDeviceWol,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountSetupTotp,
+    Java_com_remoters_android_nativebridge_NativeBridge_accountUpdateDevice,
     Java_com_remoters_android_nativebridge_NativeBridge_discoverNearby,
 };
 pub use input::{
@@ -25,5 +48,6 @@ pub use session::{
     Java_com_remoters_android_nativebridge_NativeBridge_sessionSetAudioMuted,
     Java_com_remoters_android_nativebridge_NativeBridge_sessionSetBitrate,
     Java_com_remoters_android_nativebridge_NativeBridge_sessionStart,
+    Java_com_remoters_android_nativebridge_NativeBridge_sessionStartWithRelay,
     Java_com_remoters_android_nativebridge_NativeBridge_sessionStop,
 };

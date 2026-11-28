@@ -22,11 +22,19 @@ pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8787";
 pub const ONLINE_WINDOW_MS: u64 = 45_000;
 pub const CONFIG_DIR_ENV: &str = "REMOTERS_CONFIG_DIR";
 
+pub const ROLE_ADMIN: &str = "admin";
+pub const ROLE_MEMBER: &str = "member";
+pub const ACCESS_ROLE_OWNER: &str = "owner";
+pub const ACCESS_ROLE_SHARED: &str = "shared";
+pub const ACCESS_ROLE_GUEST: &str = "guest";
+pub const PERM_VIEW_ONLY: &str = "view_only";
+pub const PERM_CONTROL: &str = "control";
+
 /// Returns the configuration directory for Remote.rs (`$REMOTERS_CONFIG_DIR` when non-empty,
 /// otherwise `<user_config_dir>/remoters`).
 pub fn app_config_dir() -> Result<PathBuf> {
     if let Some(override_dir) = std::env::var_os(CONFIG_DIR_ENV) {
-        let path = PathBuf::from(override_dir.to_string_lossy().trim());
+        let path = PathBuf::from(override_dir.to_string_y_lossy_trimmed());
         if !path.as_os_str().is_empty() {
             return Ok(path);
         }
@@ -36,20 +44,68 @@ pub fn app_config_dir() -> Result<PathBuf> {
     Ok(dir.join("remoters"))
 }
 
+trait OsStringTrimExt {
+    fn to_string_y_lossy_trimmed(&self) -> String;
+}
+
+impl OsStringTrimExt for std::ffi::OsString {
+    fn to_string_y_lossy_trimmed(&self) -> String {
+        self.to_string_lossy().trim().to_owned()
+    }
+}
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
 const JSON_CONTENT_TYPE: &str = "application/json";
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+fn default_member_role() -> String {
+    ROLE_MEMBER.to_owned()
+}
+
+fn default_owner_access_role() -> String {
+    ACCESS_ROLE_OWNER.to_owned()
+}
+
+fn default_view_only_perm() -> String {
+    PERM_VIEW_ONLY.to_owned()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_guest_max_uses() -> u32 {
+    1
+}
+
+fn default_guest_ttl_secs() -> u64 {
+    3600
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Authenticated user profile returned by the account server.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AccountUser {
     pub id: String,
     pub username: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
     pub created_at_unix_ms: u64,
+    #[serde(default = "default_member_role")]
+    pub role: String,
+    #[serde(default)]
+    pub totp_enabled: bool,
+}
+
+impl AccountUser {
+    pub fn is_admin(&self) -> bool {
+        self.role == ROLE_ADMIN
+    }
 }
 
 /// Active bearer session returned by `/api/v1/auth/register` and `/api/v1/auth/login`.
@@ -61,8 +117,25 @@ pub struct AuthSession {
     pub expires_at_unix_ms: Option<u64>,
 }
 
+/// Lightweight telemetry reported by a host in heartbeats and control snapshots.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct DeviceMetrics {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cpu_percent: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoder: Option<String>,
+    #[serde(default)]
+    pub viewer_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uptime_secs: Option<u64>,
+}
+
 /// Device status heartbeat posted to `/api/v1/devices/heartbeat`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceHeartbeat {
     pub device_id: String,
     pub name: String,
@@ -75,10 +148,20 @@ pub struct DeviceHeartbeat {
     pub view_only: bool,
     #[serde(default)]
     pub display_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<DeviceMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_approval: Option<bool>,
 }
 
 /// Device record returned by `/api/v1/devices/heartbeat` and `/api/v1/devices`.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct DeviceRecord {
     pub device_id: String,
     pub name: String,
@@ -93,26 +176,56 @@ pub struct DeviceRecord {
     pub display_label: String,
     pub last_seen_unix_ms: u64,
     pub online: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<DeviceMetrics>,
+    #[serde(default)]
+    pub require_approval: bool,
+    #[serde(default = "default_owner_access_role")]
+    pub access_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_username: Option<String>,
+    #[serde(default = "default_true")]
+    pub allow_file_transfer: bool,
+    #[serde(default)]
+    pub control_connected: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct HealthResponse {
     pub status: String,
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registration_mode: Option<String>,
+    #[serde(default)]
+    pub relay_enabled: bool,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RegisterRequest {
     pub username: String,
     pub password: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -120,12 +233,12 @@ pub struct MeResponse {
     pub user: AccountUser,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DeviceResponse {
     pub device: DeviceRecord,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DevicesResponse {
     pub devices: Vec<DeviceRecord>,
 }
@@ -133,12 +246,447 @@ pub struct DevicesResponse {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ApiErrorResponse {
     pub error: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub totp_required: bool,
+}
+
+// --- Auth / Security / Admin DTOs ---
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ChangePasswordRequest {
+    pub current_password: String,
+    pub new_password: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UserSessionRecord {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_address: Option<String>,
+    pub created_at_unix_ms: u64,
+    pub last_used_unix_ms: u64,
+    pub expires_at_unix_ms: u64,
+    #[serde(default)]
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SessionsResponse {
+    pub sessions: Vec<UserSessionRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TotpSetupResponse {
+    pub secret: String,
+    pub otpauth_uri: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TotpCodeRequest {
+    pub code: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TotpDisableRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistrationInviteRecord {
+    pub id: String,
+    pub code: String,
+    pub created_by_user_id: String,
+    pub max_uses: u32,
+    pub uses_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_unix_ms: Option<u64>,
+    pub created_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CreateRegistrationInviteRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_uses: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistrationInviteResponse {
+    pub invite: RegistrationInviteRecord,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RegistrationInvitesResponse {
+    pub invites: Vec<RegistrationInviteRecord>,
+}
+
+// --- Devices / Shares / Guest Invites / Audit DTOs ---
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct UpdateDeviceRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tags: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub require_approval: Option<bool>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeviceShareRecord {
+    pub device_id: String,
+    pub owner_user_id: String,
+    pub grantee_user_id: String,
+    pub grantee_username: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grantee_display_name: Option<String>,
+    pub permission: String,
+    pub allow_file_transfer: bool,
+    pub require_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_unix_ms: Option<u64>,
+    pub created_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CreateDeviceShareRequest {
+    pub username: String,
+    #[serde(default = "default_view_only_perm")]
+    pub permission: String,
+    #[serde(default)]
+    pub allow_file_transfer: bool,
+    #[serde(default)]
+    pub require_approval: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_secs: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeviceShareResponse {
+    pub share: DeviceShareRecord,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DeviceSharesResponse {
+    pub shares: Vec<DeviceShareRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuestInviteRecord {
+    pub id: String,
+    pub code: String,
+    pub device_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub permission: String,
+    pub max_uses: u32,
+    pub uses_count: u32,
+    pub expires_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at_unix_ms: Option<u64>,
+    pub created_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct CreateGuestInviteRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default = "default_view_only_perm")]
+    pub permission: String,
+    #[serde(default = "default_guest_max_uses")]
+    pub max_uses: u32,
+    #[serde(default = "default_guest_ttl_secs")]
+    pub expires_in_secs: u64,
+}
+
+impl Default for CreateGuestInviteRequest {
+    fn default() -> Self {
+        Self {
+            label: None,
+            permission: default_view_only_perm(),
+            max_uses: default_guest_max_uses(),
+            expires_in_secs: default_guest_ttl_secs(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuestInviteResponse {
+    pub invite: GuestInviteRecord,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuestInvitesResponse {
+    pub invites: Vec<GuestInviteRecord>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuestInvitePublicInfo {
+    pub code: String,
+    pub device_name: String,
+    pub platform: String,
+    pub online: bool,
+    pub sharing: bool,
+    pub permission: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub require_approval: bool,
+    pub expires_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uses_remaining: Option<u32>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct GuestRedeemResponse {
+    pub guest_token: String,
+    pub device_id: String,
+    pub device_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_code: Option<String>,
+    pub permission: String,
+    pub view_only: bool,
+    pub require_approval: bool,
+    pub expires_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuditLogRecord {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    pub event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+    pub created_at_unix_ms: u64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecordAuditEventRequest {
+    pub event_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AuditLogsResponse {
+    pub logs: Vec<AuditLogRecord>,
+}
+
+// --- Track A: Host Control Channel, Remote Commands, WOL, Approval DTOs ---
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct HostControlSnapshot {
+    pub device_id: String,
+    pub sharing: bool,
+    pub view_only: bool,
+    #[serde(default)]
+    pub privacy_screen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_code: Option<String>,
+    #[serde(default)]
+    pub display_label: String,
+    #[serde(default)]
+    pub active_viewers: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<DeviceMetrics>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerToHostCommand {
+    StartShare {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        view_only: Option<bool>,
+    },
+    StopShare,
+    #[serde(alias = "rotate_code")]
+    RotatePairingCode,
+    SetControlMode {
+        view_only: bool,
+    },
+    SetPrivacyScreen {
+        enabled: bool,
+    },
+    DisconnectPeer {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<String>,
+    },
+    GetSnapshot,
+    SendWol {
+        mac_address: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        broadcast_addr: Option<String>,
+    },
+    RequestApproval {
+        request_id: String,
+        viewer_label: String,
+        permission: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_ip: Option<String>,
+    },
+    RequestRelaySession {
+        session_id: String,
+        relay_addr: String,
+        host_ticket: String,
+        #[serde(default)]
+        peer_candidates: Vec<String>,
+        expires_at_unix_ms: u64,
+    },
+}
+
+/// Envelope sent from Server -> Host over `/api/v1/host/control/ws`.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ServerControlEnvelope {
+    pub request_id: String,
+    pub command: ServerToHostCommand,
+}
+
+/// Event sent from Host -> Server over `/api/v1/host/control/ws`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HostToServerEvent {
+    Hello {
+        device_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<HostControlSnapshot>,
+    },
+    CommandResult {
+        request_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<HostControlSnapshot>,
+    },
+    ApprovalDecision {
+        request_id: String,
+        approved: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    SnapshotUpdate {
+        snapshot: HostControlSnapshot,
+    },
+    Pong {
+        #[serde(default)]
+        ts_unix_ms: u64,
+    },
+}
+
+/// Alias enum grouping both directions of the host control WebSocket protocol.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum HostControlMessage {
+    ServerToHost(ServerControlEnvelope),
+    HostToServer(HostToServerEvent),
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DeviceCommandResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<HostControlSnapshot>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WolRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub broadcast_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_via_device_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WolResponse {
+    pub sent: bool,
+    pub mac_address: String,
+    pub via: String,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostApprovalRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_token: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostApprovalResponse {
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+// --- Track B: NAT / Relay DTOs ---
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RelayInfoResponse {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_addr: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RelayTicketRequest {
+    #[serde(default)]
+    pub viewer_candidates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_token: Option<String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RelayTicketResponse {
+    pub session_id: String,
+    pub device_id: String,
+    pub relay_addr: String,
+    pub viewer_ticket: String,
+    #[serde(default)]
+    pub host_notified: bool,
+    #[serde(default)]
+    pub host_candidates: Vec<String>,
+    pub expires_at_unix_ms: u64,
 }
 
 /// Structured error returned inside `anyhow::Error` by `AccountClient`.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum AccountError {
     Api { status: u16, message: String },
+    TotpRequired(String),
     Transport(String),
     InvalidUrl(String),
     InvalidResponse(String),
@@ -149,13 +697,19 @@ impl AccountError {
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, Self::Api { status: 401, .. })
     }
+
+    /// Returns `true` when the server requires a 6-digit TOTP 2FA code to complete login.
+    pub fn is_totp_required(&self) -> bool {
+        matches!(self, Self::TotpRequired(_))
+    }
 }
 
 impl fmt::Display for AccountError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Api { message, .. } => f.write_str(message),
-            Self::Transport(message)
+            Self::Api { message, .. }
+            | Self::TotpRequired(message)
+            | Self::Transport(message)
             | Self::InvalidUrl(message)
             | Self::InvalidResponse(message) => f.write_str(message),
         }
@@ -421,6 +975,28 @@ impl AccountClient {
         &self.base_url
     }
 
+    pub fn connect_target(&self) -> &str {
+        &self.connect_target
+    }
+
+    pub fn host_header(&self) -> &str {
+        &self.host_header
+    }
+
+    pub fn base_path(&self) -> &str {
+        &self.base_path
+    }
+
+    /// Returns the request path (including `base_path`) for the host WebSocket control channel.
+    pub fn host_control_ws_path(&self, device_id: &str) -> String {
+        let encoded = encode_path_segment(device_id);
+        if self.base_path.is_empty() {
+            format!("/api/v1/host/control/ws?device_id={encoded}")
+        } else {
+            format!("{}/api/v1/host/control/ws?device_id={encoded}", self.base_path)
+        }
+    }
+
     pub async fn health(&self) -> Result<HealthResponse> {
         self.request_json::<(), HealthResponse>(Method::GET, "/health", None, None)
             .await
@@ -436,8 +1012,14 @@ impl AccountClient {
             username: username.to_owned(),
             password: password.to_owned(),
             display_name: display_name.map(ToOwned::to_owned),
+            invite_code: None,
+            device_label: None,
         };
-        self.request_json(Method::POST, "/api/v1/auth/register", None, Some(&body))
+        self.register_with_options(&body).await
+    }
+
+    pub async fn register_with_options(&self, req: &RegisterRequest) -> Result<AuthSession> {
+        self.request_json(Method::POST, "/api/v1/auth/register", None, Some(req))
             .await
     }
 
@@ -445,8 +1027,14 @@ impl AccountClient {
         let body = LoginRequest {
             username: username.to_owned(),
             password: password.to_owned(),
+            totp_code: None,
+            device_label: None,
         };
-        self.request_json(Method::POST, "/api/v1/auth/login", None, Some(&body))
+        self.login_with_options(&body).await
+    }
+
+    pub async fn login_with_options(&self, req: &LoginRequest) -> Result<AuthSession> {
+        self.request_json(Method::POST, "/api/v1/auth/login", None, Some(req))
             .await
     }
 
@@ -460,6 +1048,102 @@ impl AccountClient {
             .request_json::<(), MeResponse>(Method::GET, "/api/v1/auth/me", Some(token), None)
             .await?;
         Ok(response.user)
+    }
+
+    pub async fn change_password(
+        &self,
+        token: &str,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<()> {
+        let body = ChangePasswordRequest {
+            current_password: current_password.to_owned(),
+            new_password: new_password.to_owned(),
+        };
+        self.request_empty_with_body(Method::POST, "/api/v1/auth/password", Some(token), &body)
+            .await
+    }
+
+    pub async fn list_sessions(&self, token: &str) -> Result<Vec<UserSessionRecord>> {
+        let response: SessionsResponse = self
+            .request_json::<(), SessionsResponse>(
+                Method::GET,
+                "/api/v1/auth/sessions",
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(response.sessions)
+    }
+
+    pub async fn revoke_session(&self, token: &str, session_id: &str) -> Result<()> {
+        let encoded = encode_path_segment(session_id);
+        let path = format!("/api/v1/auth/sessions/{encoded}");
+        self.request_empty(Method::DELETE, &path, Some(token)).await
+    }
+
+    pub async fn setup_totp(&self, token: &str) -> Result<TotpSetupResponse> {
+        self.request_json::<(), TotpSetupResponse>(
+            Method::POST,
+            "/api/v1/auth/2fa/setup",
+            Some(token),
+            None,
+        )
+        .await
+    }
+
+    pub async fn enable_totp(&self, token: &str, code: &str) -> Result<()> {
+        let body = TotpCodeRequest {
+            code: code.to_owned(),
+        };
+        self.request_empty_with_body(Method::POST, "/api/v1/auth/2fa/enable", Some(token), &body)
+            .await
+    }
+
+    pub async fn disable_totp(
+        &self,
+        token: &str,
+        password: Option<&str>,
+        code: Option<&str>,
+    ) -> Result<()> {
+        let body = TotpDisableRequest {
+            password: password.map(ToOwned::to_owned),
+            code: code.map(ToOwned::to_owned),
+        };
+        self.request_empty_with_body(Method::POST, "/api/v1/auth/2fa/disable", Some(token), &body)
+            .await
+    }
+
+    pub async fn list_registration_invites(
+        &self,
+        token: &str,
+    ) -> Result<Vec<RegistrationInviteRecord>> {
+        let response: RegistrationInvitesResponse = self
+            .request_json::<(), RegistrationInvitesResponse>(
+                Method::GET,
+                "/api/v1/admin/invites",
+                Some(token),
+                None,
+            )
+            .await?;
+        Ok(response.invites)
+    }
+
+    pub async fn create_registration_invite(
+        &self,
+        token: &str,
+        req: &CreateRegistrationInviteRequest,
+    ) -> Result<RegistrationInviteRecord> {
+        let response: RegistrationInviteResponse = self
+            .request_json(Method::POST, "/api/v1/admin/invites", Some(token), Some(req))
+            .await?;
+        Ok(response.invite)
+    }
+
+    pub async fn revoke_registration_invite(&self, token: &str, invite_id: &str) -> Result<()> {
+        let encoded = encode_path_segment(invite_id);
+        let path = format!("/api/v1/admin/invites/{encoded}");
+        self.request_empty(Method::DELETE, &path, Some(token)).await
     }
 
     pub async fn heartbeat(
@@ -485,10 +1169,205 @@ impl AccountClient {
         Ok(response.devices)
     }
 
+    pub async fn update_device(
+        &self,
+        token: &str,
+        device_id: &str,
+        req: &UpdateDeviceRequest,
+    ) -> Result<DeviceRecord> {
+        let encoded = encode_path_segment(device_id);
+        let path = format!("/api/v1/devices/{encoded}");
+        let response: DeviceResponse = self
+            .request_json(Method::PATCH, &path, Some(token), Some(req))
+            .await?;
+        Ok(response.device)
+    }
+
     pub async fn delete_device(&self, token: &str, device_id: &str) -> Result<()> {
         let encoded = encode_path_segment(device_id);
         let path = format!("/api/v1/devices/{encoded}");
         self.request_empty(Method::DELETE, &path, Some(token)).await
+    }
+
+    pub async fn send_device_command(
+        &self,
+        token: &str,
+        device_id: &str,
+        command: &ServerToHostCommand,
+    ) -> Result<DeviceCommandResponse> {
+        let encoded = encode_path_segment(device_id);
+        let path = format!("/api/v1/devices/{encoded}/commands");
+        self.request_json(Method::POST, &path, Some(token), Some(command))
+            .await
+    }
+
+    pub async fn send_wol(
+        &self,
+        token: &str,
+        device_id: &str,
+        req: &WolRequest,
+    ) -> Result<WolResponse> {
+        let encoded = encode_path_segment(device_id);
+        let path = format!("/api/v1/devices/{encoded}/wol");
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
+
+    pub async fn request_host_approval(
+        &self,
+        token: Option<&str>,
+        device_id: &str,
+        req: &HostApprovalRequest,
+    ) -> Result<HostApprovalResponse> {
+        let encoded = encode_path_segment(device_id);
+        let path = format!("/api/v1/devices/{encoded}/approval");
+        self.request_json(Method::POST, &path, token, Some(req))
+            .await
+    }
+
+    pub async fn list_device_shares(
+        &self,
+        token: &str,
+        device_id: &str,
+    ) -> Result<Vec<DeviceShareRecord>> {
+        let encoded = encode_path_segment(device_id);
+        let path = format!("/api/v1/devices/{encoded}/shares");
+        let response: DeviceSharesResponse = self
+            .request_json::<(), DeviceSharesResponse>(Method::GET, &path, Some(token), None)
+            .await?;
+        Ok(response.shares)
+    }
+
+    pub async fn create_device_share(
+        &self,
+        token: &str,
+        device_id: &str,
+        req: &CreateDeviceShareRequest,
+    ) -> Result<DeviceShareRecord> {
+        let encoded = encode_path_segment(device_id);
+        let path = format!("/api/v1/devices/{encoded}/shares");
+        let response: DeviceShareResponse = self
+            .request_json(Method::POST, &path, Some(token), Some(req))
+            .await?;
+        Ok(response.share)
+    }
+
+    pub async fn revoke_device_share(
+        &self,
+        token: &str,
+        device_id: &str,
+        grantee_user_id: &str,
+    ) -> Result<()> {
+        let encoded_dev = encode_path_segment(device_id);
+        let encoded_grantee = encode_path_segment(grantee_user_id);
+        let path = format!("/api/v1/devices/{encoded_dev}/shares/{encoded_grantee}");
+        self.request_empty(Method::DELETE, &path, Some(token)).await
+    }
+
+    pub async fn list_guest_invites(
+        &self,
+        token: &str,
+        device_id: &str,
+    ) -> Result<Vec<GuestInviteRecord>> {
+        let encoded = encode_path_segment(device_id);
+        let path = format!("/api/v1/devices/{encoded}/guest-invites");
+        let response: GuestInvitesResponse = self
+            .request_json::<(), GuestInvitesResponse>(Method::GET, &path, Some(token), None)
+            .await?;
+        Ok(response.invites)
+    }
+
+    pub async fn create_guest_invite(
+        &self,
+        token: &str,
+        device_id: &str,
+        req: &CreateGuestInviteRequest,
+    ) -> Result<GuestInviteRecord> {
+        let encoded = encode_path_segment(device_id);
+        let path = format!("/api/v1/devices/{encoded}/guest-invites");
+        let response: GuestInviteResponse = self
+            .request_json(Method::POST, &path, Some(token), Some(req))
+            .await?;
+        Ok(response.invite)
+    }
+
+    pub async fn revoke_guest_invite(
+        &self,
+        token: &str,
+        device_id: &str,
+        invite_id: &str,
+    ) -> Result<()> {
+        let encoded_dev = encode_path_segment(device_id);
+        let encoded_invite = encode_path_segment(invite_id);
+        let path = format!("/api/v1/devices/{encoded_dev}/guest-invites/{encoded_invite}");
+        self.request_empty(Method::DELETE, &path, Some(token)).await
+    }
+
+    pub async fn get_guest_invite_public(&self, code: &str) -> Result<GuestInvitePublicInfo> {
+        let encoded = encode_path_segment(code);
+        let path = format!("/api/v1/guest/{encoded}");
+        self.request_json::<(), GuestInvitePublicInfo>(Method::GET, &path, None, None)
+            .await
+    }
+
+    pub async fn redeem_guest_invite(&self, code: &str) -> Result<GuestRedeemResponse> {
+        let encoded = encode_path_segment(code);
+        let path = format!("/api/v1/guest/{encoded}/redeem");
+        self.request_json::<(), GuestRedeemResponse>(Method::POST, &path, None, None)
+            .await
+    }
+
+    pub async fn list_audit_logs(
+        &self,
+        token: &str,
+        device_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<AuditLogRecord>> {
+        let mut path = "/api/v1/audit".to_owned();
+        let mut params = Vec::new();
+        if let Some(dev) = device_id.filter(|d| !d.trim().is_empty()) {
+            params.push(format!("device_id={}", encode_path_segment(dev.trim())));
+        }
+        if let Some(lim) = limit {
+            params.push(format!("limit={lim}"));
+        }
+        if !params.is_empty() {
+            path.push('?');
+            path.push_str(&params.join("&"));
+        }
+        let response: AuditLogsResponse = self
+            .request_json::<(), AuditLogsResponse>(Method::GET, &path, Some(token), None)
+            .await?;
+        Ok(response.logs)
+    }
+
+    pub async fn record_device_audit(
+        &self,
+        token: &str,
+        device_id: &str,
+        req: &RecordAuditEventRequest,
+    ) -> Result<AuditLogRecord> {
+        let encoded = encode_path_segment(device_id);
+        let path = format!("/api/v1/devices/{encoded}/audit");
+        self.request_json(Method::POST, &path, Some(token), Some(req))
+            .await
+    }
+
+    pub async fn relay_info(&self) -> Result<RelayInfoResponse> {
+        self.request_json::<(), RelayInfoResponse>(Method::GET, "/api/v1/relay/info", None, None)
+            .await
+    }
+
+    pub async fn request_relay_ticket(
+        &self,
+        token: Option<&str>,
+        device_id: &str,
+        req: &RelayTicketRequest,
+    ) -> Result<RelayTicketResponse> {
+        let encoded = encode_path_segment(device_id);
+        let path = format!("/api/v1/devices/{encoded}/relay-ticket");
+        self.request_json(Method::POST, &path, token, Some(req))
+            .await
     }
 
     async fn request_json<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
@@ -518,6 +1397,22 @@ impl AccountClient {
 
     async fn request_empty(&self, method: Method, path: &str, bearer: Option<&str>) -> Result<()> {
         let (status, bytes) = self.send_raw(method, path, bearer, Vec::new()).await?;
+        if !status.is_success() {
+            return Err(parse_error_response(status, &bytes).into());
+        }
+        Ok(())
+    }
+
+    async fn request_empty_with_body<Req: Serialize>(
+        &self,
+        method: Method,
+        path: &str,
+        bearer: Option<&str>,
+        body: &Req,
+    ) -> Result<()> {
+        let payload =
+            serde_json::to_vec(body).context("Could not serialize account request payload.")?;
+        let (status, bytes) = self.send_raw(method, path, bearer, payload).await?;
         if !status.is_success() {
             return Err(parse_error_response(status, &bytes).into());
         }
@@ -610,10 +1505,22 @@ impl AccountClient {
 fn parse_error_response(status: StatusCode, body: &[u8]) -> AccountError {
     if let Ok(parsed) = serde_json::from_slice::<ApiErrorResponse>(body) {
         let trimmed = parsed.error.trim();
+        let message = if trimmed.is_empty() {
+            let reason = status.canonical_reason().unwrap_or("Request failed");
+            format!(
+                "Account server returned HTTP {} ({reason}).",
+                status.as_u16()
+            )
+        } else {
+            trimmed.to_owned()
+        };
+        if parsed.totp_required {
+            return AccountError::TotpRequired(message);
+        }
         if !trimmed.is_empty() {
             return AccountError::Api {
                 status: status.as_u16(),
-                message: trimmed.to_owned(),
+                message,
             };
         }
     }
@@ -685,7 +1592,14 @@ fn from_hex(byte: u8) -> Option<u8> {
 mod tests {
     use std::path::PathBuf;
 
-    use super::{AccountClient, AccountStorage, decode_path_segment, encode_path_segment};
+    use hyper::StatusCode;
+
+    use super::{
+        ACCESS_ROLE_OWNER, AccountClient, AccountError, AccountStorage, AccountUser,
+        DeviceHeartbeat, DeviceRecord, HostControlSnapshot, HostToServerEvent, LoginRequest,
+        ROLE_MEMBER, RegisterRequest, ServerControlEnvelope, ServerToHostCommand,
+        decode_path_segment, encode_path_segment, parse_error_response,
+    };
 
     #[test]
     fn path_segment_round_trip() {
@@ -699,6 +1613,10 @@ mod tests {
     fn account_client_url_normalization_and_validation() {
         let client = AccountClient::new("http://127.0.0.1:8787/").unwrap();
         assert_eq!(client.base_url(), "http://127.0.0.1:8787");
+        assert_eq!(
+            client.host_control_ws_path("dev/1"),
+            "/api/v1/host/control/ws?device_id=dev%2F1"
+        );
 
         let bare = AccountClient::new("127.0.0.1:8787").unwrap();
         assert_eq!(bare.base_url(), "http://127.0.0.1:8787");
@@ -706,6 +1624,79 @@ mod tests {
         assert!(AccountClient::new("https://example.com").is_err());
         assert!(AccountClient::new("").is_err());
         assert!(AccountClient::new("http://127.0.0.1:8787?foo=1").is_err());
+    }
+
+    #[test]
+    fn legacy_json_payloads_deserialize_with_defaults() {
+        let legacy_user: AccountUser = serde_json::from_str(
+            r#"{"id":"usr_1","username":"alice","created_at_unix_ms":1000}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_user.role, ROLE_MEMBER);
+        assert!(!legacy_user.totp_enabled);
+        assert!(!legacy_user.is_admin());
+
+        let legacy_hb: DeviceHeartbeat = serde_json::from_str(
+            r#"{"device_id":"d1","name":"Mini","platform":"macOS","sharing":true,"view_only":false}"#,
+        )
+        .unwrap();
+        assert!(legacy_hb.mac_address.is_none());
+        assert!(legacy_hb.metrics.is_none());
+
+        let legacy_dev: DeviceRecord = serde_json::from_str(
+            r#"{"device_id":"d1","name":"Mini","platform":"macOS","sharing":true,"view_only":false,"last_seen_unix_ms":100,"online":true}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy_dev.access_role, ACCESS_ROLE_OWNER);
+        assert!(legacy_dev.allow_file_transfer);
+        assert!(!legacy_dev.require_approval);
+        assert!(!legacy_dev.control_connected);
+
+        let legacy_login: LoginRequest =
+            serde_json::from_str(r#"{"username":"alice","password":"secret"}"#).unwrap();
+        assert!(legacy_login.totp_code.is_none());
+
+        let legacy_reg: RegisterRequest =
+            serde_json::from_str(r#"{"username":"alice","password":"secret"}"#).unwrap();
+        assert!(legacy_reg.invite_code.is_none());
+    }
+
+    #[test]
+    fn control_channel_wire_schema_and_totp_error_parsing() {
+        let alias_cmd: ServerToHostCommand =
+            serde_json::from_str(r#"{"type":"rotate_code"}"#).unwrap();
+        assert_eq!(alias_cmd, ServerToHostCommand::RotatePairingCode);
+
+        let env = ServerControlEnvelope {
+            request_id: "req_1".into(),
+            command: ServerToHostCommand::SetPrivacyScreen { enabled: true },
+        };
+        let encoded = serde_json::to_string(&env).unwrap();
+        let decoded: ServerControlEnvelope = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, env);
+
+        let evt = HostToServerEvent::CommandResult {
+            request_id: "req_1".into(),
+            ok: true,
+            message: None,
+            snapshot: Some(HostControlSnapshot {
+                device_id: "d1".into(),
+                sharing: true,
+                view_only: false,
+                privacy_screen: true,
+                ..Default::default()
+            }),
+        };
+        let evt_json = serde_json::to_string(&evt).unwrap();
+        let evt_back: HostToServerEvent = serde_json::from_str(&evt_json).unwrap();
+        assert_eq!(evt_back, evt);
+
+        let err = parse_error_response(
+            StatusCode::UNAUTHORIZED,
+            br#"{"error":"TOTP required","totp_required":true}"#,
+        );
+        assert!(err.is_totp_required());
+        assert_eq!(err, AccountError::TotpRequired("TOTP required".into()));
     }
 
     #[test]

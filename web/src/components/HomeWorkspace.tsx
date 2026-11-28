@@ -1,29 +1,35 @@
-import React, { useEffect, useState } from 'react';
-import { AccountUser, DeviceRecord } from '../api';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AccountUser,
+  DeviceRecord,
+  HostControlSnapshot,
+  ServerToHostCommand,
+  formatPlatformName,
+  isOwnedDevice,
+  sendDeviceCommand,
+} from '../api';
 import { StringKey } from '../i18n';
 import {
   CodecChoice,
   ResolutionPreset,
   computeNativeLandscapeSize,
 } from '../webrtc/protocol';
+import { AccountSecurityView } from './AccountSecurityView';
+import { AuditLogView } from './AuditLogView';
+import {
+  DeviceSettingsModal,
+  DeviceSharesModal,
+  GuestInvitesModal,
+  WolModal,
+} from './DeviceModals';
 
-export type HomeSection = 'devices' | 'connect' | 'account' | 'device-detail';
+export type HomeSection = 'devices' | 'connect' | 'audit' | 'account' | 'device-detail';
 
 export function platformCode(platform: string): 'WIN' | 'MAC' | 'LNX' {
   const lower = (platform || '').toLowerCase();
   if (lower.includes('win')) return 'WIN';
   if (lower.includes('mac') || lower.includes('darwin')) return 'MAC';
   return 'LNX';
-}
-
-function formatPlatformName(platform: string): string {
-  const raw = (platform || '').trim();
-  if (!raw) return 'Desktop';
-  const lower = raw.toLowerCase();
-  if (lower === 'macos' || lower === 'darwin') return 'macOS';
-  if (lower === 'windows' || lower === 'win32') return 'Windows';
-  if (lower === 'linux') return 'Linux';
-  return raw;
 }
 
 export interface ConnectFormState {
@@ -42,6 +48,9 @@ export interface AuthFormState {
   username: string;
   displayName: string;
   password: string;
+  totpCode: string;
+  totpRequired: boolean;
+  inviteCode: string;
   showPassword: boolean;
   busy: boolean;
   error: string;
@@ -50,15 +59,22 @@ export interface AuthFormState {
 interface HomeWorkspaceProps {
   t: (key: StringKey) => string;
   serverMode: boolean;
+  registrationMode: string;
+  relayEnabled: boolean;
+  relayAddr: string | null;
   section: HomeSection;
   selectedDeviceId: string | null;
+  token: string;
   user: AccountUser | null;
   devices: DeviceRecord[];
   devicesError: string;
+  approvalNotice: string;
   connectForm: ConnectFormState;
   authForm: AuthFormState;
   onSelectSection: (section: HomeSection, deviceId?: string | null) => void;
   onRefreshDevices: () => void;
+  onRefreshUser: () => Promise<void>;
+  onDeviceUpdated: (device: DeviceRecord) => void;
   onConnectDevice: (device: DeviceRecord) => void;
   onDeleteDevice: (deviceId: string) => void;
   onUpdateConnectForm: (patch: Partial<ConnectFormState>) => void;
@@ -104,18 +120,63 @@ const RefreshIcon: React.FC = () => (
   </svg>
 );
 
+type ActiveModal = 'settings' | 'guest-links' | 'shares' | 'wol' | null;
+
+function groupDevices(
+  list: DeviceRecord[],
+  ungroupedLabel: string
+): { group: string; hasExplicitGroups: boolean; items: DeviceRecord[] }[] {
+  const hasAnyGroup = list.some((d) => Boolean(d.group_name && d.group_name.trim()));
+  if (!hasAnyGroup) {
+    return [{ group: '', hasExplicitGroups: false, items: list }];
+  }
+  const map = new Map<string, DeviceRecord[]>();
+  const ungrouped: DeviceRecord[] = [];
+  for (const d of list) {
+    const g = (d.group_name || '').trim();
+    if (!g) {
+      ungrouped.push(d);
+    } else {
+      const bucket = map.get(g) || [];
+      bucket.push(d);
+      map.set(g, bucket);
+    }
+  }
+  const sortedNames = Array.from(map.keys()).sort((a, b) => a.localeCompare(b));
+  const out = sortedNames.map((g) => ({
+    group: g,
+    hasExplicitGroups: true,
+    items: map.get(g) || [],
+  }));
+  if (ungrouped.length > 0) {
+    out.push({
+      group: ungroupedLabel,
+      hasExplicitGroups: true,
+      items: ungrouped,
+    });
+  }
+  return out;
+}
+
 export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   t,
   serverMode,
+  registrationMode,
+  relayEnabled,
+  relayAddr,
   section,
   selectedDeviceId,
+  token,
   user,
   devices,
   devicesError,
+  approvalNotice,
   connectForm,
   authForm,
   onSelectSection,
   onRefreshDevices,
+  onRefreshUser,
+  onDeviceUpdated,
   onConnectDevice,
   onDeleteDevice,
   onUpdateConnectForm,
@@ -126,6 +187,13 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
 }) => {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [copiedAddr, setCopiedAddr] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<'all' | 'online'>('all');
+  const [activeModal, setActiveModal] = useState<ActiveModal>(null);
+  const [wolTargetDevice, setWolTargetDevice] = useState<DeviceRecord | null>(null);
+  const [cmdBusy, setCmdBusy] = useState<string | null>(null);
+  const [cmdNotice, setCmdNotice] = useState<{ text: string; isError: boolean } | null>(null);
+  const [liveSnapshots, setLiveSnapshots] = useState<Record<string, HostControlSnapshot>>({});
+
   const signedIn = serverMode && !!user;
   const selectedDevice =
     section === 'device-detail'
@@ -134,7 +202,24 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
 
   useEffect(() => {
     setCopiedAddr(false);
+    setCmdNotice(null);
+    setActiveModal(null);
   }, [selectedDeviceId]);
+
+  const filteredDevices = useMemo(() => {
+    if (statusFilter === 'online') return devices.filter((d) => d.online);
+    return devices;
+  }, [devices, statusFilter]);
+
+  const groupedDashboard = useMemo(
+    () => groupDevices(filteredDevices, t('ungrouped')),
+    [filteredDevices, t]
+  );
+
+  const groupedSidebar = useMemo(
+    () => groupDevices(devices, t('ungrouped')),
+    [devices, t]
+  );
 
   const handleCopyAddress = (addr: string) => {
     navigator.clipboard
@@ -144,6 +229,45 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         window.setTimeout(() => setCopiedAddr(false), 1500);
       })
       .catch(() => {});
+  };
+
+  const handleRunCommand = async (
+    dev: DeviceRecord,
+    cmdKey: string,
+    command: ServerToHostCommand,
+    successFallback: string
+  ) => {
+    if (!token) return;
+    setCmdBusy(cmdKey);
+    setCmdNotice(null);
+    try {
+      const res = await sendDeviceCommand(token, dev.device_id, command);
+      if (res.snapshot) {
+        const snap = res.snapshot;
+        setLiveSnapshots((prev) => ({ ...prev, [dev.device_id]: snap }));
+        onDeviceUpdated({
+          ...dev,
+          sharing: snap.sharing,
+          view_only: snap.view_only,
+          host_address: snap.host_address ?? dev.host_address,
+          pairing_code: snap.pairing_code ?? dev.pairing_code,
+          display_label: snap.display_label || dev.display_label,
+          metrics: snap.metrics ?? dev.metrics,
+        });
+      }
+      setCmdNotice({
+        text: res.message || successFallback,
+        isError: !res.ok,
+      });
+      onRefreshDevices();
+    } catch (err) {
+      setCmdNotice({
+        text: err instanceof Error ? err.message : String(err),
+        isError: true,
+      });
+    } finally {
+      setCmdBusy(null);
+    }
   };
 
   const resOptions: ResolutionPreset[] = ['native', 'auto', '1080p', '1440p', '4k'];
@@ -165,6 +289,83 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     { value: 80, label: '80' },
     { value: 100, label: '100M' },
   ];
+
+  const renderTelemetryChips = (d: DeviceRecord, compact = false) => {
+    const snap = liveSnapshots[d.device_id];
+    const metrics = snap?.metrics ?? d.metrics;
+    const viewers = snap?.active_viewers ?? metrics?.viewer_count;
+    const chips: { key: string; label: string; cls?: string }[] = [];
+
+    if (d.online) {
+      chips.push({
+        key: 'status',
+        label: d.sharing ? t('statusSharing') : t('statusOnline'),
+        cls: d.sharing ? 'online' : '',
+      });
+    } else {
+      chips.push({ key: 'status', label: t('statusOffline') });
+    }
+
+    if (metrics?.encoder) {
+      chips.push({ key: 'enc', label: metrics.encoder });
+    }
+    if (metrics?.cpu_percent != null) {
+      chips.push({
+        key: 'cpu',
+        label: `${t('telemetryCpu')} ${Math.round(metrics.cpu_percent)}%`,
+      });
+    }
+    if (metrics?.memory_mb != null) {
+      const ramLabel =
+        metrics.memory_mb >= 1024
+          ? `${(metrics.memory_mb / 1024).toFixed(1)} GB`
+          : `${metrics.memory_mb} MB`;
+      chips.push({ key: 'ram', label: `${t('telemetryRam')} ${ramLabel}` });
+    }
+    if (viewers != null && (d.sharing || viewers > 0)) {
+      chips.push({ key: 'viewers', label: `${t('telemetryViewers')} ${viewers}` });
+    }
+    if (d.control_connected) {
+      chips.push({ key: 'ctrl', label: t('badgeLiveControl'), cls: 'online' });
+    }
+    if (relayEnabled && !compact) {
+      chips.push({
+        key: 'relay',
+        label: relayAddr ? `${t('badgeRelayReady')} · ${relayAddr}` : t('badgeRelayReady'),
+      });
+    } else if (relayEnabled && compact && d.online) {
+      chips.push({ key: 'relay', label: t('badgeRelayReady') });
+    }
+
+    return (
+      <div className="telemetry-strip">
+        {chips.map((c) => (
+          <span key={c.key} className={`telemetry-chip ${c.cls || ''}`}>
+            {c.label}
+          </span>
+        ))}
+      </div>
+    );
+  };
+
+  const renderOwnershipBadges = (d: DeviceRecord) => {
+    const owned = isOwnedDevice(d);
+    return (
+      <span className="device-badges">
+        {owned ? (
+          <span className="meta-chip strong">{t('badgeOwner')}</span>
+        ) : (
+          <span className="meta-chip">
+            {t('badgeSharedBy')} {d.owner_username ? `@${d.owner_username}` : '—'}
+          </span>
+        )}
+        <span className="meta-chip">{d.view_only ? t('viewOnly') : t('fullControl')}</span>
+        {d.require_approval && (
+          <span className="meta-chip">{t('badgeApprovalRequired')}</span>
+        )}
+      </span>
+    );
+  };
 
   const renderAdvancedOptions = (idPrefix: string) => (
     <div className={`advanced-disclosure ${advancedOpen ? 'open' : ''}`}>
@@ -267,6 +468,8 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
 
   const renderAuthView = () => {
     const isReg = authForm.mode === 'register';
+    const regClosed = registrationMode === 'closed';
+    const regInviteRequired = registrationMode === 'invite';
     return (
       <div className="calm-stage">
         <div className="calm-block">
@@ -282,7 +485,9 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               type="button"
               className={`seg-btn ${!isReg ? 'active' : ''}`}
               disabled={authForm.busy}
-              onClick={() => onUpdateAuthForm({ mode: 'signin', error: '' })}
+              onClick={() =>
+                onUpdateAuthForm({ mode: 'signin', error: '', totpRequired: false, totpCode: '' })
+              }
             >
               {t('signIn')}
             </button>
@@ -290,11 +495,18 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               type="button"
               className={`seg-btn ${isReg ? 'active' : ''}`}
               disabled={authForm.busy}
-              onClick={() => onUpdateAuthForm({ mode: 'register', error: '' })}
+              onClick={() =>
+                onUpdateAuthForm({ mode: 'register', error: '', totpRequired: false, totpCode: '' })
+              }
             >
               {t('createAccount')}
             </button>
           </div>
+
+          {isReg && regClosed && <div className="notice error">{t('registrationClosedHint')}</div>}
+          {isReg && regInviteRequired && (
+            <div className="notice">{t('registrationInviteHint')}</div>
+          )}
 
           <form
             className="flat-form"
@@ -359,10 +571,57 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               </div>
             </div>
 
+            {!isReg && authForm.totpRequired && (
+              <div className="field">
+                <label className="field-label" htmlFor="auth-totp">
+                  {t('totpCode')}
+                </label>
+                <input
+                  id="auth-totp"
+                  className="text-input mono totp-input"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={8}
+                  autoFocus
+                  placeholder={t('totpCodePlaceholder')}
+                  value={authForm.totpCode}
+                  onChange={(e) => onUpdateAuthForm({ totpCode: e.target.value })}
+                />
+                <div className="field-hint">{t('totpRequiredHint')}</div>
+              </div>
+            )}
+
+            {isReg && !regClosed && (
+              <div className="field">
+                <label className="field-label" htmlFor="auth-invite">
+                  {t('inviteCode')}
+                </label>
+                <input
+                  id="auth-invite"
+                  className="text-input mono"
+                  type="text"
+                  autoCapitalize="none"
+                  autoCorrect="off"
+                  placeholder={
+                    regInviteRequired
+                      ? t('inviteCodeRequiredPlaceholder')
+                      : t('inviteCodeOptionalPlaceholder')
+                  }
+                  value={authForm.inviteCode}
+                  onChange={(e) => onUpdateAuthForm({ inviteCode: e.target.value })}
+                />
+              </div>
+            )}
+
             {authForm.error && <div className="notice error">{authForm.error}</div>}
 
             <div className="actions-start">
-              <button type="submit" className="btn btn-primary" disabled={authForm.busy}>
+              <button
+                type="submit"
+                className="btn btn-primary"
+                disabled={authForm.busy || (isReg && regClosed)}
+              >
                 {authForm.busy
                   ? isReg
                     ? t('creatingAccount')
@@ -383,22 +642,43 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
       if (!user) return renderAuthView();
       return (
         <div className="calm-stage">
-          <div className="calm-block">
+          <div className="calm-block wide">
             <div className="calm-head-row">
               <h1 className="calm-title">{t('titleMyDevices')}</h1>
-              {signedIn && (
-                <button
-                  type="button"
-                  className="icon-ghost-btn"
-                  title={t('refreshMyDevices')}
-                  aria-label={t('refreshMyDevices')}
-                  onClick={onRefreshDevices}
-                >
-                  <RefreshIcon />
-                </button>
-              )}
+              <div className="head-controls">
+                {devices.length > 0 && (
+                  <div className="segmented">
+                    <button
+                      type="button"
+                      className={`seg-btn ${statusFilter === 'all' ? 'active' : ''}`}
+                      onClick={() => setStatusFilter('all')}
+                    >
+                      {t('filterAll')} ({devices.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`seg-btn ${statusFilter === 'online' ? 'active' : ''}`}
+                      onClick={() => setStatusFilter('online')}
+                    >
+                      {t('filterOnline')} ({devices.filter((d) => d.online).length})
+                    </button>
+                  </div>
+                )}
+                {signedIn && (
+                  <button
+                    type="button"
+                    className="icon-ghost-btn"
+                    title={t('refreshMyDevices')}
+                    aria-label={t('refreshMyDevices')}
+                    onClick={onRefreshDevices}
+                  >
+                    <RefreshIcon />
+                  </button>
+                )}
+              </div>
             </div>
 
+            {approvalNotice && <div className="notice">{approvalNotice}</div>}
             {devicesError && <div className="notice error">{devicesError}</div>}
 
             {devices.length === 0 ? (
@@ -407,38 +687,74 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                 <div className="field-hint">{t('noDevicesHint')}</div>
               </div>
             ) : (
-              <div className="device-list">
-                {devices.map((d) => {
-                  const canConnect =
-                    d.online && d.sharing && !!(d.host_address && d.host_address.trim());
-                  const dotCls = !d.online ? 'offline' : d.sharing ? 'sharing' : 'online';
-                  const addr = (d.host_address || '').trim() || t('noAddressReported');
-                  return (
-                    <div key={d.device_id} className="device-row">
-                      <button
-                        type="button"
-                        className="device-row-main"
-                        onClick={() => onSelectSection('device-detail', d.device_id)}
-                      >
-                        <span className={`status-dot ${dotCls}`} />
-                        <span className="device-row-text">
-                          <span className="device-row-title">{d.name}</span>
-                          <span className="device-row-sub">
-                            {formatPlatformName(d.platform)} · {addr}
-                          </span>
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={!canConnect}
-                        onClick={() => onConnectDevice(d)}
-                      >
-                        {t('connectBtn')}
-                      </button>
+              <div className="device-groups">
+                {groupedDashboard.map((grp) => (
+                  <div key={grp.group || '_all'} className="device-group">
+                    {grp.hasExplicitGroups && (
+                      <div className="device-group-header">
+                        <span className="device-group-name">{grp.group}</span>
+                        <span className="device-group-count">{grp.items.length}</span>
+                      </div>
+                    )}
+                    <div className="device-list">
+                      {grp.items.map((d) => {
+                        const owned = isOwnedDevice(d);
+                        const canConnect =
+                          d.online && d.sharing && !!(d.host_address && d.host_address.trim());
+                        const canQuickWol = !d.online && owned && Boolean(d.mac_address);
+                        const dotCls = !d.online ? 'offline' : d.sharing ? 'sharing' : 'online';
+                        const addr = (d.host_address || '').trim() || t('noAddressReported');
+                        const tags = d.tags && d.tags.length > 0 ? d.tags : [];
+                        return (
+                          <div key={d.device_id} className="device-row">
+                            <button
+                              type="button"
+                              className="device-row-main"
+                              onClick={() => onSelectSection('device-detail', d.device_id)}
+                            >
+                              <span className={`status-dot ${dotCls}`} />
+                              <span className="device-row-text">
+                                <span className="device-row-head">
+                                  <span className="device-row-title">{d.name}</span>
+                                  {renderOwnershipBadges(d)}
+                                </span>
+                                <span className="device-row-sub">
+                                  {formatPlatformName(d.platform)} ·{' '}
+                                  <span className="mono">{addr}</span>
+                                  {tags.length > 0 ? ` · #${tags.join(' #')}` : ''}
+                                </span>
+                                {renderTelemetryChips(d, true)}
+                              </span>
+                            </button>
+                            <div className="device-row-actions">
+                              {canQuickWol ? (
+                                <button
+                                  type="button"
+                                  className="btn btn-secondary btn-sm"
+                                  onClick={() => {
+                                    setWolTargetDevice(d);
+                                    setActiveModal('wol');
+                                  }}
+                                >
+                                  {t('actionWol')}
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  className="btn btn-primary btn-sm"
+                                  disabled={!canConnect}
+                                  onClick={() => onConnectDevice(d)}
+                                >
+                                  {t('connectBtn')}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
                     </div>
-                  );
-                })}
+                  </div>
+                ))}
               </div>
             )}
 
@@ -450,6 +766,9 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
 
     if (section === 'device-detail' && selectedDevice) {
       const dev = selectedDevice;
+      const owned = isOwnedDevice(dev);
+      const snap = liveSnapshots[dev.device_id];
+      const privacyOn = Boolean(snap?.privacy_screen);
       const canConnect =
         dev.online && dev.sharing && !!(dev.host_address && dev.host_address.trim());
       const statusCls = !dev.online ? 'offline' : dev.sharing ? 'sharing' : 'online';
@@ -461,6 +780,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
       const rawAddr = (dev.host_address || '').trim();
       const platformLabel = formatPlatformName(dev.platform);
       const disp = (dev.display_label || '').trim();
+      const ctrlReady = Boolean(dev.online && dev.control_connected);
       let disabledReason = '';
       if (!dev.online) disabledReason = t('errDeviceOffline');
       else if (!dev.sharing) disabledReason = t('errDeviceNotSharing');
@@ -468,14 +788,21 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
 
       return (
         <div className="calm-stage">
-          <div className="calm-block">
+          <div className="calm-block wide">
             <div className="detail-header">
               <div className="detail-title-row">
                 <h1 className="detail-title">{dev.name}</h1>
                 <span className={`detail-status ${statusCls}`}>• {statusLabel}</span>
-                {dev.sharing && dev.view_only && (
-                  <span className="detail-status-note">· {t('viewOnly')}</span>
-                )}
+              </div>
+
+              <div className="detail-badge-line">
+                {renderOwnershipBadges(dev)}
+                {dev.group_name && <span className="meta-chip">{dev.group_name}</span>}
+                {(dev.tags || []).map((tag) => (
+                  <span key={tag} className="meta-chip mono">
+                    #{tag}
+                  </span>
+                ))}
               </div>
 
               {rawAddr ? (
@@ -487,12 +814,24 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                 >
                   <span>
                     {platformLabel} · <span className="mono">{rawAddr}</span>
+                    {dev.mac_address ? (
+                      <>
+                        {' '}
+                        · MAC <span className="mono">{dev.mac_address}</span>
+                      </>
+                    ) : null}
                   </span>
                   {copiedAddr && <span className="detail-copied">{t('debugCopied')}</span>}
                 </button>
               ) : (
                 <div className="detail-meta-static">
                   {platformLabel} · {t('noAddressReported')}
+                  {dev.mac_address ? (
+                    <>
+                      {' '}
+                      · MAC <span className="mono">{dev.mac_address}</span>
+                    </>
+                  ) : null}
                 </div>
               )}
 
@@ -501,6 +840,8 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                   {disp || t('activeSharingSession')}
                 </div>
               )}
+
+              {renderTelemetryChips(dev, false)}
             </div>
 
             <div className="detail-actions">
@@ -512,13 +853,38 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               >
                 {t('connectBtn')}
               </button>
-              <button
-                type="button"
-                className="btn-text-danger"
-                onClick={() => onDeleteDevice(dev.device_id)}
-              >
-                {t('remove')}
-              </button>
+              {owned && (
+                <>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setActiveModal('guest-links')}
+                  >
+                    {t('actionGuestLinks')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setActiveModal('shares')}
+                  >
+                    {t('actionShareAccess')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary"
+                    onClick={() => setActiveModal('settings')}
+                  >
+                    {t('actionDeviceSettings')}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-text-danger"
+                    onClick={() => onDeleteDevice(dev.device_id)}
+                  >
+                    {t('remove')}
+                  </button>
+                </>
+              )}
               {signedIn && (
                 <button
                   type="button"
@@ -532,8 +898,120 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               )}
             </div>
 
+            {approvalNotice && <div className="notice">{approvalNotice}</div>}
             {disabledReason && <div className="notice muted">{disabledReason}</div>}
             {devicesError && <div className="notice error">{devicesError}</div>}
+
+            {owned && (
+              <div className="control-panel">
+                <div className="section-mini-head">{t('remoteControls')}</div>
+                {!ctrlReady && (
+                  <div className="field-hint">{t('remoteControlsOfflineHint')}</div>
+                )}
+
+                <div className="control-action-grid">
+                  {dev.sharing ? (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={!ctrlReady || cmdBusy !== null}
+                      onClick={() =>
+                        void handleRunCommand(
+                          dev,
+                          'stop_share',
+                          { type: 'stop_share' },
+                          t('commandSentOk')
+                        )
+                      }
+                    >
+                      {t('actionStopShare')}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={!ctrlReady || cmdBusy !== null}
+                      onClick={() =>
+                        void handleRunCommand(
+                          dev,
+                          'start_share',
+                          { type: 'start_share', view_only: dev.view_only },
+                          t('commandSentOk')
+                        )
+                      }
+                    >
+                      {t('actionStartShare')}
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={!ctrlReady || cmdBusy !== null}
+                    onClick={() =>
+                      void handleRunCommand(
+                        dev,
+                        'rotate',
+                        { type: 'rotate_pairing_code' },
+                        t('codeRotatedOk')
+                      )
+                    }
+                  >
+                    {t('actionRotateCode')}
+                  </button>
+
+                  <button
+                    type="button"
+                    className={`btn btn-secondary btn-sm ${privacyOn ? 'btn-active-outline' : ''}`}
+                    disabled={!ctrlReady || cmdBusy !== null}
+                    onClick={() =>
+                      void handleRunCommand(
+                        dev,
+                        'privacy',
+                        { type: 'set_privacy_screen', enabled: !privacyOn },
+                        t('commandSentOk')
+                      )
+                    }
+                  >
+                    {t('actionPrivacyScreen')}: {privacyOn ? t('privacyOn') : t('privacyOff')}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={!ctrlReady || cmdBusy !== null}
+                    onClick={() =>
+                      void handleRunCommand(
+                        dev,
+                        'ctrl_mode',
+                        { type: 'set_control_mode', view_only: !dev.view_only },
+                        t('commandSentOk')
+                      )
+                    }
+                  >
+                    {t('actionControlMode')}: {dev.view_only ? t('viewOnly') : t('fullControl')}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    disabled={cmdBusy !== null}
+                    onClick={() => {
+                      setWolTargetDevice(dev);
+                      setActiveModal('wol');
+                    }}
+                  >
+                    {t('actionWol')}
+                  </button>
+                </div>
+
+                {cmdNotice && (
+                  <div className={`notice ${cmdNotice.isError ? 'error' : ''}`}>
+                    {cmdNotice.text}
+                  </div>
+                )}
+              </div>
+            )}
 
             {renderAdvancedOptions('device')}
           </div>
@@ -541,32 +1019,22 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
       );
     }
 
-    if (section === 'account') {
-      if (!user) return renderAuthView();
-      const displayName = (user.display_name || '').trim();
-      const hasDistinctDisplay = !!displayName && displayName !== user.username;
-      return (
-        <div className="calm-stage">
-          <div className="calm-block">
-            <div className="detail-header">
-              <div className="detail-title-row">
-                <h1 className="detail-title">
-                  {hasDistinctDisplay ? displayName : `@${user.username}`}
-                </h1>
-                <span className="detail-status sharing">• {t('statusOnline')}</span>
-              </div>
-              {hasDistinctDisplay && (
-                <div className="detail-meta-static mono">@{user.username}</div>
-              )}
-            </div>
+    if (section === 'audit') {
+      if (!user || !token) return renderAuthView();
+      return <AuditLogView t={t} token={token} devices={devices} />;
+    }
 
-            <div className="detail-actions">
-              <button type="button" className="btn-text-danger" onClick={onSignOut}>
-                {t('signOut')}
-              </button>
-            </div>
-          </div>
-        </div>
+    if (section === 'account') {
+      if (!user || !token) return renderAuthView();
+      return (
+        <AccountSecurityView
+          t={t}
+          token={token}
+          user={user}
+          registrationMode={registrationMode}
+          onRefreshUser={onRefreshUser}
+          onSignOut={onSignOut}
+        />
       );
     }
 
@@ -693,23 +1161,32 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               ) : devices.length === 0 ? (
                 <div className="sidebar-empty-hint">{t('noDevicesYet')}</div>
               ) : (
-                devices.map((d) => {
-                  const active = section === 'device-detail' && selectedDeviceId === d.device_id;
-                  const statusKind = !d.online ? 'offline' : d.sharing ? 'sharing' : 'online';
-                  return (
-                    <button
-                      key={d.device_id}
-                      type="button"
-                      className={`sidebar-device-row ${active ? 'active' : ''}`}
-                      onClick={() => onSelectSection('device-detail', d.device_id)}
-                    >
-                      <span className={`status-dot ${statusKind}`} />
-                      <span className={`sidebar-device-name ${d.online ? '' : 'offline'}`}>
-                        {d.name}
-                      </span>
-                    </button>
-                  );
-                })
+                groupedSidebar.map((grp) => (
+                  <React.Fragment key={grp.group || '_all'}>
+                    {grp.hasExplicitGroups && (
+                      <div className="sidebar-group-label">{grp.group}</div>
+                    )}
+                    {grp.items.map((d) => {
+                      const active = section === 'device-detail' && selectedDeviceId === d.device_id;
+                      const statusKind = !d.online ? 'offline' : d.sharing ? 'sharing' : 'online';
+                      const shared = !isOwnedDevice(d);
+                      return (
+                        <button
+                          key={d.device_id}
+                          type="button"
+                          className={`sidebar-device-row ${active ? 'active' : ''}`}
+                          onClick={() => onSelectSection('device-detail', d.device_id)}
+                        >
+                          <span className={`status-dot ${statusKind}`} />
+                          <span className={`sidebar-device-name ${d.online ? '' : 'offline'}`}>
+                            {d.name}
+                          </span>
+                          {shared && <span className="sidebar-shared-dot" title={t('badgeSharedBy')} />}
+                        </button>
+                      );
+                    })}
+                  </React.Fragment>
+                ))
               )}
             </section>
           )}
@@ -724,6 +1201,24 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
             >
               <span>{t('navConnect')}</span>
             </button>
+            {signedIn && (
+              <>
+                <button
+                  type="button"
+                  className={`sidebar-nav-item ${section === 'audit' ? 'active' : ''}`}
+                  onClick={() => onSelectSection('audit')}
+                >
+                  <span>{t('navAudit')}</span>
+                </button>
+                <button
+                  type="button"
+                  className={`sidebar-nav-item ${section === 'account' ? 'active' : ''}`}
+                  onClick={() => onSelectSection('account')}
+                >
+                  <span>{t('navSecurity')}</span>
+                </button>
+              </>
+            )}
           </section>
         </div>
 
@@ -777,12 +1272,21 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               >
                 {t('navConnect')}
               </button>
+              {signedIn && (
+                <button
+                  type="button"
+                  className={`mobile-segment-btn ${section === 'audit' ? 'active' : ''}`}
+                  onClick={() => onSelectSection('audit')}
+                >
+                  {t('navAudit')}
+                </button>
+              )}
               <button
                 type="button"
                 className={`mobile-segment-btn ${section === 'account' ? 'active' : ''}`}
                 onClick={() => onSelectSection('account')}
               >
-                {t('navAccount')}
+                {signedIn ? t('navSecurity') : t('navAccount')}
               </button>
             </div>
           </div>
@@ -790,6 +1294,52 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
 
         <div className="main-scroll">{renderMainContent()}</div>
       </main>
+
+      {/* Modals */}
+      {activeModal === 'settings' && selectedDevice && token && (
+        <DeviceSettingsModal
+          t={t}
+          token={token}
+          device={selectedDevice}
+          onClose={() => setActiveModal(null)}
+          onSaved={(updated) => {
+            onDeviceUpdated(updated);
+            setCmdNotice({ text: t('deviceSavedOk'), isError: false });
+          }}
+        />
+      )}
+
+      {activeModal === 'guest-links' && selectedDevice && token && (
+        <GuestInvitesModal
+          t={t}
+          token={token}
+          device={selectedDevice}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === 'shares' && selectedDevice && token && (
+        <DeviceSharesModal
+          t={t}
+          token={token}
+          device={selectedDevice}
+          onClose={() => setActiveModal(null)}
+        />
+      )}
+
+      {activeModal === 'wol' && wolTargetDevice && token && (
+        <WolModal
+          t={t}
+          token={token}
+          device={wolTargetDevice}
+          allDevices={devices}
+          onClose={() => {
+            setActiveModal(null);
+            setWolTargetDevice(null);
+          }}
+          onSent={(msg) => setCmdNotice({ text: msg, isError: false })}
+        />
+      )}
     </div>
   );
 };

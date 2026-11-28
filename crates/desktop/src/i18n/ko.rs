@@ -216,4 +216,13 @@ pub(super) const STRINGS: Strings = Strings {
     rotate_pairing_code: "코드 재발급",
     pairing_code_rotated: "페어링 코드가 재발급되었습니다.",
     peer_disconnected: "뷰어 연결을 해제했습니다.",
+
+    // 2FA login & shared devices
+    totp_code: "인증 코드 (2FA)",
+    totp_code_placeholder: "6자리 코드",
+    totp_required_hint: "인증 앱의 6자리 확인 코드를 입력하세요.",
+    err_enter_totp_code: "6자리 확인 코드를 입력하세요.",
+    shared_badge: "공유됨",
+    shared_devices: "공유된 기기",
+    shared_by_prefix: "공유자",
 };

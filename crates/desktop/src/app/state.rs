@@ -97,6 +97,7 @@ pub(crate) struct SessionReconnectParams {
     pub(crate) hdr_enabled: bool,
     pub(crate) resolution: ViewerResolution,
     pub(crate) fps_cap: Option<u16>,
+    pub(crate) relay_fallback: Option<viewer::RelayFallbackContext>,
 }
 
 #[derive(Clone)]
@@ -1083,6 +1084,7 @@ mod tests {
             hdr_enabled: true,
             resolution: ViewerResolution::MatchLocal,
             fps_cap: None,
+            relay_fallback: None,
         };
 
         // No-op when setting identical values.

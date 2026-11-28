@@ -13,7 +13,8 @@ use crate::{
 };
 
 use super::helpers::{
-    next_selection_after_removal, reconcile_selection_with_devices, resolve_selected_device,
+    TotpLoginState, next_selection_after_removal, reconcile_selection_with_devices,
+    resolve_selected_device,
 };
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -52,9 +53,11 @@ pub struct AccountState {
     pub auth_busy: bool,
     pub auth_error: Option<String>,
     pub show_password: bool,
+    pub totp_state: TotpLoginState,
     pub server_url: Entity<InputState>,
     pub username: Entity<InputState>,
     pub password: Entity<InputState>,
+    pub totp_code: Entity<InputState>,
     pub display_name: Entity<InputState>,
 }
 
@@ -70,6 +73,7 @@ impl AccountState {
             cli_server_override,
             LocalSharingSnapshot {
                 suppress_heartbeat: suppress_idle_heartbeat,
+                service_mode: Some("desktop".to_owned()),
                 ..Default::default()
             },
             wake,
@@ -89,6 +93,8 @@ impl AccountState {
                 .placeholder(s.password)
                 .masked(true)
         });
+        let totp_code =
+            cx.new(|cx| InputState::new(window, cx).placeholder(s.totp_code_placeholder));
         let display_name =
             cx.new(|cx| InputState::new(window, cx).placeholder(s.display_name_placeholder));
 
@@ -101,9 +107,11 @@ impl AccountState {
             auth_busy: false,
             auth_error: None,
             show_password: false,
+            totp_state: TotpLoginState::default(),
             server_url,
             username,
             password,
+            totp_code,
             display_name,
         }
     }
@@ -124,9 +132,16 @@ impl AccountState {
         self.runtime.update_sharing(snapshot);
     }
 
+    pub fn reset_totp(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
+        self.totp_state.reset();
+        self.totp_code
+            .update(cx, |input, cx| input.set_value("", window, cx));
+    }
+
     pub fn open_auth(&mut self, window: &mut Window, cx: &mut Context<Desktop>) {
         self.selection = AccountSelection::Auth;
         self.auth_error = None;
+        self.reset_totp(window, cx);
         self.username
             .update(cx, |input, cx| input.focus(window, cx));
     }
@@ -148,7 +163,10 @@ impl AccountState {
                     self.user = Some(user);
                     self.auth_busy = false;
                     self.auth_error = None;
+                    self.totp_state.on_signed_in();
                     self.password
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    self.totp_code
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     self.server_url
                         .update(cx, |input, cx| input.set_value(server_url, window, cx));
@@ -161,12 +179,22 @@ impl AccountState {
                     self.devices.clear();
                     self.auth_busy = false;
                     self.auth_error = None;
+                    self.totp_state.reset();
+                    self.totp_code
+                        .update(cx, |input, cx| input.set_value("", window, cx));
                     if matches!(self.selection, AccountSelection::Device(_)) {
                         self.selection = AccountSelection::None;
                     }
                     if let Some(message) = message {
                         status_notice = Some((message, is_error));
                     }
+                }
+                AccountEvent::TotpRequired(prompt) => {
+                    self.auth_busy = false;
+                    self.auth_error = None;
+                    self.totp_state.on_totp_required(prompt);
+                    self.totp_code
+                        .update(cx, |input, cx| input.focus(window, cx));
                 }
                 AccountEvent::AuthError(error) => {
                     self.auth_busy = false;
@@ -212,11 +240,25 @@ impl AccountState {
             cx.notify();
             return;
         }
-        self.auth_error = None;
-        self.auth_busy = true;
         match self.auth_mode {
-            AuthMode::SignIn => self.runtime.sign_in(server_url, username, password),
+            AuthMode::SignIn => {
+                let raw_totp = self.totp_code.read(cx).value().to_string();
+                let totp_code = match self.totp_state.validate_submission(&raw_totp) {
+                    Ok(code) => code,
+                    Err(err_msg) => {
+                        self.auth_error = Some(err_msg.to_owned());
+                        cx.notify();
+                        return;
+                    }
+                };
+                self.auth_error = None;
+                self.auth_busy = true;
+                self.runtime
+                    .sign_in_with_totp(server_url, username, password, totp_code);
+            }
             AuthMode::Register => {
+                self.auth_error = None;
+                self.auth_busy = true;
                 let raw_display = self.display_name.read(cx).value().trim().to_owned();
                 let display_name = (!raw_display.is_empty()).then_some(raw_display);
                 self.runtime

@@ -26,5 +26,6 @@ pub use protocol::{
     CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, CodecPreference, DisplayPreference,
     RecoveryRequest, StreamPreference, negotiate_codec,
 };
+pub use crate::network::nat_relay::{RelayConnectionConfig, TransportPath};
 pub use transport::TransportStats;
 pub use viewer::{KeyframeRequestBreakdown, ViewerSession};

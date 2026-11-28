@@ -1,6 +1,6 @@
 use std::{
     collections::VecDeque,
-    net::SocketAddrV4,
+    net::{SocketAddr, SocketAddrV4},
     path::PathBuf,
     sync::{
         Arc, Condvar, Mutex,
@@ -11,10 +11,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use remoters_core::{
     GamepadState, Input, Point,
-    network::Pairing,
+    account::{AccountClient, RelayTicketRequest},
+    network::{
+        Pairing,
+        nat_relay::{RelayConnectionConfig, SignedRelayTicket},
+    },
     session::{
         ClipboardData, CursorUpdate, DisplayPreference, SessionAuxiliary, StreamPreference,
         ViewerSession,
@@ -837,11 +841,117 @@ impl Connection {
             window,
         )
     }
+}
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RelayFallbackContext {
+    pub server_url: String,
+    pub token: String,
+    pub device_id: String,
+}
+
+const DIRECT_CONNECT_BEFORE_RELAY_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn connect_viewer_with_optional_relay(
+    address: SocketAddrV4,
+    pairing: Pairing,
+    stream_preference: StreamPreference,
+    relay_fallback: Option<RelayFallbackContext>,
+) -> Result<ViewerSession> {
+    let Some(ctx) = relay_fallback else {
+        return ViewerSession::connect_with_stream_preference(address, pairing, stream_preference)
+            .await;
+    };
+
+    let direct_err = match tokio::time::timeout(
+        DIRECT_CONNECT_BEFORE_RELAY_TIMEOUT,
+        ViewerSession::connect_with_stream_preference(
+            address,
+            pairing.clone(),
+            stream_preference,
+        ),
+    )
+    .await
+    {
+        Ok(Ok(session)) => return Ok(session),
+        Ok(Err(err)) => err,
+        Err(_) => anyhow!("Direct connection to {address} timed out."),
+    };
+
+    let relay_result: Result<ViewerSession> = async {
+        let client = AccountClient::new(&ctx.server_url)?;
+        let ticket_resp = client
+            .request_relay_ticket(
+                Some(&ctx.token),
+                &ctx.device_id,
+                &RelayTicketRequest {
+                    viewer_candidates: Vec::new(),
+                    guest_token: None,
+                },
+            )
+            .await?;
+        let viewer_ticket: SignedRelayTicket = serde_json::from_str(&ticket_resp.viewer_ticket)
+            .context("Invalid viewer_ticket JSON from account server")?;
+        let relay_addr = if let Ok(addr) = ticket_resp.relay_addr.trim().parse::<SocketAddr>() {
+            addr
+        } else {
+            tokio::net::lookup_host(ticket_resp.relay_addr.trim())
+                .await
+                .with_context(|| format!("Resolve relay host `{}`", ticket_resp.relay_addr))?
+                .next()
+                .ok_or_else(|| anyhow!("No address resolved for relay `{}`", ticket_resp.relay_addr))?
+        };
+        let host_candidates: Vec<SocketAddr> = ticket_resp
+            .host_candidates
+            .iter()
+            .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+            .collect();
+        // Leave punch_shared_secret unset so ViewerSession::connect_with_relay_fallback
+        // derives the canonical 24-byte `pairing.secret()` matching all hosts & Android clients.
+        let relay_config =
+            RelayConnectionConfig::new(relay_addr, viewer_ticket).with_peer_candidates(host_candidates);
+        ViewerSession::connect_with_relay_fallback(
+            &[],
+            pairing,
+            stream_preference,
+            Some(relay_config),
+        )
+        .await
+    }
+    .await;
+
+    match relay_result {
+        Ok(session) => Ok(session),
+        Err(relay_err) => Err(anyhow!(
+            "{direct_err:#} (relay fallback unavailable: {relay_err:#})"
+        )),
+    }
+}
+
+impl Connection {
+    #[allow(dead_code)]
     pub fn start_with_stream_preference(
         address: SocketAddrV4,
         pairing: Pairing,
+        stream_preference: StreamPreference,
+        wake: Arc<Notify>,
+        window: &gpui::Window,
+    ) -> Result<Self> {
+        Self::start_with_stream_preference_and_relay(
+            address,
+            pairing,
+            stream_preference,
+            None,
+            wake,
+            window,
+        )
+    }
+
+    pub fn start_with_stream_preference_and_relay(
+        address: SocketAddrV4,
+        pairing: Pairing,
         mut stream_preference: StreamPreference,
+        relay_fallback: Option<RelayFallbackContext>,
         wake: Arc<Notify>,
         _window: &gpui::Window,
     ) -> Result<Self> {
@@ -885,10 +995,11 @@ impl Connection {
                         .block_on(async {
                             let mut session = tokio::select! {
                                 _ = &mut stopped => return Ok(()),
-                                session = ViewerSession::connect_with_stream_preference(
+                                session = connect_viewer_with_optional_relay(
                                     address,
                                     pairing,
                                     stream_preference,
+                                    relay_fallback,
                                 ) => session?,
                             };
                             let can_control = session.can_control();

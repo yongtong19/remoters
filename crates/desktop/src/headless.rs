@@ -1,27 +1,44 @@
 use std::{
-    fs,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    collections::HashMap,
+    fs, io,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{Receiver, channel},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use remoters_core::{
     DEFAULT_PORT,
-    network::discovery::{
-        DiscoveryBeacon, HostAdvertisement, InterfaceAddress, local_hostname, random_instance_id,
+    account::{
+        HostControlSnapshot, RecordAuditEventRequest, ServerToHostCommand,
+    },
+    network::{
+        discovery::{
+            DiscoveryBeacon, HostAdvertisement, InterfaceAddress, local_hostname,
+            random_instance_id,
+        },
+        nat_relay::{
+            DEFAULT_PUNCH_TIMEOUT, RELAY_KEEPALIVE_INTERVAL, RELAY_MAX_PACKET_LEN,
+            RELAY_MAX_PAYLOAD_LEN, RelayPacket, RelayRole, SignedRelayTicket,
+            attempt_udp_hole_punch_with_rendezvous, bind_tuned_udp_socket, decode_relay_packet,
+            derive_punch_key, encode_keepalive, encode_relay_data_into, now_unix_ms,
+            register_with_relay,
+        },
     },
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 
 use crate::{
-    account::{AccountEvent, AccountRuntime, LocalSharingSnapshot},
+    account::{
+        AccountEvent, AccountRuntime, HostCommandOutcome, HostControlHandler,
+        LocalSharingSnapshot, collect_device_metrics, resolve_heartbeat_address, send_wol_packet,
+    },
     app::{StartupOptions, host_platform, local_interface_addresses},
     codec,
     host_service::{
@@ -37,6 +54,10 @@ use crate::{
     },
     sharing::{self, HostControlMode, HostDisplayTarget, HostEvent},
 };
+
+const MAX_ACTIVE_RELAY_BRIDGES: usize = 16;
+const RELAY_BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const RELAY_BRIDGE_REGISTER_TIMEOUT: Duration = Duration::from_secs(2);
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -148,6 +169,16 @@ struct LiveAccountState {
     error: Option<String>,
 }
 
+struct RelayBridgeHandle {
+    stop_tx: watch::Sender<bool>,
+}
+
+impl Drop for RelayBridgeHandle {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(true);
+    }
+}
+
 struct ActiveHostSlot {
     address: SocketAddrV4,
     pairing_code: String,
@@ -159,10 +190,14 @@ struct ActiveHostSlot {
     beacon: Option<DiscoveryBeacon>,
     events_thread: Option<JoinHandle<()>>,
     live_peers: Arc<Mutex<LivePeerState>>,
+    relay_bridges: Vec<RelayBridgeHandle>,
 }
 
 impl ActiveHostSlot {
-    fn start(config: &HeadlessConfig) -> Result<Self> {
+    fn start(
+        config: &HeadlessConfig,
+        controller_weak: Weak<HeadlessServiceController>,
+    ) -> Result<Self> {
         let address = resolve_bind_ip(config.bind_ip);
         let port = config.bind_port.unwrap_or(DEFAULT_PORT);
         ensure!(port > 0, "Host port must be greater than zero.");
@@ -211,7 +246,11 @@ impl ActiveHostSlot {
             config.view_only,
         );
         let live_peers = Arc::new(Mutex::new(LivePeerState::default()));
-        let events_thread = Some(spawn_event_drain_thread(events, live_peers.clone()));
+        let events_thread = Some(spawn_event_drain_thread(
+            events,
+            live_peers.clone(),
+            controller_weak,
+        ));
 
         eprintln!(
             "Headless Remote.rs host listening on {} ({})",
@@ -229,10 +268,17 @@ impl ActiveHostSlot {
             beacon,
             events_thread,
             live_peers,
+            relay_bridges: Vec::new(),
         })
     }
 
     fn local_sharing_snapshot(&self) -> LocalSharingSnapshot {
+        let viewer_count = self
+            .live_peers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .peers
+            .len() as u32;
         LocalSharingSnapshot {
             sharing: true,
             bind_address: Some(self.address),
@@ -240,10 +286,15 @@ impl ActiveHostSlot {
             view_only: self.view_only,
             display_label: self.display_summary.clone(),
             suppress_heartbeat: false,
+            privacy_screen: self.privacy_screen,
+            viewer_count,
+            service_mode: Some("service".to_owned()),
+            encoder: None,
         }
     }
 
     fn shutdown(&mut self) {
+        self.relay_bridges.clear();
         drop(self.beacon.take());
         drop(self.host.take());
         if let Some(handle) = self.events_thread.take() {
@@ -265,9 +316,18 @@ struct AccountHolder {
 }
 
 impl AccountHolder {
-    fn start(account_server: Option<String>, initial_sharing: LocalSharingSnapshot) -> Self {
+    fn start(
+        account_server: Option<String>,
+        initial_sharing: LocalSharingSnapshot,
+        control_handler: Option<Arc<dyn HostControlHandler>>,
+    ) -> Self {
         let wake = Arc::new(Notify::new());
-        let runtime = AccountRuntime::start_with_snapshot(account_server, initial_sharing, wake);
+        let runtime = AccountRuntime::start_with_control(
+            account_server,
+            initial_sharing,
+            wake,
+            control_handler,
+        );
         let state = Arc::new(Mutex::new(LiveAccountState {
             logged_in: runtime.initial_user().is_some(),
             user: runtime.initial_user().map(|u| u.username.clone()),
@@ -298,7 +358,9 @@ impl AccountHolder {
                             guard.user = None;
                             guard.error = if is_error { message } else { None };
                         }
-                        AccountEvent::AuthError(err) | AccountEvent::ActionError(err) => {
+                        AccountEvent::TotpRequired(err)
+                        | AccountEvent::AuthError(err)
+                        | AccountEvent::ActionError(err) => {
                             guard.error = Some(err);
                         }
                         AccountEvent::AuthBusy(_)
@@ -319,6 +381,14 @@ impl AccountHolder {
         self.runtime.update_sharing(snapshot);
     }
 
+    fn record_audit(&self, event: RecordAuditEventRequest) {
+        self.runtime.record_audit(event);
+    }
+
+    fn notify_control_snapshot(&self) {
+        self.runtime.notify_control_snapshot();
+    }
+
     fn snapshot_state(&self) -> (bool, Option<String>, Option<String>, Option<String>) {
         let guard = self
             .state
@@ -335,8 +405,7 @@ impl AccountHolder {
 
 impl Drop for AccountHolder {
     fn drop(&mut self) {
-        // AccountRuntime drop closes the event sender; join the drain thread once runtime drops.
-        // We cannot drop runtime before drop finishes without Option, so let the thread exit naturally on drop.
+        // AccountRuntime drop closes the event sender; let the drain thread exit naturally.
         let _ = self.events_thread.take();
     }
 }
@@ -348,6 +417,7 @@ struct ManagedHostInner {
     active: Option<ActiveHostSlot>,
     account: Option<AccountHolder>,
     last_error: Option<String>,
+    self_weak: Weak<HeadlessServiceController>,
 }
 
 pub(crate) struct HeadlessServiceController {
@@ -355,38 +425,79 @@ pub(crate) struct HeadlessServiceController {
     shutdown_requested: AtomicBool,
 }
 
+struct WeakControllerControlHandler(Weak<HeadlessServiceController>);
+
+impl HostControlHandler for WeakControllerControlHandler {
+    fn current_snapshot(&self, device_id: &str) -> HostControlSnapshot {
+        self.0
+            .upgrade()
+            .map(|ctrl| ctrl.control_snapshot(device_id))
+            .unwrap_or_else(|| HostControlSnapshot {
+                device_id: device_id.to_owned(),
+                ..Default::default()
+            })
+    }
+
+    fn execute_command(
+        &self,
+        device_id: &str,
+        request_id: &str,
+        command: ServerToHostCommand,
+    ) -> HostCommandOutcome {
+        let Some(ctrl) = self.0.upgrade() else {
+            return HostCommandOutcome::CommandResult {
+                ok: false,
+                message: Some("Host controller is shutting down.".to_owned()),
+                snapshot: None,
+            };
+        };
+        ctrl.execute_remote_command(device_id, request_id, command)
+    }
+}
+
 impl HeadlessServiceController {
-    fn new(
+    fn new_arc(
         config: ServiceConfig,
         config_path: Option<PathBuf>,
         ipc_endpoint: String,
         start_sharing: bool,
-    ) -> Result<Self> {
-        let active = if start_sharing {
-            let headless_cfg = config.to_headless_config();
-            Some(ActiveHostSlot::start(&headless_cfg)?)
-        } else {
-            None
-        };
-        let initial_sharing = active
-            .as_ref()
-            .map(ActiveHostSlot::local_sharing_snapshot)
-            .unwrap_or_default();
-        let account = Some(AccountHolder::start(
-            config.account_server.clone(),
-            initial_sharing,
-        ));
-        Ok(Self {
+    ) -> Result<Arc<Self>> {
+        let controller = Arc::new_cyclic(|weak| Self {
             inner: Mutex::new(ManagedHostInner {
                 config,
                 config_path,
                 ipc_endpoint,
-                active,
-                account,
+                active: None,
+                account: None,
                 last_error: None,
+                self_weak: weak.clone(),
             }),
             shutdown_requested: AtomicBool::new(false),
-        })
+        });
+
+        let mut guard = controller
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let weak = guard.self_weak.clone();
+        if start_sharing {
+            let headless_cfg = guard.config.to_headless_config();
+            guard.active = Some(ActiveHostSlot::start(&headless_cfg, weak.clone())?);
+        }
+        let initial_sharing = guard
+            .active
+            .as_ref()
+            .map(ActiveHostSlot::local_sharing_snapshot)
+            .unwrap_or_else(idle_service_sharing_snapshot);
+        let control_handler: Arc<dyn HostControlHandler> =
+            Arc::new(WeakControllerControlHandler(weak));
+        guard.account = Some(AccountHolder::start(
+            guard.config.account_server.clone(),
+            initial_sharing,
+            Some(control_handler),
+        ));
+        drop(guard);
+        Ok(controller)
     }
 
     pub(crate) fn shutdown_requested(&self) -> bool {
@@ -410,16 +521,273 @@ impl HeadlessServiceController {
         build_snapshot(&guard)
     }
 
+    pub(crate) fn control_snapshot(&self, device_id: &str) -> HostControlSnapshot {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        build_control_snapshot(&guard, device_id)
+    }
+
+    fn on_peers_updated(&self) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snap = guard
+            .active
+            .as_ref()
+            .map(ActiveHostSlot::local_sharing_snapshot)
+            .unwrap_or_else(idle_service_sharing_snapshot);
+        if let Some(account) = guard.account.as_ref() {
+            account.update_sharing(snap);
+            account.notify_control_snapshot();
+        }
+    }
+
+    fn record_audit_event(&self, event: RecordAuditEventRequest) {
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(account) = guard.account.as_ref() {
+            account.record_audit(event);
+        }
+    }
+
     pub(crate) fn shutdown(&self) {
         let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(account) = guard.account.as_ref() {
-            account.update_sharing(LocalSharingSnapshot::default());
+            account.update_sharing(idle_service_sharing_snapshot());
         }
         guard.active = None;
         guard.account = None;
+    }
+
+    pub(crate) fn execute_remote_command(
+        &self,
+        device_id: &str,
+        _envelope_request_id: &str,
+        command: ServerToHostCommand,
+    ) -> HostCommandOutcome {
+        match command {
+            ServerToHostCommand::StartShare { view_only } => {
+                let req = if let Some(vo) = view_only {
+                    let mut cfg = {
+                        let guard = self
+                            .inner
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.config.clone()
+                    };
+                    cfg.view_only = vo;
+                    ServiceRequest::StartShare { config: Some(cfg) }
+                } else {
+                    ServiceRequest::StartShare { config: None }
+                };
+                let resp = self.handle_request(req);
+                HostCommandOutcome::CommandResult {
+                    ok: resp.ok,
+                    message: resp.error,
+                    snapshot: Some(self.control_snapshot(device_id)),
+                }
+            }
+            ServerToHostCommand::StopShare => {
+                let resp = self.handle_request(ServiceRequest::StopShare);
+                HostCommandOutcome::CommandResult {
+                    ok: resp.ok,
+                    message: resp.error,
+                    snapshot: Some(self.control_snapshot(device_id)),
+                }
+            }
+            ServerToHostCommand::RotatePairingCode => {
+                let resp = self.handle_request(ServiceRequest::RotatePairingCode);
+                HostCommandOutcome::CommandResult {
+                    ok: resp.ok,
+                    message: resp.error,
+                    snapshot: Some(self.control_snapshot(device_id)),
+                }
+            }
+            ServerToHostCommand::SetControlMode { view_only } => {
+                let mut cfg = {
+                    let guard = self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard.config.clone()
+                };
+                cfg.view_only = view_only;
+                let resp = self.handle_request(ServiceRequest::UpdateConfig {
+                    config: cfg,
+                    restart_if_sharing: false,
+                });
+                HostCommandOutcome::CommandResult {
+                    ok: resp.ok,
+                    message: resp.error,
+                    snapshot: Some(self.control_snapshot(device_id)),
+                }
+            }
+            ServerToHostCommand::SetPrivacyScreen { enabled } => {
+                let resp = self.handle_request(ServiceRequest::SetPrivacyScreen { enabled });
+                HostCommandOutcome::CommandResult {
+                    ok: resp.ok,
+                    message: resp.error,
+                    snapshot: Some(self.control_snapshot(device_id)),
+                }
+            }
+            ServerToHostCommand::DisconnectPeer { peer_id } => {
+                let resp = self.handle_request(ServiceRequest::DisconnectPeer { address: peer_id });
+                HostCommandOutcome::CommandResult {
+                    ok: resp.ok,
+                    message: resp.error,
+                    snapshot: Some(self.control_snapshot(device_id)),
+                }
+            }
+            ServerToHostCommand::GetSnapshot => HostCommandOutcome::CommandResult {
+                ok: true,
+                message: None,
+                snapshot: Some(self.control_snapshot(device_id)),
+            },
+            ServerToHostCommand::SendWol {
+                mac_address,
+                broadcast_addr,
+            } => match send_wol_packet(&mac_address, broadcast_addr.as_deref()) {
+                Ok(normalized_mac) => HostCommandOutcome::CommandResult {
+                    ok: true,
+                    message: Some(format!("Sent Wake-on-LAN magic packet for {normalized_mac}.")),
+                    snapshot: Some(self.control_snapshot(device_id)),
+                },
+                Err(err) => HostCommandOutcome::CommandResult {
+                    ok: false,
+                    message: Some(format!("{err:#}")),
+                    snapshot: Some(self.control_snapshot(device_id)),
+                },
+            },
+            ServerToHostCommand::RequestApproval { request_id, .. } => {
+                HostCommandOutcome::ApprovalDecision {
+                    request_id,
+                    approved: false,
+                    reason: Some(
+                        "Host is running unattended without an interactive approval prompt."
+                            .to_owned(),
+                    ),
+                }
+            }
+            ServerToHostCommand::RequestRelaySession {
+                session_id,
+                relay_addr,
+                host_ticket,
+                peer_candidates,
+                expires_at_unix_ms,
+            } => match self.start_relay_bridge(
+                &session_id,
+                &relay_addr,
+                &host_ticket,
+                &peer_candidates,
+                expires_at_unix_ms,
+            ) {
+                Ok(msg) => HostCommandOutcome::CommandResult {
+                    ok: true,
+                    message: Some(msg),
+                    snapshot: Some(self.control_snapshot(device_id)),
+                },
+                Err(err) => HostCommandOutcome::CommandResult {
+                    ok: false,
+                    message: Some(format!("{err:#}")),
+                    snapshot: Some(self.control_snapshot(device_id)),
+                },
+            },
+        }
+    }
+
+    fn start_relay_bridge(
+        &self,
+        session_id: &str,
+        relay_addr_raw: &str,
+        host_ticket_json: &str,
+        peer_candidates_raw: &[String],
+        expires_at_unix_ms: u64,
+    ) -> Result<String> {
+        let ticket: SignedRelayTicket = serde_json::from_str(host_ticket_json)
+            .context("Invalid host_ticket JSON in RequestRelaySession")?;
+        let relay_addr = resolve_socket_addr(relay_addr_raw)?;
+        let peer_candidates: Vec<SocketAddr> = peer_candidates_raw
+            .iter()
+            .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
+            .collect();
+
+        let (local_target, pairing_code) = {
+            let guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let Some(slot) = guard.active.as_ref() else {
+                bail!("Host is not currently sharing.");
+            };
+            let target_ip = if slot.address.ip().is_unspecified() {
+                Ipv4Addr::LOCALHOST
+            } else {
+                *slot.address.ip()
+            };
+            (
+                SocketAddr::V4(SocketAddrV4::new(target_ip, slot.address.port())),
+                slot.pairing_code.clone(),
+            )
+        };
+
+        let punch_secret = decode_pairing_secret(&pairing_code).map(|s| s.to_vec());
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (reg_tx, reg_rx) = std::sync::mpsc::channel::<Result<SocketAddr>>();
+
+        let session_id_label = session_id.to_owned();
+        thread::Builder::new()
+            .name(format!(
+                "relay-bridge-{}",
+                &session_id_label[..session_id_label.len().min(8)]
+            ))
+            .spawn(move || {
+                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    let _ = reg_tx.send(Err(anyhow!("Could not start relay bridge runtime.")));
+                    return;
+                };
+                rt.block_on(run_host_relay_bridge(
+                    relay_addr,
+                    ticket,
+                    peer_candidates,
+                    punch_secret,
+                    local_target,
+                    expires_at_unix_ms,
+                    stop_rx,
+                    reg_tx,
+                ));
+            })
+            .context("Failed to spawn host relay bridge thread")?;
+
+        let observed = reg_rx
+            .recv_timeout(RELAY_BRIDGE_REGISTER_TIMEOUT + Duration::from_millis(500))
+            .map_err(|_| anyhow!("Timed out waiting for host relay registration."))??;
+
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = guard.active.as_mut() {
+            slot.relay_bridges.retain(|h| !h.stop_tx.is_closed());
+            while slot.relay_bridges.len() >= MAX_ACTIVE_RELAY_BRIDGES {
+                slot.relay_bridges.remove(0);
+            }
+            slot.relay_bridges.push(RelayBridgeHandle { stop_tx });
+        }
+
+        Ok(format!(
+            "Registered host relay session {session_id} via {relay_addr} (observed {observed})."
+        ))
     }
 
     pub(crate) fn handle_request(&self, req: ServiceRequest) -> ServiceResponse {
@@ -427,6 +795,7 @@ impl HeadlessServiceController {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let self_weak = guard.self_weak.clone();
         match req {
             ServiceRequest::GetSnapshot => ServiceResponse::ok_snapshot(build_snapshot(&guard)),
             ServiceRequest::StartShare { config } => {
@@ -438,7 +807,7 @@ impl HeadlessServiceController {
                 }
                 guard.active = None;
                 let headless_cfg = guard.config.to_headless_config();
-                match ActiveHostSlot::start(&headless_cfg) {
+                match ActiveHostSlot::start(&headless_cfg, self_weak) {
                     Ok(slot) => {
                         let sharing_snap = slot.local_sharing_snapshot();
                         guard.last_error = None;
@@ -452,7 +821,7 @@ impl HeadlessServiceController {
                         let msg = format!("{err:#}");
                         guard.last_error = Some(msg.clone());
                         if let Some(account) = guard.account.as_ref() {
-                            account.update_sharing(LocalSharingSnapshot::default());
+                            account.update_sharing(idle_service_sharing_snapshot());
                         }
                         ServiceResponse::err(msg, Some(build_snapshot(&guard)))
                     }
@@ -462,7 +831,7 @@ impl HeadlessServiceController {
                 guard.active = None;
                 guard.last_error = None;
                 if let Some(account) = guard.account.as_ref() {
-                    account.update_sharing(LocalSharingSnapshot::default());
+                    account.update_sharing(idle_service_sharing_snapshot());
                 }
                 ServiceResponse::ok_snapshot(build_snapshot(&guard))
             }
@@ -475,7 +844,7 @@ impl HeadlessServiceController {
                 }
                 guard.active = None;
                 let headless_cfg = guard.config.to_headless_config();
-                match ActiveHostSlot::start(&headless_cfg) {
+                match ActiveHostSlot::start(&headless_cfg, self_weak) {
                     Ok(slot) => {
                         let sharing_snap = slot.local_sharing_snapshot();
                         guard.last_error = None;
@@ -489,7 +858,7 @@ impl HeadlessServiceController {
                         let msg = format!("{err:#}");
                         guard.last_error = Some(msg.clone());
                         if let Some(account) = guard.account.as_ref() {
-                            account.update_sharing(LocalSharingSnapshot::default());
+                            account.update_sharing(idle_service_sharing_snapshot());
                         }
                         ServiceResponse::err(msg, Some(build_snapshot(&guard)))
                     }
@@ -505,6 +874,9 @@ impl HeadlessServiceController {
                         host.set_control_mode(parsed);
                     }
                 }
+                if let Some(account) = guard.account.as_ref() {
+                    account.notify_control_snapshot();
+                }
                 ServiceResponse::ok_snapshot(build_snapshot(&guard))
             }
             ServiceRequest::SetPrivacyScreen { enabled } => {
@@ -515,6 +887,14 @@ impl HeadlessServiceController {
                     if let Some(host) = slot.host.as_ref() {
                         host.set_privacy_screen(enabled);
                     }
+                }
+                let sharing_snap = guard
+                    .active
+                    .as_ref()
+                    .map(ActiveHostSlot::local_sharing_snapshot)
+                    .unwrap_or_else(idle_service_sharing_snapshot);
+                if let Some(account) = guard.account.as_ref() {
+                    account.update_sharing(sharing_snap);
                 }
                 ServiceResponse::ok_snapshot(build_snapshot(&guard))
             }
@@ -545,7 +925,7 @@ impl HeadlessServiceController {
                 // Cycle host listener cleanly so active peer session(s) are disconnected immediately.
                 guard.active = None;
                 let headless_cfg = guard.config.to_headless_config();
-                match ActiveHostSlot::start(&headless_cfg) {
+                match ActiveHostSlot::start(&headless_cfg, self_weak) {
                     Ok(slot) => {
                         let sharing_snap = slot.local_sharing_snapshot();
                         guard.last_error = None;
@@ -582,7 +962,7 @@ impl HeadlessServiceController {
                     if needs_restart {
                         guard.active = None;
                         let headless_cfg = guard.config.to_headless_config();
-                        match ActiveHostSlot::start(&headless_cfg) {
+                        match ActiveHostSlot::start(&headless_cfg, self_weak.clone()) {
                             Ok(slot) => {
                                 guard.last_error = None;
                                 guard.active = Some(slot);
@@ -591,7 +971,7 @@ impl HeadlessServiceController {
                                 let msg = format!("{err:#}");
                                 guard.last_error = Some(msg.clone());
                                 if let Some(account) = guard.account.as_ref() {
-                                    account.update_sharing(LocalSharingSnapshot::default());
+                                    account.update_sharing(idle_service_sharing_snapshot());
                                 }
                                 return ServiceResponse::err(msg, Some(build_snapshot(&guard)));
                             }
@@ -614,11 +994,14 @@ impl HeadlessServiceController {
                     .active
                     .as_ref()
                     .map(ActiveHostSlot::local_sharing_snapshot)
-                    .unwrap_or_default();
+                    .unwrap_or_else(idle_service_sharing_snapshot);
                 if account_changed {
+                    let control_handler: Arc<dyn HostControlHandler> =
+                        Arc::new(WeakControllerControlHandler(self_weak));
                     guard.account = Some(AccountHolder::start(
                         guard.config.account_server.clone(),
                         sharing_snap,
+                        Some(control_handler),
                     ));
                 } else if let Some(account) = guard.account.as_ref() {
                     account.update_sharing(sharing_snap);
@@ -631,10 +1014,13 @@ impl HeadlessServiceController {
                     .active
                     .as_ref()
                     .map(ActiveHostSlot::local_sharing_snapshot)
-                    .unwrap_or_default();
+                    .unwrap_or_else(idle_service_sharing_snapshot);
+                let control_handler: Arc<dyn HostControlHandler> =
+                    Arc::new(WeakControllerControlHandler(self_weak));
                 guard.account = Some(AccountHolder::start(
                     guard.config.account_server.clone(),
                     sharing_snap,
+                    Some(control_handler),
                 ));
                 ServiceResponse::ok_snapshot(build_snapshot(&guard))
             }
@@ -652,6 +1038,257 @@ impl HostServiceHandler for HeadlessServiceController {
     }
 }
 
+fn idle_service_sharing_snapshot() -> LocalSharingSnapshot {
+    LocalSharingSnapshot {
+        service_mode: Some("service".to_owned()),
+        ..Default::default()
+    }
+}
+
+/// Decodes the canonical 24-byte pairing secret from either the 76-char Base62 or
+/// legacy 75-char URL-safe Base64 pairing code, matching `remoters_core::network::Pairing::secret()`.
+fn decode_pairing_secret(code: &str) -> Option<[u8; 24]> {
+    let trimmed = code.trim();
+    let bytes: [u8; 56] = if trimmed.len() == 76 {
+        let mut out = [0u8; 56];
+        for &ch in trimmed.as_bytes() {
+            let digit = match ch {
+                b'0'..=b'9' => ch - b'0',
+                b'A'..=b'Z' => ch - b'A' + 10,
+                b'a'..=b'z' => ch - b'a' + 36,
+                _ => return None,
+            };
+            let mut carry = u32::from(digit);
+            for byte in out.iter_mut().rev() {
+                let acc = u32::from(*byte) * 62 + carry;
+                *byte = (acc & 0xff) as u8;
+                carry = acc >> 8;
+            }
+            if carry != 0 {
+                return None;
+            }
+        }
+        out
+    } else if trimmed.len() == 75 {
+        let mut out = Vec::with_capacity(56);
+        let raw = trimmed.as_bytes();
+        let mut acc: u32 = 0;
+        let mut bits: u8 = 0;
+        for &ch in raw {
+            let val = match ch {
+                b'A'..=b'Z' => ch - b'A',
+                b'a'..=b'z' => ch - b'a' + 26,
+                b'0'..=b'9' => ch - b'0' + 52,
+                b'-' => 62,
+                b'_' => 63,
+                _ => return None,
+            };
+            acc = (acc << 6) | u32::from(val);
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push(((acc >> bits) & 0xff) as u8);
+            }
+        }
+        out.try_into().ok()?
+    } else {
+        return None;
+    };
+    let mut secret = [0u8; 24];
+    secret.copy_from_slice(&bytes[32..56]);
+    Some(secret)
+}
+
+fn resolve_socket_addr(raw: &str) -> Result<SocketAddr> {
+    let trimmed = raw.trim();
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Ok(addr);
+    }
+    trimmed
+        .to_socket_addrs()
+        .with_context(|| format!("Could not resolve relay address `{trimmed}`"))?
+        .next()
+        .ok_or_else(|| anyhow!("No socket address resolved for `{trimmed}`"))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_host_relay_bridge(
+    relay_addr: SocketAddr,
+    ticket: SignedRelayTicket,
+    peer_candidates: Vec<SocketAddr>,
+    punch_secret: Option<Vec<u8>>,
+    local_target: SocketAddr,
+    expires_at_unix_ms: u64,
+    mut stop_rx: watch::Receiver<bool>,
+    reg_tx: std::sync::mpsc::Sender<Result<SocketAddr>>,
+) {
+    let bind_addr = match relay_addr {
+        SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+    };
+    let relay_std = match bind_tuned_udp_socket(bind_addr) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = reg_tx.send(Err(err.into()));
+            return;
+        }
+    };
+    let relay_sock = match tokio::net::UdpSocket::from_std(relay_std) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = reg_tx.send(Err(err.into()));
+            return;
+        }
+    };
+
+    let registration = match register_with_relay(
+        &relay_sock,
+        relay_addr,
+        &ticket,
+        RELAY_BRIDGE_REGISTER_TIMEOUT,
+    )
+    .await
+    {
+        Ok(reg) => reg,
+        Err(err) => {
+            let _ = reg_tx.send(Err(err));
+            return;
+        }
+    };
+    let _ = reg_tx.send(Ok(registration.observed_addr));
+
+    let Ok(session_id) = ticket.session_id_bytes() else {
+        return;
+    };
+    let Ok(auth_tag) = ticket.auth_tag() else {
+        return;
+    };
+
+    let mut candidates = peer_candidates;
+    if let Some(peer_addr) = registration.peer_addr
+        && !candidates.contains(&peer_addr)
+    {
+        candidates.push(peer_addr);
+    }
+
+    // Attempt simultaneous P2P UDP hole punch before falling back to relayed datagrams.
+    let punch_key = derive_punch_key(&session_id, punch_secret.as_deref());
+    let direct_peer = tokio::select! {
+        _ = stop_rx.changed() => return,
+        res = attempt_udp_hole_punch_with_rendezvous(
+            &relay_sock,
+            session_id,
+            RelayRole::Host,
+            punch_key,
+            &candidates,
+            Some(relay_addr),
+            DEFAULT_PUNCH_TIMEOUT,
+        ) => res.ok().flatten(),
+    };
+
+    let local_bind = match local_target {
+        SocketAddr::V4(v4) if v4.ip().is_loopback() => {
+            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+        }
+        SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
+    };
+    let Ok(local_std) = bind_tuned_udp_socket(local_bind) else {
+        return;
+    };
+    let Ok(local_sock) = tokio::net::UdpSocket::from_std(local_std) else {
+        return;
+    };
+    if local_sock.connect(local_target).await.is_err() {
+        return;
+    }
+
+    let keepalive_pkt = encode_keepalive(&session_id, RelayRole::Host, &auth_tag);
+    let mut keepalive_tick = tokio::time::interval(RELAY_KEEPALIVE_INTERVAL);
+    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    keepalive_tick.tick().await;
+
+    let mut idle_check = tokio::time::interval(Duration::from_secs(5));
+    idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    idle_check.tick().await;
+
+    let mut last_activity = Instant::now();
+    let mut ext_buf = [0u8; RELAY_MAX_PACKET_LEN];
+    let mut local_buf = [0u8; RELAY_MAX_PAYLOAD_LEN + 64];
+    let mut out_frame = [0u8; RELAY_MAX_PACKET_LEN];
+
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => {
+                if *stop_rx.borrow() {
+                    break;
+                }
+            }
+            _ = idle_check.tick() => {
+                if last_activity.elapsed() >= RELAY_BRIDGE_IDLE_TIMEOUT {
+                    break;
+                }
+                if expires_at_unix_ms > 0 && now_unix_ms() > expires_at_unix_ms {
+                    break;
+                }
+            }
+            _ = keepalive_tick.tick(), if direct_peer.is_none() => {
+                let _ = relay_sock.send_to(&keepalive_pkt, relay_addr).await;
+            }
+            recv = relay_sock.recv_from(&mut ext_buf) => {
+                match recv {
+                    Ok((n, src)) => {
+                        if let Some(peer) = direct_peer {
+                            if src == peer && n > 0 {
+                                last_activity = Instant::now();
+                                let _ = local_sock.send(&ext_buf[..n]).await;
+                            }
+                        } else if src == relay_addr
+                            && let Some(RelayPacket::RelayData {
+                                session_id: sid,
+                                sender_role,
+                                auth_tag: pkt_tag,
+                                payload,
+                            }) = decode_relay_packet(&ext_buf[..n])
+                            && sid == session_id
+                            && sender_role == RelayRole::Viewer
+                            && pkt_tag == auth_tag
+                        {
+                            last_activity = Instant::now();
+                            let _ = local_sock.send(payload).await;
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(_) => break,
+                }
+            }
+            recv = local_sock.recv(&mut local_buf) => {
+                match recv {
+                    Ok(n) if n > 0 => {
+                        last_activity = Instant::now();
+                        if let Some(peer) = direct_peer {
+                            let _ = relay_sock.send_to(&local_buf[..n], peer).await;
+                        } else if n <= RELAY_MAX_PAYLOAD_LEN
+                            && let Ok(framed_len) = encode_relay_data_into(
+                                &mut out_frame,
+                                &session_id,
+                                RelayRole::Host,
+                                &auth_tag,
+                                &local_buf[..n],
+                            )
+                        {
+                            let _ = relay_sock.send_to(&out_frame[..framed_len], relay_addr).await;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+    }
+}
+
 fn persist_config_best_effort(config: &ServiceConfig, path: Option<&Path>) {
     let Some(path) = path else {
         return;
@@ -661,6 +1298,44 @@ fn persist_config_best_effort(config: &ServiceConfig, path: Option<&Path>) {
             "Could not persist updated service config to {}: {err:#}",
             path.display()
         );
+    }
+}
+
+fn build_control_snapshot(state: &ManagedHostInner, device_id: &str) -> HostControlSnapshot {
+    match &state.active {
+        Some(slot) => {
+            let live = slot
+                .live_peers
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let active_viewers = live.peers.len() as u32;
+            HostControlSnapshot {
+                device_id: device_id.to_owned(),
+                sharing: true,
+                view_only: slot.view_only,
+                privacy_screen: slot.privacy_screen,
+                host_address: resolve_heartbeat_address(Some(slot.address)),
+                pairing_code: Some(slot.pairing_code.clone()),
+                display_label: slot.display_summary.clone(),
+                active_viewers,
+                metrics: Some(collect_device_metrics(
+                    active_viewers,
+                    Some("service"),
+                    None,
+                )),
+            }
+        }
+        None => HostControlSnapshot {
+            device_id: device_id.to_owned(),
+            sharing: false,
+            view_only: state.config.view_only,
+            privacy_screen: state.config.privacy_screen,
+            host_address: resolve_heartbeat_address(None),
+            pairing_code: None,
+            display_label: String::new(),
+            active_viewers: 0,
+            metrics: Some(collect_device_metrics(0, Some("service"), None)),
+        },
     }
 }
 
@@ -758,12 +1433,12 @@ impl RunningHeadlessHost {
             .as_ref()
             .map(IpcEndpoint::display_string)
             .unwrap_or_default();
-        let controller = Arc::new(HeadlessServiceController::new(
+        let controller = HeadlessServiceController::new_arc(
             config,
             config_path,
             endpoint_label,
             start_sharing,
-        )?);
+        )?;
         let ipc_server = match ipc_endpoint {
             Some(ep) => Some(HostServiceServer::start(ep, controller.clone())?),
             None => None,
@@ -986,10 +1661,12 @@ fn start_discovery_beacon(
 fn spawn_event_drain_thread(
     events: Receiver<HostEvent>,
     live_peers: Arc<Mutex<LivePeerState>>,
+    controller_weak: Weak<HeadlessServiceController>,
 ) -> JoinHandle<()> {
     thread::Builder::new()
         .name("headless-host-events".into())
         .spawn(move || {
+            let mut connected_at: HashMap<SocketAddr, Instant> = HashMap::new();
             for event in events {
                 match event {
                     HostEvent::PeersChanged {
@@ -998,17 +1675,62 @@ fn spawn_event_drain_thread(
                         active_format,
                     } => {
                         eprintln!("Headless host peers connected: {}", peers.len());
-                        let mut guard = live_peers
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.peers = peers
-                            .into_iter()
-                            .map(|addr: SocketAddr| PeerSessionInfo {
-                                address: addr.to_string(),
-                                is_controller: controller == Some(addr),
-                            })
-                            .collect();
-                        guard.active_format = active_format;
+                        let now = Instant::now();
+                        let mut newly_connected = Vec::new();
+                        for &addr in &peers {
+                            if !connected_at.contains_key(&addr) {
+                                connected_at.insert(addr, now);
+                                newly_connected.push(addr);
+                            }
+                        }
+                        let mut disconnected = Vec::new();
+                        connected_at.retain(|addr, started| {
+                            if peers.contains(addr) {
+                                true
+                            } else {
+                                disconnected.push((*addr, started.elapsed().as_millis() as u64));
+                                false
+                            }
+                        });
+
+                        {
+                            let mut guard = live_peers
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.peers = peers
+                                .into_iter()
+                                .map(|addr: SocketAddr| PeerSessionInfo {
+                                    address: addr.to_string(),
+                                    is_controller: controller == Some(addr),
+                                })
+                                .collect();
+                            guard.active_format = active_format;
+                        }
+
+                        if let Some(ctrl) = controller_weak.upgrade() {
+                            ctrl.on_peers_updated();
+                            for addr in newly_connected {
+                                ctrl.record_audit_event(RecordAuditEventRequest {
+                                    event_type: "session_connected".to_owned(),
+                                    protocol: Some("quic".to_owned()),
+                                    duration_ms: None,
+                                    details: Some(serde_json::json!({
+                                        "peer_address": addr.to_string(),
+                                        "is_controller": controller == Some(addr),
+                                    })),
+                                });
+                            }
+                            for (addr, duration_ms) in disconnected {
+                                ctrl.record_audit_event(RecordAuditEventRequest {
+                                    event_type: "session_disconnected".to_owned(),
+                                    protocol: Some("quic".to_owned()),
+                                    duration_ms: Some(duration_ms),
+                                    details: Some(serde_json::json!({
+                                        "peer_address": addr.to_string(),
+                                    })),
+                                });
+                            }
+                        }
                     }
                     HostEvent::Finished(Err(err)) => {
                         eprintln!("Headless session error: {err:#}");
@@ -1017,7 +1739,22 @@ fn spawn_event_drain_thread(
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         guard.last_error = Some(format!("{err:#}"));
                     }
-                    HostEvent::Stopped => break,
+                    HostEvent::Stopped => {
+                        if let Some(ctrl) = controller_weak.upgrade() {
+                            for (addr, started) in connected_at.drain() {
+                                ctrl.record_audit_event(RecordAuditEventRequest {
+                                    event_type: "session_disconnected".to_owned(),
+                                    protocol: Some("quic".to_owned()),
+                                    duration_ms: Some(started.elapsed().as_millis() as u64),
+                                    details: Some(serde_json::json!({
+                                        "peer_address": addr.to_string(),
+                                        "reason": "host_stopped",
+                                    })),
+                                });
+                            }
+                        }
+                        break;
+                    }
                     HostEvent::Clipboard(_)
                     | HostEvent::FileReceived(_)
                     | HostEvent::Finished(Ok(())) => {}
@@ -1048,8 +1785,42 @@ fn write_invite_file(
 
 #[cfg(test)]
 mod tests {
-    use super::service_config_from_startup;
+    use super::{decode_pairing_secret, service_config_from_startup};
     use crate::{app::StartupOptions, host_service::ServiceConfig};
+
+    #[test]
+    fn decode_pairing_secret_matches_canonical_base62_and_base64url_bytes() {
+        // 56 zero bytes in Base62 (76 '0' chars) -> 24-byte zero secret.
+        assert_eq!(decode_pairing_secret(&"0".repeat(76)), Some([0u8; 24]));
+        // 56 zero bytes in URL-safe Base64 (75 'A' chars) -> 24-byte zero secret.
+        assert_eq!(decode_pairing_secret(&"A".repeat(75)), Some([0u8; 24]));
+
+        // Encode known 56-byte [fingerprint: 32 | secret: 24] in Base62 and verify exact secret.
+        let mut raw = [0u8; 56];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
+        }
+        let alphabet = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+        let mut work = raw;
+        let mut encoded = [b'0'; 76];
+        for slot in encoded.iter_mut().rev() {
+            let mut rem: u16 = 0;
+            for byte in &mut work {
+                let acc = (rem << 8) | u16::from(*byte);
+                *byte = (acc / 62) as u8;
+                rem = acc % 62;
+            }
+            *slot = alphabet[usize::from(rem)];
+        }
+        let code = String::from_utf8(encoded.to_vec()).unwrap();
+        assert!(remoters_core::network::Pairing::parse(&code).is_ok());
+        assert_eq!(
+            decode_pairing_secret(&format!("  {code}  ")).as_ref().map(|s| s.as_slice()),
+            Some(&raw[32..56])
+        );
+
+        assert_eq!(decode_pairing_secret("invalid"), None);
+    }
 
     #[test]
     fn service_config_from_startup_merges_file_and_cli_overrides() {

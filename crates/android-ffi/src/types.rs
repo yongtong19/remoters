@@ -1,10 +1,16 @@
 use std::time::{Duration, Instant};
 
+use anyhow::{Context, Result, anyhow};
 use remoters_core::{
-    account::{AccountUser, AuthSession, DeviceRecord},
+    account::{
+        ACCESS_ROLE_SHARED, AccountError, AccountUser, AuditLogRecord, AuthSession,
+        DeviceCommandResponse, DeviceRecord, DeviceShareRecord, GuestInviteRecord,
+        HostControlSnapshot, PERM_CONTROL, PERM_VIEW_ONLY, RegistrationInviteRecord,
+        ServerToHostCommand, TotpSetupResponse, UserSessionRecord, WolResponse,
+    },
     video::Format,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::input::codec_label;
 
@@ -12,6 +18,8 @@ use crate::input::codec_label;
 struct ErrorResponse {
     ok: bool,
     error: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    totp_required: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -24,6 +32,8 @@ struct AuthUserDto {
     id: String,
     username: String,
     display_name: Option<String>,
+    role: String,
+    totp_enabled: bool,
 }
 
 impl From<AccountUser> for AuthUserDto {
@@ -32,6 +42,8 @@ impl From<AccountUser> for AuthUserDto {
             id: user.id,
             username: user.username,
             display_name: user.display_name,
+            role: user.role,
+            totp_enabled: user.totp_enabled,
         }
     }
 }
@@ -44,9 +56,127 @@ struct AuthResponse {
 }
 
 #[derive(Debug, Serialize)]
+struct UserOkResponse {
+    ok: bool,
+    user: AuthUserDto,
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DeviceRecordDto {
+    #[serde(flatten)]
+    pub(crate) record: DeviceRecord,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shared_permission: Option<String>,
+    pub(crate) relay_available: bool,
+}
+
+impl DeviceRecordDto {
+    pub(crate) fn from_record(record: DeviceRecord, relay_enabled: bool) -> Self {
+        let shared_permission = if record.access_role == ACCESS_ROLE_SHARED {
+            Some(
+                if record.view_only {
+                    PERM_VIEW_ONLY
+                } else {
+                    PERM_CONTROL
+                }
+                .to_owned(),
+            )
+        } else {
+            None
+        };
+        let relay_available = relay_enabled && record.control_connected;
+        Self {
+            record,
+            shared_permission,
+            relay_available,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct DeviceOkResponse {
+    ok: bool,
+    device: DeviceRecordDto,
+}
+
+#[derive(Debug, Serialize)]
 struct DevicesOkResponse {
     ok: bool,
-    devices: Vec<DeviceRecord>,
+    devices: Vec<DeviceRecordDto>,
+}
+
+#[derive(Debug, Serialize)]
+struct SessionsOkResponse {
+    ok: bool,
+    sessions: Vec<UserSessionRecord>,
+}
+
+#[derive(Debug, Serialize)]
+struct TotpSetupOkResponse {
+    ok: bool,
+    secret: String,
+    otpauth_uri: String,
+}
+
+#[derive(Debug, Serialize)]
+struct RegistrationInvitesOkResponse {
+    ok: bool,
+    invites: Vec<RegistrationInviteRecord>,
+}
+
+#[derive(Debug, Serialize)]
+struct RegistrationInviteOkResponse {
+    ok: bool,
+    invite: RegistrationInviteRecord,
+}
+
+#[derive(Debug, Serialize)]
+struct DeviceSharesOkResponse {
+    ok: bool,
+    shares: Vec<DeviceShareRecord>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeviceShareOkResponse {
+    ok: bool,
+    share: DeviceShareRecord,
+}
+
+#[derive(Debug, Serialize)]
+struct GuestInvitesOkResponse {
+    ok: bool,
+    invites: Vec<GuestInviteRecord>,
+}
+
+#[derive(Debug, Serialize)]
+struct GuestInviteOkResponse {
+    ok: bool,
+    invite: GuestInviteRecord,
+}
+
+#[derive(Debug, Serialize)]
+struct AuditLogsOkResponse {
+    ok: bool,
+    logs: Vec<AuditLogRecord>,
+}
+
+#[derive(Debug, Serialize)]
+struct DeviceCommandOkResponse {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    snapshot: Option<HostControlSnapshot>,
+}
+
+#[derive(Debug, Serialize)]
+struct WolOkResponse {
+    ok: bool,
+    sent: bool,
+    mac_address: String,
+    via: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -65,6 +195,84 @@ struct DiscoveryOkResponse {
     hosts: Vec<DiscoveredHostDto>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct StartSharePayload {
+    #[serde(default)]
+    view_only: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetPrivacyScreenPayload {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct SetControlModePayload {
+    view_only: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DisconnectPeerPayload {
+    #[serde(default)]
+    peer_id: Option<String>,
+}
+
+pub(crate) fn parse_device_command(
+    command_type: &str,
+    payload_json: Option<&str>,
+) -> Result<ServerToHostCommand> {
+    let trimmed_payload = payload_json
+        .map(str::trim)
+        .filter(|raw| !raw.is_empty());
+    match command_type.trim() {
+        "start_share" => {
+            let payload = match trimmed_payload {
+                Some(raw) => serde_json::from_str::<StartSharePayload>(raw)
+                    .context("Invalid start_share payload JSON.")?,
+                None => StartSharePayload::default(),
+            };
+            Ok(ServerToHostCommand::StartShare {
+                view_only: payload.view_only,
+            })
+        }
+        "stop_share" => Ok(ServerToHostCommand::StopShare),
+        "rotate_code" | "rotate_pairing_code" => Ok(ServerToHostCommand::RotatePairingCode),
+        "set_privacy_screen" => {
+            let raw = trimmed_payload
+                .ok_or_else(|| anyhow!("Missing payload JSON for set_privacy_screen."))?;
+            let payload: SetPrivacyScreenPayload = serde_json::from_str(raw)
+                .context("Invalid set_privacy_screen payload JSON.")?;
+            Ok(ServerToHostCommand::SetPrivacyScreen {
+                enabled: payload.enabled,
+            })
+        }
+        "set_control_mode" => {
+            let raw = trimmed_payload
+                .ok_or_else(|| anyhow!("Missing payload JSON for set_control_mode."))?;
+            let payload: SetControlModePayload = serde_json::from_str(raw)
+                .context("Invalid set_control_mode payload JSON.")?;
+            Ok(ServerToHostCommand::SetControlMode {
+                view_only: payload.view_only,
+            })
+        }
+        "disconnect_peer" => {
+            let payload = match trimmed_payload {
+                Some(raw) => serde_json::from_str::<DisconnectPeerPayload>(raw)
+                    .context("Invalid disconnect_peer payload JSON.")?,
+                None => DisconnectPeerPayload::default(),
+            };
+            Ok(ServerToHostCommand::DisconnectPeer {
+                peer_id: payload
+                    .peer_id
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty()),
+            })
+        }
+        "get_snapshot" => Ok(ServerToHostCommand::GetSnapshot),
+        other => Err(anyhow!("Unsupported device command `{other}`.")),
+    }
+}
+
 const ROLLING_SAMPLE_CAPACITY: usize = 128;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -75,6 +283,7 @@ pub(crate) struct TransportSnapshot {
     pub(crate) supports_rfi: bool,
     pub(crate) fec_recovered_frames: u64,
     pub(crate) fec_erased_frames: u64,
+    pub(crate) relayed: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -101,12 +310,26 @@ struct SessionStatsDto {
     rfi_recovery_frames: u64,
     fec_recovered_frames: u64,
     fec_erased_frames: u64,
+    relayed: bool,
 }
 
 pub(crate) fn error_json(error: impl std::fmt::Display) -> String {
     serde_json::to_string(&ErrorResponse {
         ok: false,
         error: format!("{error:#}"),
+        totp_required: false,
+    })
+    .unwrap_or_else(|_| r#"{"ok":false,"error":"Serialization failed."}"#.to_owned())
+}
+
+pub(crate) fn account_error_json(error: &anyhow::Error) -> String {
+    let totp_required = error
+        .downcast_ref::<AccountError>()
+        .is_some_and(AccountError::is_totp_required);
+    serde_json::to_string(&ErrorResponse {
+        ok: false,
+        error: format!("{error:#}"),
+        totp_required,
     })
     .unwrap_or_else(|_| r#"{"ok":false,"error":"Serialization failed."}"#.to_owned())
 }
@@ -120,9 +343,117 @@ pub(crate) fn auth_success_json(session: AuthSession) -> String {
     .unwrap_or_else(|error| error_json(error))
 }
 
-pub(crate) fn devices_success_json(devices: Vec<DeviceRecord>) -> String {
-    serde_json::to_string(&DevicesOkResponse { ok: true, devices })
+pub(crate) fn user_success_json(user: AccountUser) -> String {
+    serde_json::to_string(&UserOkResponse {
+        ok: true,
+        user: user.into(),
+    })
+    .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn device_success_json(device: DeviceRecord, relay_enabled: bool) -> String {
+    serde_json::to_string(&DeviceOkResponse {
+        ok: true,
+        device: DeviceRecordDto::from_record(device, relay_enabled),
+    })
+    .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn devices_success_json_with_relay(
+    devices: Vec<DeviceRecord>,
+    relay_enabled: bool,
+) -> String {
+    let dtos = devices
+        .into_iter()
+        .map(|device| DeviceRecordDto::from_record(device, relay_enabled))
+        .collect();
+    serde_json::to_string(&DevicesOkResponse {
+        ok: true,
+        devices: dtos,
+    })
+    .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn sessions_success_json(sessions: Vec<UserSessionRecord>) -> String {
+    serde_json::to_string(&SessionsOkResponse { ok: true, sessions })
         .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn totp_setup_success_json(setup: TotpSetupResponse) -> String {
+    serde_json::to_string(&TotpSetupOkResponse {
+        ok: true,
+        secret: setup.secret,
+        otpauth_uri: setup.otpauth_uri,
+    })
+    .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn registration_invites_success_json(
+    invites: Vec<RegistrationInviteRecord>,
+) -> String {
+    serde_json::to_string(&RegistrationInvitesOkResponse { ok: true, invites })
+        .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn registration_invite_success_json(invite: RegistrationInviteRecord) -> String {
+    serde_json::to_string(&RegistrationInviteOkResponse { ok: true, invite })
+        .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn device_shares_success_json(shares: Vec<DeviceShareRecord>) -> String {
+    serde_json::to_string(&DeviceSharesOkResponse { ok: true, shares })
+        .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn device_share_success_json(share: DeviceShareRecord) -> String {
+    serde_json::to_string(&DeviceShareOkResponse { ok: true, share })
+        .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn guest_invites_success_json(invites: Vec<GuestInviteRecord>) -> String {
+    serde_json::to_string(&GuestInvitesOkResponse { ok: true, invites })
+        .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn guest_invite_success_json(invite: GuestInviteRecord) -> String {
+    serde_json::to_string(&GuestInviteOkResponse { ok: true, invite })
+        .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn audit_logs_success_json(logs: Vec<AuditLogRecord>) -> String {
+    serde_json::to_string(&AuditLogsOkResponse { ok: true, logs })
+        .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn device_command_success_json(response: DeviceCommandResponse) -> String {
+    let error = if response.ok {
+        None
+    } else {
+        Some(
+            response
+                .message
+                .clone()
+                .filter(|m| !m.trim().is_empty())
+                .unwrap_or_else(|| "Remote command failed.".to_owned()),
+        )
+    };
+    serde_json::to_string(&DeviceCommandOkResponse {
+        ok: response.ok,
+        error,
+        message: response.message,
+        snapshot: response.snapshot,
+    })
+    .unwrap_or_else(|error| error_json(error))
+}
+
+pub(crate) fn wol_success_json(response: WolResponse) -> String {
+    serde_json::to_string(&WolOkResponse {
+        ok: true,
+        sent: response.sent,
+        mac_address: response.mac_address,
+        via: response.via,
+    })
+    .unwrap_or_else(|error| error_json(error))
 }
 
 pub(crate) fn ok_json() -> String {
@@ -325,6 +656,7 @@ impl StatsAccumulator {
             rfi_recovery_frames: self.rfi_recovery_frames,
             fec_recovered_frames: transport.fec_recovered_frames,
             fec_erased_frames: transport.fec_erased_frames,
+            relayed: transport.relayed,
         };
         serde_json::to_string(&dto).unwrap_or_else(|error| error_json(error))
     }
@@ -333,7 +665,10 @@ impl StatsAccumulator {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use remoters_core::video::Codec;
+    use remoters_core::{
+        account::{DeviceMetrics, ROLE_ADMIN},
+        video::Codec,
+    };
     use serde_json::Value;
 
     #[test]
@@ -341,6 +676,22 @@ mod tests {
         let err: Value = serde_json::from_str(&error_json("bad password")).unwrap();
         assert_eq!(err["ok"], false);
         assert_eq!(err["error"], "bad password");
+        assert!(err.get("totp_required").is_none());
+
+        let totp_err: anyhow::Error = AccountError::TotpRequired("2FA code required.".into()).into();
+        let totp_err_val: Value = serde_json::from_str(&account_error_json(&totp_err)).unwrap();
+        assert_eq!(totp_err_val["ok"], false);
+        assert_eq!(totp_err_val["totp_required"], true);
+        assert_eq!(totp_err_val["error"], "2FA code required.");
+
+        let normal_err: anyhow::Error = AccountError::Api {
+            status: 401,
+            message: "Invalid credentials.".into(),
+        }
+        .into();
+        let normal_err_val: Value = serde_json::from_str(&account_error_json(&normal_err)).unwrap();
+        assert_eq!(normal_err_val["ok"], false);
+        assert!(normal_err_val.get("totp_required").is_none());
 
         let ok: Value = serde_json::from_str(&ok_json()).unwrap();
         assert_eq!(ok["ok"], true);
@@ -352,6 +703,8 @@ mod tests {
                 username: "alice".into(),
                 display_name: Some("Alice".into()),
                 created_at_unix_ms: 42,
+                role: ROLE_ADMIN.into(),
+                totp_enabled: true,
             },
             expires_at_unix_ms: None,
         });
@@ -361,23 +714,76 @@ mod tests {
         assert_eq!(auth_val["user"]["id"], "u1");
         assert_eq!(auth_val["user"]["username"], "alice");
         assert_eq!(auth_val["user"]["display_name"], "Alice");
+        assert_eq!(auth_val["user"]["role"], "admin");
+        assert_eq!(auth_val["user"]["totp_enabled"], true);
 
-        let devices = devices_success_json(vec![DeviceRecord {
-            device_id: "dev1".into(),
-            name: "Studio Mac".into(),
-            platform: "macOS".into(),
-            host_address: Some("192.168.1.50:47821".into()),
-            pairing_code: Some("abc".into()),
-            sharing: true,
-            view_only: false,
-            display_label: "2560x1440".into(),
-            last_seen_unix_ms: 1700000000,
-            online: true,
-        }]);
+        let devices = devices_success_json_with_relay(
+            vec![
+                DeviceRecord {
+                    device_id: "dev1".into(),
+                    name: "Studio Mac".into(),
+                    platform: "macOS".into(),
+                    host_address: Some("192.168.1.50:47821".into()),
+                    pairing_code: Some("abc".into()),
+                    sharing: true,
+                    view_only: false,
+                    display_label: "2560x1440".into(),
+                    last_seen_unix_ms: 1700000000,
+                    online: true,
+                    group_name: Some("Workstations".into()),
+                    tags: vec!["lab".into(), "gpu".into()],
+                    mac_address: Some("AA:BB:CC:DD:EE:FF".into()),
+                    metrics: Some(DeviceMetrics {
+                        cpu_percent: Some(32.5),
+                        memory_mb: Some(8192),
+                        encoder: Some("VideoToolbox".into()),
+                        viewer_count: 1,
+                        service_mode: Some("user".into()),
+                        uptime_secs: Some(3600),
+                    }),
+                    require_approval: true,
+                    access_role: "owner".into(),
+                    owner_username: None,
+                    allow_file_transfer: true,
+                    control_connected: true,
+                },
+                DeviceRecord {
+                    device_id: "dev2".into(),
+                    name: "Shared Rig".into(),
+                    platform: "Windows".into(),
+                    host_address: Some("10.0.0.8:47821".into()),
+                    pairing_code: Some("xyz".into()),
+                    sharing: true,
+                    view_only: true,
+                    display_label: "1920x1080".into(),
+                    last_seen_unix_ms: 1700000001,
+                    online: true,
+                    access_role: ACCESS_ROLE_SHARED.into(),
+                    owner_username: Some("bob".into()),
+                    allow_file_transfer: false,
+                    control_connected: false,
+                    ..Default::default()
+                },
+            ],
+            true,
+        );
         let dev_val: Value = serde_json::from_str(&devices).unwrap();
         assert_eq!(dev_val["ok"], true);
         assert_eq!(dev_val["devices"][0]["device_id"], "dev1");
-        assert_eq!(dev_val["devices"][0]["online"], true);
+        assert_eq!(dev_val["devices"][0]["group_name"], "Workstations");
+        assert_eq!(dev_val["devices"][0]["tags"][0], "lab");
+        assert_eq!(dev_val["devices"][0]["mac_address"], "AA:BB:CC:DD:EE:FF");
+        assert_eq!(dev_val["devices"][0]["metrics"]["memory_mb"], 8192);
+        assert_eq!(dev_val["devices"][0]["require_approval"], true);
+        assert_eq!(dev_val["devices"][0]["control_connected"], true);
+        assert_eq!(dev_val["devices"][0]["relay_available"], true);
+        assert!(dev_val["devices"][0].get("shared_permission").is_none());
+
+        assert_eq!(dev_val["devices"][1]["access_role"], "shared");
+        assert_eq!(dev_val["devices"][1]["owner_username"], "bob");
+        assert_eq!(dev_val["devices"][1]["shared_permission"], "view_only");
+        assert_eq!(dev_val["devices"][1]["allow_file_transfer"], false);
+        assert_eq!(dev_val["devices"][1]["relay_available"], false);
 
         let disc = discovery_success_json(vec![DiscoveredHostDto {
             instance_id: 99,
@@ -391,6 +797,90 @@ mod tests {
         assert_eq!(disc_val["ok"], true);
         assert_eq!(disc_val["hosts"][0]["instance_id"], 99);
         assert_eq!(disc_val["hosts"][0]["view_only"], true);
+    }
+
+    #[test]
+    fn wave3_control_tower_and_security_dtos_serialize_cleanly() {
+        let totp: Value = serde_json::from_str(&totp_setup_success_json(TotpSetupResponse {
+            secret: "JBSWY3DPEHPK3PXP".into(),
+            otpauth_uri: "otpauth://totp/Remote.rs:alice?secret=JBSWY3DPEHPK3PXP".into(),
+        }))
+        .unwrap();
+        assert_eq!(totp["ok"], true);
+        assert_eq!(totp["secret"], "JBSWY3DPEHPK3PXP");
+
+        let cmd_ok: Value = serde_json::from_str(&device_command_success_json(DeviceCommandResponse {
+            ok: true,
+            message: Some("Rotated pairing code".into()),
+            snapshot: Some(HostControlSnapshot {
+                device_id: "dev1".into(),
+                sharing: true,
+                view_only: false,
+                privacy_screen: true,
+                pairing_code: Some("1234-5678".into()),
+                ..Default::default()
+            }),
+        }))
+        .unwrap();
+        assert_eq!(cmd_ok["ok"], true);
+        assert_eq!(cmd_ok["snapshot"]["privacy_screen"], true);
+
+        let cmd_fail: Value =
+            serde_json::from_str(&device_command_success_json(DeviceCommandResponse {
+                ok: false,
+                message: Some("Host offline".into()),
+                snapshot: None,
+            }))
+            .unwrap();
+        assert_eq!(cmd_fail["ok"], false);
+        assert_eq!(cmd_fail["error"], "Host offline");
+
+        let wol: Value = serde_json::from_str(&wol_success_json(WolResponse {
+            sent: true,
+            mac_address: "AA:BB:CC:DD:EE:FF".into(),
+            via: "direct".into(),
+        }))
+        .unwrap();
+        assert_eq!(wol["ok"], true);
+        assert_eq!(wol["sent"], true);
+        assert_eq!(wol["via"], "direct");
+    }
+
+    #[test]
+    fn parse_device_command_handles_all_supported_commands() {
+        assert_eq!(
+            parse_device_command("start_share", Some(r#"{"view_only":true}"#)).unwrap(),
+            ServerToHostCommand::StartShare {
+                view_only: Some(true)
+            }
+        );
+        assert_eq!(
+            parse_device_command("start_share", None).unwrap(),
+            ServerToHostCommand::StartShare { view_only: None }
+        );
+        assert_eq!(
+            parse_device_command("stop_share", None).unwrap(),
+            ServerToHostCommand::StopShare
+        );
+        assert_eq!(
+            parse_device_command("rotate_code", None).unwrap(),
+            ServerToHostCommand::RotatePairingCode
+        );
+        assert_eq!(
+            parse_device_command("set_privacy_screen", Some(r#"{"enabled":true}"#)).unwrap(),
+            ServerToHostCommand::SetPrivacyScreen { enabled: true }
+        );
+        assert_eq!(
+            parse_device_command("set_control_mode", Some(r#"{"view_only":false}"#)).unwrap(),
+            ServerToHostCommand::SetControlMode { view_only: false }
+        );
+        assert_eq!(
+            parse_device_command("disconnect_peer", Some(r#"{"peer_id":"p1"}"#)).unwrap(),
+            ServerToHostCommand::DisconnectPeer {
+                peer_id: Some("p1".into())
+            }
+        );
+        assert!(parse_device_command("unknown_cmd", None).is_err());
     }
 
     #[test]
@@ -413,6 +903,7 @@ mod tests {
                 supports_rfi: true,
                 fec_recovered_frames: 4,
                 fec_erased_frames: 1,
+                relayed: true,
             },
         );
         let parsed: Value = serde_json::from_str(&json).unwrap();
@@ -428,6 +919,7 @@ mod tests {
         assert_eq!(parsed["rfiRecoveryFrames"], 1);
         assert_eq!(parsed["fecRecoveredFrames"], 4);
         assert_eq!(parsed["fecErasedFrames"], 1);
+        assert_eq!(parsed["relayed"], true);
         assert!((parsed["fps"].as_f64().unwrap() - 2.0).abs() < 0.01);
         assert!((parsed["videoBps"].as_f64().unwrap() - 2_000_000.0).abs() < 1.0);
         assert!((parsed["rttMs"].as_f64().unwrap() - 12.0).abs() < 0.01);
@@ -456,6 +948,7 @@ mod tests {
                 supports_rfi: false,
                 fec_recovered_frames: 0,
                 fec_erased_frames: 0,
+                relayed: false,
             },
         );
         let av1_parsed: Value = serde_json::from_str(&av1_json).unwrap();
@@ -464,6 +957,7 @@ mod tests {
         assert_eq!(av1_parsed["udpVideoActive"], false);
         assert_eq!(av1_parsed["supportsRfi"], false);
         assert_eq!(av1_parsed["rfiRecoveryFrames"], 0);
+        assert_eq!(av1_parsed["relayed"], false);
     }
 
     #[test]
@@ -510,14 +1004,11 @@ mod tests {
             },
         );
         let parsed: Value = serde_json::from_str(&json).unwrap();
-        // Steady: host=2ms, rtt=4ms (one-way 2ms) -> e2e=4ms
-        // Spike (2 of 20): host=8ms, rtt=16ms (one-way 8ms) -> e2e=16ms
         assert!((parsed["encodeMs"].as_f64().unwrap() - 2.6).abs() < 0.01);
         assert!((parsed["encodeP95Ms"].as_f64().unwrap() - 8.0).abs() < 0.01);
         assert!((parsed["rttP95Ms"].as_f64().unwrap() - 16.0).abs() < 0.01);
         assert!((parsed["e2eMs"].as_f64().unwrap() - 5.2).abs() < 0.01);
         assert!((parsed["e2eP95Ms"].as_f64().unwrap() - 16.0).abs() < 0.01);
-        // Single transition 4ms -> 16ms over 19 intervals = 12 / 19 ms jitter.
         assert!((parsed["jitterMs"].as_f64().unwrap() - (12.0 / 19.0)).abs() < 0.02);
     }
 }
