@@ -402,7 +402,12 @@ mod unix_runtime {
                         Ok((stream, _)) => {
                             let id = next_id;
                             next_id += 1;
-                            spawn_daemon_connection(id, stream, accept_tx.clone());
+                            spawn_daemon_connection(
+                                id,
+                                stream,
+                                accept_tx.clone(),
+                                accept_stop_thread.clone(),
+                            );
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(100));
@@ -442,14 +447,30 @@ mod unix_runtime {
         Ok(())
     }
 
+    pub(super) fn configure_blocking_ipc_stream(
+        stream: &UnixStream,
+        read_timeout: Duration,
+    ) -> std::io::Result<()> {
+        stream.set_nonblocking(false)?;
+        stream.set_read_timeout(Some(read_timeout))
+    }
+
     fn spawn_daemon_connection(
         id: u64,
         stream: UnixStream,
         events_tx: Sender<CoordinatorEvent>,
+        stop: Arc<AtomicBool>,
     ) {
+        let read_timeout = Duration::from_millis(500);
+        if configure_blocking_ipc_stream(&stream, read_timeout).is_err() {
+            return;
+        }
         let Ok(read_stream) = stream.try_clone() else {
             return;
         };
+        if configure_blocking_ipc_stream(&read_stream, read_timeout).is_err() {
+            return;
+        }
         let (out_tx, out_rx) = mpsc::channel::<DaemonToAgent>();
         if events_tx
             .send(CoordinatorEvent::Connected { id, tx: out_tx })
@@ -472,7 +493,7 @@ mod unix_runtime {
             .spawn(move || {
                 let mut reader = BufReader::new(read_stream);
                 let mut line = String::new();
-                loop {
+                while !stop.load(Ordering::Acquire) {
                     line.clear();
                     match reader.read_line(&mut line) {
                         Ok(0) => break,
@@ -485,12 +506,9 @@ mod unix_runtime {
                                 break;
                             }
                         }
-                        Err(err)
-                            if matches!(
-                                err.kind(),
-                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                            ) =>
-                        {
+                        Err(err) if err.kind() == std::io::ErrorKind::TimedOut => continue,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(20));
                             continue;
                         }
                         Err(_) => break,
@@ -1575,5 +1593,53 @@ mod tests {
         assert!(!super::parse_launchctl_print_running(
             "gui/501/com.remoters.agent = {\n\tstate = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n}\n"
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn accepted_socket_from_nonblocking_listener_blocks_when_reconfigured() {
+        use std::{
+            io::Read,
+            os::unix::net::{UnixListener, UnixStream},
+            time::{Duration, Instant},
+        };
+
+        let dir = format!(
+            "/tmp/remoters-sock-block-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = format!("{dir}/daemon.sock");
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        listener.set_nonblocking(true).unwrap();
+
+        let _client = UnixStream::connect(&sock_path).unwrap();
+        let (mut accepted, _) = listener.accept().unwrap();
+        super::unix_runtime::configure_blocking_ipc_stream(&accepted, Duration::from_millis(60))
+            .unwrap();
+
+        let mut buf = [0u8; 8];
+        let started = Instant::now();
+        let err = accepted.read(&mut buf).unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(
+                err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ),
+            "unexpected read error kind: {:?}",
+            err.kind()
+        );
+        assert!(
+            elapsed >= Duration::from_millis(40),
+            "accepted stream did not block as configured (elapsed={elapsed:?})"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
