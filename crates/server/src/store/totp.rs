@@ -1,14 +1,12 @@
 use anyhow::{Result, anyhow};
-use remoters_core::account::encode_path_segment;
-use subtle::ConstantTimeEq;
+use totp_rs::{Algorithm, Builder, Secret, Totp};
 
 pub const TOTP_PERIOD_SECS: u64 = 30;
-pub const TOTP_DIGITS: u32 = 6;
-const SECRET_BYTES: usize = 20;
-const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+pub const TOTP_DIGITS: u8 = 6;
+pub const TOTP_ISSUER: &str = "Remote.rs";
 
 /// Computes a FIPS 180-4 SHA-1 20-byte digest.
-/// Exported so RFC 6455 WebSocket handshakes and RFC 6238 TOTP share zero-dependency SHA-1.
+/// Exported so RFC 6455 WebSocket handshakes (`Sec-WebSocket-Accept`) have zero extra dependencies.
 pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x6745_2301;
     let mut h1: u32 = 0xEFCD_AB89;
@@ -71,115 +69,65 @@ pub fn sha1_digest(data: &[u8]) -> [u8; 20] {
     out
 }
 
-/// Computes RFC 2104 HMAC-SHA1.
-pub fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
-    let mut key_block = [0u8; 64];
-    if key.len() > 64 {
-        let digest = sha1_digest(key);
-        key_block[..20].copy_from_slice(&digest);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut ipad_msg = Vec::with_capacity(64 + message.len());
-    for &b in &key_block {
-        ipad_msg.push(b ^ 0x36);
-    }
-    ipad_msg.extend_from_slice(message);
-    let inner = sha1_digest(&ipad_msg);
-
-    let mut opad_msg = [0u8; 64 + 20];
-    for (i, &b) in key_block.iter().enumerate() {
-        opad_msg[i] = b ^ 0x5c;
-    }
-    opad_msg[64..].copy_from_slice(&inner);
-    sha1_digest(&opad_msg)
-}
-
-/// Encodes bytes as unpadded uppercase RFC 4648 Base32.
-pub fn base32_encode(input: &[u8]) -> String {
-    if input.is_empty() {
-        return String::new();
-    }
-    let mut out = String::with_capacity((input.len() * 8).div_ceil(5));
-    let mut buffer: u16 = 0;
-    let mut bits: u8 = 0;
-    for &byte in input {
-        buffer = (buffer << 8) | u16::from(byte);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            let idx = ((buffer >> bits) & 0x1f) as usize;
-            out.push(BASE32_ALPHABET[idx] as char);
-        }
-    }
-    if bits > 0 {
-        let idx = ((buffer << (5 - bits)) & 0x1f) as usize;
-        out.push(BASE32_ALPHABET[idx] as char);
-    }
-    out
-}
-
-/// Decodes RFC 4648 Base32 (case-insensitive, ignoring spaces, hyphens, and `=` padding).
-pub fn base32_decode(input: &str) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(input.len() * 5 / 8);
-    let mut buffer: u32 = 0;
-    let mut bits: u8 = 0;
-    for ch in input.bytes() {
-        if ch == b'=' || ch == b' ' || ch == b'-' || ch == b'\t' || ch == b'\n' || ch == b'\r' {
-            continue;
-        }
-        let val = match ch.to_ascii_uppercase() {
-            b'A'..=b'Z' => ch.to_ascii_uppercase() - b'A',
-            b'2'..=b'7' => ch - b'2' + 26,
-            _ => return Err(anyhow!("Invalid Base32 character in TOTP secret.")),
-        };
-        buffer = (buffer << 5) | u32::from(val);
-        bits += 5;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buffer >> bits) & 0xff) as u8);
-        }
-    }
-    if out.is_empty() {
+fn parse_secret(secret_b32: &str) -> Result<Secret> {
+    let cleaned: String = secret_b32
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '=')
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    if cleaned.is_empty() {
         return Err(anyhow!("TOTP secret cannot be empty."));
     }
-    Ok(out)
+    Secret::try_from_base32(&cleaned).map_err(|err| anyhow!("Invalid Base32 TOTP secret: {err}"))
 }
 
-/// Generates a random 160-bit Base32-encoded TOTP secret (compatible with Google Authenticator / 1Password / Authy).
+fn build_totp(secret_b32: &str, account_name: Option<&str>) -> Result<Totp> {
+    let secret = parse_secret(secret_b32)?;
+    let mut builder = Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(TOTP_DIGITS)
+        .with_skew(1)
+        .with_step_duration(TOTP_PERIOD_SECS)
+        .with_secret(secret);
+    if let Some(account) = account_name {
+        builder = builder
+            .with_issuer(Some(TOTP_ISSUER))
+            .with_account_name(account);
+    }
+    builder
+        .build()
+        .map_err(|err| anyhow!("Could not construct TOTP instance: {err}"))
+}
+
+/// Generates a cryptographically random 160-bit Base32-encoded TOTP secret using `totp-rs`.
 pub fn generate_secret() -> Result<String> {
-    let mut bytes = [0u8; SECRET_BYTES];
-    getrandom::fill(&mut bytes).map_err(|err| anyhow!("TOTP RNG unavailable: {err}"))?;
-    Ok(base32_encode(&bytes))
+    Ok(Secret::generate().to_base32())
 }
 
-/// Builds a standard `otpauth://totp/...` provisioning URI.
-pub fn otpauth_uri(username: &str, secret: &str) -> String {
-    let encoded_user = encode_path_segment(username);
-    format!(
-        "otpauth://totp/Remote.rs:{encoded_user}?secret={secret}&issuer=Remote.rs&algorithm=SHA1&digits={TOTP_DIGITS}&period={TOTP_PERIOD_SECS}"
-    )
+/// Builds a standard `otpauth://totp/...` provisioning URI and PNG QR code `data:image/png;base64,...`
+/// using `totp-rs`.
+pub fn provisioning_material(username: &str, secret: &str) -> Result<(String, String)> {
+    let totp = build_totp(secret, Some(username))?;
+    let uri = totp
+        .to_url()
+        .map_err(|err| anyhow!("Could not build otpauth URI: {err}"))?;
+    let qr_b64 = totp
+        .to_qr_base64()
+        .map_err(|err| anyhow!("Could not render TOTP QR code: {err}"))?;
+    Ok((uri, format!("data:image/png;base64,{qr_b64}")))
 }
 
-/// Computes an RFC 4226 / RFC 6238 HOTP/TOTP numeric code with `digits` digits.
-pub fn totp_raw_code(secret_bytes: &[u8], counter: u64, digits: u32) -> String {
-    let mac = hmac_sha1(secret_bytes, &counter.to_be_bytes());
-    let offset = (mac[19] & 0x0f) as usize;
-    let binary = ((u32::from(mac[offset]) & 0x7f) << 24)
-        | (u32::from(mac[offset + 1]) << 16)
-        | (u32::from(mac[offset + 2]) << 8)
-        | u32::from(mac[offset + 3]);
-    let modulo = 10u32.pow(digits);
-    let code = binary % modulo;
-    format!("{code:0width$}", width = digits as usize)
+/// Builds a standard `otpauth://totp/...` provisioning URI using `totp-rs`.
+pub fn otpauth_uri(username: &str, secret: &str) -> Result<String> {
+    let totp = build_totp(secret, Some(username))?;
+    totp.to_url()
+        .map_err(|err| anyhow!("Could not build otpauth URI: {err}"))
 }
 
 /// Computes the 6-digit RFC 6238 TOTP code for a Base32 `secret` at `unix_secs`.
 pub fn code_at(secret: &str, unix_secs: u64) -> Result<String> {
-    let secret_bytes = base32_decode(secret)?;
-    let counter = unix_secs / TOTP_PERIOD_SECS;
-    Ok(totp_raw_code(&secret_bytes, counter, TOTP_DIGITS))
+    let totp = build_totp(secret, None)?;
+    Ok(totp.generate(unix_secs).to_string())
 }
 
 /// Verifies a 6-digit TOTP `code` against a Base32 `secret` within ±1 time step (±30s).
@@ -188,32 +136,22 @@ pub fn verify(secret: &str, code: &str, now_secs: u64) -> Result<bool> {
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '-')
         .collect();
-    if normalized.len() != TOTP_DIGITS as usize || !normalized.bytes().all(|b| b.is_ascii_digit()) {
+    if normalized.len() != usize::from(TOTP_DIGITS)
+        || !normalized.bytes().all(|b| b.is_ascii_digit())
+    {
         return Ok(false);
     }
-
-    let secret_bytes = base32_decode(secret)?;
-    let current_step = now_secs / TOTP_PERIOD_SECS;
-    let candidate = normalized.as_bytes();
-    let mut matched = false;
-
-    for offset in [-1i64, 0, 1] {
-        let Some(step) = current_step.checked_add_signed(offset) else {
-            continue;
-        };
-        let expected = totp_raw_code(&secret_bytes, step, TOTP_DIGITS);
-        if bool::from(expected.as_bytes().ct_eq(candidate)) {
-            matched = true;
-        }
-    }
-    Ok(matched)
+    let totp = build_totp(secret, None)?;
+    Ok(totp.check(&normalized, now_secs).is_some())
 }
 
 #[cfg(test)]
 mod tests {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use totp_rs::{Algorithm, Builder, Secret};
+
     use super::{
-        base32_decode, base32_encode, code_at, generate_secret, hmac_sha1, otpauth_uri,
-        sha1_digest, totp_raw_code, verify,
+        code_at, generate_secret, otpauth_uri, provisioning_material, sha1_digest, verify,
     };
 
     fn to_hex(bytes: &[u8]) -> String {
@@ -221,7 +159,7 @@ mod tests {
     }
 
     #[test]
-    fn sha1_and_hmac_sha1_rfc_vectors() {
+    fn sha1_rfc_and_websocket_accept_vectors() {
         assert_eq!(
             to_hex(&sha1_digest(b"abc")),
             "a9993e364706816aba3e25717850c26c9cd0d89d"
@@ -234,44 +172,40 @@ mod tests {
         );
         // RFC 6455 WebSocket accept vector
         let ws_key = b"dGhlIHNhbXBsZSBub25jZQ==258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-        let digest = sha1_digest(ws_key);
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        assert_eq!(STANDARD.encode(digest), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
-
-        // RFC 2202 HMAC-SHA1 test case 2
         assert_eq!(
-            to_hex(&hmac_sha1(b"Jefe", b"what do ya want for nothing?")),
-            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+            STANDARD.encode(sha1_digest(ws_key)),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
         );
-    }
-
-    #[test]
-    fn base32_round_trip_and_rfc_vectors() {
-        assert_eq!(base32_encode(b"foobar"), "MZXW6YTBOI");
-        assert_eq!(base32_decode("MZXW6YTBOI======").unwrap(), b"foobar");
-        assert_eq!(base32_decode("mzxw-6ytb oi").unwrap(), b"foobar");
-        assert!(base32_decode("INVALID!1890").is_err());
     }
 
     #[test]
     fn rfc6238_sha1_test_vectors_and_window_verify() {
         // RFC 6238 Appendix B ASCII test secret for SHA-1: "12345678901234567890"
         let raw_secret = b"12345678901234567890";
-        let b32_secret = base32_encode(raw_secret);
+        let secret = Secret::from(raw_secret.to_vec());
+        let b32_secret = secret.to_base32();
         assert_eq!(b32_secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
 
-        // 8-digit RFC 6238 test vectors
-        assert_eq!(totp_raw_code(raw_secret, 59 / 30, 8), "94287082");
-        assert_eq!(totp_raw_code(raw_secret, 1_111_111_109 / 30, 8), "07081804");
-        assert_eq!(totp_raw_code(raw_secret, 1_111_111_111 / 30, 8), "14050471");
-        assert_eq!(totp_raw_code(raw_secret, 1_234_567_890 / 30, 8), "89005924");
-        assert_eq!(totp_raw_code(raw_secret, 2_000_000_000 / 30, 8), "69279037");
+        // 8-digit RFC 6238 Appendix B test vectors via totp-rs
+        let totp8 = Builder::new()
+            .with_algorithm(Algorithm::SHA1)
+            .with_digits(8)
+            .with_skew(1)
+            .with_step_duration(30)
+            .with_secret(secret)
+            .build()
+            .unwrap();
+        assert_eq!(totp8.generate(59).to_string(), "94287082");
+        assert_eq!(totp8.generate(1_111_111_109).to_string(), "07081804");
+        assert_eq!(totp8.generate(1_111_111_111).to_string(), "14050471");
+        assert_eq!(totp8.generate(1_234_567_890).to_string(), "89005924");
+        assert_eq!(totp8.generate(2_000_000_000).to_string(), "69279037");
 
         // 6-digit TOTP verify within ±1 30s window
         let code_t0 = code_at(&b32_secret, 1_234_567_890).unwrap();
         assert_eq!(code_t0, "005924");
         assert!(verify(&b32_secret, &code_t0, 1_234_567_890).unwrap());
-        assert!(verify(&b32_secret, &code_t0, 1_234_567_890 + 30).unwrap());
+        assert!(verify(&b32_secret, "005-924", 1_234_567_890 + 30).unwrap());
         assert!(verify(&b32_secret, &code_t0, 1_234_567_890 - 30).unwrap());
         assert!(!verify(&b32_secret, &code_t0, 1_234_567_890 + 60).unwrap());
         assert!(!verify(&b32_secret, "000000", 1_234_567_890).unwrap());
@@ -279,12 +213,23 @@ mod tests {
     }
 
     #[test]
-    fn generates_secret_and_otpauth_uri() {
+    fn generates_secret_otpauth_uri_and_valid_png_qr_data_url() {
         let secret = generate_secret().unwrap();
         assert_eq!(secret.len(), 32);
-        let uri = otpauth_uri("alice@local", &secret);
-        assert!(uri.starts_with("otpauth://totp/Remote.rs:alice%40local?secret="));
+
+        let (uri, qr_data_url) = provisioning_material("alice@local", &secret).unwrap();
+        assert_eq!(uri, otpauth_uri("alice@local", &secret).unwrap());
+        assert!(uri.starts_with("otpauth://totp/Remote.rs:alice%40local?"));
         assert!(uri.contains(&format!("secret={secret}")));
         assert!(uri.contains("issuer=Remote.rs"));
+
+        let b64 = qr_data_url
+            .strip_prefix("data:image/png;base64,")
+            .expect("QR data URL must use PNG base64 prefix");
+        let png_bytes = STANDARD.decode(b64).expect("QR base64 must decode");
+        assert!(
+            png_bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+            "decoded QR payload must be a valid PNG image"
+        );
     }
 }

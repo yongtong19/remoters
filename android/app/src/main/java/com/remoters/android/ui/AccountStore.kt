@@ -3,6 +3,7 @@ package com.remoters.android.ui
 import android.content.Context
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.Base64
 
 class TotpRequiredException(message: String) : IllegalStateException(message)
 
@@ -49,7 +50,10 @@ data class AccountDevice(
     val allowFileTransfer: Boolean = true,
     val requireApproval: Boolean = false,
     val relayAvailable: Boolean = false,
-    val controlConnected: Boolean = false
+    val controlConnected: Boolean = false,
+    val irohEndpointId: String? = null,
+    val irohRelayUrl: String? = null,
+    val irohDirectAddrs: List<String> = emptyList()
 ) {
     val isShared: Boolean
         get() = accessRole.equals("shared", ignoreCase = true)
@@ -60,8 +64,11 @@ data class AccountDevice(
     val effectivePermission: String
         get() = sharedPermission ?: if (viewOnly) "view_only" else "control"
 
+    val hasIroh: Boolean
+        get() = !irohEndpointId.isNullOrBlank()
+
     val canConnect: Boolean
-        get() = online && sharing && (!hostAddress.isNullOrBlank() || relayAvailable)
+        get() = online && sharing && (!hostAddress.isNullOrBlank() || relayAvailable || hasIroh)
 }
 
 data class DeviceGroupSection(
@@ -81,8 +88,21 @@ data class UserSessionRecord(
 
 data class TotpSetupInfo(
     val secret: String,
-    val otpauthUri: String
+    val otpauthUri: String,
+    val qrCodeDataUrl: String? = null
 )
+
+fun decodeDataUrlBase64Bytes(dataUrl: String?): ByteArray? {
+    val raw = dataUrl?.trim() ?: return null
+    if (!raw.startsWith("data:image/", ignoreCase = true)) return null
+    val markerIdx = raw.indexOf(";base64,", ignoreCase = true)
+    if (markerIdx < 0) return null
+    val payload = raw.substring(markerIdx + ";base64,".length).filterNot { it.isWhitespace() }
+    if (payload.isEmpty()) return null
+    return runCatching { Base64.getDecoder().decode(payload) }
+        .getOrNull()
+        ?.takeIf { it.isNotEmpty() }
+}
 
 data class RegistrationInviteRecord(
     val id: String,
@@ -389,6 +409,19 @@ object JsonParsers {
             } else {
                 null
             }
+        val irohEndpointId = item.optNonBlankString("iroh_endpoint_id")
+        val irohRelayUrl = item.optNonBlankString("iroh_relay_url")
+        val irohDirectArr = item.optJSONArray("iroh_direct_addrs")
+        val irohDirectAddrs = if (irohDirectArr != null) {
+            buildList(irohDirectArr.length()) {
+                for (j in 0 until irohDirectArr.length()) {
+                    val addr = irohDirectArr.optString(j, "").trim()
+                    if (addr.isNotEmpty()) add(addr)
+                }
+            }
+        } else {
+            emptyList()
+        }
         return AccountDevice(
             deviceId = item.optString("device_id", ""),
             name = item.optString("name", "Device"),
@@ -409,8 +442,11 @@ object JsonParsers {
             sharedPermission = sharedPermission,
             allowFileTransfer = item.optBoolean("allow_file_transfer", true),
             requireApproval = item.optBoolean("require_approval", false),
-            relayAvailable = item.optBoolean("relay_available", false),
-            controlConnected = item.optBoolean("control_connected", false)
+            relayAvailable = item.optBoolean("relay_available", false) || !irohEndpointId.isNullOrBlank(),
+            controlConnected = item.optBoolean("control_connected", false),
+            irohEndpointId = irohEndpointId,
+            irohRelayUrl = irohRelayUrl,
+            irohDirectAddrs = irohDirectAddrs
         )
     }
 
@@ -526,7 +562,8 @@ object JsonParsers {
             }
             TotpSetupInfo(
                 secret = obj.getString("secret"),
-                otpauthUri = obj.getString("otpauth_uri")
+                otpauthUri = obj.getString("otpauth_uri"),
+                qrCodeDataUrl = obj.optNonBlankString("qr_code_data_url")
             )
         }
     }

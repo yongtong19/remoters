@@ -6,7 +6,6 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-use quinn::{Connection, RecvStream, SendStream};
 use tokio::{
     sync::{mpsc, watch},
     task::JoinSet,
@@ -21,6 +20,7 @@ use super::{
         MAX_RELATIVE_PATH_BYTES, ReceivedFile, SessionAuxiliary, sanitize_relative_path,
         unique_destination, validate_audio_params,
     },
+    conn::{QuicConnection, QuicReadExactError, QuicRecvStream, QuicSendStream},
     transport::{normal_close, normal_read_close},
 };
 
@@ -34,7 +34,7 @@ const AUX_FILE_CHUNK_SIZE: usize = 128 * 1024;
 
 #[derive(Clone)]
 pub struct AuxSender {
-    pub(super) connection: Connection,
+    pub(super) connection: QuicConnection,
     pub(super) cursor: Option<watch::Sender<Option<CursorUpdate>>>,
     pub(super) audio: Option<Arc<AudioSendQueue>>,
 }
@@ -189,10 +189,10 @@ pub(super) async fn recv_optional_aux(
 }
 
 pub(super) async fn cursor_send_loop(
-    connection: Connection,
+    connection: QuicConnection,
     mut cursor_rx: watch::Receiver<Option<CursorUpdate>>,
 ) -> Result<()> {
-    let mut stream: Option<(SendStream, RecvStream)> = None;
+    let mut stream: Option<(QuicSendStream, QuicRecvStream)> = None;
     loop {
         if cursor_rx.changed().await.is_err() {
             break;
@@ -218,12 +218,12 @@ pub(super) async fn cursor_send_loop(
     Ok(())
 }
 
-async fn read_cursor_update(recv: &mut RecvStream) -> Result<Option<CursorUpdate>> {
+async fn read_cursor_update(recv: &mut QuicRecvStream) -> Result<Option<CursorUpdate>> {
     let mut header = [0u8; 2];
     match recv.read_exact(&mut header).await {
         Ok(()) => {}
-        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(quinn::ReadExactError::ReadError(error)) if normal_read_close(&error) => {
+        Err(QuicReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(QuicReadExactError::ReadError(error)) if normal_read_close(&error) => {
             return Ok(None);
         }
         Err(error) => return Err(error.into()),
@@ -255,11 +255,11 @@ async fn read_cursor_update(recv: &mut RecvStream) -> Result<Option<CursorUpdate
 }
 
 pub(super) async fn audio_send_loop(
-    connection: Connection,
+    connection: QuicConnection,
     queue: Arc<AudioSendQueue>,
 ) -> Result<()> {
     let _guard = AudioQueueGuard(queue.clone());
-    let mut stream: Option<(SendStream, RecvStream)> = None;
+    let mut stream: Option<(QuicSendStream, QuicRecvStream)> = None;
     loop {
         let Some(frame) = queue.pop() else {
             queue.notify.notified().await;
@@ -279,12 +279,12 @@ pub(super) async fn audio_send_loop(
     }
 }
 
-async fn read_audio_frame(recv: &mut RecvStream) -> Result<Option<AudioFrame>> {
+async fn read_audio_frame(recv: &mut QuicRecvStream) -> Result<Option<AudioFrame>> {
     let mut header = [0u8; 8];
     match recv.read_exact(&mut header).await {
         Ok(()) => {}
-        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(quinn::ReadExactError::ReadError(error)) if normal_read_close(&error) => {
+        Err(QuicReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(QuicReadExactError::ReadError(error)) if normal_read_close(&error) => {
             return Ok(None);
         }
         Err(error) => return Err(error.into()),
@@ -308,7 +308,7 @@ async fn read_audio_frame(recv: &mut RecvStream) -> Result<Option<AudioFrame>> {
 }
 
 pub(super) async fn accept_aux_loop(
-    connection: Connection,
+    connection: QuicConnection,
     allow_incoming: bool,
     allow_cursor: bool,
     receive_dir: Option<PathBuf>,
@@ -345,8 +345,8 @@ pub(super) async fn accept_aux_loop(
 }
 
 async fn handle_aux_stream(
-    mut send: SendStream,
-    mut recv: RecvStream,
+    mut send: QuicSendStream,
+    mut recv: QuicRecvStream,
     allow_incoming: bool,
     allow_cursor: bool,
     receive_dir: Option<PathBuf>,

@@ -1248,6 +1248,7 @@ mod tests {
                     display_label: "Main".into(),
                     active_viewers: 1,
                     metrics: None,
+                    ..Default::default()
                 }),
             },
         );

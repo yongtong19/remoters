@@ -1,6 +1,8 @@
 package com.remoters.android.ui
 
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -38,6 +40,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInspectionMode
@@ -71,7 +76,8 @@ internal fun AccountTab(
     onSessionUpdated: (SavedAccountSession) -> Unit,
     onServerUrlChanged: (String) -> Unit,
     onSignOut: () -> Unit,
-    initialFormState: AuthFormState = AuthFormState()
+    initialFormState: AuthFormState = AuthFormState(),
+    initialTotpSetup: TotpSetupInfo? = null
 ) {
     val colors = LocalRemotersColors.current
     val context = LocalContext.current
@@ -95,7 +101,8 @@ internal fun AccountTab(
                     runCatching { NativeBridge.accountLogout(url, tok) }
                 }
                 onSignOut()
-            }
+            },
+            initialTotpSetup = initialTotpSetup
         )
         return
     }
@@ -277,7 +284,8 @@ internal fun AccountTab(
 private fun SignedInAccountContent(
     session: SavedAccountSession,
     onSessionUpdated: (SavedAccountSession) -> Unit,
-    onSignOut: () -> Unit
+    onSignOut: () -> Unit,
+    initialTotpSetup: TotpSetupInfo? = null
 ) {
     val colors = LocalRemotersColors.current
     val scope = rememberCoroutineScope()
@@ -443,7 +451,8 @@ private fun SignedInAccountContent(
         when (selectedSubTab) {
             AccountSubTab.Security -> SecuritySection(
                 session = session,
-                onSessionUpdated = onSessionUpdated
+                onSessionUpdated = onSessionUpdated,
+                initialTotpSetup = initialTotpSetup
             )
 
             AccountSubTab.Sessions -> SessionsSection(session = session)
@@ -456,14 +465,15 @@ private fun SignedInAccountContent(
 @Composable
 private fun SecuritySection(
     session: SavedAccountSession,
-    onSessionUpdated: (SavedAccountSession) -> Unit
+    onSessionUpdated: (SavedAccountSession) -> Unit,
+    initialTotpSetup: TotpSetupInfo? = null
 ) {
     val colors = LocalRemotersColors.current
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
-    var totpSetup by remember { mutableStateOf<TotpSetupInfo?>(null) }
+    var totpSetup by remember(initialTotpSetup) { mutableStateOf(initialTotpSetup) }
     var totpCode by remember { mutableStateOf("") }
     var disablePassword by remember { mutableStateOf("") }
     var totpBusy by remember { mutableStateOf(false) }
@@ -518,6 +528,44 @@ private fun SecuritySection(
                     )
                 } else {
                     val setup = totpSetup!!
+                    val qrBitmap = remember(setup.qrCodeDataUrl) {
+                        decodeDataUrlBase64Bytes(setup.qrCodeDataUrl)?.let { bytes ->
+                            runCatching {
+                                BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
+                            }.getOrNull()
+                        }
+                    }
+                    if (qrBitmap != null) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(184.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(Color.White)
+                                    .border(1.dp, colors.border, RoundedCornerShape(10.dp))
+                                    .padding(12.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Image(
+                                    bitmap = qrBitmap,
+                                    contentDescription = stringResource(R.string.section_2fa_title),
+                                    filterQuality = FilterQuality.None,
+                                    contentScale = ContentScale.Fit,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                            Text(
+                                text = stringResource(R.string.totp_scan_qr_hint),
+                                fontSize = 11.sp,
+                                color = colors.muted,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()

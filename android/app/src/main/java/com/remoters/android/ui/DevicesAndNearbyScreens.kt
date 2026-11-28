@@ -547,7 +547,15 @@ private fun buildTelemetryChips(device: AccountDevice): List<Pair<String, Boolea
     if (device.controlConnected) {
         chips.add(stringResource(R.string.badge_live) to true)
     }
-    if (device.relayAvailable) {
+    if (device.hasIroh) {
+        chips.add(
+            if (!device.irohRelayUrl.isNullOrBlank()) {
+                stringResource(R.string.badge_iroh_relay)
+            } else {
+                stringResource(R.string.badge_iroh_p2p)
+            } to true
+        )
+    } else if (device.relayAvailable) {
         chips.add(stringResource(R.string.badge_relay) to true)
     }
     if (device.requireApproval) {

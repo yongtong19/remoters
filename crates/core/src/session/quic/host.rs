@@ -10,10 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use quinn::{
-    Connection, Endpoint, RecvStream, SendDatagramError, SendStream,
-    crypto::rustls::QuicServerConfig,
-};
+use quinn::crypto::rustls::QuicServerConfig;
 use rustls::{
     crypto::ring::default_provider,
     pki_types::{CertificateDer, PrivateKeyDer},
@@ -30,6 +27,10 @@ use super::{
     aux_types::{
         AudioFrame, AudioSendQueue, ClipboardData, CursorUpdate, ReceivedFile, SessionAuxiliary,
     },
+    conn::{
+        QuicConnection, QuicEndpoint, QuicRecvStream, QuicSendDatagramError, QuicSendStream,
+        QuicWriteError,
+    },
     protocol::{
         BITRATE_REQUEST, DELAY_FEEDBACK, DELAY_FEEDBACK_SIZE, DisplayPreference, FEC_FEEDBACK,
         FEC_FEEDBACK_SIZE, FRAME_HEADER, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST,
@@ -41,17 +42,15 @@ use super::{
         ALPN, CLOSE_NORMAL, CLOSE_REJECTED, CONNECT_TIMEOUT, DATAGRAM_SEND_BUFFER_SIZE,
         FRAME_EXPIRED, MAX_PACING_TARGET_BPS, MIN_PACING_TARGET_BPS, MinRttTracker, PacketPacer,
         TransportStats, VIDEO_WRITE_TIMEOUT, datagram_backlog_limit_bytes,
-        default_target_bitrate_bps, endpoint, endpoint_with_abstract_socket, endpoint_with_socket,
-        normal_close, normal_read_close, transport,
+        default_target_bitrate_bps, endpoint, iroh_transport, normal_close, normal_read_close,
+        transport,
     },
 };
 use crate::{
     Input,
     network::{
         self, Pairing,
-        nat_relay::{
-            NegotiatedTransport, RelayConnectionConfig, TransportPath, negotiate_p2p_or_relay,
-        },
+        nat_relay::{IROH_ALPN, IrohHostConfig, TransportPath, build_iroh_endpoint},
     },
     session::{
         delay_cc::HostDelayState,
@@ -66,7 +65,7 @@ const HOST_INPUT_RELIABLE_RESERVE: usize = 32;
 const MAX_FRAME_PACING_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct SessionHost {
-    endpoint: Endpoint,
+    endpoint: QuicEndpoint,
     pairing: Pairing,
     certificate: CertificateDer<'static>,
     private_key: PrivateKeyDer<'static>,
@@ -74,8 +73,7 @@ pub struct SessionHost {
     view_only: bool,
     supports_rfi: bool,
     udp_video_enabled: bool,
-    allow_public_peers: bool,
-    transport_path: TransportPath,
+    iroh_relay_url: Option<String>,
 }
 
 impl SessionHost {
@@ -88,56 +86,54 @@ impl SessionHost {
         Self::bind_internal(address, None, view_only)
     }
 
-    /// Binds a host endpoint that attempts direct P2P UDP hole-punching and falls back
-    /// to an end-to-end encrypted `RelayFramedUdpSocket` over the configured UDP relay.
-    pub async fn bind_with_relay(
+    /// Binds an `iroh` host endpoint (MagicSock NAT traversal + UPnP + HTTPS 443 `iroh-relay`
+    /// fallback + seamless mid-session direct upgrade).
+    pub async fn bind_iroh(
         format: Format,
         view_only: bool,
-        relay_config: RelayConnectionConfig,
+        config: IrohHostConfig,
     ) -> Result<Self> {
         format.validate()?;
         let (pairing, certificate, private_key) = Pairing::identity()?;
-        Self::bind_relay_with_identity(
+        Self::bind_iroh_with_identity(
             pairing,
             certificate,
             private_key,
             Some(format),
             view_only,
             false,
-            relay_config,
+            config,
         )
         .await
     }
 
-    /// Dynamic-format variant of [`SessionHost::bind_with_relay`].
-    pub async fn bind_dynamic_with_relay(
-        view_only: bool,
-        relay_config: RelayConnectionConfig,
-    ) -> Result<Self> {
+    /// Dynamic-format variant of [`SessionHost::bind_iroh`].
+    pub async fn bind_dynamic_iroh(view_only: bool, config: IrohHostConfig) -> Result<Self> {
         let (pairing, certificate, private_key) = Pairing::identity()?;
-        Self::bind_relay_with_identity(
+        Self::bind_iroh_with_identity(
             pairing,
             certificate,
             private_key,
             None,
             view_only,
             false,
-            relay_config,
+            config,
         )
         .await
     }
 
-    /// Spawns a relay / NAT-traversed host listener that reuses this host's existing
-    /// pairing code, pinned TLS certificate, format, and policy flags.
-    pub async fn bind_relay_peer(&self, relay_config: RelayConnectionConfig) -> Result<Self> {
-        Self::bind_relay_with_identity(
+    /// Spawns an `iroh` host listener that reuses this host's existing pairing code,
+    /// format, and policy flags so remote NAT-traversed viewers authenticate against
+    /// the same pairing code as LAN viewers.
+    pub async fn bind_iroh_peer(&self, config: IrohHostConfig) -> Result<Self> {
+        Self::bind_iroh_with_identity(
             self.pairing.clone(),
             self.certificate.clone(),
             self.private_key.clone_key(),
             self.format,
             self.view_only,
             self.supports_rfi,
-            relay_config,
+            config,
         )
         .await
     }
@@ -152,8 +148,81 @@ impl SessionHost {
         self
     }
 
+    /// Returns this host's `iroh::EndpointId` string if bound on `iroh`.
+    pub fn iroh_endpoint_id(&self) -> Option<String> {
+        match &self.endpoint {
+            QuicEndpoint::Iroh(ep) => Some(ep.id().to_string()),
+            QuicEndpoint::Direct(_) => None,
+        }
+    }
+
+    /// Returns the configured/active `iroh` relay URL if bound on `iroh`.
+    pub fn iroh_relay_url(&self) -> Option<String> {
+        match &self.endpoint {
+            QuicEndpoint::Iroh(ep) => ep
+                .addr()
+                .relay_urls()
+                .next()
+                .map(|u| u.to_string())
+                .or_else(|| self.iroh_relay_url.clone()),
+            QuicEndpoint::Direct(_) => None,
+        }
+    }
+
+    /// Returns local direct IP socket addresses bound by the `iroh` endpoint.
+    pub fn iroh_direct_addrs(&self) -> Vec<SocketAddr> {
+        match &self.endpoint {
+            QuicEndpoint::Iroh(ep) => {
+                let mut addrs: Vec<SocketAddr> = ep
+                    .addr()
+                    .ip_addrs()
+                    .copied()
+                    .filter(|addr| !addr.ip().is_unspecified() && addr.port() != 0)
+                    .collect();
+                if addrs.is_empty() {
+                    for sock in ep.bound_sockets() {
+                        if sock.port() == 0 {
+                            continue;
+                        }
+                        let dialable = match sock {
+                            SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
+                                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, v4.port()))
+                            }
+                            SocketAddr::V6(v6) if v6.ip().is_unspecified() => SocketAddr::V6(
+                                std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, v6.port(), 0, 0),
+                            ),
+                            other => other,
+                        };
+                        if !addrs.contains(&dialable) {
+                            addrs.push(dialable);
+                        }
+                    }
+                }
+                addrs
+            }
+            QuicEndpoint::Direct(_) => Vec::new(),
+        }
+    }
+
+    /// Waits briefly for the `iroh` endpoint to connect to its home relay (no-op for LAN).
+    pub async fn iroh_online(&self) {
+        if let QuicEndpoint::Iroh(ep) = &self.endpoint {
+            let _ = timeout(Duration::from_secs(3), ep.online()).await;
+        }
+    }
+
     pub fn transport_path(&self) -> TransportPath {
-        self.transport_path
+        match &self.endpoint {
+            QuicEndpoint::Direct(ep) => TransportPath::Direct(
+                ep.local_addr()
+                    .unwrap_or_else(|_| SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))),
+            ),
+            QuicEndpoint::Iroh(ep) => TransportPath::Iroh {
+                endpoint_id: ep.id().to_string(),
+                relay_url: self.iroh_relay_url(),
+                is_direct: false,
+            },
+        }
     }
 
     fn build_server_config(
@@ -183,10 +252,9 @@ impl SessionHost {
         );
         let (pairing, certificate, key) = Pairing::identity()?;
         let config = Self::build_server_config(certificate.clone(), key.clone_key())?;
-        let endpoint = endpoint(Some(config), address)?;
-        let local_addr = endpoint.local_addr()?;
+        let ep = endpoint(Some(config), address)?;
         Ok(Self {
-            endpoint,
+            endpoint: QuicEndpoint::Direct(ep),
             pairing,
             certificate,
             private_key: key,
@@ -194,66 +262,55 @@ impl SessionHost {
             view_only,
             supports_rfi: false,
             udp_video_enabled: true,
-            allow_public_peers: false,
-            transport_path: TransportPath::Direct(local_addr),
+            iroh_relay_url: None,
         })
     }
 
-    async fn bind_relay_with_identity(
+    async fn bind_iroh_with_identity(
         pairing: Pairing,
         certificate: CertificateDer<'static>,
         private_key: PrivateKeyDer<'static>,
         format: Option<Format>,
         view_only: bool,
         supports_rfi: bool,
-        mut relay_config: RelayConnectionConfig,
+        config: IrohHostConfig,
     ) -> Result<Self> {
-        if relay_config.punch_shared_secret.is_none() {
-            relay_config.punch_shared_secret = Some(pairing.secret().to_vec());
-        }
-        let negotiated = negotiate_p2p_or_relay(&relay_config).await?;
-        let server_config =
-            Self::build_server_config(certificate.clone(), private_key.clone_key())?;
-        let (endpoint, transport_path, udp_video_enabled) = match negotiated {
-            NegotiatedTransport::Direct {
-                socket, peer_addr, ..
-            } => (
-                endpoint_with_socket(Some(server_config), socket)?,
-                TransportPath::Direct(peer_addr),
-                false,
-            ),
-            NegotiatedTransport::Relayed {
-                socket,
-                relay_addr,
-                virtual_peer_addr,
-                ..
-            } => (
-                endpoint_with_abstract_socket(Some(server_config), socket)?,
-                TransportPath::Relayed {
-                    relay_addr,
-                    virtual_peer_addr,
-                },
-                false,
-            ),
-        };
+        let ep = build_iroh_endpoint(
+            config.relay_url.as_deref(),
+            config.use_n0_defaults,
+            vec![IROH_ALPN.to_vec()],
+            config.secret_key_bytes,
+            iroh_transport(true),
+            config.force_relay_only,
+        )
+        .await?;
         Ok(Self {
-            endpoint,
+            endpoint: QuicEndpoint::Iroh(ep),
             pairing,
             certificate,
             private_key,
             format,
             view_only,
             supports_rfi,
-            udp_video_enabled,
-            allow_public_peers: true,
-            transport_path,
+            udp_video_enabled: false,
+            iroh_relay_url: config.relay_url,
         })
     }
 
     pub fn address(&self) -> Result<SocketAddrV4> {
-        match self.endpoint.local_addr()? {
-            SocketAddr::V4(address) => Ok(address),
-            _ => bail!("Expected an IPv4 QUIC endpoint."),
+        match &self.endpoint {
+            QuicEndpoint::Direct(ep) => match ep.local_addr()? {
+                SocketAddr::V4(address) => Ok(address),
+                _ => bail!("Expected an IPv4 QUIC endpoint."),
+            },
+            QuicEndpoint::Iroh(ep) => ep
+                .bound_sockets()
+                .into_iter()
+                .find_map(|addr| match addr {
+                    SocketAddr::V4(v4) => Some(v4),
+                    SocketAddr::V6(_) => None,
+                })
+                .context("No IPv4 socket bound on iroh endpoint."),
         }
     }
 
@@ -262,23 +319,34 @@ impl SessionHost {
     }
 
     pub async fn accept_pending(&self) -> Result<PendingHostSession> {
-        let local_ip = match self.endpoint.local_addr()? {
-            SocketAddr::V4(address) => *address.ip(),
-            SocketAddr::V6(_) => Ipv4Addr::LOCALHOST,
+        let (connection, local_ip, iroh_endpoint) = match &self.endpoint {
+            QuicEndpoint::Direct(ep) => {
+                let local_ip = match ep.local_addr()? {
+                    SocketAddr::V4(address) => *address.ip(),
+                    SocketAddr::V6(_) => Ipv4Addr::LOCALHOST,
+                };
+                let incoming = ep.accept().await.context("QUIC listener closed.")?;
+                if !network::is_allowed_peer(incoming.remote_address()) {
+                    incoming.refuse();
+                    bail!(
+                        "The QUIC peer must use a private, shared VPN, link-local, or loopback IPv4 address."
+                    );
+                }
+                let raw = timeout(CONNECT_TIMEOUT, incoming).await??;
+                (QuicConnection::Direct(raw), local_ip, None)
+            }
+            QuicEndpoint::Iroh(ep) => {
+                let incoming = ep.accept().await.context("iroh listener closed.")?;
+                let raw = timeout(CONNECT_TIMEOUT, incoming).await??;
+                (
+                    QuicConnection::Iroh(raw),
+                    Ipv4Addr::LOCALHOST,
+                    Some(ep.clone()),
+                )
+            }
         };
-        let incoming = self
-            .endpoint
-            .accept()
-            .await
-            .context("QUIC listener closed.")?;
-        if !self.allow_public_peers && !network::is_allowed_peer(incoming.remote_address()) {
-            incoming.refuse();
-            bail!(
-                "The QUIC peer must use a private, shared VPN, link-local, or loopback IPv4 address."
-            );
-        }
-        let (connection, reply, control, stream_preference) = timeout(CONNECT_TIMEOUT, async {
-            let connection = incoming.await?;
+
+        let (reply, control, stream_preference) = timeout(CONNECT_TIMEOUT, async {
             let setup = async {
                 let (reply, mut control) = connection.accept_bi().await?;
                 let mut hello = [0; HELLO_SIZE];
@@ -292,9 +360,7 @@ impl SessionHost {
                 Ok::<_, anyhow::Error>((reply, control, stream_preference))
             };
             match setup.await {
-                Ok((reply, control, stream_preference)) => {
-                    Ok((connection, reply, control, stream_preference))
-                }
+                Ok(parts) => Ok(parts),
                 Err(error) => {
                     connection.close(CLOSE_REJECTED, b"pairing rejected");
                     Err(error)
@@ -302,8 +368,10 @@ impl SessionHost {
             }
         })
         .await??;
+
         Ok(PendingHostSession {
             connection,
+            iroh_endpoint,
             local_ip,
             reply: Some(reply),
             control: Some(control),
@@ -327,10 +395,11 @@ impl SessionHost {
 }
 
 pub struct PendingHostSession {
-    connection: Connection,
+    connection: QuicConnection,
+    iroh_endpoint: Option<iroh::Endpoint>,
     local_ip: Ipv4Addr,
-    reply: Option<SendStream>,
-    control: Option<RecvStream>,
+    reply: Option<QuicSendStream>,
+    control: Option<QuicRecvStream>,
     stream_preference: StreamPreference,
     view_only: bool,
     supports_rfi: bool,
@@ -343,6 +412,10 @@ pub struct PendingHostSession {
 impl PendingHostSession {
     pub fn peer_address(&self) -> SocketAddr {
         self.connection.remote_address()
+    }
+
+    pub fn peer_iroh_endpoint_id(&self) -> Option<String> {
+        self.connection.remote_iroh_endpoint_id()
     }
 
     pub fn display_preference(&self) -> Option<DisplayPreference> {
@@ -549,6 +622,7 @@ impl PendingHostSession {
         ));
         let guard = Arc::new(HostConnectionGuard {
             connection: self.connection.clone(),
+            _iroh_endpoint: self.iroh_endpoint.take(),
         });
         Ok(HostSession {
             video: HostVideoSender {
@@ -608,7 +682,8 @@ enum ControlInput {
 }
 
 struct HostConnectionGuard {
-    connection: Connection,
+    connection: QuicConnection,
+    _iroh_endpoint: Option<iroh::Endpoint>,
 }
 
 impl Drop for HostConnectionGuard {
@@ -711,7 +786,7 @@ enum DatagramSendOutcome {
 
 pub struct HostVideoSender {
     _guard: Arc<HostConnectionGuard>,
-    pub(super) connection: Connection,
+    pub(super) connection: QuicConnection,
     pub(super) udp_video: Option<HostUdpVideoChannel>,
     requests: mpsc::Sender<()>,
     cursor: watch::Sender<Option<CursorUpdate>>,
@@ -942,11 +1017,11 @@ impl HostVideoSender {
         match send_res {
             Ok(()) => Ok(DatagramSendOutcome::Sent),
             Err(
-                SendDatagramError::TooLarge
-                | SendDatagramError::Disabled
-                | SendDatagramError::UnsupportedByPeer,
+                QuicSendDatagramError::TooLarge
+                | QuicSendDatagramError::Disabled
+                | QuicSendDatagramError::UnsupportedByPeer,
             ) => Ok(DatagramSendOutcome::FallbackToStream),
-            Err(SendDatagramError::ConnectionLost(error)) => Err(error.into()),
+            Err(QuicSendDatagramError::ConnectionLost(error)) => Err(error.into()),
         }
     }
 
@@ -1131,7 +1206,7 @@ impl HostVideoSender {
         })
         .await;
         if result.is_err() {
-            let _ = stream.reset(FRAME_EXPIRED);
+            stream.reset(FRAME_EXPIRED);
         }
         match result {
             Ok(Ok(())) => {
@@ -1139,8 +1214,9 @@ impl HostVideoSender {
                 Ok(true)
             }
             Ok(Err(error))
-                if matches!(error.downcast_ref::<quinn::WriteError>(),
-                    Some(quinn::WriteError::Stopped(code)) if *code == FRAME_EXPIRED) =>
+                if error
+                    .downcast_ref::<QuicWriteError>()
+                    .is_some_and(QuicWriteError::is_frame_expired) =>
             {
                 self.telemetry
                     .dropped_frames
@@ -1358,8 +1434,8 @@ fn try_send_move(input: &mpsc::Sender<ControlInput>, event: Input) -> bool {
 }
 
 async fn read_input(
-    connection: Connection,
-    mut control: RecvStream,
+    connection: QuicConnection,
+    mut control: QuicRecvStream,
     view_only: bool,
     input: mpsc::Sender<ControlInput>,
     feedback: mpsc::Sender<()>,

@@ -61,6 +61,7 @@ interface HomeWorkspaceProps {
   serverMode: boolean;
   registrationMode: string;
   relayEnabled: boolean;
+  relayMode: string;
   relayAddr: string | null;
   section: HomeSection;
   selectedDeviceId: string | null;
@@ -163,6 +164,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   serverMode,
   registrationMode,
   relayEnabled,
+  relayMode,
   relayAddr,
   section,
   selectedDeviceId,
@@ -187,6 +189,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
 }) => {
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [copiedAddr, setCopiedAddr] = useState(false);
+  const [copiedIroh, setCopiedIroh] = useState(false);
   const [statusFilter, setStatusFilter] = useState<'all' | 'online'>('all');
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [wolTargetDevice, setWolTargetDevice] = useState<DeviceRecord | null>(null);
@@ -202,6 +205,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
 
   useEffect(() => {
     setCopiedAddr(false);
+    setCopiedIroh(false);
     setCmdNotice(null);
     setActiveModal(null);
   }, [selectedDeviceId]);
@@ -229,6 +233,22 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
         window.setTimeout(() => setCopiedAddr(false), 1500);
       })
       .catch(() => {});
+  };
+
+  const handleCopyIrohId = (endpointId: string) => {
+    navigator.clipboard
+      ?.writeText(endpointId)
+      .then(() => {
+        setCopiedIroh(true);
+        window.setTimeout(() => setCopiedIroh(false), 1500);
+      })
+      .catch(() => {});
+  };
+
+  const shortenEndpointId = (id: string) => {
+    const clean = id.trim();
+    if (clean.length <= 20) return clean;
+    return `${clean.slice(0, 10)}…${clean.slice(-8)}`;
   };
 
   const handleRunCommand = async (
@@ -328,13 +348,26 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     if (d.control_connected) {
       chips.push({ key: 'ctrl', label: t('badgeLiveControl'), cls: 'online' });
     }
-    if (relayEnabled && !compact) {
+    const hasIrohEndpoint = Boolean(d.iroh_endpoint_id && d.iroh_endpoint_id.trim());
+    const effectiveRelayUrl = (d.iroh_relay_url || relayAddr || '').trim();
+    const isIrohRelay = relayMode === 'iroh' || hasIrohEndpoint || Boolean(d.iroh_relay_url);
+    if (hasIrohEndpoint) {
       chips.push({
-        key: 'relay',
-        label: relayAddr ? `${t('badgeRelayReady')} · ${relayAddr}` : t('badgeRelayReady'),
+        key: 'iroh-p2p',
+        label: t('badgeIrohP2p'),
+        cls: d.online ? 'online' : '',
       });
-    } else if (relayEnabled && compact && d.online) {
-      chips.push({ key: 'relay', label: t('badgeRelayReady') });
+    }
+    if (relayEnabled || Boolean(d.iroh_relay_url)) {
+      const relayLabel = isIrohRelay ? t('badgeIrohRelay') : t('badgeRelayReady');
+      if (!compact) {
+        chips.push({
+          key: 'relay',
+          label: effectiveRelayUrl ? `${relayLabel} · ${effectiveRelayUrl}` : relayLabel,
+        });
+      } else if (d.online) {
+        chips.push({ key: 'relay', label: relayLabel });
+      }
     }
 
     return (
@@ -833,6 +866,21 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                     </>
                   ) : null}
                 </div>
+              )}
+
+              {dev.iroh_endpoint_id && dev.iroh_endpoint_id.trim() && (
+                <button
+                  type="button"
+                  className={`detail-meta-btn ${copiedIroh ? 'copied' : ''}`}
+                  title={dev.iroh_endpoint_id}
+                  onClick={() => handleCopyIrohId(dev.iroh_endpoint_id!)}
+                >
+                  <span>
+                    {t('irohEndpointLabel')} ·{' '}
+                    <span className="mono">{shortenEndpointId(dev.iroh_endpoint_id)}</span>
+                  </span>
+                  {copiedIroh && <span className="detail-copied">{t('debugCopied')}</span>}
+                </button>
               )}
 
               {dev.sharing && (

@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use quinn::{Connection, Endpoint, RecvStream, SendStream, crypto::rustls::QuicClientConfig};
+use quinn::crypto::rustls::QuicClientConfig;
 use rustls::crypto::ring::default_provider;
 use tokio::{
     sync::{Mutex, mpsc},
@@ -20,6 +20,10 @@ use tokio::{
 use super::{
     aux::{AuxSender, accept_aux_loop},
     aux_types::{AudioFrame, SessionAuxiliary, VIEWER_AUDIO_CHANNEL_CAPACITY},
+    conn::{
+        QuicConnection, QuicEndpoint, QuicReadExactError, QuicReadToEndError, QuicRecvStream,
+        QuicSendStream,
+    },
     protocol::{
         BITRATE_REQUEST, DisplayPreference, FRAME_HEADER, FecFeedbackReport, HELLO_SIZE,
         INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST, RFI_STREAM_LATENCY_FLAG, StreamPreference,
@@ -28,17 +32,15 @@ use super::{
     },
     transport::{
         ALPN, CLOSE_NORMAL, CONNECT_TIMEOUT, FRAME_EXPIRED, FRAME_TIMEOUT, MAX_VIDEO_STREAMS,
-        MinRttTracker, REORDER_TIMEOUT, TransportStats, endpoint, endpoint_with_abstract_socket,
-        endpoint_with_socket, normal_close, normal_read_close, transport, write_control,
+        MinRttTracker, REORDER_TIMEOUT, TransportStats, endpoint, iroh_transport, normal_close,
+        normal_read_close, transport, write_control,
     },
 };
 use crate::{
     Input,
     network::{
         self, Pairing,
-        nat_relay::{
-            NegotiatedTransport, RelayConnectionConfig, TransportPath, negotiate_p2p_or_relay,
-        },
+        nat_relay::{IrohConnectConfig, IROH_ALPN, TransportPath, build_iroh_endpoint},
     },
     session::{
         delay_cc::{DelayFeedback, DelayGradientEstimator},
@@ -96,9 +98,9 @@ enum ViewerFeedback {
 }
 
 pub struct ViewerSession {
-    _endpoint: Endpoint,
-    pub(super) connection: Connection,
-    pub(super) control: Arc<Mutex<SendStream>>,
+    _endpoint: QuicEndpoint,
+    pub(super) connection: QuicConnection,
+    pub(super) control: Arc<Mutex<QuicSendStream>>,
     telemetry: Arc<ViewerTransportTelemetry>,
     frames: mpsc::Receiver<ReceivedFrame>,
     aux: Option<mpsc::Receiver<SessionAuxiliary>>,
@@ -111,7 +113,6 @@ pub struct ViewerSession {
     supports_rfi: bool,
     input_epoch: u64,
     movement: u64,
-    transport_path: TransportPath,
 }
 
 const DIRECT_FALLBACK_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -145,17 +146,17 @@ impl ViewerSession {
         Self::connect_direct_with_timeout(address, pairing, preference, CONNECT_TIMEOUT).await
     }
 
-    /// Attempts direct LAN/VPN QUIC connections first; if all direct candidates fail and
-    /// `relay_config` is provided, negotiates simultaneous UDP hole-punching and falls back
-    /// seamlessly to an end-to-end encrypted `RelayFramedUdpSocket` QUIC connection.
-    pub async fn connect_with_relay_fallback(
+    /// Attempts direct LAN/VPN QUIC connections first; if all direct candidates fail (or none
+    /// are provided) and `iroh_config` is supplied, connects via `iroh` (MagicSock NAT
+    /// traversal + UPnP + HTTPS 443 `iroh-relay` fallback + seamless mid-session direct upgrade).
+    pub async fn connect_with_iroh_fallback(
         direct_candidates: &[SocketAddrV4],
         pairing: Pairing,
         preference: StreamPreference,
-        relay_config: Option<RelayConnectionConfig>,
+        iroh_config: Option<IrohConnectConfig>,
     ) -> Result<Self> {
         let mut last_error = None;
-        let direct_timeout = if relay_config.is_some() {
+        let direct_timeout = if iroh_config.is_some() {
             DIRECT_FALLBACK_PROBE_TIMEOUT
         } else {
             CONNECT_TIMEOUT
@@ -174,51 +175,27 @@ impl ViewerSession {
             }
         }
 
-        let Some(mut relay_config) = relay_config else {
+        let Some(iroh_config) = iroh_config else {
             return Err(last_error.unwrap_or_else(|| {
-                anyhow::anyhow!("No direct address or relay configuration provided.")
+                anyhow::anyhow!("No direct address or iroh relay configuration provided.")
             }));
         };
-        if relay_config.punch_shared_secret.is_none() {
-            relay_config.punch_shared_secret = Some(pairing.secret().to_vec());
-        }
-        let negotiated = negotiate_p2p_or_relay(&relay_config).await?;
-        let (endpoint, target_addr, transport_path) = match negotiated {
-            NegotiatedTransport::Direct {
-                socket, peer_addr, ..
-            } => (
-                endpoint_with_socket(None, socket)?,
-                peer_addr,
-                TransportPath::Direct(peer_addr),
-            ),
-            NegotiatedTransport::Relayed {
-                socket,
-                relay_addr,
-                virtual_peer_addr,
-                ..
-            } => (
-                endpoint_with_abstract_socket(None, socket)?,
-                virtual_peer_addr,
-                TransportPath::Relayed {
-                    relay_addr,
-                    virtual_peer_addr,
-                },
-            ),
-        };
-        Self::finish_connect(
-            endpoint,
-            target_addr,
-            None,
-            pairing,
-            preference,
-            CONNECT_TIMEOUT,
-            transport_path,
-        )
-        .await
+        Self::connect_iroh(iroh_config, pairing, preference).await
     }
 
+    /// Alias for [`ViewerSession::connect_with_iroh_fallback`].
+    pub async fn connect_with_relay_fallback(
+        direct_candidates: &[SocketAddrV4],
+        pairing: Pairing,
+        preference: StreamPreference,
+        iroh_config: Option<IrohConnectConfig>,
+    ) -> Result<Self> {
+        Self::connect_with_iroh_fallback(direct_candidates, pairing, preference, iroh_config).await
+    }
+
+    /// Returns the live transport path (direct LAN/VPN `quinn`, or `iroh` direct P2P vs relayed).
     pub fn transport_path(&self) -> TransportPath {
-        self.transport_path
+        self.connection.transport_path()
     }
 
     async fn connect_direct_with_timeout(
@@ -227,30 +204,9 @@ impl ViewerSession {
         preference: StreamPreference,
         connect_timeout: Duration,
     ) -> Result<Self> {
-        let local = network::local_route(address)?;
-        let endpoint = endpoint(None, SocketAddrV4::new(local, 0))?;
-        Self::finish_connect(
-            endpoint,
-            address.into(),
-            Some((local, *address.ip())),
-            pairing,
-            preference,
-            connect_timeout,
-            TransportPath::Direct(address.into()),
-        )
-        .await
-    }
-
-    async fn finish_connect(
-        mut endpoint: Endpoint,
-        target_addr: SocketAddr,
-        direct_udp_route: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
-        pairing: Pairing,
-        preference: StreamPreference,
-        connect_timeout: Duration,
-        transport_path: TransportPath,
-    ) -> Result<Self> {
         let encoded_preference = preference.encode()?;
+        let local = network::local_route(address)?;
+        let mut ep = endpoint(None, SocketAddrV4::new(local, 0))?;
         let provider = Arc::new(default_provider());
         let mut tls = rustls::ClientConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -260,40 +216,86 @@ impl ViewerSession {
         tls.alpn_protocols = vec![ALPN.to_vec()];
         let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
         config.transport_config(transport(false));
-        endpoint.set_default_client_config(config);
+        ep.set_default_client_config(config);
         let (connection, control, format, can_control, udp_offer) =
             timeout(connect_timeout, async {
-                let connection = endpoint
-                    .connect(target_addr, "lan-remote.local")?
-                    .await?;
-                let (mut control, mut reply) = connection.open_bi().await?;
-                control.set_priority(10)?;
-                let mut hello = [0; HELLO_SIZE];
-                hello[..24].copy_from_slice(pairing.secret());
-                hello[24..].copy_from_slice(&encoded_preference);
-                control.write_all(&hello).await?;
-                let mut metadata = [0; 9];
-                reply
-                    .read_exact(&mut metadata)
-                    .await
-                    .map_err(|error| match error {
-                        quinn::ReadExactError::ReadError(quinn::ReadError::ConnectionLost(
-                            quinn::ConnectionError::ApplicationClosed(ref close),
-                        )) if !close.reason.is_empty() => {
-                            anyhow::anyhow!(
-                                "QUIC pairing was not accepted: {}",
-                                String::from_utf8_lossy(&close.reason)
-                            )
-                        }
-                        other => {
-                            anyhow::Error::new(other).context("QUIC pairing was not accepted.")
-                        }
-                    })?;
-                let (format, can_control) = parse_format(metadata)?;
-                let udp_offer = read_optional_udp_offer(&mut reply).await?;
+                let raw_conn = ep.connect(address.into(), "lan-remote.local")?.await?;
+                let connection = QuicConnection::Direct(raw_conn);
+                let (control, format, can_control, udp_offer) =
+                    complete_viewer_handshake(&connection, &pairing, encoded_preference).await?;
                 Ok::<_, anyhow::Error>((connection, control, format, can_control, udp_offer))
             })
             .await??;
+        Self::spawn_session(
+            QuicEndpoint::Direct(ep),
+            connection,
+            control,
+            format,
+            can_control,
+            udp_offer,
+            Some((local, *address.ip())),
+        )
+    }
+
+    async fn connect_iroh(
+        iroh_config: IrohConnectConfig,
+        pairing: Pairing,
+        preference: StreamPreference,
+    ) -> Result<Self> {
+        let encoded_preference = preference.encode()?;
+        let target_addr = iroh_config.to_endpoint_addr()?;
+        let connect_timeout = iroh_config.connect_timeout;
+        let ep = build_iroh_endpoint(
+            iroh_config.relay_url.as_deref(),
+            iroh_config.use_n0_defaults,
+            Vec::new(),
+            None,
+            iroh_transport(false),
+            iroh_config.force_relay_only,
+        )
+        .await?;
+        if iroh_config.relay_url.is_some() || iroh_config.use_n0_defaults {
+            let _ = timeout(Duration::from_secs(3), ep.online()).await;
+        }
+        let outcome = timeout(connect_timeout, async {
+            let raw_conn = ep.connect(target_addr, IROH_ALPN).await?;
+            let connection = QuicConnection::Iroh(raw_conn);
+            let (control, format, can_control, udp_offer) =
+                complete_viewer_handshake(&connection, &pairing, encoded_preference).await?;
+            Ok::<_, anyhow::Error>((connection, control, format, can_control, udp_offer))
+        })
+        .await;
+        let (connection, control, format, can_control, udp_offer) = match outcome {
+            Ok(Ok(parts)) => parts,
+            Ok(Err(error)) => {
+                ep.close().await;
+                return Err(error);
+            }
+            Err(elapsed) => {
+                ep.close().await;
+                return Err(elapsed.into());
+            }
+        };
+        Self::spawn_session(
+            QuicEndpoint::Iroh(ep),
+            connection,
+            control,
+            format,
+            can_control,
+            udp_offer,
+            None,
+        )
+    }
+
+    fn spawn_session(
+        endpoint: QuicEndpoint,
+        connection: QuicConnection,
+        control: QuicSendStream,
+        format: Format,
+        can_control: bool,
+        udp_offer: Option<UdpVideoOffer>,
+        direct_udp_route: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
+    ) -> Result<Self> {
         let supports_rfi = udp_offer.is_some_and(|offer| offer.supports_rfi);
         let udp_video = direct_udp_route.and_then(|(local, remote)| {
             udp_offer
@@ -340,7 +342,6 @@ impl ViewerSession {
             supports_rfi,
             input_epoch: 0,
             movement: 0,
-            transport_path,
         })
     }
 
@@ -470,7 +471,11 @@ impl ViewerSession {
 
     pub async fn disconnect(self) {
         self.connection.close(CLOSE_NORMAL, b"viewer disconnected");
-        let _ = timeout(Duration::from_millis(25), self._endpoint.wait_idle()).await;
+        let _ = timeout(
+            Duration::from_millis(250),
+            self._endpoint.wait_idle_or_close(),
+        )
+        .await;
     }
 
     pub async fn recv(&mut self) -> Result<Option<ReceivedFrame>> {
@@ -507,11 +512,44 @@ struct Picture {
     bytes: Vec<u8>,
 }
 
-async fn read_optional_udp_offer(reply: &mut RecvStream) -> Result<Option<UdpVideoOffer>> {
+async fn complete_viewer_handshake(
+    connection: &QuicConnection,
+    pairing: &Pairing,
+    encoded_preference: [u8; 13],
+) -> Result<(QuicSendStream, Format, bool, Option<UdpVideoOffer>)> {
+    let (mut control, mut reply) = connection.open_bi().await?;
+    control.set_priority(10)?;
+    let mut hello = [0; HELLO_SIZE];
+    hello[..24].copy_from_slice(pairing.secret());
+    hello[24..].copy_from_slice(&encoded_preference);
+    control.write_all(&hello).await?;
+    let mut metadata = [0; 9];
+    reply
+        .read_exact(&mut metadata)
+        .await
+        .map_err(|error| match error {
+            QuicReadExactError::ReadError(ref read_err) => {
+                if let Some(reason) = read_err.application_close_reason() {
+                    anyhow::anyhow!(
+                        "QUIC pairing was not accepted: {}",
+                        String::from_utf8_lossy(reason)
+                    )
+                } else {
+                    anyhow::Error::new(error).context("QUIC pairing was not accepted.")
+                }
+            }
+            other => anyhow::Error::new(other).context("QUIC pairing was not accepted."),
+        })?;
+    let (format, can_control) = parse_format(metadata)?;
+    let udp_offer = read_optional_udp_offer(&mut reply).await?;
+    Ok((control, format, can_control, udp_offer))
+}
+
+async fn read_optional_udp_offer(reply: &mut QuicRecvStream) -> Result<Option<UdpVideoOffer>> {
     let mut tag = [0u8; 1];
     match reply.read_exact(&mut tag).await {
         Ok(()) => {}
-        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(QuicReadExactError::FinishedEarly(0)) => return Ok(None),
         Err(error) => return Err(error.into()),
     }
     if tag[0] != UDP_VIDEO_OFFER_MAGIC {
@@ -533,7 +571,7 @@ async fn recv_optional_udp(
     }
 }
 
-async fn picture(mut stream: RecvStream) -> Result<Option<Picture>> {
+async fn picture(mut stream: QuicRecvStream) -> Result<Option<Picture>> {
     let bytes = match timeout(
         FRAME_TIMEOUT,
         stream.read_to_end(MAX_ACCESS_UNIT + FRAME_HEADER),
@@ -541,13 +579,13 @@ async fn picture(mut stream: RecvStream) -> Result<Option<Picture>> {
     .await
     {
         Ok(Ok(bytes)) => bytes,
-        Ok(Err(quinn::ReadToEndError::Read(quinn::ReadError::Reset(_)))) => return Ok(None),
-        Ok(Err(quinn::ReadToEndError::Read(error))) if normal_read_close(&error) => {
+        Ok(Err(QuicReadToEndError::Read(ref error))) if error.is_reset() => return Ok(None),
+        Ok(Err(QuicReadToEndError::Read(error))) if normal_read_close(&error) => {
             return Ok(None);
         }
         Ok(Err(error)) => return Err(error.into()),
         Err(_) => {
-            let _ = stream.stop(FRAME_EXPIRED);
+            stream.stop(FRAME_EXPIRED);
             return Ok(None);
         }
     };
@@ -568,7 +606,7 @@ async fn picture(mut stream: RecvStream) -> Result<Option<Picture>> {
 }
 
 async fn send_feedback_loop(
-    control: Arc<Mutex<SendStream>>,
+    control: Arc<Mutex<QuicSendStream>>,
     mut rx: mpsc::Receiver<ViewerFeedback>,
 ) {
     while let Some(item) = rx.recv().await {
@@ -655,7 +693,7 @@ fn handle_udp_packet(
 }
 
 async fn read_video(
-    connection: Connection,
+    connection: QuicConnection,
     codec: Codec,
     mut udp_video: Option<ViewerUdpVideoChannel>,
     supports_rfi: bool,

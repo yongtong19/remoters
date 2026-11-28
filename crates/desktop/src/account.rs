@@ -5,7 +5,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4, UdpSocket},
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -17,10 +17,10 @@ use remoters_core::{
     account::{
         AccountClient, AccountError, AccountStorage, AccountUser, DEFAULT_SERVER_URL,
         DeviceHeartbeat, DeviceMetrics, DeviceRecord, HostControlSnapshot, HostToServerEvent,
-        LoginRequest, RecordAuditEventRequest, RegisterRequest, ServerControlEnvelope,
-        ServerToHostCommand,
+        LoginRequest, RecordAuditEventRequest, RegisterRequest, RelayInfoResponse,
+        ServerControlEnvelope, ServerToHostCommand,
     },
-    network::{self, discovery::local_hostname},
+    network::{self, discovery::local_hostname, nat_relay::IrohHostConfig},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
@@ -74,6 +74,27 @@ pub struct LocalSharingSnapshot {
     pub viewer_count: u32,
     pub service_mode: Option<String>,
     pub encoder: Option<String>,
+    pub iroh_endpoint_id: Option<String>,
+    pub iroh_relay_url: Option<String>,
+    pub iroh_direct_addrs: Vec<String>,
+}
+
+/// Converts the account server's `/api/v1/relay/info` response into an [`IrohHostConfig`]
+/// for binding an `iroh` NAT-traversal & relay peer listener alongside the LAN host.
+pub fn iroh_host_config_from_relay_info(info: &RelayInfoResponse) -> Option<IrohHostConfig> {
+    if !info.enabled {
+        return None;
+    }
+    if let Some(url) = info
+        .iroh_relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
+        Some(IrohHostConfig::with_relay_url(url.to_owned()))
+    } else {
+        Some(IrohHostConfig::default())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -144,6 +165,21 @@ impl LocalSharingSnapshot {
             group_name: None,
             tags: None,
             require_approval: None,
+            iroh_endpoint_id: if self.sharing {
+                self.iroh_endpoint_id.clone()
+            } else {
+                None
+            },
+            iroh_relay_url: if self.sharing {
+                self.iroh_relay_url.clone()
+            } else {
+                None
+            },
+            iroh_direct_addrs: if self.sharing && !self.iroh_direct_addrs.is_empty() {
+                Some(self.iroh_direct_addrs.clone())
+            } else {
+                None
+            },
         }
     }
 
@@ -175,6 +211,21 @@ impl LocalSharingSnapshot {
                 self.service_mode.as_deref(),
                 self.encoder.as_deref(),
             )),
+            iroh_endpoint_id: if self.sharing {
+                self.iroh_endpoint_id.clone()
+            } else {
+                None
+            },
+            iroh_relay_url: if self.sharing {
+                self.iroh_relay_url.clone()
+            } else {
+                None
+            },
+            iroh_direct_addrs: if self.sharing {
+                self.iroh_direct_addrs.clone()
+            } else {
+                Vec::new()
+            },
         }
     }
 }
@@ -194,6 +245,7 @@ pub enum AccountEvent {
     AuthError(String),
     DevicesUpdated(Vec<DeviceRecord>),
     DeviceRemoved(String),
+    RelayInfoUpdated(RelayInfoResponse),
     ActionError(String),
 }
 
@@ -260,7 +312,7 @@ pub struct AccountRuntime {
     commands: mpsc::UnboundedSender<AccountCommand>,
     sharing_state: Arc<Mutex<LocalSharingSnapshot>>,
     auth_credentials: Arc<Mutex<Option<(String, String)>>>,
-    relay_enabled: Arc<AtomicBool>,
+    relay_info: Arc<Mutex<RelayInfoResponse>>,
     control_snapshot_notify: Arc<Notify>,
     _stop: oneshot::Sender<()>,
 }
@@ -316,8 +368,8 @@ impl AccountRuntime {
         let worker_sharing = sharing_state.clone();
         let auth_credentials = Arc::new(Mutex::new(initial_auth_creds));
         let worker_creds = auth_credentials.clone();
-        let relay_enabled = Arc::new(AtomicBool::new(false));
-        let worker_relay_enabled = relay_enabled.clone();
+        let relay_info = Arc::new(Mutex::new(RelayInfoResponse::default()));
+        let worker_relay_info = relay_info.clone();
         let control_snapshot_notify = Arc::new(Notify::new());
         let worker_snapshot_notify = control_snapshot_notify.clone();
 
@@ -331,7 +383,7 @@ impl AccountRuntime {
                     storage,
                     worker_sharing,
                     worker_creds,
-                    worker_relay_enabled,
+                    worker_relay_info,
                     worker_snapshot_notify,
                     control_handler,
                     events_tx,
@@ -352,7 +404,7 @@ impl AccountRuntime {
             commands: commands_tx,
             sharing_state,
             auth_credentials,
-            relay_enabled,
+            relay_info,
             control_snapshot_notify,
             _stop: stop_tx,
         }
@@ -377,9 +429,16 @@ impl AccountRuntime {
             .clone()
     }
 
+    pub fn relay_info(&self) -> RelayInfoResponse {
+        self.relay_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     #[allow(dead_code)]
     pub fn relay_enabled(&self) -> bool {
-        self.relay_enabled.load(Ordering::Acquire)
+        self.relay_info().enabled
     }
 
     #[allow(dead_code)]
@@ -492,7 +551,7 @@ async fn run_account_loop(
     mut storage: AccountStorage,
     sharing_state: Arc<Mutex<LocalSharingSnapshot>>,
     auth_credentials: Arc<Mutex<Option<(String, String)>>>,
-    relay_enabled: Arc<AtomicBool>,
+    relay_info: Arc<Mutex<RelayInfoResponse>>,
     control_snapshot_notify: Arc<Notify>,
     control_handler: Option<Arc<dyn HostControlHandler>>,
     events_tx: Sender<AccountEvent>,
@@ -527,7 +586,7 @@ async fn run_account_loop(
             &sharing_state,
             &auth_credentials,
             &ws_creds_tx,
-            &relay_enabled,
+            &relay_info,
             &mut guard,
             &events_tx,
             &wake,
@@ -546,7 +605,7 @@ async fn run_account_loop(
                     &sharing_state,
                     &auth_credentials,
                     &ws_creds_tx,
-                    &relay_enabled,
+                    &relay_info,
                     &mut guard,
                     &events_tx,
                     &wake,
@@ -593,7 +652,7 @@ async fn handle_command(
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
     auth_credentials: &Arc<Mutex<Option<(String, String)>>>,
     ws_creds_tx: &watch::Sender<Option<ControlCredentials>>,
-    relay_enabled: &Arc<AtomicBool>,
+    relay_info: &Arc<Mutex<RelayInfoResponse>>,
     guard: &mut HeartbeatGuardState,
     events_tx: &Sender<AccountEvent>,
     wake: &Arc<Notify>,
@@ -610,7 +669,7 @@ async fn handle_command(
                 sharing_state,
                 auth_credentials,
                 ws_creds_tx,
-                relay_enabled,
+                relay_info,
                 guard,
                 events_tx,
                 wake,
@@ -635,7 +694,7 @@ async fn handle_command(
                 sharing_state,
                 auth_credentials,
                 ws_creds_tx,
-                relay_enabled,
+                relay_info,
                 guard,
                 events_tx,
                 wake,
@@ -656,7 +715,9 @@ async fn handle_command(
                 }
                 let _ = storage.save();
             }
-            relay_enabled.store(false, Ordering::Release);
+            *relay_info
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = RelayInfoResponse::default();
             sync_shared_credentials(storage, auth_credentials, ws_creds_tx);
             emit(
                 events_tx,
@@ -727,7 +788,7 @@ async fn handle_command(
                     sharing_state,
                     auth_credentials,
                     ws_creds_tx,
-                    relay_enabled,
+                    relay_info,
                     guard,
                     events_tx,
                     wake,
@@ -771,7 +832,7 @@ async fn authenticate(
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
     auth_credentials: &Arc<Mutex<Option<(String, String)>>>,
     ws_creds_tx: &watch::Sender<Option<ControlCredentials>>,
-    relay_enabled: &Arc<AtomicBool>,
+    relay_info: &Arc<Mutex<RelayInfoResponse>>,
     guard: &mut HeartbeatGuardState,
     events_tx: &Sender<AccountEvent>,
     wake: &Arc<Notify>,
@@ -852,7 +913,7 @@ async fn authenticate(
                 sharing_state,
                 auth_credentials,
                 ws_creds_tx,
-                relay_enabled,
+                relay_info,
                 guard,
                 events_tx,
                 wake,
@@ -885,7 +946,7 @@ async fn sync_heartbeat_and_devices(
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
     auth_credentials: &Arc<Mutex<Option<(String, String)>>>,
     ws_creds_tx: &watch::Sender<Option<ControlCredentials>>,
-    relay_enabled: &Arc<AtomicBool>,
+    relay_info: &Arc<Mutex<RelayInfoResponse>>,
     guard: &mut HeartbeatGuardState,
     events_tx: &Sender<AccountEvent>,
     wake: &Arc<Notify>,
@@ -897,8 +958,28 @@ async fn sync_heartbeat_and_devices(
     let Ok(client) = AccountClient::new(&storage.server_url) else {
         return;
     };
-    if let Ok(health) = client.health().await {
-        relay_enabled.store(health.relay_enabled, Ordering::Release);
+    let fetched_relay_info = match client.relay_info().await {
+        Ok(info) => Some(info),
+        Err(_) => client.health().await.ok().map(|health| RelayInfoResponse {
+            enabled: health.relay_enabled,
+            ..Default::default()
+        }),
+    };
+    if let Some(next_info) = fetched_relay_info {
+        let changed = {
+            let mut slot = relay_info
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if *slot != next_info {
+                *slot = next_info.clone();
+                true
+            } else {
+                false
+            }
+        };
+        if changed {
+            emit(events_tx, wake, AccountEvent::RelayInfoUpdated(next_info));
+        }
     }
     if validate_session {
         match client.me(&token).await {
@@ -2341,7 +2422,7 @@ mod tests {
         assert!(idle.display_label.is_empty());
         assert!(idle.metrics.is_some());
 
-        let sharing = LocalSharingSnapshot {
+        let sharing_snap = LocalSharingSnapshot {
             sharing: true,
             bind_address: Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 8), 47821)),
             pairing_code: Some("ABCD-1234".to_owned()),
@@ -2352,17 +2433,70 @@ mod tests {
             viewer_count: 2,
             service_mode: Some("service".to_owned()),
             encoder: Some("VideoToolbox".to_owned()),
-        }
-        .to_heartbeat("dev-1");
+            iroh_endpoint_id: Some("endpoint-test-1".to_owned()),
+            iroh_relay_url: Some("https://relay.example.com".to_owned()),
+            iroh_direct_addrs: vec!["192.0.2.10:47821".to_owned()],
+        };
+        let sharing = sharing_snap.to_heartbeat("dev-1");
         assert!(sharing.sharing);
         assert!(sharing.view_only);
         assert_eq!(sharing.host_address.as_deref(), Some("10.0.0.8:47821"));
         assert_eq!(sharing.pairing_code.as_deref(), Some("ABCD-1234"));
         assert_eq!(sharing.display_label, "Virtual display · Match viewer");
+        assert_eq!(sharing.iroh_endpoint_id.as_deref(), Some("endpoint-test-1"));
+        assert_eq!(
+            sharing.iroh_relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert_eq!(
+            sharing.iroh_direct_addrs.as_deref(),
+            Some(&["192.0.2.10:47821".to_owned()][..])
+        );
         let metrics = sharing.metrics.expect("metrics present");
         assert_eq!(metrics.viewer_count, 2);
         assert_eq!(metrics.service_mode.as_deref(), Some("service"));
         assert_eq!(metrics.encoder.as_deref(), Some("VideoToolbox"));
+
+        let ctrl_snap = sharing_snap.to_control_snapshot("dev-1");
+        assert_eq!(ctrl_snap.iroh_endpoint_id.as_deref(), Some("endpoint-test-1"));
+        assert_eq!(
+            ctrl_snap.iroh_relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert_eq!(ctrl_snap.iroh_direct_addrs, vec!["192.0.2.10:47821"]);
+    }
+
+    #[test]
+    fn iroh_host_config_from_relay_info_selects_custom_or_n0_defaults() {
+        use remoters_core::account::RelayInfoResponse;
+
+        let disabled = RelayInfoResponse {
+            enabled: false,
+            mode: "disabled".to_owned(),
+            relay_addr: None,
+            iroh_relay_url: Some("https://relay.example.com".to_owned()),
+        };
+        assert!(super::iroh_host_config_from_relay_info(&disabled).is_none());
+
+        let custom = RelayInfoResponse {
+            enabled: true,
+            mode: "iroh".to_owned(),
+            relay_addr: None,
+            iroh_relay_url: Some("  https://relay.example.com  ".to_owned()),
+        };
+        let cfg = super::iroh_host_config_from_relay_info(&custom).expect("custom config");
+        assert_eq!(cfg.relay_url.as_deref(), Some("https://relay.example.com"));
+        assert!(!cfg.use_n0_defaults);
+
+        let n0_default = RelayInfoResponse {
+            enabled: true,
+            mode: "iroh".to_owned(),
+            relay_addr: None,
+            iroh_relay_url: Some("   ".to_owned()),
+        };
+        let cfg = super::iroh_host_config_from_relay_info(&n0_default).expect("default config");
+        assert!(cfg.relay_url.is_none());
+        assert!(cfg.use_n0_defaults);
     }
 
     #[test]
@@ -2579,6 +2713,9 @@ mod tests {
                     display_label: "Main".to_owned(),
                     active_viewers: 1,
                     metrics: None,
+                    iroh_endpoint_id: None,
+                    iroh_relay_url: None,
+                    iroh_direct_addrs: Vec::new(),
                 }
             }
 

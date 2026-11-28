@@ -243,4 +243,7 @@
     <string name="action_save">保存</string>
     <string name="device_saved_notice">デバイス設定を保存しました。</string>
     <string name="device_control_offline_hint">ホスト制御チャネルがオフラインです。</string>
+    <string name="totp_scan_qr_hint">認証アプリでこの QR コードをスキャンするか、シークレットキーを手動入力してください。</string>
+    <string name="badge_iroh_p2p">iroh P2P</string>
+    <string name="badge_iroh_relay">iroh リレー</string>
 </resources>

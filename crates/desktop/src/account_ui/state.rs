@@ -209,6 +209,7 @@ impl AccountState {
                     self.selection = next_selection_after_removal(&self.selection, &device_id);
                     status_notice = Some((crate::i18n::tr().device_removed.to_owned(), false));
                 }
+                AccountEvent::RelayInfoUpdated(_) => {}
                 AccountEvent::ActionError(error) => {
                     status_notice = Some((error, true));
                 }

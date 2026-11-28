@@ -1,15 +1,12 @@
 use std::{net::SocketAddr, time::Duration};
 
-use remoters_core::{
-    account::{
-        AccountClient, AccountError, AuditLogsResponse, DeviceCommandResponse, DeviceHeartbeat,
-        DeviceShareResponse, DeviceSharesResponse, GuestInvitePublicInfo, GuestInviteResponse,
-        GuestRedeemResponse, HostApprovalResponse, HostControlSnapshot, HostToServerEvent,
-        PERM_CONTROL, PERM_VIEW_ONLY, RegistrationInviteResponse, RelayInfoResponse,
-        RelayTicketResponse, ServerControlEnvelope, ServerToHostCommand, SessionsResponse,
-        TotpSetupResponse, UpdateDeviceRequest, WolResponse,
-    },
-    network::nat_relay::SignedRelayTicket,
+use remoters_core::account::{
+    AccountClient, AccountError, AuditLogsResponse, DeviceCommandResponse, DeviceHeartbeat,
+    DeviceShareResponse, DeviceSharesResponse, GuestInvitePublicInfo, GuestInviteResponse,
+    GuestRedeemResponse, HostApprovalResponse, HostControlSnapshot, HostToServerEvent,
+    PERM_CONTROL, PERM_VIEW_ONLY, RegistrationInviteResponse, RelayInfoResponse,
+    RelayTicketResponse, ServerControlEnvelope, ServerToHostCommand, SessionsResponse,
+    TotpSetupResponse, UpdateDeviceRequest, WolResponse,
 };
 use remoters_server::{
     AccountServer, RegistrationMode, ServerConfig,
@@ -240,6 +237,7 @@ async fn host_ws_control_channel_commands_and_audit_log() {
             display_label: "Studio Display".into(),
             active_viewers: 0,
             metrics: None,
+            ..Default::default()
         }),
     };
     write_ws_text(&mut ws_writer, &serde_json::to_string(&hello).unwrap(), true)
@@ -274,6 +272,7 @@ async fn host_ws_control_channel_commands_and_audit_log() {
                             display_label: "Studio Display".into(),
                             active_viewers: 0,
                             metrics: None,
+                            ..Default::default()
                         }),
                     }
                 }
@@ -292,6 +291,7 @@ async fn host_ws_control_channel_commands_and_audit_log() {
                             display_label: "Studio Display".into(),
                             active_viewers: 0,
                             metrics: None,
+                            ..Default::default()
                         }),
                     }
                 }
@@ -1080,6 +1080,13 @@ async fn totp_2fa_sessions_password_change_and_registration_modes() {
     assert_eq!(status, 200);
     let setup: TotpSetupResponse = serde_json::from_str(&body).unwrap();
     assert!(setup.otpauth_uri.starts_with("otpauth://totp/"));
+    assert!(
+        setup
+            .qr_code_data_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("data:image/png;base64,")),
+        "expected PNG QR data URL from totp-rs"
+    );
 
     let now_secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1258,9 +1265,10 @@ async fn relay_info_and_ticket_issuance_notifies_online_host() {
     let server = AccountServer::bind(cfg).await.unwrap();
     let addr = server.local_addr();
     let relay_port = server.relay_addr().unwrap().port();
+    let expected_relay_url = format!("http://relay.example.test:{relay_port}");
     let client = AccountClient::new(format!("http://{addr}")).unwrap();
 
-    // /health and /api/v1/relay/info advertise relay availability.
+    // /health and /api/v1/relay/info advertise embedded iroh-relay availability.
     let health = client.health().await.unwrap();
     assert!(health.relay_enabled);
 
@@ -1268,10 +1276,9 @@ async fn relay_info_and_ticket_issuance_notifies_online_host() {
     assert_eq!(status, 200);
     let info: RelayInfoResponse = serde_json::from_str(&body).unwrap();
     assert!(info.enabled);
-    assert_eq!(
-        info.relay_addr.as_deref(),
-        Some(format!("relay.example.test:{relay_port}").as_str())
-    );
+    assert_eq!(info.mode, "iroh");
+    assert_eq!(info.iroh_relay_url.as_deref(), Some(expected_relay_url.as_str()));
+    assert_eq!(info.relay_addr.as_deref(), Some(expected_relay_url.as_str()));
 
     let alice = client
         .register("alice_relay", "password-1234", None)
@@ -1290,7 +1297,10 @@ async fn relay_info_and_ticket_issuance_notifies_online_host() {
                 name: "NAT Host".into(),
                 platform: "Linux".into(),
                 host_address: Some("100.64.1.2:47821".into()),
+                pairing_code: Some("owner-pair-secret".into()),
                 sharing: true,
+                iroh_endpoint_id: Some("iroh-endpoint-test-id-001".into()),
+                iroh_direct_addrs: Some(vec!["198.51.100.20:47821".into()]),
                 ..Default::default()
             },
         )
@@ -1368,9 +1378,69 @@ async fn relay_info_and_ticket_issuance_notifies_online_host() {
     .await
     .unwrap();
     let (deny_status, _) = deny_req_task.await.unwrap();
-    assert_eq!(deny_status, 403, "unapproved shared user must be blocked from relay-ticket");
+    assert_eq!(
+        deny_status, 403,
+        "unapproved shared user must be blocked from relay-ticket"
+    );
 
-    // Owner requests a relay ticket -> gets signed viewer_ticket AND host receives signed host_ticket over WS!
+    // When host approves view_only shared user, relay-ticket succeeds with view_only=true and pairing_code stripped!
+    let approve_addr = addr;
+    let eve_token_for_ok = eve.token.clone();
+    let approve_req_task = tokio::spawn(async move {
+        http_json(
+            approve_addr,
+            "POST",
+            "/api/v1/devices/nat-host/relay-ticket",
+            Some(&eve_token_for_ok),
+            Some(&serde_json::json!({ "viewer_candidates": ["198.51.100.9:50000"] })),
+        )
+        .await
+    });
+    let approval_msg_2 = timeout(Duration::from_secs(2), ws_reader.read_message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let WsMessage::Text(raw_app_2) = approval_msg_2 else {
+        panic!("expected approval request text frame");
+    };
+    let app_env_2: ServerControlEnvelope = serde_json::from_str(&raw_app_2).unwrap();
+    let ok_evt = HostToServerEvent::ApprovalDecision {
+        request_id: app_env_2.request_id,
+        approved: true,
+        reason: Some("Welcome".into()),
+    };
+    write_ws_text(
+        &mut ws_writer,
+        &serde_json::to_string(&ok_evt).unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
+    let (ok_status, ok_body) = approve_req_task.await.unwrap();
+    assert_eq!(ok_status, 200, "approved shared relay ticket failed: {ok_body}");
+    let eve_ticket: RelayTicketResponse = serde_json::from_str(&ok_body).unwrap();
+    assert!(eve_ticket.view_only);
+    assert!(
+        eve_ticket.pairing_code.is_none(),
+        "view_only shared user must not receive raw owner pairing_code"
+    );
+    assert_eq!(
+        eve_ticket.iroh_endpoint_id.as_deref(),
+        Some("iroh-endpoint-test-id-001")
+    );
+    assert_eq!(
+        eve_ticket.iroh_relay_url.as_deref(),
+        Some(expected_relay_url.as_str())
+    );
+    // Drain RequestRelaySession notification from Eve's ticket.
+    let _ = timeout(Duration::from_secs(2), ws_reader.read_message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+
+    // Owner requests a relay ticket -> gets authorized iroh endpoint + relay URL + direct_addrs + pairing_code AND host is notified over WS!
     let (status, body) = http_json(
         addr,
         "POST",
@@ -1383,11 +1453,21 @@ async fn relay_info_and_ticket_issuance_notifies_online_host() {
     let ticket_resp: RelayTicketResponse = serde_json::from_str(&body).unwrap();
     assert!(ticket_resp.host_notified);
     assert_eq!(ticket_resp.device_id, "nat-host");
+    assert_eq!(
+        ticket_resp.iroh_endpoint_id.as_deref(),
+        Some("iroh-endpoint-test-id-001")
+    );
+    assert_eq!(
+        ticket_resp.iroh_relay_url.as_deref(),
+        Some(expected_relay_url.as_str())
+    );
+    assert_eq!(ticket_resp.direct_addrs, vec!["198.51.100.20:47821"]);
     assert_eq!(ticket_resp.host_candidates, vec!["100.64.1.2:47821"]);
-
-    let viewer_ticket: SignedRelayTicket = serde_json::from_str(&ticket_resp.viewer_ticket).unwrap();
-    assert_eq!(viewer_ticket.session_id, ticket_resp.session_id);
-    assert_eq!(viewer_ticket.device_id, "nat-host");
+    assert_eq!(
+        ticket_resp.pairing_code.as_deref(),
+        Some("owner-pair-secret")
+    );
+    assert!(!ticket_resp.view_only);
 
     let msg = timeout(Duration::from_secs(2), ws_reader.read_message())
         .await
@@ -1402,16 +1482,12 @@ async fn relay_info_and_ticket_issuance_notifies_online_host() {
         ServerToHostCommand::RequestRelaySession {
             session_id,
             relay_addr,
-            host_ticket,
             peer_candidates,
             ..
         } => {
             assert_eq!(session_id, ticket_resp.session_id);
-            assert_eq!(relay_addr, ticket_resp.relay_addr);
+            assert_eq!(relay_addr, expected_relay_url);
             assert_eq!(peer_candidates, vec!["198.51.100.9:50000"]);
-            let parsed_host_ticket: SignedRelayTicket = serde_json::from_str(&host_ticket).unwrap();
-            assert_eq!(parsed_host_ticket.session_id, session_id);
-            assert_eq!(parsed_host_ticket.device_id, "nat-host");
         }
         other => panic!("expected RequestRelaySession, got {other:?}"),
     }
@@ -1424,7 +1500,7 @@ async fn relay_info_and_ticket_issuance_notifies_online_host() {
         Some(&alice.token),
         Some(&serde_json::json!({
             "event_type": "session_disconnect",
-            "protocol": "quic-relay",
+            "protocol": "iroh",
             "duration_ms": 42000,
             "details": { "bytes": 1024 }
         })),
@@ -1433,4 +1509,26 @@ async fn relay_info_and_ticket_issuance_notifies_online_host() {
     assert_eq!(status, 201, "record device audit failed: {body}");
 
     server.shutdown().await;
+
+    // Also verify external `--iroh-relay-url` mode without embedded `relay_bind`.
+    let mut ext_cfg = ServerConfig::in_memory("127.0.0.1:0".parse().unwrap());
+    ext_cfg.iroh_relay_url = Some("https://iroh.example.invalid".into());
+    let ext_server = AccountServer::bind(ext_cfg).await.unwrap();
+    let (status, body) = http_json(
+        ext_server.local_addr(),
+        "GET",
+        "/api/v1/relay/info",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let ext_info: RelayInfoResponse = serde_json::from_str(&body).unwrap();
+    assert!(ext_info.enabled);
+    assert_eq!(ext_info.mode, "iroh");
+    assert_eq!(
+        ext_info.iroh_relay_url.as_deref(),
+        Some("https://iroh.example.invalid")
+    );
+    ext_server.shutdown().await;
 }

@@ -5,7 +5,7 @@ use remoters_server::{AccountServer, ServerConfig};
 async fn main() -> Result<()> {
     let Some(config) = ServerConfig::from_env_and_args(std::env::args())? else {
         println!(
-            "remoters-server {}\n\nUSAGE:\n  remoters-server [OPTIONS]\n\nOPTIONS:\n  --bind <addr>                     HTTP listen socket (default: {})\n  --db <path-or-url>                SQLite file/`:memory:` or PostgreSQL URL (aliases: --database-url, --data)\n  --registration-mode <mode>        Account sign-up policy: open | invite | closed (default: open)\n  --relay-bind <addr|disabled>      Optional UDP NAT/relay listen socket (e.g. 0.0.0.0:{})\n  --public-host <host>              Public hostname or IP advertised for UDP relay\n  --relay-secret <secret>           HMAC signing secret for relay tickets (random if omitted)\n  --allow-anonymous-webrtc-proxy    Allow unauthenticated /api/v1/webrtc/offer (default: false)\n\nENV:\n  REMOTERS_SERVER_BIND                 Default: {}\n  REMOTERS_DATABASE_URL                Default: {} (also checks DATABASE_URL, REMOTERS_SERVER_DATA)\n  REMOTERS_REGISTRATION_MODE           open | invite | closed\n  REMOTERS_RELAY_BIND                  Optional UDP relay bind socket\n  REMOTERS_PUBLIC_HOST                 Optional public relay hostname/IP\n  REMOTERS_RELAY_SECRET                Optional relay HMAC secret\n  REMOTERS_ALLOW_ANONYMOUS_WEBRTC_PROXY true | false",
+            "remoters-server {}\n\nUSAGE:\n  remoters-server [OPTIONS]\n\nOPTIONS:\n  --bind <addr>                     HTTP listen socket (default: {})\n  --db <path-or-url>                SQLite file/`:memory:` or PostgreSQL URL (aliases: --database-url, --data)\n  --registration-mode <mode>        Account sign-up policy: open | invite | closed (default: open)\n  --relay-bind <addr|disabled>      Optional embedded iroh-relay listen socket (e.g. 0.0.0.0:{})\n  --iroh-relay-url <url>            Optional external/custom iroh-relay URL (http:// or https://)\n  --public-host <host>              Public hostname or URL advertised for embedded iroh-relay\n  --relay-secret <secret>           Optional relay secret\n  --allow-anonymous-webrtc-proxy    Allow unauthenticated /api/v1/webrtc/offer (default: false)\n\nENV:\n  REMOTERS_SERVER_BIND                 Default: {}\n  REMOTERS_DATABASE_URL                Default: {} (also checks DATABASE_URL, REMOTERS_SERVER_DATA)\n  REMOTERS_REGISTRATION_MODE           open | invite | closed\n  REMOTERS_RELAY_BIND                  Optional embedded iroh-relay bind socket\n  REMOTERS_IROH_RELAY_URL              Optional external iroh-relay URL\n  REMOTERS_PUBLIC_HOST                 Optional public relay hostname/URL\n  REMOTERS_RELAY_SECRET                Optional relay secret\n  REMOTERS_ALLOW_ANONYMOUS_WEBRTC_PROXY true | false",
             env!("CARGO_PKG_VERSION"),
             remoters_server::DEFAULT_BIND,
             remoters_server::DEFAULT_RELAY_PORT,
@@ -18,11 +18,11 @@ async fn main() -> Result<()> {
     let db_display = config.database.redacted_display();
     let reg_mode = config.registration_mode.as_str().to_owned();
     let server = AccountServer::bind(config).await?;
-    if let Some(relay_addr) = server.relay_addr() {
+    if let Some(relay_url) = server.relay_url() {
         println!(
-            "remoters-server listening on http://{} (udp-relay: {}, db: {}, backend: {}, registration: {})",
+            "remoters-server listening on http://{} (iroh-relay: {}, db: {}, backend: {}, registration: {})",
             server.local_addr(),
-            relay_addr,
+            relay_url,
             db_display,
             server.store().backend_name(),
             reg_mode,

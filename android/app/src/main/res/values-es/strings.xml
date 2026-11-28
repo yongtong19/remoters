@@ -243,4 +243,7 @@
     <string name="action_save">Guardar</string>
     <string name="device_saved_notice">Ajustes guardados.</string>
     <string name="device_control_offline_hint">Canal de control del host desconectado.</string>
+    <string name="totp_scan_qr_hint">Escanea este código QR con tu app de autenticación o introduce la clave manualmente.</string>
+    <string name="badge_iroh_p2p">iroh P2P</string>
+    <string name="badge_iroh_relay">iroh Relé</string>
 </resources>

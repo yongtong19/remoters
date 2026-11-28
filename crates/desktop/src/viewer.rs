@@ -14,11 +14,8 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use remoters_core::{
     GamepadState, Input, Point,
-    account::{AccountClient, RelayTicketRequest},
-    network::{
-        Pairing,
-        nat_relay::{RelayConnectionConfig, SignedRelayTicket},
-    },
+    account::{AccountClient, RelayTicketRequest, RelayTicketResponse},
+    network::{Pairing, nat_relay::IrohConnectConfig},
     session::{
         ClipboardData, CursorUpdate, DisplayPreference, SessionAuxiliary, StreamPreference,
         ViewerSession,
@@ -848,9 +845,56 @@ pub struct RelayFallbackContext {
     pub server_url: String,
     pub token: String,
     pub device_id: String,
+    pub iroh_endpoint_id: Option<String>,
+    pub iroh_relay_url: Option<String>,
+    pub iroh_direct_addrs: Vec<String>,
 }
 
 const DIRECT_CONNECT_BEFORE_RELAY_TIMEOUT: Duration = Duration::from_secs(3);
+
+fn non_empty_trimmed(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+pub(crate) fn build_iroh_connect_config(
+    ticket: &RelayTicketResponse,
+    fallback_endpoint_id: Option<&str>,
+    fallback_relay_url: Option<&str>,
+    fallback_direct_addrs: &[String],
+) -> Result<IrohConnectConfig> {
+    let endpoint_id = non_empty_trimmed(ticket.iroh_endpoint_id.as_deref())
+        .or_else(|| non_empty_trimmed(fallback_endpoint_id))
+        .ok_or_else(|| anyhow!("Relay ticket did not include an iroh_endpoint_id for this host."))?;
+    let relay_url = non_empty_trimmed(ticket.iroh_relay_url.as_deref())
+        .or_else(|| {
+            let trimmed = ticket.relay_addr.trim();
+            (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+                .then(|| trimmed.to_owned())
+        })
+        .or_else(|| non_empty_trimmed(fallback_relay_url));
+
+    let mut direct_addrs: Vec<SocketAddr> = Vec::new();
+    for raw in ticket
+        .direct_addrs
+        .iter()
+        .chain(ticket.host_candidates.iter())
+        .chain(fallback_direct_addrs.iter())
+    {
+        if let Ok(addr) = raw.trim().parse::<SocketAddr>()
+            && !direct_addrs.contains(&addr)
+        {
+            direct_addrs.push(addr);
+        }
+    }
+
+    let use_n0_defaults = relay_url.is_none();
+    Ok(IrohConnectConfig::new(endpoint_id)
+        .with_optional_relay_url(relay_url)
+        .with_direct_addrs(direct_addrs)
+        .with_use_n0_defaults(use_n0_defaults))
+}
 
 async fn connect_viewer_with_optional_relay(
     address: SocketAddrV4,
@@ -858,24 +902,29 @@ async fn connect_viewer_with_optional_relay(
     stream_preference: StreamPreference,
     relay_fallback: Option<RelayFallbackContext>,
 ) -> Result<ViewerSession> {
+    let has_direct_target = address.port() > 0 && !address.ip().is_unspecified();
     let Some(ctx) = relay_fallback else {
         return ViewerSession::connect_with_stream_preference(address, pairing, stream_preference)
             .await;
     };
 
-    let direct_err = match tokio::time::timeout(
-        DIRECT_CONNECT_BEFORE_RELAY_TIMEOUT,
-        ViewerSession::connect_with_stream_preference(
-            address,
-            pairing.clone(),
-            stream_preference,
-        ),
-    )
-    .await
-    {
-        Ok(Ok(session)) => return Ok(session),
-        Ok(Err(err)) => err,
-        Err(_) => anyhow!("Direct connection to {address} timed out."),
+    let direct_err = if has_direct_target {
+        match tokio::time::timeout(
+            DIRECT_CONNECT_BEFORE_RELAY_TIMEOUT,
+            ViewerSession::connect_with_stream_preference(
+                address,
+                pairing.clone(),
+                stream_preference,
+            ),
+        )
+        .await
+        {
+            Ok(Ok(session)) => return Ok(session),
+            Ok(Err(err)) => Some(err),
+            Err(_) => Some(anyhow!("Direct connection to {address} timed out.")),
+        }
+    } else {
+        None
     };
 
     let relay_result: Result<ViewerSession> = async {
@@ -890,41 +939,32 @@ async fn connect_viewer_with_optional_relay(
                 },
             )
             .await?;
-        let viewer_ticket: SignedRelayTicket = serde_json::from_str(&ticket_resp.viewer_ticket)
-            .context("Invalid viewer_ticket JSON from account server")?;
-        let relay_addr = if let Ok(addr) = ticket_resp.relay_addr.trim().parse::<SocketAddr>() {
-            addr
-        } else {
-            tokio::net::lookup_host(ticket_resp.relay_addr.trim())
-                .await
-                .with_context(|| format!("Resolve relay host `{}`", ticket_resp.relay_addr))?
-                .next()
-                .ok_or_else(|| anyhow!("No address resolved for relay `{}`", ticket_resp.relay_addr))?
+        let iroh_config = build_iroh_connect_config(
+            &ticket_resp,
+            ctx.iroh_endpoint_id.as_deref(),
+            ctx.iroh_relay_url.as_deref(),
+            &ctx.iroh_direct_addrs,
+        )?;
+        let effective_pairing = match non_empty_trimmed(ticket_resp.pairing_code.as_deref()) {
+            Some(code) => Pairing::parse(&code).unwrap_or(pairing),
+            None => pairing,
         };
-        let host_candidates: Vec<SocketAddr> = ticket_resp
-            .host_candidates
-            .iter()
-            .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
-            .collect();
-        // Leave punch_shared_secret unset so ViewerSession::connect_with_relay_fallback
-        // derives the canonical 24-byte `pairing.secret()` matching all hosts & Android clients.
-        let relay_config =
-            RelayConnectionConfig::new(relay_addr, viewer_ticket).with_peer_candidates(host_candidates);
-        ViewerSession::connect_with_relay_fallback(
+        ViewerSession::connect_with_iroh_fallback(
             &[],
-            pairing,
+            effective_pairing,
             stream_preference,
-            Some(relay_config),
+            Some(iroh_config),
         )
         .await
     }
     .await;
 
-    match relay_result {
-        Ok(session) => Ok(session),
-        Err(relay_err) => Err(anyhow!(
-            "{direct_err:#} (relay fallback unavailable: {relay_err:#})"
+    match (relay_result, direct_err) {
+        (Ok(session), _) => Ok(session),
+        (Err(relay_err), Some(direct_err)) => Err(anyhow!(
+            "{direct_err:#} (iroh relay fallback unavailable: {relay_err:#})"
         )),
+        (Err(relay_err), None) => Err(relay_err),
     }
 }
 
@@ -2792,5 +2832,58 @@ mod tests {
             assert!(super::may_reset_vt_session(Codec::Hevc, &hevc_idr));
             assert!(!super::may_reset_vt_session(Codec::Hevc, &hevc_p));
         }
+    }
+
+    #[test]
+    fn build_iroh_connect_config_handles_ticket_fallbacks_and_deduplicates_addrs() {
+        use remoters_core::account::RelayTicketResponse;
+
+        let ticket = RelayTicketResponse {
+            session_id: "sess-1".to_owned(),
+            device_id: "dev-1".to_owned(),
+            iroh_endpoint_id: Some("endpoint-from-ticket".to_owned()),
+            iroh_relay_url: Some(" https://relay.example.com ".to_owned()),
+            direct_addrs: vec![
+                "192.0.2.10:47821".to_owned(),
+                "invalid-addr".to_owned(),
+            ],
+            host_candidates: vec![
+                "192.0.2.10:47821".to_owned(),
+                "192.0.2.11:47821".to_owned(),
+            ],
+            ..Default::default()
+        };
+        let cfg = super::build_iroh_connect_config(
+            &ticket,
+            Some("fallback-ep"),
+            Some("https://fallback.example.com"),
+            &["192.0.2.12:47821".to_owned()],
+        )
+        .expect("valid config");
+        assert_eq!(cfg.endpoint_id, "endpoint-from-ticket");
+        assert_eq!(cfg.relay_url.as_deref(), Some("https://relay.example.com"));
+        assert!(!cfg.use_n0_defaults);
+        assert_eq!(cfg.direct_addrs.len(), 3);
+
+        // Fallback to n0 defaults when no relay URL is configured anywhere.
+        let n0_ticket = RelayTicketResponse {
+            session_id: "sess-2".to_owned(),
+            device_id: "dev-2".to_owned(),
+            ..Default::default()
+        };
+        let n0_cfg = super::build_iroh_connect_config(
+            &n0_ticket,
+            Some("fallback-ep"),
+            None,
+            &[],
+        )
+        .expect("n0 fallback config");
+        assert_eq!(n0_cfg.endpoint_id, "fallback-ep");
+        assert!(n0_cfg.relay_url.is_none());
+        assert!(n0_cfg.use_n0_defaults);
+
+        // Missing endpoint_id everywhere returns an error.
+        let missing = super::build_iroh_connect_config(&n0_ticket, None, None, &[]);
+        assert!(missing.is_err());
     }
 }

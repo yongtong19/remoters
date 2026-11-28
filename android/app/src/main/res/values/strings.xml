@@ -243,4 +243,7 @@
     <string name="action_save">Save</string>
     <string name="device_saved_notice">Device settings saved.</string>
     <string name="device_control_offline_hint">Host control channel is offline.</string>
+    <string name="totp_scan_qr_hint">Scan this QR code with your authenticator app, or enter the secret manually.</string>
+    <string name="badge_iroh_p2p">iroh P2P</string>
+    <string name="badge_iroh_relay">iroh Relay</string>
 </resources>

@@ -395,7 +395,20 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps> = ({
                 </div>
               ) : (
                 <form className="flat-form" onSubmit={(e) => void handleEnableTotp(e)}>
-                  <p className="calm-subtitle">{t('totpSetupHint')}</p>
+                  <p className="calm-subtitle">
+                    {totpSetup.qr_code_data_url ? t('totpScanQrHint') : t('totpSetupHint')}
+                  </p>
+
+                  {totpSetup.qr_code_data_url &&
+                    totpSetup.qr_code_data_url.startsWith('data:image/') && (
+                      <div className="totp-qr-wrap">
+                        <img
+                          className="totp-qr-img"
+                          src={totpSetup.qr_code_data_url}
+                          alt={t('totpTitle')}
+                        />
+                      </div>
+                    )}
 
                   <div className="field">
                     <span className="field-label">{t('totpManualSecret')}</span>

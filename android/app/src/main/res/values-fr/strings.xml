@@ -243,4 +243,7 @@
     <string name="action_save">Enregistrer</string>
     <string name="device_saved_notice">Paramètres de l\'appareil enregistrés.</string>
     <string name="device_control_offline_hint">Canal de contrôle de l\'hôte hors ligne.</string>
+    <string name="totp_scan_qr_hint">Scannez ce code QR avec votre application d\'authentification ou saisissez la clé manuellement.</string>
+    <string name="badge_iroh_p2p">iroh P2P</string>
+    <string name="badge_iroh_relay">iroh Relais</string>
 </resources>

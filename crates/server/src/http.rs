@@ -50,14 +50,15 @@ use crate::{
         format_mac_address, parse_mac_address, resolve_wol_broadcast_addr, run_host_ws_connection,
         send_wol_udp_packet, validate_websocket_upgrade_headers,
     },
-    relay::{DEFAULT_RELAY_TICKET_TTL, RelayServer},
-    store::{AccountStore, DeviceAccessGrant, NewAuditLog, StoreError},
+    relay::RelayServer,
+    store::{AccountStore, DeviceAccessGrant, NewAuditLog, StoreError, unix_now_ms},
 };
 
 const MAX_BODY_BYTES: usize = 128 * 1024;
 const MAX_PROXY_RESPONSE_BYTES: usize = 512 * 1024;
 const PROXY_TIMEOUT: Duration = Duration::from_secs(10);
 const APPROVAL_GRANT_TTL: Duration = Duration::from_secs(120);
+const RELAY_TICKET_TTL_MS: u64 = 300_000;
 const DEFAULT_AUDIT_LIMIT: u32 = 100;
 const JSON_CONTENT_TYPE: &str = "application/json";
 
@@ -118,7 +119,7 @@ struct ServerState {
 }
 
 /// Running HTTP/1.1 account, device directory, host control WS hub, Web/PWA,
-/// hardened WebRTC signaling proxy, and optional embedded UDP NAT/relay server.
+/// hardened WebRTC signaling proxy, and optional embedded `iroh-relay` server.
 pub struct AccountServer {
     local_addr: SocketAddr,
     state: Arc<ServerState>,
@@ -130,9 +131,9 @@ impl AccountServer {
         let store = Arc::new(AccountStore::open(&config.database).await?);
         let relay = match config.relay_bind {
             Some(relay_bind) => Some(
-                RelayServer::bind(relay_bind, config.public_host.clone(), config.relay_secret)
+                RelayServer::bind(relay_bind, config.public_host.clone())
                     .await
-                    .with_context(|| format!("Could not bind UDP relay on {relay_bind}."))?,
+                    .with_context(|| format!("Could not bind embedded iroh-relay on {relay_bind}."))?,
             ),
             None => None,
         };
@@ -204,6 +205,10 @@ impl AccountServer {
 
     pub fn relay_addr(&self) -> Option<SocketAddr> {
         self.state.relay.as_ref().map(RelayServer::local_addr)
+    }
+
+    pub fn relay_url(&self) -> Option<String> {
+        effective_iroh_relay_url(&self.state)
     }
 
     pub fn relay(&self) -> Option<&RelayServer> {
@@ -332,21 +337,22 @@ async fn dispatch_api_request(
                 status: "ok".to_owned(),
                 version: env!("CARGO_PKG_VERSION").to_owned(),
                 registration_mode: Some(state.config.registration_mode.as_str().to_owned()),
-                relay_enabled: state.relay.is_some(),
+                relay_enabled: effective_iroh_relay_url(state).is_some(),
             },
         ),
         (&Method::GET, "/api/v1/relay/info") => {
-            let info = match state.relay.as_ref() {
-                Some(relay) => {
-                    let meta = relay.info();
-                    RelayInfoResponse {
-                        enabled: meta.enabled,
-                        relay_addr: meta.public_addr.or(Some(meta.bind_addr)),
-                    }
-                }
+            let info = match effective_iroh_relay_url(state) {
+                Some(url) => RelayInfoResponse {
+                    enabled: true,
+                    mode: "iroh".to_owned(),
+                    relay_addr: Some(url.clone()),
+                    iroh_relay_url: Some(url),
+                },
                 None => RelayInfoResponse {
                     enabled: false,
+                    mode: "disabled".to_owned(),
                     relay_addr: None,
+                    iroh_relay_url: None,
                 },
             };
             json_response(StatusCode::OK, &info)
@@ -1352,13 +1358,6 @@ async fn handle_device_relay_ticket(
     peer_ip: &str,
     state: &Arc<ServerState>,
 ) -> Response<Full<Bytes>> {
-    let Some(relay) = state.relay.as_ref() else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "UDP relay is not enabled on this server.",
-        );
-    };
-
     let payload: RelayTicketRequest = match read_json_or_default(body).await {
         Ok(v) => v,
         Err(resp) => return resp,
@@ -1374,59 +1373,71 @@ async fn handle_device_relay_ticket(
         return resp;
     }
 
-    let pair = match relay.issue_ticket_pair(device_id, DEFAULT_RELAY_TICKET_TTL) {
-        Ok(p) => p,
-        Err(_) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not issue relay tickets.",
-            );
-        }
-    };
+    let snapshot = state
+        .control_hub
+        .latest_snapshot(&grant.owner_user_id, device_id);
+    let server_relay_url = effective_iroh_relay_url(state);
 
-    let host_ticket_json = match serde_json::to_string(&pair.host_ticket) {
-        Ok(s) => s,
-        Err(_) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not serialize host relay ticket.",
-            );
-        }
-    };
-    let viewer_ticket_json = match serde_json::to_string(&pair.viewer_ticket) {
-        Ok(s) => s,
-        Err(_) => {
-            return error_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Could not serialize viewer relay ticket.",
-            );
-        }
-    };
+    let iroh_endpoint_id = snapshot
+        .as_ref()
+        .and_then(|s| s.iroh_endpoint_id.clone())
+        .or_else(|| grant.device.iroh_endpoint_id.clone());
+    let iroh_relay_url = snapshot
+        .as_ref()
+        .and_then(|s| s.iroh_relay_url.clone())
+        .or_else(|| grant.device.iroh_relay_url.clone())
+        .or(server_relay_url);
 
-    let host_notified = state.control_hub.notify_host(
-        &grant.owner_user_id,
-        device_id,
-        ServerToHostCommand::RequestRelaySession {
-            session_id: pair.session_id.clone(),
-            relay_addr: pair.relay_addr.clone(),
-            host_ticket: host_ticket_json,
-            peer_candidates: payload.viewer_candidates.clone(),
-            expires_at_unix_ms: pair.expires_at_unix_ms,
-        },
-    );
+    if iroh_endpoint_id.is_none() && iroh_relay_url.is_none() {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Target device has not published an iroh endpoint ID and no iroh relay is configured.",
+        );
+    }
+
+    let mut direct_addrs = grant.device.iroh_direct_addrs.clone();
+    if let Some(snap) = snapshot.as_ref() {
+        for addr in &snap.iroh_direct_addrs {
+            if !direct_addrs.contains(addr) {
+                direct_addrs.push(addr.clone());
+            }
+        }
+    }
 
     let mut host_candidates = Vec::new();
     if let Some(addr) = grant.device.host_address.clone() {
         host_candidates.push(addr);
     }
-    if let Some(snap) = state
-        .control_hub
-        .latest_snapshot(&grant.owner_user_id, device_id)
-        && let Some(addr) = snap.host_address
-        && !host_candidates.contains(&addr)
+    if let Some(snap) = snapshot.as_ref()
+        && let Some(addr) = snap.host_address.as_ref()
+        && !host_candidates.contains(addr)
     {
-        host_candidates.push(addr);
+        host_candidates.push(addr.clone());
     }
+
+    let session_id = generate_hex_id();
+    let expires_at_unix_ms = unix_now_ms().saturating_add(RELAY_TICKET_TTL_MS);
+    let relay_addr = iroh_relay_url.clone().unwrap_or_default();
+
+    let host_notified = state.control_hub.notify_host(
+        &grant.owner_user_id,
+        device_id,
+        ServerToHostCommand::RequestRelaySession {
+            session_id: session_id.clone(),
+            relay_addr: relay_addr.clone(),
+            host_ticket: String::new(),
+            peer_candidates: payload.viewer_candidates.clone(),
+            expires_at_unix_ms,
+        },
+    );
+
+    // Strip raw host pairing code for non-owner view_only grants so they cannot bypass
+    // view_only enforcement by dialing an unrestricted direct QUIC/iroh endpoint.
+    let pairing_code = if grant.access_role == ACCESS_ROLE_OWNER || !grant.view_only {
+        grant.host_pairing_code.clone()
+    } else {
+        None
+    };
 
     let _ = state
         .store
@@ -1437,12 +1448,14 @@ async fn handle_device_relay_ticket(
             device_id: Some(device_id.to_owned()),
             event_type: "relay_ticket_issued".to_owned(),
             source_ip: Some(peer_ip.to_owned()),
-            protocol: Some("udp-relay".to_owned()),
+            protocol: Some("iroh".to_owned()),
             duration_ms: None,
             details: Some(serde_json::json!({
-                "session_id": pair.session_id,
+                "session_id": session_id,
                 "host_notified": host_notified,
                 "access_role": grant.access_role,
+                "iroh_endpoint_present": iroh_endpoint_id.is_some(),
+                "iroh_relay_url": iroh_relay_url,
             })),
         })
         .await;
@@ -1450,13 +1463,18 @@ async fn handle_device_relay_ticket(
     json_response(
         StatusCode::OK,
         &RelayTicketResponse {
-            session_id: pair.session_id,
+            session_id,
             device_id: device_id.to_owned(),
-            relay_addr: pair.relay_addr,
-            viewer_ticket: viewer_ticket_json,
+            relay_addr,
+            viewer_ticket: String::new(),
             host_notified,
             host_candidates,
-            expires_at_unix_ms: pair.expires_at_unix_ms,
+            expires_at_unix_ms,
+            iroh_endpoint_id,
+            iroh_relay_url,
+            direct_addrs,
+            pairing_code,
+            view_only: grant.view_only,
         },
     )
 }
@@ -1797,6 +1815,25 @@ async fn authorize_bearer_or_guest(
         grant.actor_user_id.as_deref().unwrap_or("unknown")
     );
     Ok((grant, actor_key))
+}
+
+fn effective_iroh_relay_url(state: &ServerState) -> Option<String> {
+    state
+        .config
+        .iroh_relay_url
+        .clone()
+        .or_else(|| state.relay.as_ref().map(RelayServer::relay_url))
+}
+
+fn generate_hex_id() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::fill(&mut bytes);
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 fn apply_control_status(hub: &ControlHub, current_user_id: &str, device: &mut DeviceRecord) {

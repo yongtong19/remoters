@@ -49,6 +49,9 @@ export interface DeviceRecord {
   owner_username?: string | null;
   allow_file_transfer?: boolean;
   control_connected?: boolean;
+  iroh_endpoint_id?: string | null;
+  iroh_relay_url?: string | null;
+  iroh_direct_addrs?: string[];
 }
 
 export interface UpdateDeviceRequest {
@@ -195,6 +198,7 @@ export interface UserSessionRecord {
 export interface TotpSetupResponse {
   secret: string;
   otpauth_uri: string;
+  qr_code_data_url?: string | null;
 }
 
 export interface RegistrationInviteRecord {
@@ -215,7 +219,9 @@ export interface CreateRegistrationInviteRequest {
 
 export interface RelayInfoResponse {
   enabled: boolean;
+  mode?: 'iroh' | 'disabled' | string;
   relay_addr?: string | null;
+  iroh_relay_url?: string | null;
 }
 
 export class ApiError extends Error {
@@ -301,7 +307,7 @@ export async function fetchRelayInfo(): Promise<RelayInfoResponse> {
   try {
     return await apiRequest<RelayInfoResponse>('/api/v1/relay/info');
   } catch {
-    return { enabled: false, relay_addr: null };
+    return { enabled: false, mode: 'disabled', relay_addr: null, iroh_relay_url: null };
   }
 }
 

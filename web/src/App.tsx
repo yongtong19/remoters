@@ -98,6 +98,7 @@ export const App: React.FC = () => {
   const [serverMode, setServerMode] = useState<boolean>(true);
   const [registrationMode, setRegistrationMode] = useState<string>('open');
   const [relayEnabled, setRelayEnabled] = useState<boolean>(false);
+  const [relayMode, setRelayMode] = useState<string>('disabled');
   const [relayAddr, setRelayAddr] = useState<string | null>(null);
 
   const [activeTab, setActiveTab] = useState<'home' | number>('home');
@@ -225,12 +226,12 @@ export const App: React.FC = () => {
         return;
       }
 
-      if (health.relay_enabled) {
-        const rInfo = await fetchRelayInfo();
-        if (!cancelled) {
-          setRelayEnabled(Boolean(rInfo.enabled));
-          setRelayAddr(rInfo.relay_addr ?? null);
-        }
+      const rInfo = await fetchRelayInfo();
+      if (!cancelled) {
+        const enabled = Boolean(rInfo.enabled || health.relay_enabled);
+        setRelayEnabled(enabled);
+        setRelayMode(rInfo.mode || (enabled ? 'iroh' : 'disabled'));
+        setRelayAddr(rInfo.iroh_relay_url ?? rInfo.relay_addr ?? null);
       }
 
       if (params.get('address') || params.get('code')) {
@@ -597,6 +598,7 @@ export const App: React.FC = () => {
           serverMode={serverMode}
           registrationMode={registrationMode}
           relayEnabled={relayEnabled}
+          relayMode={relayMode}
           relayAddr={relayAddr}
           section={homeSection}
           selectedDeviceId={selectedDeviceId}

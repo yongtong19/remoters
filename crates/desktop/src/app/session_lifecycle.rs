@@ -420,17 +420,28 @@ impl Desktop {
         let result: Result<u64> = (|| {
             let target = parse_device_connect_target(device)?;
             let title = if device.name.trim().is_empty() {
-                target.address.ip().to_string()
+                if target.address.port() == 0 {
+                    device.device_id.clone()
+                } else {
+                    target.address.ip().to_string()
+                }
             } else {
                 device.name.trim().to_string()
             };
             let raw_code = device.pairing_code.as_deref().unwrap_or("");
-            let target_key = session_target_key(target.address, raw_code);
+            let target_key = if target.address.port() == 0 {
+                format!("iroh:{}", device.device_id)
+            } else {
+                session_target_key(target.address, raw_code)
+            };
             let relay_fallback = self.account.runtime.auth_credentials().map(|(server_url, token)| {
                 viewer::RelayFallbackContext {
                     server_url,
                     token,
                     device_id: device.device_id.clone(),
+                    iroh_endpoint_id: device.iroh_endpoint_id.clone(),
+                    iroh_relay_url: device.iroh_relay_url.clone(),
+                    iroh_direct_addrs: device.iroh_direct_addrs.clone(),
                 }
             });
             self.open_or_focus_session_with_relay(
@@ -685,18 +696,24 @@ impl Desktop {
 
     pub(crate) fn sync_account_sharing(&self) {
         let snapshot = match &self.sharing {
-            Some(sharing) if !self.is_ipc_managed() => LocalSharingSnapshot {
-                sharing: true,
-                bind_address: Some(sharing.host.address),
-                pairing_code: Some(sharing.host.code.clone()),
-                view_only: self.view_only,
-                display_label: sharing.display_summary.clone(),
-                suppress_heartbeat: false,
-                privacy_screen: self.privacy_screen,
-                viewer_count: sharing.peers.len() as u32,
-                service_mode: Some("desktop".to_owned()),
-                encoder: None,
-            },
+            Some(sharing) if !self.is_ipc_managed() => {
+                let iroh = sharing.host.iroh_info();
+                LocalSharingSnapshot {
+                    sharing: true,
+                    bind_address: Some(sharing.host.address),
+                    pairing_code: Some(sharing.host.code.clone()),
+                    view_only: self.view_only,
+                    display_label: sharing.display_summary.clone(),
+                    suppress_heartbeat: false,
+                    privacy_screen: self.privacy_screen,
+                    viewer_count: sharing.peers.len() as u32,
+                    service_mode: Some("desktop".to_owned()),
+                    encoder: None,
+                    iroh_endpoint_id: iroh.as_ref().map(|i| i.endpoint_id.clone()),
+                    iroh_relay_url: iroh.as_ref().and_then(|i| i.relay_url.clone()),
+                    iroh_direct_addrs: iroh.map(|i| i.direct_addrs).unwrap_or_default(),
+                }
+            }
             _ => LocalSharingSnapshot {
                 suppress_heartbeat: self.should_suppress_idle_heartbeat(),
                 service_mode: Some("desktop".to_owned()),
@@ -1163,12 +1180,15 @@ impl Desktop {
             };
             let (sender, events) = channel();
             let host_wake = self.wake.clone();
-            let host = sharing::Host::start(
+            let initial_iroh =
+                crate::account::iroh_host_config_from_relay_info(&self.account.runtime.relay_info());
+            let host = sharing::Host::start_with_iroh(
                 SocketAddrV4::new(address, port),
                 view_only,
                 control_mode,
                 privacy_screen,
                 target,
+                initial_iroh,
                 move |event| {
                     let _ = sender.send(event);
                     host_wake.notify_one();
@@ -1922,6 +1942,7 @@ impl Desktop {
 
         let mut host_clipboard = None;
         let mut seed_host_clipboard = false;
+        let mut sync_host_iroh = false;
         if let Some(sharing) = self.sharing.as_mut() {
             let mut stopped = false;
             for event in sharing.events.try_iter() {
@@ -1945,6 +1966,9 @@ impl Desktop {
                             self.status = None;
                         }
                     }
+                    HostEvent::IrohReady(_) => {
+                        sync_host_iroh = true;
+                    }
                     HostEvent::Clipboard(data) => host_clipboard = Some(data),
                     HostEvent::FileReceived(file) => {
                         self.status = Some((i18n::fmt_saved_file(&file.relative_path), false));
@@ -1963,7 +1987,11 @@ impl Desktop {
                 self.reveal = false;
                 self.last_clipboard_hash = None;
                 self.sync_account_sharing();
+                sync_host_iroh = false;
             }
+        }
+        if sync_host_iroh {
+            self.sync_account_sharing();
         }
         if let Some(data) = host_clipboard {
             self.last_clipboard_hash = Some(clipboard::write_clipboard(cx, data));
@@ -1998,6 +2026,13 @@ impl Desktop {
                         if self.is_ipc_managed() {
                             self.reload_service_account(cx);
                         }
+                    }
+                    if let Some(sharing) = self.sharing.as_ref()
+                        && let Some(cfg) = crate::account::iroh_host_config_from_relay_info(
+                            &self.account.runtime.relay_info(),
+                        )
+                    {
+                        sharing.host.configure_iroh(cfg);
                     }
                     if let Some(device) = self.account.selected_device().cloned() {
                         self.ensure_device_preview(

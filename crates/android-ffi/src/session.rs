@@ -17,11 +17,8 @@ use jni::{
 };
 use remoters_core::{
     Input, Point,
-    account::{AccountClient, RelayTicketRequest},
-    network::{
-        self, Pairing,
-        nat_relay::{RelayConnectionConfig, SignedRelayTicket, TransportPath},
-    },
+    account::{AccountClient, RelayTicketRequest, RelayTicketResponse},
+    network::{self, Pairing, nat_relay::IrohConnectConfig},
     session::{StreamPreference, ViewerSession},
 };
 use tokio::sync::{Notify, oneshot};
@@ -86,6 +83,45 @@ pub(crate) fn parse_session_target(
     }
 }
 
+pub(crate) fn build_iroh_connect_config(
+    ticket_resp: &RelayTicketResponse,
+) -> Result<IrohConnectConfig> {
+    let endpoint_id = ticket_resp
+        .iroh_endpoint_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .ok_or_else(|| anyhow!("Host has not published an iroh endpoint ID for relay fallback."))?;
+
+    let relay_url = ticket_resp
+        .iroh_relay_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .or_else(|| {
+            let addr = ticket_resp.relay_addr.trim();
+            (addr.starts_with("http://") || addr.starts_with("https://")).then_some(addr)
+        })
+        .map(ToOwned::to_owned);
+
+    let mut direct_addrs: Vec<SocketAddr> = Vec::new();
+    for raw in ticket_resp
+        .direct_addrs
+        .iter()
+        .chain(ticket_resp.host_candidates.iter())
+    {
+        if let Ok(addr) = raw.trim().parse::<SocketAddr>()
+            && !direct_addrs.contains(&addr)
+        {
+            direct_addrs.push(addr);
+        }
+    }
+
+    Ok(IrohConnectConfig::new(endpoint_id)
+        .with_optional_relay_url(relay_url)
+        .with_direct_addrs(direct_addrs))
+}
+
 async fn connect_viewer_session(
     direct_addr: Option<SocketAddrV4>,
     pairing: Pairing,
@@ -121,27 +157,9 @@ async fn connect_viewer_session(
                 &RelayTicketRequest::default(),
             )
             .await
-            .context("Failed to request NAT relay ticket from account server")?;
-        let viewer_ticket: SignedRelayTicket = serde_json::from_str(&ticket_resp.viewer_ticket)
-            .context("Invalid viewer_ticket JSON from account server")?;
-        let relay_addr = if let Ok(addr) = ticket_resp.relay_addr.trim().parse::<SocketAddr>() {
-            addr
-        } else {
-            tokio::net::lookup_host(ticket_resp.relay_addr.trim())
-                .await
-                .with_context(|| format!("Resolve relay host `{}`", ticket_resp.relay_addr))?
-                .next()
-                .ok_or_else(|| anyhow!("No address resolved for relay `{}`", ticket_resp.relay_addr))?
-        };
-        let host_candidates: Vec<SocketAddr> = ticket_resp
-            .host_candidates
-            .iter()
-            .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
-            .collect();
-        let relay_config = RelayConnectionConfig::new(relay_addr, viewer_ticket)
-            .with_peer_candidates(host_candidates);
-        ViewerSession::connect_with_relay_fallback(&[], pairing, preference, Some(relay_config))
-            .await
+            .context("Failed to request iroh relay ticket from account server")?;
+        let iroh_config = build_iroh_connect_config(&ticket_resp)?;
+        ViewerSession::connect_with_iroh_fallback(&[], pairing, preference, Some(iroh_config)).await
     }
     .await;
 
@@ -149,7 +167,7 @@ async fn connect_viewer_session(
         Ok(session) => Ok(session),
         Err(relay_err) => match direct_err {
             Some(direct_err) => Err(anyhow!(
-                "{direct_err:#} (relay fallback unavailable: {relay_err:#})"
+                "{direct_err:#} (iroh relay fallback unavailable: {relay_err:#})"
             )),
             None => Err(relay_err),
         },
@@ -392,7 +410,6 @@ fn run_session_worker(
             };
 
             let format = session.format();
-            let relayed = matches!(session.transport_path(), TransportPath::Relayed { .. });
             call_on_ready(&mut env, callback.as_obj(), !session.can_control(), format.hdr);
             let mut audio_rx = session.take_audio_receiver();
             let mut audio_open = audio_rx.is_some();
@@ -451,7 +468,7 @@ fn run_session_worker(
                                 supports_rfi: session.supports_rfi(),
                                 fec_recovered_frames: session.fec_recovered_frames(),
                                 fec_erased_frames: session.fec_erased_frames(),
-                                relayed,
+                                relayed: session.transport_path().is_relayed(),
                             },
                         );
                         call_on_stats_json(&mut env, callback.as_obj(), &json);
@@ -1056,5 +1073,37 @@ mod tests {
                 .to_string(),
             "192.168.1.50:47821"
         );
+    }
+
+    #[test]
+    fn build_iroh_connect_config_handles_self_hosted_n0_and_missing_endpoint() {
+        let missing = RelayTicketResponse::default();
+        assert!(build_iroh_connect_config(&missing).is_err());
+
+        let self_hosted = RelayTicketResponse {
+            iroh_endpoint_id: Some("  endpoint-xyz  ".into()),
+            iroh_relay_url: Some("https://relay.example.invalid".into()),
+            direct_addrs: vec![
+                "192.0.2.50:47821".into(),
+                "not-a-socket".into(),
+                "192.0.2.50:47821".into(),
+            ],
+            host_candidates: vec!["198.51.100.12:47821".into()],
+            ..Default::default()
+        };
+        let cfg = build_iroh_connect_config(&self_hosted).unwrap();
+        assert_eq!(cfg.endpoint_id, "endpoint-xyz");
+        assert_eq!(cfg.relay_url.as_deref(), Some("https://relay.example.invalid"));
+        assert!(!cfg.use_n0_defaults);
+        assert_eq!(cfg.direct_addrs.len(), 2);
+
+        let n0_default = RelayTicketResponse {
+            iroh_endpoint_id: Some("endpoint-n0".into()),
+            ..Default::default()
+        };
+        let n0_cfg = build_iroh_connect_config(&n0_default).unwrap();
+        assert_eq!(n0_cfg.endpoint_id, "endpoint-n0");
+        assert!(n0_cfg.relay_url.is_none());
+        assert!(n0_cfg.use_n0_defaults);
     }
 }

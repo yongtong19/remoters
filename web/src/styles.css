@@ -1353,6 +1353,22 @@ button:disabled {
   font-weight: 600;
 }
 
+.totp-qr-wrap {
+  align-self: flex-start;
+  padding: 12px;
+  border-radius: 10px;
+  background: #FFFFFF;
+  border: 1px solid var(--border);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.06);
+}
+
+.totp-qr-img {
+  display: block;
+  width: 184px;
+  height: 184px;
+  image-rendering: pixelated;
+}
+
 .check-row {
   display: inline-flex;
   align-items: center;

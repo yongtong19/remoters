@@ -1,3 +1,5 @@
+use std::net::{Ipv4Addr, SocketAddrV4};
+
 use anyhow::{Context as _, Result, anyhow};
 use remoters_core::{
     account::{ACCESS_ROLE_SHARED, AccountUser, DeviceRecord},
@@ -123,14 +125,24 @@ pub fn parse_device_connect_target(device: &DeviceRecord) -> Result<AccountConne
     if !device.sharing {
         return Err(anyhow!("{}", s.err_device_not_sharing));
     }
-    let raw_address = device
+    let address = match device
         .host_address
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .context(s.err_device_no_address)?;
-    let address = network::endpoint(raw_address)
-        .with_context(|| crate::i18n::fmt_invalid_device_address(raw_address))?;
+    {
+        Some(raw_address) => network::endpoint(raw_address)
+            .with_context(|| crate::i18n::fmt_invalid_device_address(raw_address))?,
+        None if device
+            .iroh_endpoint_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|id| !id.is_empty()) =>
+        {
+            SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)
+        }
+        None => return Err(anyhow!("{}", s.err_device_no_address)),
+    };
     let raw_code = device
         .pairing_code
         .as_deref()
@@ -313,6 +325,12 @@ mod tests {
                     .unwrap()
                     .contains("pairing code")
             );
+
+            let mut iroh_only = sample_device("5", true, true, None, Some(&valid_code));
+            iroh_only.iroh_endpoint_id = Some("iroh-endpoint-test".to_owned());
+            assert!(device_can_connect(&iroh_only));
+            let iroh_target = parse_device_connect_target(&iroh_only).expect("iroh-only target");
+            assert_eq!(iroh_target.address.port(), 0);
         });
     }
 

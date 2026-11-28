@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
-    fs, io,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4, ToSocketAddrs},
+    fs,
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
@@ -16,28 +16,23 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use remoters_core::{
     DEFAULT_PORT,
     account::{
-        HostControlSnapshot, RecordAuditEventRequest, ServerToHostCommand,
+        HostControlSnapshot, RecordAuditEventRequest, RelayInfoResponse, ServerToHostCommand,
     },
     network::{
         discovery::{
             DiscoveryBeacon, HostAdvertisement, InterfaceAddress, local_hostname,
             random_instance_id,
         },
-        nat_relay::{
-            DEFAULT_PUNCH_TIMEOUT, RELAY_KEEPALIVE_INTERVAL, RELAY_MAX_PACKET_LEN,
-            RELAY_MAX_PAYLOAD_LEN, RelayPacket, RelayRole, SignedRelayTicket,
-            attempt_udp_hole_punch_with_rendezvous, bind_tuned_udp_socket, decode_relay_packet,
-            derive_punch_key, encode_keepalive, encode_relay_data_into, now_unix_ms,
-            register_with_relay,
-        },
+        nat_relay::IrohHostConfig,
     },
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::Notify;
 
 use crate::{
     account::{
         AccountEvent, AccountRuntime, HostCommandOutcome, HostControlHandler,
-        LocalSharingSnapshot, collect_device_metrics, resolve_heartbeat_address, send_wol_packet,
+        LocalSharingSnapshot, collect_device_metrics, iroh_host_config_from_relay_info,
+        resolve_heartbeat_address, send_wol_packet,
     },
     app::{StartupOptions, host_platform, local_interface_addresses},
     codec,
@@ -52,12 +47,11 @@ use crate::{
         self,
         display::{self, DisplaySource, VirtualResolution},
     },
-    sharing::{self, HostControlMode, HostDisplayTarget, HostEvent},
+    sharing::{self, HostControlMode, HostDisplayTarget, HostEvent, HostIrohInfo},
 };
 
-const MAX_ACTIVE_RELAY_BRIDGES: usize = 16;
-const RELAY_BRIDGE_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const RELAY_BRIDGE_REGISTER_TIMEOUT: Duration = Duration::from_secs(2);
+const IROH_READY_WAIT_TIMEOUT: Duration = Duration::from_secs(3);
+const IROH_READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -159,6 +153,7 @@ struct LivePeerState {
     peers: Vec<PeerSessionInfo>,
     active_format: Option<(u16, u16, u16)>,
     last_error: Option<String>,
+    iroh: Option<HostIrohInfo>,
 }
 
 #[derive(Default)]
@@ -167,16 +162,7 @@ struct LiveAccountState {
     user: Option<String>,
     server: Option<String>,
     error: Option<String>,
-}
-
-struct RelayBridgeHandle {
-    stop_tx: watch::Sender<bool>,
-}
-
-impl Drop for RelayBridgeHandle {
-    fn drop(&mut self) {
-        let _ = self.stop_tx.send(true);
-    }
+    relay_info: RelayInfoResponse,
 }
 
 struct ActiveHostSlot {
@@ -190,12 +176,12 @@ struct ActiveHostSlot {
     beacon: Option<DiscoveryBeacon>,
     events_thread: Option<JoinHandle<()>>,
     live_peers: Arc<Mutex<LivePeerState>>,
-    relay_bridges: Vec<RelayBridgeHandle>,
 }
 
 impl ActiveHostSlot {
     fn start(
         config: &HeadlessConfig,
+        initial_iroh: Option<IrohHostConfig>,
         controller_weak: Weak<HeadlessServiceController>,
     ) -> Result<Self> {
         let address = resolve_bind_ip(config.bind_ip);
@@ -216,12 +202,13 @@ impl ActiveHostSlot {
         let (target, display_summary) = resolve_display_target(source)?;
 
         let (sender, events) = channel();
-        let host = sharing::Host::start(
+        let host = sharing::Host::start_with_iroh(
             SocketAddrV4::new(address, port),
             config.view_only,
             config.control_mode,
             config.privacy_screen,
             target,
+            initial_iroh,
             move |event| {
                 let _ = sender.send(event);
             },
@@ -268,8 +255,20 @@ impl ActiveHostSlot {
             beacon,
             events_thread,
             live_peers,
-            relay_bridges: Vec::new(),
         })
+    }
+
+    fn iroh_info(&self) -> Option<HostIrohInfo> {
+        self.host
+            .as_ref()
+            .and_then(sharing::Host::iroh_info)
+            .or_else(|| {
+                self.live_peers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .iroh
+                    .clone()
+            })
     }
 
     fn local_sharing_snapshot(&self) -> LocalSharingSnapshot {
@@ -279,6 +278,7 @@ impl ActiveHostSlot {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .peers
             .len() as u32;
+        let iroh = self.iroh_info();
         LocalSharingSnapshot {
             sharing: true,
             bind_address: Some(self.address),
@@ -290,11 +290,13 @@ impl ActiveHostSlot {
             viewer_count,
             service_mode: Some("service".to_owned()),
             encoder: None,
+            iroh_endpoint_id: iroh.as_ref().map(|i| i.endpoint_id.clone()),
+            iroh_relay_url: iroh.as_ref().and_then(|i| i.relay_url.clone()),
+            iroh_direct_addrs: iroh.map(|i| i.direct_addrs).unwrap_or_default(),
         }
     }
 
     fn shutdown(&mut self) {
-        self.relay_bridges.clear();
         drop(self.beacon.take());
         drop(self.host.take());
         if let Some(handle) = self.events_thread.take() {
@@ -320,6 +322,7 @@ impl AccountHolder {
         account_server: Option<String>,
         initial_sharing: LocalSharingSnapshot,
         control_handler: Option<Arc<dyn HostControlHandler>>,
+        controller_weak: Weak<HeadlessServiceController>,
     ) -> Self {
         let wake = Arc::new(Notify::new());
         let runtime = AccountRuntime::start_with_control(
@@ -333,6 +336,7 @@ impl AccountHolder {
             user: runtime.initial_user().map(|u| u.username.clone()),
             server: Some(runtime.initial_server_url().to_owned()),
             error: None,
+            relay_info: runtime.relay_info(),
         }));
         let state_thread = state.clone();
         // Move the receiver out by swapping with a dummy channel so we can drain account events cleanly.
@@ -343,29 +347,42 @@ impl AccountHolder {
             .name("headless-account-events".into())
             .spawn(move || {
                 for event in events_rx {
-                    let mut guard = state_thread
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    match event {
-                        AccountEvent::SignedIn { server_url, user } => {
-                            guard.logged_in = true;
-                            guard.user = Some(user.username);
-                            guard.server = Some(server_url);
-                            guard.error = None;
+                    let mut relay_update: Option<RelayInfoResponse> = None;
+                    {
+                        let mut guard = state_thread
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        match event {
+                            AccountEvent::SignedIn { server_url, user } => {
+                                guard.logged_in = true;
+                                guard.user = Some(user.username);
+                                guard.server = Some(server_url);
+                                guard.error = None;
+                            }
+                            AccountEvent::SignedOut { message, is_error } => {
+                                guard.logged_in = false;
+                                guard.user = None;
+                                guard.error = if is_error { message } else { None };
+                                guard.relay_info = RelayInfoResponse::default();
+                            }
+                            AccountEvent::RelayInfoUpdated(info) => {
+                                guard.relay_info = info.clone();
+                                relay_update = Some(info);
+                            }
+                            AccountEvent::TotpRequired(err)
+                            | AccountEvent::AuthError(err)
+                            | AccountEvent::ActionError(err) => {
+                                guard.error = Some(err);
+                            }
+                            AccountEvent::AuthBusy(_)
+                            | AccountEvent::DevicesUpdated(_)
+                            | AccountEvent::DeviceRemoved(_) => {}
                         }
-                        AccountEvent::SignedOut { message, is_error } => {
-                            guard.logged_in = false;
-                            guard.user = None;
-                            guard.error = if is_error { message } else { None };
-                        }
-                        AccountEvent::TotpRequired(err)
-                        | AccountEvent::AuthError(err)
-                        | AccountEvent::ActionError(err) => {
-                            guard.error = Some(err);
-                        }
-                        AccountEvent::AuthBusy(_)
-                        | AccountEvent::DevicesUpdated(_)
-                        | AccountEvent::DeviceRemoved(_) => {}
+                    }
+                    if let Some(info) = relay_update
+                        && let Some(ctrl) = controller_weak.upgrade()
+                    {
+                        ctrl.on_relay_info_updated(info);
                     }
                 }
             })
@@ -375,6 +392,10 @@ impl AccountHolder {
             events_thread,
             state,
         }
+    }
+
+    fn relay_info(&self) -> RelayInfoResponse {
+        self.runtime.relay_info()
     }
 
     fn update_sharing(&self, snapshot: LocalSharingSnapshot) {
@@ -482,7 +503,7 @@ impl HeadlessServiceController {
         let weak = guard.self_weak.clone();
         if start_sharing {
             let headless_cfg = guard.config.to_headless_config();
-            guard.active = Some(ActiveHostSlot::start(&headless_cfg, weak.clone())?);
+            guard.active = Some(ActiveHostSlot::start(&headless_cfg, None, weak.clone())?);
         }
         let initial_sharing = guard
             .active
@@ -490,11 +511,12 @@ impl HeadlessServiceController {
             .map(ActiveHostSlot::local_sharing_snapshot)
             .unwrap_or_else(idle_service_sharing_snapshot);
         let control_handler: Arc<dyn HostControlHandler> =
-            Arc::new(WeakControllerControlHandler(weak));
+            Arc::new(WeakControllerControlHandler(weak.clone()));
         guard.account = Some(AccountHolder::start(
             guard.config.account_server.clone(),
             initial_sharing,
             Some(control_handler),
+            weak,
         ));
         drop(guard);
         Ok(controller)
@@ -542,6 +564,19 @@ impl HeadlessServiceController {
         if let Some(account) = guard.account.as_ref() {
             account.update_sharing(snap);
             account.notify_control_snapshot();
+        }
+    }
+
+    fn on_relay_info_updated(&self, info: RelayInfoResponse) {
+        let Some(cfg) = iroh_host_config_from_relay_info(&info) else {
+            return;
+        };
+        let guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(host) = guard.active.as_ref().and_then(|slot| slot.host.as_ref()) {
+            host.configure_iroh(cfg);
         }
     }
 
@@ -679,16 +714,8 @@ impl HeadlessServiceController {
             ServerToHostCommand::RequestRelaySession {
                 session_id,
                 relay_addr,
-                host_ticket,
-                peer_candidates,
-                expires_at_unix_ms,
-            } => match self.start_relay_bridge(
-                &session_id,
-                &relay_addr,
-                &host_ticket,
-                &peer_candidates,
-                expires_at_unix_ms,
-            ) {
+                ..
+            } => match self.ensure_iroh_relay_ready(&session_id, &relay_addr) {
                 Ok(msg) => HostCommandOutcome::CommandResult {
                     ok: true,
                     message: Some(msg),
@@ -703,23 +730,8 @@ impl HeadlessServiceController {
         }
     }
 
-    fn start_relay_bridge(
-        &self,
-        session_id: &str,
-        relay_addr_raw: &str,
-        host_ticket_json: &str,
-        peer_candidates_raw: &[String],
-        expires_at_unix_ms: u64,
-    ) -> Result<String> {
-        let ticket: SignedRelayTicket = serde_json::from_str(host_ticket_json)
-            .context("Invalid host_ticket JSON in RequestRelaySession")?;
-        let relay_addr = resolve_socket_addr(relay_addr_raw)?;
-        let peer_candidates: Vec<SocketAddr> = peer_candidates_raw
-            .iter()
-            .filter_map(|raw| raw.trim().parse::<SocketAddr>().ok())
-            .collect();
-
-        let (local_target, pairing_code) = {
+    fn ensure_iroh_relay_ready(&self, session_id: &str, relay_addr_raw: &str) -> Result<String> {
+        let desired_cfg = {
             let guard = self
                 .inner
                 .lock()
@@ -727,66 +739,58 @@ impl HeadlessServiceController {
             let Some(slot) = guard.active.as_ref() else {
                 bail!("Host is not currently sharing.");
             };
-            let target_ip = if slot.address.ip().is_unspecified() {
-                Ipv4Addr::LOCALHOST
-            } else {
-                *slot.address.ip()
-            };
-            (
-                SocketAddr::V4(SocketAddrV4::new(target_ip, slot.address.port())),
-                slot.pairing_code.clone(),
-            )
+            let relay_info = guard
+                .account
+                .as_ref()
+                .map(AccountHolder::relay_info)
+                .unwrap_or_default();
+            let cfg = resolve_iroh_host_config_for_relay_request(relay_addr_raw, &relay_info);
+            if let Some(host) = slot.host.as_ref() {
+                let needs_reconfigure = match slot.iroh_info() {
+                    None => true,
+                    Some(ref current) => {
+                        cfg.relay_url.is_some() && current.relay_url != cfg.relay_url
+                    }
+                };
+                if needs_reconfigure {
+                    host.configure_iroh(cfg.clone());
+                }
+            }
+            cfg
         };
 
-        let punch_secret = decode_pairing_secret(&pairing_code).map(|s| s.to_vec());
-        let (stop_tx, stop_rx) = watch::channel(false);
-        let (reg_tx, reg_rx) = std::sync::mpsc::channel::<Result<SocketAddr>>();
-
-        let session_id_label = session_id.to_owned();
-        thread::Builder::new()
-            .name(format!(
-                "relay-bridge-{}",
-                &session_id_label[..session_id_label.len().min(8)]
-            ))
-            .spawn(move || {
-                let Ok(rt) = tokio::runtime::Builder::new_current_thread()
-                    .enable_all()
-                    .build()
-                else {
-                    let _ = reg_tx.send(Err(anyhow!("Could not start relay bridge runtime.")));
-                    return;
+        let deadline = Instant::now() + IROH_READY_WAIT_TIMEOUT;
+        let ready = loop {
+            let current = {
+                let guard = self
+                    .inner
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let Some(slot) = guard.active.as_ref() else {
+                    bail!("Host stopped sharing while preparing iroh relay session.");
                 };
-                rt.block_on(run_host_relay_bridge(
-                    relay_addr,
-                    ticket,
-                    peer_candidates,
-                    punch_secret,
-                    local_target,
-                    expires_at_unix_ms,
-                    stop_rx,
-                    reg_tx,
-                ));
-            })
-            .context("Failed to spawn host relay bridge thread")?;
-
-        let observed = reg_rx
-            .recv_timeout(RELAY_BRIDGE_REGISTER_TIMEOUT + Duration::from_millis(500))
-            .map_err(|_| anyhow!("Timed out waiting for host relay registration."))??;
-
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(slot) = guard.active.as_mut() {
-            slot.relay_bridges.retain(|h| !h.stop_tx.is_closed());
-            while slot.relay_bridges.len() >= MAX_ACTIVE_RELAY_BRIDGES {
-                slot.relay_bridges.remove(0);
+                slot.iroh_info()
+            };
+            if let Some(info) = current
+                && (desired_cfg.relay_url.is_none()
+                    || info.relay_url == desired_cfg.relay_url
+                    || Instant::now() >= deadline)
+            {
+                break Some(info);
             }
-            slot.relay_bridges.push(RelayBridgeHandle { stop_tx });
-        }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(IROH_READY_POLL_INTERVAL);
+        };
 
+        let info = ready.ok_or_else(|| {
+            anyhow!("Timed out waiting for host iroh endpoint to initialize for session {session_id}.")
+        })?;
+        self.on_peers_updated();
         Ok(format!(
-            "Registered host relay session {session_id} via {relay_addr} (observed {observed})."
+            "Host iroh endpoint ready for relay session {session_id}: {}",
+            info.endpoint_id
         ))
     }
 
@@ -807,7 +811,8 @@ impl HeadlessServiceController {
                 }
                 guard.active = None;
                 let headless_cfg = guard.config.to_headless_config();
-                match ActiveHostSlot::start(&headless_cfg, self_weak) {
+                let initial_iroh = initial_iroh_from_account(guard.account.as_ref());
+                match ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak) {
                     Ok(slot) => {
                         let sharing_snap = slot.local_sharing_snapshot();
                         guard.last_error = None;
@@ -844,7 +849,8 @@ impl HeadlessServiceController {
                 }
                 guard.active = None;
                 let headless_cfg = guard.config.to_headless_config();
-                match ActiveHostSlot::start(&headless_cfg, self_weak) {
+                let initial_iroh = initial_iroh_from_account(guard.account.as_ref());
+                match ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak) {
                     Ok(slot) => {
                         let sharing_snap = slot.local_sharing_snapshot();
                         guard.last_error = None;
@@ -925,7 +931,8 @@ impl HeadlessServiceController {
                 // Cycle host listener cleanly so active peer session(s) are disconnected immediately.
                 guard.active = None;
                 let headless_cfg = guard.config.to_headless_config();
-                match ActiveHostSlot::start(&headless_cfg, self_weak) {
+                let initial_iroh = initial_iroh_from_account(guard.account.as_ref());
+                match ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak) {
                     Ok(slot) => {
                         let sharing_snap = slot.local_sharing_snapshot();
                         guard.last_error = None;
@@ -962,7 +969,8 @@ impl HeadlessServiceController {
                     if needs_restart {
                         guard.active = None;
                         let headless_cfg = guard.config.to_headless_config();
-                        match ActiveHostSlot::start(&headless_cfg, self_weak.clone()) {
+                        let initial_iroh = initial_iroh_from_account(guard.account.as_ref());
+                        match ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak.clone()) {
                             Ok(slot) => {
                                 guard.last_error = None;
                                 guard.active = Some(slot);
@@ -997,11 +1005,12 @@ impl HeadlessServiceController {
                     .unwrap_or_else(idle_service_sharing_snapshot);
                 if account_changed {
                     let control_handler: Arc<dyn HostControlHandler> =
-                        Arc::new(WeakControllerControlHandler(self_weak));
+                        Arc::new(WeakControllerControlHandler(self_weak.clone()));
                     guard.account = Some(AccountHolder::start(
                         guard.config.account_server.clone(),
                         sharing_snap,
                         Some(control_handler),
+                        self_weak,
                     ));
                 } else if let Some(account) = guard.account.as_ref() {
                     account.update_sharing(sharing_snap);
@@ -1016,11 +1025,12 @@ impl HeadlessServiceController {
                     .map(ActiveHostSlot::local_sharing_snapshot)
                     .unwrap_or_else(idle_service_sharing_snapshot);
                 let control_handler: Arc<dyn HostControlHandler> =
-                    Arc::new(WeakControllerControlHandler(self_weak));
+                    Arc::new(WeakControllerControlHandler(self_weak.clone()));
                 guard.account = Some(AccountHolder::start(
                     guard.config.account_server.clone(),
                     sharing_snap,
                     Some(control_handler),
+                    self_weak,
                 ));
                 ServiceResponse::ok_snapshot(build_snapshot(&guard))
             }
@@ -1045,248 +1055,20 @@ fn idle_service_sharing_snapshot() -> LocalSharingSnapshot {
     }
 }
 
-/// Decodes the canonical 24-byte pairing secret from either the 76-char Base62 or
-/// legacy 75-char URL-safe Base64 pairing code, matching `remoters_core::network::Pairing::secret()`.
-fn decode_pairing_secret(code: &str) -> Option<[u8; 24]> {
-    let trimmed = code.trim();
-    let bytes: [u8; 56] = if trimmed.len() == 76 {
-        let mut out = [0u8; 56];
-        for &ch in trimmed.as_bytes() {
-            let digit = match ch {
-                b'0'..=b'9' => ch - b'0',
-                b'A'..=b'Z' => ch - b'A' + 10,
-                b'a'..=b'z' => ch - b'a' + 36,
-                _ => return None,
-            };
-            let mut carry = u32::from(digit);
-            for byte in out.iter_mut().rev() {
-                let acc = u32::from(*byte) * 62 + carry;
-                *byte = (acc & 0xff) as u8;
-                carry = acc >> 8;
-            }
-            if carry != 0 {
-                return None;
-            }
-        }
-        out
-    } else if trimmed.len() == 75 {
-        let mut out = Vec::with_capacity(56);
-        let raw = trimmed.as_bytes();
-        let mut acc: u32 = 0;
-        let mut bits: u8 = 0;
-        for &ch in raw {
-            let val = match ch {
-                b'A'..=b'Z' => ch - b'A',
-                b'a'..=b'z' => ch - b'a' + 26,
-                b'0'..=b'9' => ch - b'0' + 52,
-                b'-' => 62,
-                b'_' => 63,
-                _ => return None,
-            };
-            acc = (acc << 6) | u32::from(val);
-            bits += 6;
-            if bits >= 8 {
-                bits -= 8;
-                out.push(((acc >> bits) & 0xff) as u8);
-            }
-        }
-        out.try_into().ok()?
-    } else {
-        return None;
-    };
-    let mut secret = [0u8; 24];
-    secret.copy_from_slice(&bytes[32..56]);
-    Some(secret)
+fn initial_iroh_from_account(account: Option<&AccountHolder>) -> Option<IrohHostConfig> {
+    let info = account?.relay_info();
+    iroh_host_config_from_relay_info(&info)
 }
 
-fn resolve_socket_addr(raw: &str) -> Result<SocketAddr> {
-    let trimmed = raw.trim();
-    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        return Ok(addr);
+fn resolve_iroh_host_config_for_relay_request(
+    relay_addr_raw: &str,
+    cached_relay_info: &RelayInfoResponse,
+) -> IrohHostConfig {
+    let trimmed = relay_addr_raw.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return IrohHostConfig::with_relay_url(trimmed.to_owned());
     }
-    trimmed
-        .to_socket_addrs()
-        .with_context(|| format!("Could not resolve relay address `{trimmed}`"))?
-        .next()
-        .ok_or_else(|| anyhow!("No socket address resolved for `{trimmed}`"))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_host_relay_bridge(
-    relay_addr: SocketAddr,
-    ticket: SignedRelayTicket,
-    peer_candidates: Vec<SocketAddr>,
-    punch_secret: Option<Vec<u8>>,
-    local_target: SocketAddr,
-    expires_at_unix_ms: u64,
-    mut stop_rx: watch::Receiver<bool>,
-    reg_tx: std::sync::mpsc::Sender<Result<SocketAddr>>,
-) {
-    let bind_addr = match relay_addr {
-        SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-        SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
-    };
-    let relay_std = match bind_tuned_udp_socket(bind_addr) {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = reg_tx.send(Err(err.into()));
-            return;
-        }
-    };
-    let relay_sock = match tokio::net::UdpSocket::from_std(relay_std) {
-        Ok(s) => s,
-        Err(err) => {
-            let _ = reg_tx.send(Err(err.into()));
-            return;
-        }
-    };
-
-    let registration = match register_with_relay(
-        &relay_sock,
-        relay_addr,
-        &ticket,
-        RELAY_BRIDGE_REGISTER_TIMEOUT,
-    )
-    .await
-    {
-        Ok(reg) => reg,
-        Err(err) => {
-            let _ = reg_tx.send(Err(err));
-            return;
-        }
-    };
-    let _ = reg_tx.send(Ok(registration.observed_addr));
-
-    let Ok(session_id) = ticket.session_id_bytes() else {
-        return;
-    };
-    let Ok(auth_tag) = ticket.auth_tag() else {
-        return;
-    };
-
-    let mut candidates = peer_candidates;
-    if let Some(peer_addr) = registration.peer_addr
-        && !candidates.contains(&peer_addr)
-    {
-        candidates.push(peer_addr);
-    }
-
-    // Attempt simultaneous P2P UDP hole punch before falling back to relayed datagrams.
-    let punch_key = derive_punch_key(&session_id, punch_secret.as_deref());
-    let direct_peer = tokio::select! {
-        _ = stop_rx.changed() => return,
-        res = attempt_udp_hole_punch_with_rendezvous(
-            &relay_sock,
-            session_id,
-            RelayRole::Host,
-            punch_key,
-            &candidates,
-            Some(relay_addr),
-            DEFAULT_PUNCH_TIMEOUT,
-        ) => res.ok().flatten(),
-    };
-
-    let local_bind = match local_target {
-        SocketAddr::V4(v4) if v4.ip().is_loopback() => {
-            SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
-        }
-        SocketAddr::V4(_) => SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
-        SocketAddr::V6(_) => SocketAddr::from(([0u16; 8], 0)),
-    };
-    let Ok(local_std) = bind_tuned_udp_socket(local_bind) else {
-        return;
-    };
-    let Ok(local_sock) = tokio::net::UdpSocket::from_std(local_std) else {
-        return;
-    };
-    if local_sock.connect(local_target).await.is_err() {
-        return;
-    }
-
-    let keepalive_pkt = encode_keepalive(&session_id, RelayRole::Host, &auth_tag);
-    let mut keepalive_tick = tokio::time::interval(RELAY_KEEPALIVE_INTERVAL);
-    keepalive_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    keepalive_tick.tick().await;
-
-    let mut idle_check = tokio::time::interval(Duration::from_secs(5));
-    idle_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    idle_check.tick().await;
-
-    let mut last_activity = Instant::now();
-    let mut ext_buf = [0u8; RELAY_MAX_PACKET_LEN];
-    let mut local_buf = [0u8; RELAY_MAX_PAYLOAD_LEN + 64];
-    let mut out_frame = [0u8; RELAY_MAX_PACKET_LEN];
-
-    loop {
-        tokio::select! {
-            _ = stop_rx.changed() => {
-                if *stop_rx.borrow() {
-                    break;
-                }
-            }
-            _ = idle_check.tick() => {
-                if last_activity.elapsed() >= RELAY_BRIDGE_IDLE_TIMEOUT {
-                    break;
-                }
-                if expires_at_unix_ms > 0 && now_unix_ms() > expires_at_unix_ms {
-                    break;
-                }
-            }
-            _ = keepalive_tick.tick(), if direct_peer.is_none() => {
-                let _ = relay_sock.send_to(&keepalive_pkt, relay_addr).await;
-            }
-            recv = relay_sock.recv_from(&mut ext_buf) => {
-                match recv {
-                    Ok((n, src)) => {
-                        if let Some(peer) = direct_peer {
-                            if src == peer && n > 0 {
-                                last_activity = Instant::now();
-                                let _ = local_sock.send(&ext_buf[..n]).await;
-                            }
-                        } else if src == relay_addr
-                            && let Some(RelayPacket::RelayData {
-                                session_id: sid,
-                                sender_role,
-                                auth_tag: pkt_tag,
-                                payload,
-                            }) = decode_relay_packet(&ext_buf[..n])
-                            && sid == session_id
-                            && sender_role == RelayRole::Viewer
-                            && pkt_tag == auth_tag
-                        {
-                            last_activity = Instant::now();
-                            let _ = local_sock.send(payload).await;
-                        }
-                    }
-                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
-                    Err(_) => break,
-                }
-            }
-            recv = local_sock.recv(&mut local_buf) => {
-                match recv {
-                    Ok(n) if n > 0 => {
-                        last_activity = Instant::now();
-                        if let Some(peer) = direct_peer {
-                            let _ = relay_sock.send_to(&local_buf[..n], peer).await;
-                        } else if n <= RELAY_MAX_PAYLOAD_LEN
-                            && let Ok(framed_len) = encode_relay_data_into(
-                                &mut out_frame,
-                                &session_id,
-                                RelayRole::Host,
-                                &auth_tag,
-                                &local_buf[..n],
-                            )
-                        {
-                            let _ = relay_sock.send_to(&out_frame[..framed_len], relay_addr).await;
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(err) if err.kind() == io::ErrorKind::ConnectionReset => continue,
-                    Err(_) => break,
-                }
-            }
-        }
-    }
+    iroh_host_config_from_relay_info(cached_relay_info).unwrap_or_default()
 }
 
 fn persist_config_best_effort(config: &ServiceConfig, path: Option<&Path>) {
@@ -1309,6 +1091,8 @@ fn build_control_snapshot(state: &ManagedHostInner, device_id: &str) -> HostCont
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let active_viewers = live.peers.len() as u32;
+            drop(live);
+            let iroh = slot.iroh_info();
             HostControlSnapshot {
                 device_id: device_id.to_owned(),
                 sharing: true,
@@ -1323,6 +1107,9 @@ fn build_control_snapshot(state: &ManagedHostInner, device_id: &str) -> HostCont
                     Some("service"),
                     None,
                 )),
+                iroh_endpoint_id: iroh.as_ref().map(|i| i.endpoint_id.clone()),
+                iroh_relay_url: iroh.as_ref().and_then(|i| i.relay_url.clone()),
+                iroh_direct_addrs: iroh.map(|i| i.direct_addrs).unwrap_or_default(),
             }
         }
         None => HostControlSnapshot {
@@ -1335,6 +1122,9 @@ fn build_control_snapshot(state: &ManagedHostInner, device_id: &str) -> HostCont
             display_label: String::new(),
             active_viewers: 0,
             metrics: Some(collect_device_metrics(0, Some("service"), None)),
+            iroh_endpoint_id: None,
+            iroh_relay_url: None,
+            iroh_direct_addrs: Vec::new(),
         },
     }
 }
@@ -1755,6 +1545,17 @@ fn spawn_event_drain_thread(
                         }
                         break;
                     }
+                    HostEvent::IrohReady(info) => {
+                        {
+                            let mut guard = live_peers
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.iroh = Some(info);
+                        }
+                        if let Some(ctrl) = controller_weak.upgrade() {
+                            ctrl.on_peers_updated();
+                        }
+                    }
                     HostEvent::Clipboard(_)
                     | HostEvent::FileReceived(_)
                     | HostEvent::Finished(Ok(())) => {}
@@ -1785,41 +1586,41 @@ fn write_invite_file(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_pairing_secret, service_config_from_startup};
+    use remoters_core::account::RelayInfoResponse;
+
+    use super::{resolve_iroh_host_config_for_relay_request, service_config_from_startup};
     use crate::{app::StartupOptions, host_service::ServiceConfig};
 
     #[test]
-    fn decode_pairing_secret_matches_canonical_base62_and_base64url_bytes() {
-        // 56 zero bytes in Base62 (76 '0' chars) -> 24-byte zero secret.
-        assert_eq!(decode_pairing_secret(&"0".repeat(76)), Some([0u8; 24]));
-        // 56 zero bytes in URL-safe Base64 (75 'A' chars) -> 24-byte zero secret.
-        assert_eq!(decode_pairing_secret(&"A".repeat(75)), Some([0u8; 24]));
+    fn resolve_iroh_host_config_for_relay_request_handles_custom_and_default() {
+        let cached = RelayInfoResponse {
+            enabled: true,
+            mode: "iroh".to_owned(),
+            relay_addr: None,
+            iroh_relay_url: Some("https://relay.cached.example".to_owned()),
+        };
 
-        // Encode known 56-byte [fingerprint: 32 | secret: 24] in Base62 and verify exact secret.
-        let mut raw = [0u8; 56];
-        for (i, b) in raw.iter_mut().enumerate() {
-            *b = (i as u8).wrapping_mul(7).wrapping_add(3);
-        }
-        let alphabet = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
-        let mut work = raw;
-        let mut encoded = [b'0'; 76];
-        for slot in encoded.iter_mut().rev() {
-            let mut rem: u16 = 0;
-            for byte in &mut work {
-                let acc = (rem << 8) | u16::from(*byte);
-                *byte = (acc / 62) as u8;
-                rem = acc % 62;
-            }
-            *slot = alphabet[usize::from(rem)];
-        }
-        let code = String::from_utf8(encoded.to_vec()).unwrap();
-        assert!(remoters_core::network::Pairing::parse(&code).is_ok());
-        assert_eq!(
-            decode_pairing_secret(&format!("  {code}  ")).as_ref().map(|s| s.as_slice()),
-            Some(&raw[32..56])
+        let explicit = resolve_iroh_host_config_for_relay_request(
+            "  https://relay.override.example  ",
+            &cached,
         );
+        assert_eq!(
+            explicit.relay_url.as_deref(),
+            Some("https://relay.override.example")
+        );
+        assert!(!explicit.use_n0_defaults);
 
-        assert_eq!(decode_pairing_secret("invalid"), None);
+        let from_cached = resolve_iroh_host_config_for_relay_request("", &cached);
+        assert_eq!(
+            from_cached.relay_url.as_deref(),
+            Some("https://relay.cached.example")
+        );
+        assert!(!from_cached.use_n0_defaults);
+
+        let fallback_n0 =
+            resolve_iroh_host_config_for_relay_request("192.0.2.1:47822", &RelayInfoResponse::default());
+        assert!(fallback_n0.relay_url.is_none());
+        assert!(fallback_n0.use_n0_defaults);
     }
 
     #[test]

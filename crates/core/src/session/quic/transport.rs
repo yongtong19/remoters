@@ -8,11 +8,15 @@ use std::{
 };
 
 use anyhow::Result;
-use quinn::{AckFrequencyConfig, Endpoint, SendStream, TransportConfig, VarInt};
+use iroh::endpoint::QuicTransportConfig;
+use quinn::{AckFrequencyConfig, Endpoint, TransportConfig, VarInt};
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use tokio::{sync::Mutex, time::timeout};
 
-use super::protocol::FRAME_HEADER;
+use super::{
+    conn::{QuicConnectionError, QuicReadError, QuicSendStream},
+    protocol::FRAME_HEADER,
+};
 use crate::{
     session::congestion::RealtimeVideoConfig,
     video::{Format, MAX_ACCESS_UNIT},
@@ -38,9 +42,9 @@ pub(super) const MIN_DATAGRAM_BACKLOG_LIMIT: usize = 256 * 1024;
 pub(super) const MAX_DATAGRAM_BACKLOG_LIMIT: usize = (DATAGRAM_SEND_BUFFER_SIZE * 3) / 4;
 pub(super) const UDP_SOCKET_BUFFER_SIZES: [usize; 3] =
     [4 * 1024 * 1024, 2 * 1024 * 1024, 1 * 1024 * 1024];
-pub(super) const CLOSE_NORMAL: VarInt = VarInt::from_u32(0);
-pub(super) const CLOSE_REJECTED: VarInt = VarInt::from_u32(1);
-pub(super) const FRAME_EXPIRED: VarInt = VarInt::from_u32(2);
+pub(super) const CLOSE_NORMAL: u32 = super::conn::CLOSE_NORMAL_CODE;
+pub(super) const CLOSE_REJECTED: u32 = super::conn::CLOSE_REJECTED_CODE;
+pub(super) const FRAME_EXPIRED: u32 = super::conn::FRAME_EXPIRED_CODE;
 
 pub(super) use crate::session::udp_video::{
     MAX_PACING_TARGET_BPS, MIN_PACING_TARGET_BPS, PacketPacer,
@@ -158,16 +162,31 @@ pub(super) fn bind_udp_socket(address: SocketAddrV4) -> std::io::Result<std::net
     Ok(socket.into())
 }
 
+pub(super) fn iroh_transport(server: bool) -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .max_concurrent_bidi_streams(iroh::endpoint::VarInt::from_u32(MAX_BIDI_STREAMS))
+        .max_concurrent_uni_streams(iroh::endpoint::VarInt::from_u32(if server {
+            0
+        } else {
+            MAX_VIDEO_STREAMS
+        }))
+        .stream_receive_window(iroh::endpoint::VarInt::from_u32(
+            (MAX_ACCESS_UNIT + FRAME_HEADER) as u32,
+        ))
+        .receive_window(iroh::endpoint::VarInt::from_u32(
+            (2 * MAX_ACCESS_UNIT) as u32,
+        ))
+        .send_window((2 * MAX_ACCESS_UNIT) as u64)
+        .datagram_receive_buffer_size(Some(DATAGRAM_RECV_BUFFER_SIZE))
+        .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_SIZE)
+        .keep_alive_interval(Duration::from_secs(2))
+        .max_idle_timeout(Some(Duration::from_secs(15).try_into().unwrap()))
+        .build()
+}
+
 pub(super) fn endpoint(
     server: Option<quinn::ServerConfig>,
     address: SocketAddrV4,
-) -> std::io::Result<Endpoint> {
-    endpoint_with_socket(server, bind_udp_socket(address)?)
-}
-
-pub(super) fn endpoint_with_socket(
-    server: Option<quinn::ServerConfig>,
-    socket: std::net::UdpSocket,
 ) -> std::io::Result<Endpoint> {
     #[cfg(windows)]
     let runtime = super::windows_runtime::WindowsRuntime;
@@ -176,28 +195,12 @@ pub(super) fn endpoint_with_socket(
     Endpoint::new(
         quinn::EndpointConfig::default(),
         server,
-        socket,
+        bind_udp_socket(address)?,
         Arc::new(runtime),
     )
 }
 
-pub(super) fn endpoint_with_abstract_socket(
-    server: Option<quinn::ServerConfig>,
-    socket: Arc<dyn quinn::AsyncUdpSocket>,
-) -> std::io::Result<Endpoint> {
-    #[cfg(windows)]
-    let runtime = super::windows_runtime::WindowsRuntime;
-    #[cfg(not(windows))]
-    let runtime = quinn::TokioRuntime;
-    Endpoint::new_with_abstract_socket(
-        quinn::EndpointConfig::default(),
-        server,
-        socket,
-        Arc::new(runtime),
-    )
-}
-
-pub(super) async fn write_control(control: &Mutex<SendStream>, packet: &[u8]) -> Result<()> {
+pub(super) async fn write_control(control: &Mutex<QuicSendStream>, packet: &[u8]) -> Result<()> {
     timeout(CONTROL_TIMEOUT, async {
         control.lock().await.write_all(packet).await
     })
@@ -205,10 +208,10 @@ pub(super) async fn write_control(control: &Mutex<SendStream>, packet: &[u8]) ->
     Ok(())
 }
 
-pub(super) fn normal_read_close(error: &quinn::ReadError) -> bool {
-    matches!(error, quinn::ReadError::ConnectionLost(error) if normal_close(error))
+pub(super) fn normal_read_close(error: &QuicReadError) -> bool {
+    error.is_normal_close()
 }
 
-pub(super) fn normal_close(error: &quinn::ConnectionError) -> bool {
-    matches!(error, quinn::ConnectionError::ApplicationClosed(close) if close.error_code == CLOSE_NORMAL)
+pub(super) fn normal_close(error: &QuicConnectionError) -> bool {
+    error.is_normal_close()
 }

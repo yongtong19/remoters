@@ -88,6 +88,9 @@ const BASE_SCHEMA_STATEMENTS: &[&str] = &[
         mac_address TEXT,
         metrics_json TEXT,
         require_approval BOOLEAN NOT NULL DEFAULT FALSE,
+        iroh_endpoint_id TEXT,
+        iroh_relay_url TEXT,
+        iroh_direct_addrs_json TEXT NOT NULL DEFAULT '[]',
         PRIMARY KEY (user_id, device_id)
     )"#,
     "CREATE INDEX IF NOT EXISTS idx_devices_user_id ON devices(user_id)",
@@ -363,6 +366,16 @@ impl AccountStore {
             .await?;
         self.add_column_if_missing("devices", "require_approval", "BOOLEAN NOT NULL DEFAULT FALSE")
             .await?;
+        self.add_column_if_missing("devices", "iroh_endpoint_id", "TEXT")
+            .await?;
+        self.add_column_if_missing("devices", "iroh_relay_url", "TEXT")
+            .await?;
+        self.add_column_if_missing(
+            "devices",
+            "iroh_direct_addrs_json",
+            "TEXT NOT NULL DEFAULT '[]'",
+        )
+        .await?;
 
         self.add_column_if_missing("audit_logs", "owner_user_id", "TEXT")
             .await?;
@@ -1036,7 +1049,7 @@ impl AccountStore {
             ));
         }
         let secret = totp::generate_secret()?;
-        let otpauth_uri = totp::otpauth_uri(&user.username, &secret);
+        let (otpauth_uri, qr_code_data_url) = totp::provisioning_material(&user.username, &secret)?;
 
         with_pool!(self, |pool| {
             sqlx::query("UPDATE users SET totp_secret = $1, totp_enabled = FALSE WHERE id = $2")
@@ -1049,6 +1062,7 @@ impl AccountStore {
         Ok(TotpSetupResponse {
             secret,
             otpauth_uri,
+            qr_code_data_url: Some(qr_code_data_url),
         })
     }
 
@@ -1365,6 +1379,10 @@ impl AccountStore {
             .as_ref()
             .map(|m| serde_json::to_string(m).context("Could not serialize device metrics."))
             .transpose()?;
+        let iroh_endpoint_id = normalize_optional_label(heartbeat.iroh_endpoint_id.as_deref(), 128)?;
+        let iroh_relay_url = normalize_iroh_relay_url(heartbeat.iroh_relay_url.as_deref())?;
+        let iroh_direct_addrs_json =
+            serialize_iroh_direct_addrs(heartbeat.iroh_direct_addrs.as_deref().unwrap_or(&[]))?;
 
         let user_id = self.active_user_id(&token_hash_b64, now_i64).await?;
 
@@ -1375,9 +1393,10 @@ impl AccountStore {
                 "INSERT INTO devices (
                     user_id, device_id, name, platform, host_address, pairing_code,
                     sharing, view_only, display_label, last_seen_unix_ms,
-                    group_name, tags_json, mac_address, metrics_json, require_approval
+                    group_name, tags_json, mac_address, metrics_json, require_approval,
+                    iroh_endpoint_id, iroh_relay_url, iroh_direct_addrs_json
                  )
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $18, $19, $20)
                  ON CONFLICT (user_id, device_id) DO UPDATE SET
                     name = EXCLUDED.name,
                     platform = EXCLUDED.platform,
@@ -1391,7 +1410,10 @@ impl AccountStore {
                     tags_json = CASE WHEN $16 THEN EXCLUDED.tags_json ELSE devices.tags_json END,
                     mac_address = COALESCE(devices.mac_address, EXCLUDED.mac_address),
                     metrics_json = COALESCE(EXCLUDED.metrics_json, devices.metrics_json),
-                    require_approval = CASE WHEN $17 THEN EXCLUDED.require_approval ELSE devices.require_approval END",
+                    require_approval = CASE WHEN $17 THEN EXCLUDED.require_approval ELSE devices.require_approval END,
+                    iroh_endpoint_id = EXCLUDED.iroh_endpoint_id,
+                    iroh_relay_url = EXCLUDED.iroh_relay_url,
+                    iroh_direct_addrs_json = EXCLUDED.iroh_direct_addrs_json",
             )
             .bind(&user_id)
             .bind(&device_id)
@@ -1410,6 +1432,9 @@ impl AccountStore {
             .bind(insert_req_approval)
             .bind(tags_json.is_some())
             .bind(heartbeat.require_approval.is_some())
+            .bind(&iroh_endpoint_id)
+            .bind(&iroh_relay_url)
+            .bind(&iroh_direct_addrs_json)
             .execute(pool)
             .await?;
         });
@@ -1503,7 +1528,8 @@ impl AccountStore {
             let owned_rows = sqlx::query(
                 "SELECT device_id, name, platform, host_address, pairing_code, sharing, view_only,
                         display_label, last_seen_unix_ms, group_name, tags_json, mac_address,
-                        metrics_json, require_approval
+                        metrics_json, require_approval, iroh_endpoint_id, iroh_relay_url,
+                        iroh_direct_addrs_json
                  FROM devices
                  WHERE user_id = $1",
             )
@@ -1524,6 +1550,7 @@ impl AccountStore {
                         d.view_only AS device_view_only, d.display_label, d.last_seen_unix_ms,
                         d.group_name, d.tags_json, d.mac_address, d.metrics_json,
                         d.require_approval AS device_require_approval,
+                        d.iroh_endpoint_id, d.iroh_relay_url, d.iroh_direct_addrs_json,
                         s.permission, s.allow_file_transfer, s.require_approval AS share_require_approval,
                         u.username AS owner_username
                  FROM device_shares s
@@ -1559,6 +1586,7 @@ impl AccountStore {
                 };
                 let tags_json: String = r.try_get("tags_json")?;
                 let metrics_json: Option<String> = r.try_get("metrics_json")?;
+                let iroh_direct_addrs_json: String = r.try_get("iroh_direct_addrs_json")?;
                 out.push(DeviceRecord {
                     device_id,
                     name: r.try_get("name")?,
@@ -1579,6 +1607,9 @@ impl AccountStore {
                     owner_username: Some(r.try_get("owner_username")?),
                     allow_file_transfer: r.try_get("allow_file_transfer")?,
                     control_connected: false,
+                    iroh_endpoint_id: r.try_get("iroh_endpoint_id")?,
+                    iroh_relay_url: r.try_get("iroh_relay_url")?,
+                    iroh_direct_addrs: parse_tags_json(&iroh_direct_addrs_json),
                 });
             }
 
@@ -1687,6 +1718,7 @@ impl AccountStore {
                         d.sharing, d.view_only AS device_view_only, d.display_label, d.last_seen_unix_ms,
                         d.group_name, d.tags_json, d.mac_address, d.metrics_json,
                         d.require_approval AS device_require_approval,
+                        d.iroh_endpoint_id, d.iroh_relay_url, d.iroh_direct_addrs_json,
                         s.permission, s.allow_file_transfer, s.require_approval AS share_require_approval,
                         u.username AS owner_username
                  FROM device_shares s
@@ -1721,6 +1753,7 @@ impl AccountStore {
                 let allow_file_transfer: bool = r.try_get("allow_file_transfer")?;
                 let tags_json: String = r.try_get("tags_json")?;
                 let metrics_json: Option<String> = r.try_get("metrics_json")?;
+                let iroh_direct_addrs_json: String = r.try_get("iroh_direct_addrs_json")?;
                 let device = DeviceRecord {
                     device_id: r.try_get("device_id")?,
                     name: r.try_get("name")?,
@@ -1741,6 +1774,9 @@ impl AccountStore {
                     owner_username: Some(r.try_get("owner_username")?),
                     allow_file_transfer,
                     control_connected: false,
+                    iroh_endpoint_id: r.try_get("iroh_endpoint_id")?,
+                    iroh_relay_url: r.try_get("iroh_relay_url")?,
+                    iroh_direct_addrs: parse_tags_json(&iroh_direct_addrs_json),
                 };
                 Ok(DeviceAccessGrant {
                     device,
@@ -2412,7 +2448,8 @@ impl AccountStore {
                         d.name, d.platform, d.host_address, d.pairing_code, d.sharing,
                         d.view_only AS device_view_only, d.display_label, d.last_seen_unix_ms,
                         d.group_name, d.tags_json, d.mac_address, d.metrics_json,
-                        d.require_approval AS device_require_approval
+                        d.require_approval AS device_require_approval,
+                        d.iroh_endpoint_id, d.iroh_relay_url, d.iroh_direct_addrs_json
                  FROM guest_tokens t
                  JOIN guest_invites g ON g.id = t.invite_id
                  JOIN devices d ON d.user_id = t.owner_user_id AND d.device_id = t.device_id
@@ -2444,6 +2481,7 @@ impl AccountStore {
                 };
                 let tags_json: String = r.try_get("tags_json")?;
                 let metrics_json: Option<String> = r.try_get("metrics_json")?;
+                let iroh_direct_addrs_json: String = r.try_get("iroh_direct_addrs_json")?;
                 let device = DeviceRecord {
                     device_id,
                     name: r.try_get("name")?,
@@ -2464,6 +2502,9 @@ impl AccountStore {
                     owner_username: None,
                     allow_file_transfer: false,
                     control_connected: false,
+                    iroh_endpoint_id: r.try_get("iroh_endpoint_id")?,
+                    iroh_relay_url: r.try_get("iroh_relay_url")?,
+                    iroh_direct_addrs: parse_tags_json(&iroh_direct_addrs_json),
                 };
                 Ok(DeviceAccessGrant {
                     device,
@@ -2717,7 +2758,8 @@ impl AccountStore {
             sqlx::query(
                 "SELECT device_id, name, platform, host_address, pairing_code, sharing, view_only,
                         display_label, last_seen_unix_ms, group_name, tags_json, mac_address,
-                        metrics_json, require_approval
+                        metrics_json, require_approval, iroh_endpoint_id, iroh_relay_url,
+                        iroh_direct_addrs_json
                  FROM devices
                  WHERE user_id = $1 AND device_id = $2",
             )
@@ -2820,6 +2862,7 @@ where
     let last_seen_unix_ms = u64::try_from(last_seen_i64).unwrap_or_default();
     let tags_json: String = r.try_get("tags_json")?;
     let metrics_json: Option<String> = r.try_get("metrics_json")?;
+    let iroh_direct_addrs_json: String = r.try_get("iroh_direct_addrs_json")?;
     Ok(DeviceRecord {
         device_id: r.try_get("device_id")?,
         name: r.try_get("name")?,
@@ -2840,7 +2883,48 @@ where
         owner_username: None,
         allow_file_transfer: true,
         control_connected: false,
+        iroh_endpoint_id: r.try_get("iroh_endpoint_id")?,
+        iroh_relay_url: r.try_get("iroh_relay_url")?,
+        iroh_direct_addrs: parse_tags_json(&iroh_direct_addrs_json),
     })
+}
+
+fn normalize_iroh_relay_url(raw: Option<&str>) -> std::result::Result<Option<String>, StoreError> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let trimmed = val.trim_end_matches('/');
+    if trimmed.len() > 256
+        || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+    {
+        return Err(StoreError::BadRequest(
+            "iroh_relay_url must be an http:// or https:// URL up to 256 characters.".to_owned(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn serialize_iroh_direct_addrs(addrs: &[String]) -> std::result::Result<String, StoreError> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for addr in addrs {
+        let trimmed = addr.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 64 {
+            return Err(StoreError::BadRequest(
+                "Each iroh_direct_addrs entry must be at most 64 characters.".to_owned(),
+            ));
+        }
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+        }
+        if out.len() > 32 {
+            break;
+        }
+    }
+    Ok(serde_json::to_string(&out).context("Could not serialize iroh_direct_addrs.")?)
 }
 
 fn parse_tags_json(raw: &str) -> Vec<String> {
@@ -3412,6 +3496,12 @@ mod tests {
 
         // 2FA TOTP setup -> enable -> login requires code -> disable
         let setup = store.setup_totp(&admin.token).await.unwrap();
+        assert!(
+            setup
+                .qr_code_data_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("data:image/png;base64,"))
+        );
         let code = totp::code_at(&setup.secret, unix_now_ms() / 1000).unwrap();
         store.enable_totp(&admin.token, &code).await.unwrap();
 
@@ -3493,11 +3583,26 @@ mod tests {
                     group_name: Some("Office".into()),
                     tags: Some(vec!["mac".into(), "4k".into()]),
                     require_approval: Some(false),
+                    iroh_endpoint_id: Some("node_abc123".into()),
+                    iroh_relay_url: Some("https://relay.example.com/".into()),
+                    iroh_direct_addrs: Some(vec![
+                        "192.168.1.50:47821".into(),
+                        "100.64.0.10:47821".into(),
+                    ]),
                 },
             )
             .await
             .unwrap();
         assert_eq!(dev.mac_address.as_deref(), Some("AA:BB:CC:DD:EE:FF"));
+        assert_eq!(dev.iroh_endpoint_id.as_deref(), Some("node_abc123"));
+        assert_eq!(
+            dev.iroh_relay_url.as_deref(),
+            Some("https://relay.example.com")
+        );
+        assert_eq!(
+            dev.iroh_direct_addrs,
+            vec!["192.168.1.50:47821", "100.64.0.10:47821"]
+        );
         assert_eq!(dev.group_name.as_deref(), Some("Office"));
 
         // PATCH updates metadata without being wiped by subsequent heartbeat lacking optional fields

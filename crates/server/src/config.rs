@@ -137,6 +137,7 @@ pub struct ServerConfig {
     pub database: DatabaseConfig,
     pub registration_mode: RegistrationMode,
     pub relay_bind: Option<SocketAddr>,
+    pub iroh_relay_url: Option<String>,
     pub public_host: Option<String>,
     pub relay_secret: [u8; 32],
     pub allow_anonymous_webrtc_proxy: bool,
@@ -152,6 +153,7 @@ impl ServerConfig {
             },
             registration_mode: RegistrationMode::Open,
             relay_bind: None,
+            iroh_relay_url: None,
             public_host: None,
             relay_secret: generate_random_relay_secret(),
             allow_anonymous_webrtc_proxy: false,
@@ -167,6 +169,7 @@ impl ServerConfig {
             },
             registration_mode: RegistrationMode::Open,
             relay_bind: None,
+            iroh_relay_url: None,
             public_host: None,
             relay_secret: generate_random_relay_secret(),
             allow_anonymous_webrtc_proxy: false,
@@ -188,6 +191,7 @@ impl ServerConfig {
         let mut reg_mode_raw = non_empty_env("REMOTERS_REGISTRATION_MODE")
             .unwrap_or_else(|| RegistrationMode::Open.as_str().to_owned());
         let mut relay_bind_raw = non_empty_env("REMOTERS_RELAY_BIND");
+        let mut iroh_relay_url_raw = non_empty_env("REMOTERS_IROH_RELAY_URL");
         let mut public_host = non_empty_env("REMOTERS_PUBLIC_HOST");
         let mut relay_secret_raw = non_empty_env("REMOTERS_RELAY_SECRET");
         let mut allow_anonymous_webrtc_proxy = non_empty_env("REMOTERS_ALLOW_ANONYMOUS_WEBRTC_PROXY")
@@ -233,6 +237,13 @@ impl ServerConfig {
                 relay_bind_raw = Some(value.as_ref().to_owned());
             } else if let Some(value) = arg.strip_prefix("--relay-bind=") {
                 relay_bind_raw = Some(value.to_owned());
+            } else if arg == "--iroh-relay-url" {
+                let value = iter
+                    .next()
+                    .context("Expected an HTTP(S) URL (or `disabled`) after `--iroh-relay-url`.")?;
+                iroh_relay_url_raw = Some(value.as_ref().to_owned());
+            } else if let Some(value) = arg.strip_prefix("--iroh-relay-url=") {
+                iroh_relay_url_raw = Some(value.to_owned());
             } else if arg == "--public-host" {
                 let value = iter
                     .next()
@@ -253,7 +264,7 @@ impl ServerConfig {
                 allow_anonymous_webrtc_proxy = parse_bool_flag(value)?;
             } else {
                 bail!(
-                    "Unknown argument `{arg}`. Supported flags: --bind, --db/--database-url/--data, --registration-mode, --relay-bind, --public-host, --relay-secret, --allow-anonymous-webrtc-proxy."
+                    "Unknown argument `{arg}`. Supported flags: --bind, --db/--database-url/--data, --registration-mode, --relay-bind, --iroh-relay-url, --public-host, --relay-secret, --allow-anonymous-webrtc-proxy."
                 );
             }
         }
@@ -269,6 +280,18 @@ impl ServerConfig {
                 format!("Invalid relay bind address `{raw}` (expected e.g. `0.0.0.0:47822`).")
             })?),
         };
+        let iroh_relay_url = match iroh_relay_url_raw.as_deref().map(str::trim) {
+            None | Some("") | Some("none") | Some("disabled") | Some("off") => None,
+            Some(raw) => {
+                let trimmed = raw.trim_end_matches('/');
+                if !trimmed.starts_with("http://") && !trimmed.starts_with("https://") {
+                    bail!(
+                        "Invalid `--iroh-relay-url` value `{raw}` (must start with `http://` or `https://`)."
+                    );
+                }
+                Some(trimmed.to_owned())
+            }
+        };
         let relay_secret = match relay_secret_raw.as_deref().map(str::trim) {
             Some(secret) if !secret.is_empty() => derive_relay_secret(secret),
             _ => generate_random_relay_secret_checked()?,
@@ -279,6 +302,7 @@ impl ServerConfig {
             database,
             registration_mode,
             relay_bind,
+            iroh_relay_url,
             public_host,
             relay_secret,
             allow_anonymous_webrtc_proxy,
@@ -337,6 +361,7 @@ mod tests {
             "--registration-mode=invite",
             "--relay-bind",
             "0.0.0.0:47822",
+            "--iroh-relay-url=https://relay.example.com/",
             "--public-host=remote.example.com",
             "--relay-secret=my-super-secret",
             "--allow-anonymous-webrtc-proxy",
@@ -356,6 +381,10 @@ mod tests {
         assert_eq!(
             cfg.relay_bind,
             Some("0.0.0.0:47822".parse::<SocketAddr>().unwrap())
+        );
+        assert_eq!(
+            cfg.iroh_relay_url.as_deref(),
+            Some("https://relay.example.com")
         );
         assert_eq!(cfg.public_host.as_deref(), Some("remote.example.com"));
         assert_eq!(cfg.relay_secret, derive_relay_secret("my-super-secret"));

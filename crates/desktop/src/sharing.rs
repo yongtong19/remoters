@@ -12,6 +12,7 @@ use std::{
 use anyhow::{Context, Result};
 use remoters_core::{
     Input,
+    network::nat_relay::IrohHostConfig,
     session::{
         AudioFrame, AuxSender, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, ClipboardData,
         CursorUpdate, HostInput, HostSession, HostVideoSender, PendingHostSession, ReceivedFile,
@@ -87,6 +88,13 @@ pub enum HostDisplayTarget {
     Virtual(VirtualResolution),
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HostIrohInfo {
+    pub endpoint_id: String,
+    pub relay_url: Option<String>,
+    pub direct_addrs: Vec<String>,
+}
+
 #[derive(Debug)]
 pub enum HostEvent {
     PeersChanged {
@@ -94,6 +102,7 @@ pub enum HostEvent {
         controller: Option<SocketAddr>,
         active_format: Option<(u16, u16, u16)>,
     },
+    IrohReady(HostIrohInfo),
     Clipboard(ClipboardData),
     FileReceived(ReceivedFile),
     Finished(Result<()>),
@@ -107,7 +116,49 @@ pub struct Host {
     control_mode: Arc<AtomicU8>,
     privacy_screen: Arc<AtomicBool>,
     privacy_notify: Arc<Notify>,
+    iroh_info: Arc<StdMutex<Option<HostIrohInfo>>>,
+    iroh_config_tx: mpsc::Sender<IrohHostConfig>,
     _stop: oneshot::Sender<()>,
+}
+
+struct AbortTaskOnDrop(Option<TokioJoinHandle<()>>);
+
+impl AbortTaskOnDrop {
+    fn replace(&mut self, next: TokioJoinHandle<()>) {
+        if let Some(prev) = self.0.replace(next) {
+            prev.abort();
+        }
+    }
+}
+
+impl Drop for AbortTaskOnDrop {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            handle.abort();
+        }
+    }
+}
+
+fn iroh_host_config_matches(a: &IrohHostConfig, b: &IrohHostConfig) -> bool {
+    a.relay_url == b.relay_url
+        && a.use_n0_defaults == b.use_n0_defaults
+        && a.secret_key_bytes == b.secret_key_bytes
+        && a.force_relay_only == b.force_relay_only
+}
+
+fn extract_host_iroh_info(host: &SessionHost) -> Option<HostIrohInfo> {
+    let endpoint_id = host.iroh_endpoint_id()?;
+    let relay_url = host.iroh_relay_url();
+    let direct_addrs = host
+        .iroh_direct_addrs()
+        .into_iter()
+        .map(|addr| addr.to_string())
+        .collect();
+    Some(HostIrohInfo {
+        endpoint_id,
+        relay_url,
+        direct_addrs,
+    })
 }
 
 impl Host {
@@ -130,12 +181,45 @@ impl Host {
         self.privacy_screen.load(Ordering::Acquire)
     }
 
+    pub fn iroh_info(&self) -> Option<HostIrohInfo> {
+        self.iroh_info
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn configure_iroh(&self, config: IrohHostConfig) {
+        let _ = self.iroh_config_tx.try_send(config);
+    }
+
+    #[allow(dead_code)]
     pub fn start(
         address: SocketAddrV4,
         view_only: bool,
         control_mode: HostControlMode,
         privacy_screen: bool,
         target: HostDisplayTarget,
+        event: impl Fn(HostEvent) + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_with_iroh(
+            address,
+            view_only,
+            control_mode,
+            privacy_screen,
+            target,
+            None,
+            event,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_iroh(
+        address: SocketAddrV4,
+        view_only: bool,
+        control_mode: HostControlMode,
+        privacy_screen: bool,
+        target: HostDisplayTarget,
+        initial_iroh: Option<IrohHostConfig>,
         event: impl Fn(HostEvent) + Send + 'static,
     ) -> Result<Self> {
         match target {
@@ -171,6 +255,12 @@ impl Host {
         let worker_privacy_screen = privacy_screen_state.clone();
         let privacy_notify = Arc::new(Notify::new());
         let worker_privacy_notify = privacy_notify.clone();
+        let iroh_info_state: Arc<StdMutex<Option<HostIrohInfo>>> = Arc::new(StdMutex::new(None));
+        let worker_iroh_info = iroh_info_state.clone();
+        let (iroh_config_tx, mut iroh_config_rx) = mpsc::channel::<IrohHostConfig>(8);
+        if let Some(cfg) = initial_iroh {
+            let _ = iroh_config_tx.try_send(cfg);
+        }
         let (stop, mut stopped) = oneshot::channel();
         thread::Builder::new()
             .name("lan-host".into())
@@ -209,11 +299,85 @@ impl Host {
                     // `tokio::select!` never cancel an in-flight QUIC/TLS handshake mid-flight.
                     let (pending_tx, mut pending_rx) =
                         mpsc::channel::<Result<PendingHostSession>>(16);
+                    let lan_host = Arc::new(host);
+                    let lan_accept_host = Arc::clone(&lan_host);
+                    let lan_pending_tx = pending_tx.clone();
                     let accept_task = tokio::spawn(async move {
                         loop {
-                            let accepted = host.accept_pending().await;
-                            if pending_tx.send(accepted).await.is_err() {
+                            let accepted = lan_accept_host.accept_pending().await;
+                            if lan_pending_tx.send(accepted).await.is_err() {
                                 break;
+                            }
+                        }
+                    });
+
+                    // Optional `iroh` NAT-traversal & HTTPS-relay peer listener reusing the
+                    // exact same pairing identity and feeding into `pending_tx`. Direct LAN
+                    // QUIC connections above remain a completely untouched fast path.
+                    let (iroh_ready_tx, mut iroh_ready_rx) = mpsc::channel::<HostIrohInfo>(8);
+                    let iroh_manager_host = Arc::clone(&lan_host);
+                    let iroh_pending_tx = pending_tx.clone();
+                    let iroh_manager_task = tokio::spawn(async move {
+                        let mut current_cfg: Option<IrohHostConfig> = None;
+                        let mut iroh_accept_guard = AbortTaskOnDrop(None);
+                        let mut iroh_online_guard = AbortTaskOnDrop(None);
+                        while let Some(cfg) = iroh_config_rx.recv().await {
+                            if current_cfg
+                                .as_ref()
+                                .is_some_and(|prev| iroh_host_config_matches(prev, &cfg))
+                            {
+                                continue;
+                            }
+                            match iroh_manager_host.bind_iroh_peer(cfg.clone()).await {
+                                Ok(iroh_host) => {
+                                    let iroh_host = Arc::new(iroh_host);
+                                    current_cfg = Some(cfg);
+                                    if let Some(info) = extract_host_iroh_info(&iroh_host) {
+                                        *worker_iroh_info
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                                            Some(info.clone());
+                                        let _ = iroh_ready_tx.try_send(info);
+                                    }
+                                    let online_host = Arc::clone(&iroh_host);
+                                    let online_info_state = Arc::clone(&worker_iroh_info);
+                                    let online_ready_tx = iroh_ready_tx.clone();
+                                    iroh_online_guard.replace(tokio::spawn(async move {
+                                        online_host.iroh_online().await;
+                                        if let Some(updated) = extract_host_iroh_info(&online_host)
+                                        {
+                                            let changed = {
+                                                let mut guard = online_info_state
+                                                    .lock()
+                                                    .unwrap_or_else(|poisoned| {
+                                                        poisoned.into_inner()
+                                                    });
+                                                if guard.as_ref() != Some(&updated) {
+                                                    *guard = Some(updated.clone());
+                                                    true
+                                                } else {
+                                                    false
+                                                }
+                                            };
+                                            if changed {
+                                                let _ = online_ready_tx.try_send(updated);
+                                            }
+                                        }
+                                    }));
+                                    let accept_host = Arc::clone(&iroh_host);
+                                    let tx = iroh_pending_tx.clone();
+                                    iroh_accept_guard.replace(tokio::spawn(async move {
+                                        loop {
+                                            let accepted = accept_host.accept_pending().await;
+                                            if tx.send(accepted).await.is_err() {
+                                                break;
+                                            }
+                                        }
+                                    }));
+                                }
+                                Err(error) => {
+                                    eprintln!("Could not bind iroh peer listener: {error:#}");
+                                }
                             }
                         }
                     });
@@ -234,6 +398,9 @@ impl Host {
                                 _ = worker_privacy_notify.notified() => {
                                     let enabled = worker_privacy_screen.load(Ordering::Acquire);
                                     broadcast.sync_privacy_screen(enabled);
+                                }
+                                Some(info) = iroh_ready_rx.recv() => {
+                                    event(HostEvent::IrohReady(info));
                                 }
                                 accepted = pending_rx.recv() => {
                                     let Some(accepted) = accepted else {
@@ -491,6 +658,10 @@ impl Host {
                         while attached_rx.try_recv().is_ok() {}
                         let first_viewer = tokio::select! {
                             _ = &mut stopped => break,
+                            Some(info) = iroh_ready_rx.recv() => {
+                                event(HostEvent::IrohReady(info));
+                                continue;
+                            }
                             accepted = pending_rx.recv() => match accepted {
                                 Some(result) => FirstViewer::Quic(result),
                                 None => break,
@@ -614,6 +785,7 @@ impl Host {
                         }
                     }
                     accept_task.abort();
+                    iroh_manager_task.abort();
                     event(HostEvent::Stopped);
                 });
             })?;
@@ -624,6 +796,8 @@ impl Host {
             control_mode: control_mode_state,
             privacy_screen: privacy_screen_state,
             privacy_notify,
+            iroh_info: iroh_info_state,
+            iroh_config_tx,
             _stop: stop,
         })
     }

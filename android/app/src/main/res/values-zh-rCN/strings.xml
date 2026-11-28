@@ -243,4 +243,7 @@
     <string name="action_save">保存</string>
     <string name="device_saved_notice">设备配置已保存。</string>
     <string name="device_control_offline_hint">主机控制通道离线。</string>
+    <string name="totp_scan_qr_hint">使用身份验证器应用扫描此二维码，或手动输入密钥。</string>
+    <string name="badge_iroh_p2p">iroh 直连</string>
+    <string name="badge_iroh_relay">iroh 中继</string>
 </resources>

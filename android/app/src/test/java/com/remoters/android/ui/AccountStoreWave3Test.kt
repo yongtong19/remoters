@@ -108,7 +108,10 @@ class AccountStoreWave3Test {
                   "allow_file_transfer": true,
                   "require_approval": true,
                   "relay_available": true,
-                  "control_connected": true
+                  "control_connected": true,
+                  "iroh_endpoint_id": "iroh-dev1-node",
+                  "iroh_relay_url": "https://relay.example.invalid",
+                  "iroh_direct_addrs": ["192.0.2.50:47821"]
                 },
                 {
                   "device_id": "d2",
@@ -147,6 +150,10 @@ class AccountStoreWave3Test {
         assertTrue(d1.requireApproval)
         assertTrue(d1.relayAvailable)
         assertTrue(d1.controlConnected)
+        assertTrue(d1.hasIroh)
+        assertEquals("iroh-dev1-node", d1.irohEndpointId)
+        assertEquals("https://relay.example.invalid", d1.irohRelayUrl)
+        assertEquals(listOf("192.0.2.50:47821"), d1.irohDirectAddrs)
         assertTrue(d1.canConnect)
 
         val d2 = devices[1]
@@ -177,9 +184,17 @@ class AccountStoreWave3Test {
         assertEquals("Android", sessions[0].deviceLabel)
 
         val totp = JsonParsers.parseTotpSetup(
-            """{"ok":true,"secret":"JBSWY3DPEHPK3PXP","otpauth_uri":"otpauth://totp/Remote.rs:alice?secret=JBSWY3DPEHPK3PXP"}"""
+            """{"ok":true,"secret":"JBSWY3DPEHPK3PXP","otpauth_uri":"otpauth://totp/Remote.rs:alice?secret=JBSWY3DPEHPK3PXP","qr_code_data_url":"data:image/png;base64,iVBORw0KGgo="}"""
         ).getOrThrow()
         assertEquals("JBSWY3DPEHPK3PXP", totp.secret)
+        assertEquals("data:image/png;base64,iVBORw0KGgo=", totp.qrCodeDataUrl)
+        val decoded = decodeDataUrlBase64Bytes(totp.qrCodeDataUrl)
+        assertNotNull(decoded)
+        assertEquals(0x89.toByte(), decoded!![0])
+        assertEquals('P'.code.toByte(), decoded[1])
+        assertNull(decodeDataUrlBase64Bytes("https://not-a-data-url"))
+        assertNull(decodeDataUrlBase64Bytes("data:text/plain;base64,aGVsbG8="))
+        assertNull(decodeDataUrlBase64Bytes(null))
 
         val regInvites = JsonParsers.parseRegistrationInvites(
             """{"ok":true,"invites":[{"id":"i1","code":"REG-1234","created_by_user_id":"u1","max_uses":5,"uses_count":1,"created_at_unix_ms":1000}]}"""

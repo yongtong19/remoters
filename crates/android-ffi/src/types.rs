@@ -84,7 +84,11 @@ impl DeviceRecordDto {
         } else {
             None
         };
-        let relay_available = relay_enabled && record.control_connected;
+        let has_iroh = record
+            .iroh_endpoint_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty());
+        let relay_available = has_iroh || (relay_enabled && record.control_connected);
         Self {
             record,
             shared_permission,
@@ -116,6 +120,8 @@ struct TotpSetupOkResponse {
     ok: bool,
     secret: String,
     otpauth_uri: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    qr_code_data_url: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -384,6 +390,7 @@ pub(crate) fn totp_setup_success_json(setup: TotpSetupResponse) -> String {
         ok: true,
         secret: setup.secret,
         otpauth_uri: setup.otpauth_uri,
+        qr_code_data_url: setup.qr_code_data_url,
     })
     .unwrap_or_else(|error| error_json(error))
 }
@@ -746,6 +753,9 @@ mod tests {
                     owner_username: None,
                     allow_file_transfer: true,
                     control_connected: true,
+                    iroh_endpoint_id: Some("iroh-endpoint-abc123".into()),
+                    iroh_relay_url: Some("https://relay.example.invalid".into()),
+                    iroh_direct_addrs: vec!["192.0.2.50:47821".into()],
                 },
                 DeviceRecord {
                     device_id: "dev2".into(),
@@ -777,6 +787,8 @@ mod tests {
         assert_eq!(dev_val["devices"][0]["require_approval"], true);
         assert_eq!(dev_val["devices"][0]["control_connected"], true);
         assert_eq!(dev_val["devices"][0]["relay_available"], true);
+        assert_eq!(dev_val["devices"][0]["iroh_endpoint_id"], "iroh-endpoint-abc123");
+        assert_eq!(dev_val["devices"][0]["iroh_relay_url"], "https://relay.example.invalid");
         assert!(dev_val["devices"][0].get("shared_permission").is_none());
 
         assert_eq!(dev_val["devices"][1]["access_role"], "shared");
@@ -804,10 +816,12 @@ mod tests {
         let totp: Value = serde_json::from_str(&totp_setup_success_json(TotpSetupResponse {
             secret: "JBSWY3DPEHPK3PXP".into(),
             otpauth_uri: "otpauth://totp/Remote.rs:alice?secret=JBSWY3DPEHPK3PXP".into(),
+            qr_code_data_url: Some("data:image/png;base64,iVBORw0KGgo=".into()),
         }))
         .unwrap();
         assert_eq!(totp["ok"], true);
         assert_eq!(totp["secret"], "JBSWY3DPEHPK3PXP");
+        assert_eq!(totp["qr_code_data_url"], "data:image/png;base64,iVBORw0KGgo=");
 
         let cmd_ok: Value = serde_json::from_str(&device_command_success_json(DeviceCommandResponse {
             ok: true,

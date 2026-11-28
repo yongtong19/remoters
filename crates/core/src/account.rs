@@ -158,6 +158,12 @@ pub struct DeviceHeartbeat {
     pub tags: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub require_approval: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_direct_addrs: Option<Vec<String>>,
 }
 
 /// Device record returned by `/api/v1/devices/heartbeat` and `/api/v1/devices`.
@@ -194,6 +200,12 @@ pub struct DeviceRecord {
     pub allow_file_transfer: bool,
     #[serde(default)]
     pub control_connected: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub iroh_direct_addrs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -277,10 +289,12 @@ pub struct SessionsResponse {
     pub sessions: Vec<UserSessionRecord>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct TotpSetupResponse {
     pub secret: String,
     pub otpauth_uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qr_code_data_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -519,6 +533,12 @@ pub struct HostControlSnapshot {
     pub active_viewers: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub metrics: Option<DeviceMetrics>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub iroh_direct_addrs: Vec<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -657,8 +677,12 @@ pub struct HostApprovalResponse {
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RelayInfoResponse {
     pub enabled: bool,
+    #[serde(default)]
+    pub mode: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay_addr: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_relay_url: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -669,17 +693,30 @@ pub struct RelayTicketRequest {
     pub guest_token: Option<String>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RelayTicketResponse {
     pub session_id: String,
     pub device_id: String,
+    #[serde(default)]
     pub relay_addr: String,
+    #[serde(default)]
     pub viewer_ticket: String,
     #[serde(default)]
     pub host_notified: bool,
     #[serde(default)]
     pub host_candidates: Vec<String>,
+    #[serde(default)]
     pub expires_at_unix_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh_relay_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub direct_addrs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing_code: Option<String>,
+    #[serde(default)]
+    pub view_only: bool,
 }
 
 /// Structured error returned inside `anyhow::Error` by `AccountClient`.

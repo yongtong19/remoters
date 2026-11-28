@@ -243,4 +243,7 @@
     <string name="action_save">저장</string>
     <string name="device_saved_notice">기기 설정이 저장되었습니다.</string>
     <string name="device_control_offline_hint">호스트 제어 채널이 오프라인입니다.</string>
+    <string name="totp_scan_qr_hint">인증 앱으로 이 QR 코드를 스캔하거나 비밀 키를 직접 입력하세요.</string>
+    <string name="badge_iroh_p2p">iroh P2P</string>
+    <string name="badge_iroh_relay">iroh 릴레이</string>
 </resources>
