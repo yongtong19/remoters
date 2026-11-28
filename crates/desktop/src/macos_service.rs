@@ -60,6 +60,10 @@ pub fn shell_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', "'\\''"))
 }
 
+pub fn parse_launchctl_print_running(output: &str) -> bool {
+    output.lines().any(|line| line.trim() == "state = running")
+}
+
 pub fn applescript_string_literal(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
@@ -797,18 +801,44 @@ pub(crate) fn run_macos_agent(startup: &crate::app::StartupOptions) -> Result<()
 }
 
 #[cfg(target_os = "macos")]
+fn launchctl_service_is_running(target: &str) -> bool {
+    let Ok(output) = std::process::Command::new("/bin/launchctl")
+        .args(["print", target])
+        .output()
+    else {
+        return false;
+    };
+    output.status.success()
+        && parse_launchctl_print_running(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[cfg(target_os = "macos")]
 pub fn query_service_status() -> MacosServiceStatus {
     if !Path::new(DAEMON_PLIST_PATH).exists() || !Path::new(AGENT_PLIST_PATH).exists() {
         return MacosServiceStatus::NotInstalled;
     }
-    let running = std::process::Command::new("/bin/launchctl")
-        .args(["print", &format!("system/{DAEMON_LABEL}")])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .map(|status| status.success())
-        .unwrap_or(false);
-    MacosServiceStatus::Installed { running }
+    let daemon_running = launchctl_service_is_running(&format!("system/{DAEMON_LABEL}"));
+    let agent_running = launchctl_service_is_running(&format!(
+        "gui/{}/{AGENT_LABEL}",
+        unsafe { geteuid() }
+    ));
+    MacosServiceStatus::Installed {
+        running: daemon_running && agent_running,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn ensure_log_file_writable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("Could not prepare log file {}", path.display()))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o664))?;
+    let path_str = path.to_string_lossy().into_owned();
+    run_command_checked("/usr/sbin/chown", &["root:staff", &path_str])?;
+    Ok(())
 }
 
 #[cfg(target_os = "macos")]
@@ -997,11 +1027,14 @@ pub(crate) fn run_macos_install_service(startup: &crate::app::StartupOptions) ->
     fs::create_dir_all(log_dir)?;
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(support_dir, fs::Permissions::from_mode(0o750))?;
-        fs::set_permissions(log_dir, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(support_dir, fs::Permissions::from_mode(0o770))?;
+        fs::set_permissions(log_dir, fs::Permissions::from_mode(0o775))?;
     }
     run_command_checked("/usr/sbin/chown", &["root:staff", SERVICE_SUPPORT_DIR])?;
-    run_command_checked("/usr/sbin/chown", &["root:wheel", SERVICE_LOG_DIR])?;
+    run_command_checked("/usr/sbin/chown", &["root:staff", SERVICE_LOG_DIR])?;
+    for log_name in ["agent.out.log", "agent.err.log"] {
+        ensure_log_file_writable(&log_dir.join(log_name))?;
+    }
 
     let target_config_path = Path::new(DEFAULT_SERVICE_CONFIG_PATH);
     let mut cfg = match startup.service_config.as_deref() {
@@ -1015,7 +1048,7 @@ pub(crate) fn run_macos_install_service(startup: &crate::app::StartupOptions) ->
         cfg.config_dir = Some(SERVICE_SUPPORT_DIR.to_owned());
     }
     let cfg_json = serde_json::to_vec_pretty(&cfg)?;
-    write_file_atomic_mode(target_config_path, &cfg_json, "root:staff", 0o640)?;
+    write_file_atomic_mode(target_config_path, &cfg_json, "root:staff", 0o644)?;
 
     let target_account_json = support_dir.join("account.json");
     let user_account_json = target_home.join("Library/Application Support/remoters/account.json");
@@ -1026,7 +1059,12 @@ pub(crate) fn run_macos_install_service(startup: &crate::app::StartupOptions) ->
                 user_account_json.display()
             )
         })?;
-        write_file_atomic_mode(&target_account_json, &raw, "root:staff", 0o640)?;
+        write_file_atomic_mode(&target_account_json, &raw, "root:staff", 0o660)?;
+    } else if target_account_json.exists() {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&target_account_json, fs::Permissions::from_mode(0o660))?;
+        let acct_str = target_account_json.to_string_lossy().into_owned();
+        run_command_checked("/usr/sbin/chown", &["root:staff", &acct_str])?;
     }
 
     let socket_path = startup
@@ -1530,5 +1568,12 @@ mod tests {
         assert!(agent_xml.contains("<string>LoginWindow</string>"));
         assert!(agent_xml.contains("<string>--macos-agent</string>"));
         assert!(agent_xml.contains("<string>/Library/Application Support/remoters</string>"));
+
+        assert!(super::parse_launchctl_print_running(
+            "gui/501/com.remoters.agent = {\n\tstate = running\n}\n"
+        ));
+        assert!(!super::parse_launchctl_print_running(
+            "gui/501/com.remoters.agent = {\n\tstate = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n}\n"
+        ));
     }
 }

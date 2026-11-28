@@ -534,6 +534,8 @@ impl Desktop {
                             })),
                     ),
             );
+        #[cfg(target_os = "macos")]
+        let form = form.child(self.macos_service_card(p, cx));
         div().w_full().flex().flex_col().child(form)
     }
 

@@ -115,8 +115,11 @@ chmod -R a+rX "${APP_BUNDLE}"
 
 mkdir -p "${SHARED_CONFIG_DIR}" "${LOG_DIR}"
 chown root:staff "${SHARED_CONFIG_DIR}" "${LOG_DIR}"
-chmod 750 "${SHARED_CONFIG_DIR}"
-chmod 755 "${LOG_DIR}"
+chmod 770 "${SHARED_CONFIG_DIR}"
+chmod 775 "${LOG_DIR}"
+touch "${LOG_DIR}/agent.log"
+chown root:staff "${LOG_DIR}/agent.log"
+chmod 664 "${LOG_DIR}/agent.log"
 
 if [ -n "${CONSOLE_HOME}" ]; then
   USER_ACCOUNT_JSON="${CONSOLE_HOME}/Library/Application Support/remoters/account.json"
@@ -132,7 +135,7 @@ fi
 
 if [ -f "${SHARED_CONFIG_DIR}/account.json" ]; then
   chown root:staff "${SHARED_CONFIG_DIR}/account.json"
-  chmod 640 "${SHARED_CONFIG_DIR}/account.json"
+  chmod 660 "${SHARED_CONFIG_DIR}/account.json"
 fi
 
 python3 - "${SERVICE_CONFIG}" "${BIND_ADDR}" "${DISPLAY_MODE}" "${ACCOUNT_SERVER}" "${SHARED_CONFIG_DIR}" <<'PY'

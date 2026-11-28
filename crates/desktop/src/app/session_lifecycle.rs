@@ -745,9 +745,6 @@ impl Desktop {
             invite_file: None,
             config_dir: Some(crate::macos_service::SERVICE_SUPPORT_DIR.to_owned()),
         };
-        if self.sharing.is_some() {
-            self.stop_sharing(cx);
-        }
         self.spawn_macos_service_action(cx, move || {
             crate::macos_service::install_service_with_admin_prompt(&config)
         });
@@ -1741,6 +1738,9 @@ impl Desktop {
             let s = i18n::tr();
             match result.outcome {
                 Ok(()) => {
+                    if result.install && self.sharing.is_some() {
+                        self.stop_sharing(cx);
+                    }
                     let message = if result.install {
                         s.macos_service_install_ok
                     } else {
