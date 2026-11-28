@@ -658,7 +658,7 @@ impl DirectNvencEncoder {
 
         let width_bytes = usize::try_from(width)? * 4;
         let height_usize = usize::try_from(height)?;
-        let mut slots = Vec::with_capacity(NVENC_RING_LEN);
+        let mut slots: Vec<NvencSlot> = Vec::with_capacity(NVENC_RING_LEN);
         for _ in 0..NVENC_RING_LEN {
             let mut dev_ptr = 0u64;
             let mut dev_pitch = 0usize;
