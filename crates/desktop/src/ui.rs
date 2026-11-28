@@ -34,6 +34,7 @@ impl Render for Desktop {
         #[cfg(target_os = "linux")]
         session::sync_linux_video_atlas(self.active_viewer(), window);
         self.sync_native_video_layer(window, cx);
+        self.sync_window_input_mode(window);
         let p = theme::palette(window);
         let fullscreen = window.is_fullscreen();
         let active_session = self.active_session();

@@ -412,6 +412,9 @@ struct MacWindowState {
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
+    // Whether Ctrl+Left-Click should stay a left click with Control modifier
+    // rather than being translated into a right click.
+    preserve_ctrl_left_click: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
@@ -718,6 +721,7 @@ impl MacWindow {
                 do_command_handled: None,
                 external_files_dragged: false,
                 first_mouse: false,
+                preserve_ctrl_left_click: false,
                 fullscreen_restore_bounds: Bounds::default(),
                 move_tab_to_new_window_callback: None,
                 merge_all_windows_callback: None,
@@ -1469,6 +1473,10 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().toggle_tab_bar_callback = Some(callback);
     }
 
+    fn set_preserve_ctrl_left_click(&self, preserve: bool) {
+        self.0.as_ref().lock().preserve_ctrl_left_click = preserve;
+    }
+
     fn draw(&self, scene: &crate::Scene) {
         let mut this = self.0.lock();
         this.renderer.draw(scene);
@@ -1774,6 +1782,70 @@ extern "C" fn handle_key_event(this: &Object, native_event: id, key_equivalent: 
     }
 }
 
+fn normalize_mac_mouse_event(
+    event: &mut PlatformInput,
+    preserve_ctrl_left_click: bool,
+    first_mouse: &mut bool,
+) {
+    match event {
+        PlatformInput::MouseDown(
+            event @ MouseDownEvent {
+                button: MouseButton::Left,
+                modifiers: Modifiers { control: true, .. },
+                ..
+            },
+        ) if !preserve_ctrl_left_click => {
+            // On mac, a ctrl-left click should be handled as a right click.
+            *event = MouseDownEvent {
+                button: MouseButton::Right,
+                modifiers: Modifiers {
+                    control: false,
+                    ..event.modifiers
+                },
+                click_count: 1,
+                ..*event
+            };
+        }
+
+        // Handles focusing click.
+        PlatformInput::MouseDown(
+            event @ MouseDownEvent {
+                button: MouseButton::Left,
+                ..
+            },
+        ) if *first_mouse => {
+            *event = MouseDownEvent {
+                first_mouse: true,
+                ..*event
+            };
+            *first_mouse = false;
+        }
+
+        // Because we map a ctrl-left_down to a right_down -> right_up let's ignore
+        // the ctrl-left_up to avoid having a mismatch in button down/up events if the
+        // user is still holding ctrl when releasing the left mouse button
+        PlatformInput::MouseUp(
+            event @ MouseUpEvent {
+                button: MouseButton::Left,
+                modifiers: Modifiers { control: true, .. },
+                ..
+            },
+        ) if !preserve_ctrl_left_click => {
+            *event = MouseUpEvent {
+                button: MouseButton::Right,
+                modifiers: Modifiers {
+                    control: false,
+                    ..event.modifiers
+                },
+                click_count: 1,
+                ..*event
+            };
+        }
+
+        _ => {}
+    }
+}
+
 extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
     let window_state = unsafe { get_window_state(this) };
     let weak_window_state = Arc::downgrade(&window_state);
@@ -1782,63 +1854,8 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
     let event = unsafe { PlatformInput::from_native(native_event, Some(window_height)) };
 
     if let Some(mut event) = event {
-        match &mut event {
-            PlatformInput::MouseDown(
-                event @ MouseDownEvent {
-                    button: MouseButton::Left,
-                    modifiers: Modifiers { control: true, .. },
-                    ..
-                },
-            ) => {
-                // On mac, a ctrl-left click should be handled as a right click.
-                *event = MouseDownEvent {
-                    button: MouseButton::Right,
-                    modifiers: Modifiers {
-                        control: false,
-                        ..event.modifiers
-                    },
-                    click_count: 1,
-                    ..*event
-                };
-            }
-
-            // Handles focusing click.
-            PlatformInput::MouseDown(
-                event @ MouseDownEvent {
-                    button: MouseButton::Left,
-                    ..
-                },
-            ) if (lock.first_mouse) => {
-                *event = MouseDownEvent {
-                    first_mouse: true,
-                    ..*event
-                };
-                lock.first_mouse = false;
-            }
-
-            // Because we map a ctrl-left_down to a right_down -> right_up let's ignore
-            // the ctrl-left_up to avoid having a mismatch in button down/up events if the
-            // user is still holding ctrl when releasing the left mouse button
-            PlatformInput::MouseUp(
-                event @ MouseUpEvent {
-                    button: MouseButton::Left,
-                    modifiers: Modifiers { control: true, .. },
-                    ..
-                },
-            ) => {
-                *event = MouseUpEvent {
-                    button: MouseButton::Right,
-                    modifiers: Modifiers {
-                        control: false,
-                        ..event.modifiers
-                    },
-                    click_count: 1,
-                    ..*event
-                };
-            }
-
-            _ => {}
-        };
+        let preserve_ctrl_left_click = lock.preserve_ctrl_left_click;
+        normalize_mac_mouse_event(&mut event, preserve_ctrl_left_click, &mut lock.first_mouse);
 
         match &event {
             PlatformInput::MouseDown(_) => {
@@ -2642,6 +2659,141 @@ extern "C" fn toggle_tab_bar(this: &Object, _sel: Sel, _id: id) {
             drop(lock);
             callback();
             window_state.lock().toggle_tab_bar_callback = Some(callback);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_left_click_translates_to_right_click_when_not_preserved() {
+        let mut first_mouse = false;
+        let mut down = PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(10.0), px(20.0)),
+            modifiers: Modifiers {
+                control: true,
+                shift: true,
+                ..Modifiers::default()
+            },
+            click_count: 2,
+            first_mouse: false,
+        });
+        normalize_mac_mouse_event(&mut down, false, &mut first_mouse);
+        match down {
+            PlatformInput::MouseDown(event) => {
+                assert_eq!(event.button, MouseButton::Right);
+                assert!(!event.modifiers.control);
+                assert!(event.modifiers.shift);
+                assert_eq!(event.click_count, 1);
+            }
+            other => panic!("expected MouseDown, got {other:?}"),
+        }
+
+        let mut up = PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: point(px(10.0), px(20.0)),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            click_count: 2,
+        });
+        normalize_mac_mouse_event(&mut up, false, &mut first_mouse);
+        match up {
+            PlatformInput::MouseUp(event) => {
+                assert_eq!(event.button, MouseButton::Right);
+                assert!(!event.modifiers.control);
+                assert_eq!(event.click_count, 1);
+            }
+            other => panic!("expected MouseUp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn ctrl_left_click_is_preserved_when_enabled() {
+        let mut first_mouse = true;
+        let mut down = PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(10.0), px(20.0)),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            click_count: 2,
+            first_mouse: false,
+        });
+        normalize_mac_mouse_event(&mut down, true, &mut first_mouse);
+        assert!(!first_mouse);
+        match down {
+            PlatformInput::MouseDown(event) => {
+                assert_eq!(event.button, MouseButton::Left);
+                assert!(event.modifiers.control);
+                assert_eq!(event.click_count, 2);
+                assert!(event.first_mouse);
+            }
+            other => panic!("expected MouseDown, got {other:?}"),
+        }
+
+        let mut up = PlatformInput::MouseUp(MouseUpEvent {
+            button: MouseButton::Left,
+            position: point(px(10.0), px(20.0)),
+            modifiers: Modifiers {
+                control: true,
+                ..Modifiers::default()
+            },
+            click_count: 2,
+        });
+        normalize_mac_mouse_event(&mut up, true, &mut first_mouse);
+        match up {
+            PlatformInput::MouseUp(event) => {
+                assert_eq!(event.button, MouseButton::Left);
+                assert!(event.modifiers.control);
+                assert_eq!(event.click_count, 2);
+            }
+            other => panic!("expected MouseUp, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn right_click_and_cmd_left_click_are_unaffected() {
+        let mut first_mouse = false;
+        let mut right_down = PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Right,
+            position: point(px(10.0), px(20.0)),
+            modifiers: Modifiers::default(),
+            click_count: 1,
+            first_mouse: false,
+        });
+        normalize_mac_mouse_event(&mut right_down, true, &mut first_mouse);
+        match right_down {
+            PlatformInput::MouseDown(event) => {
+                assert_eq!(event.button, MouseButton::Right);
+                assert!(!event.modifiers.control);
+            }
+            other => panic!("expected MouseDown, got {other:?}"),
+        }
+
+        let mut cmd_left = PlatformInput::MouseDown(MouseDownEvent {
+            button: MouseButton::Left,
+            position: point(px(10.0), px(20.0)),
+            modifiers: Modifiers {
+                platform: true,
+                ..Modifiers::default()
+            },
+            click_count: 1,
+            first_mouse: false,
+        });
+        normalize_mac_mouse_event(&mut cmd_left, true, &mut first_mouse);
+        match cmd_left {
+            PlatformInput::MouseDown(event) => {
+                assert_eq!(event.button, MouseButton::Left);
+                assert!(event.modifiers.platform);
+                assert!(!event.modifiers.control);
+            }
+            other => panic!("expected MouseDown, got {other:?}"),
         }
     }
 }

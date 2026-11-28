@@ -3194,6 +3194,12 @@ impl Window {
         });
     }
 
+    /// On macOS, controls whether Ctrl+Left-Click is preserved as a left click
+    /// with the Control modifier instead of being translated into a right click.
+    pub fn set_preserve_ctrl_left_click(&self, preserve: bool) {
+        self.platform_window.set_preserve_ctrl_left_click(preserve);
+    }
+
     /// Returns an owned reference to the device that renders this window.
     #[cfg(target_os = "windows")]
     pub fn d3d11_device(&self) -> Option<crate::ID3D11Device> {

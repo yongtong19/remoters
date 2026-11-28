@@ -336,6 +336,7 @@ impl Desktop {
                 }
                 desktop.sync_clipboard(cx);
             }
+            desktop.sync_window_input_mode(window);
         })
         .detach();
         let wake = Arc::new(Notify::new());

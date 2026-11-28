@@ -471,19 +471,40 @@ impl Desktop {
                 .on_mouse_down(
                     local,
                     cx.listener(move |desktop, event: &gpui::MouseDownEvent, window, cx| {
-                        desktop.mouse_button(remote, true, event.position, window, cx);
+                        desktop.mouse_button(
+                            remote,
+                            true,
+                            event.position,
+                            event.modifiers,
+                            window,
+                            cx,
+                        );
                     }),
                 )
                 .on_mouse_up(
                     local,
                     cx.listener(move |desktop, event: &gpui::MouseUpEvent, window, cx| {
-                        desktop.mouse_button(remote, false, event.position, window, cx);
+                        desktop.mouse_button(
+                            remote,
+                            false,
+                            event.position,
+                            event.modifiers,
+                            window,
+                            cx,
+                        );
                     }),
                 )
                 .on_mouse_up_out(
                     local,
                     cx.listener(move |desktop, event: &gpui::MouseUpEvent, window, cx| {
-                        desktop.mouse_button(remote, false, event.position, window, cx);
+                        desktop.mouse_button(
+                            remote,
+                            false,
+                            event.position,
+                            event.modifiers,
+                            window,
+                            cx,
+                        );
                     }),
                 );
         }

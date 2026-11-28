@@ -51,9 +51,16 @@ impl Desktop {
             self.last_sent_move = None;
             self.screen_bounds.set(None);
             self.sync_session_audio_mute();
-            let _ = window;
+            self.sync_window_input_mode(window);
             cx.notify();
         }
+    }
+
+    pub(crate) fn sync_window_input_mode(&self, window: &Window) {
+        let preserve = self.active_viewer().is_some_and(|viewer| {
+            should_preserve_ctrl_left_click(viewer.controlling, viewer.menu_drag.is_some())
+        });
+        window.set_preserve_ctrl_left_click(preserve);
     }
 
     pub(crate) fn release(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -88,6 +95,7 @@ impl Desktop {
         self.modifiers = [false; 4];
         self.platform_chord_keys.clear();
         self.last_sent_move = None;
+        self.sync_window_input_mode(window);
         cx.notify();
     }
 
@@ -97,42 +105,19 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        for (index, (down, code)) in [
-            (modifiers.shift, 0xA0),
-            (modifiers.control, 0xA2),
-            (modifiers.alt, 0xA4),
-            (modifiers.platform, 0x5B),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        if !self.is_controlling() {
+            return;
+        }
+        let inputs = collect_modifier_inputs(
+            &mut self.modifiers,
+            &mut self.platform_chord_keys,
+            modifiers,
+        );
+        for input in inputs {
             if !self.is_controlling() {
                 break;
             }
-            let prev = self.modifiers[index];
-            if prev != down {
-                if index == 3 {
-                    for chord_code in drain_released_platform_chord_keys(
-                        &mut self.platform_chord_keys,
-                        prev,
-                        down,
-                    ) {
-                        self.send(
-                            Input::Key {
-                                code: chord_code,
-                                down: false,
-                            },
-                            window,
-                            cx,
-                        );
-                        if !self.is_controlling() {
-                            return;
-                        }
-                    }
-                }
-                self.modifiers[index] = down;
-                self.send(Input::Key { code, down }, window, cx);
-            }
+            self.send(input, window, cx);
         }
     }
 
@@ -231,6 +216,7 @@ impl Desktop {
         button: Button,
         down: bool,
         at: gpui::Point<Pixels>,
+        modifiers: Modifiers,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -246,13 +232,20 @@ impl Desktop {
         if down {
             window.focus(&self.remote_focus);
         }
-        let changed = if down {
-            self.pressed_buttons.insert(button)
-        } else {
-            self.pressed_buttons.remove(&button)
-        };
-        if changed {
-            self.send(Input::Button { at, button, down }, window, cx);
+        let inputs = collect_mouse_button_inputs(
+            &mut self.pressed_buttons,
+            &mut self.modifiers,
+            &mut self.platform_chord_keys,
+            button,
+            down,
+            at,
+            modifiers,
+        );
+        for input in inputs {
+            if !self.is_controlling() {
+                break;
+            }
+            self.send(input, window, cx);
         }
     }
 
@@ -285,6 +278,66 @@ impl Desktop {
             cx,
         );
     }
+}
+
+fn should_preserve_ctrl_left_click(controlling: bool, menu_dragging: bool) -> bool {
+    controlling && !menu_dragging
+}
+
+fn collect_modifier_inputs(
+    state: &mut [bool; 4],
+    platform_chord_keys: &mut HashSet<u16>,
+    modifiers: Modifiers,
+) -> Vec<Input> {
+    let mut inputs = Vec::new();
+    for (index, (down, code)) in [
+        (modifiers.shift, 0xA0),
+        (modifiers.control, 0xA2),
+        (modifiers.alt, 0xA4),
+        (modifiers.platform, 0x5B),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let prev = state[index];
+        if prev != down {
+            if index == 3 {
+                for chord_code in
+                    drain_released_platform_chord_keys(platform_chord_keys, prev, down)
+                {
+                    inputs.push(Input::Key {
+                        code: chord_code,
+                        down: false,
+                    });
+                }
+            }
+            state[index] = down;
+            inputs.push(Input::Key { code, down });
+        }
+    }
+    inputs
+}
+
+fn collect_mouse_button_inputs(
+    pressed_buttons: &mut HashSet<Button>,
+    modifiers_state: &mut [bool; 4],
+    platform_chord_keys: &mut HashSet<u16>,
+    button: Button,
+    down: bool,
+    at: Point,
+    modifiers: Modifiers,
+) -> Vec<Input> {
+    let changed = if down {
+        pressed_buttons.insert(button)
+    } else {
+        pressed_buttons.remove(&button)
+    };
+    if !changed {
+        return Vec::new();
+    }
+    let mut inputs = collect_modifier_inputs(modifiers_state, platform_chord_keys, modifiers);
+    inputs.push(Input::Button { at, button, down });
+    inputs
 }
 
 fn scroll_units(amount: f32) -> i16 {
@@ -433,11 +486,256 @@ mod tests {
     use std::collections::HashSet;
 
     use gpui::Modifiers;
+    use remoters_core::{Button, Input, Point};
 
     use super::{
-        WireKey, drain_released_platform_chord_keys, resolve_key_modifiers,
+        WireKey, collect_modifier_inputs, collect_mouse_button_inputs,
+        drain_released_platform_chord_keys, resolve_key_modifiers, should_preserve_ctrl_left_click,
         track_platform_chord_key, wire_key, wire_key_info,
     };
+
+    #[test]
+    fn preserve_ctrl_left_click_only_during_active_remote_control() {
+        assert!(should_preserve_ctrl_left_click(true, false));
+        assert!(!should_preserve_ctrl_left_click(true, true));
+        assert!(!should_preserve_ctrl_left_click(false, false));
+        assert!(!should_preserve_ctrl_left_click(false, true));
+    }
+
+    #[test]
+    fn ctrl_left_click_syncs_control_modifier_and_sends_left_button() {
+        let mut pressed = HashSet::new();
+        let mut modifiers = [false; 4];
+        let mut chords = HashSet::new();
+        let at = Point { x: 1200, y: 3400 };
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::none()
+        };
+
+        // Even if Control was held before remote_focus received ModifiersChanged,
+        // Ctrl+Left-Down emits VK_LCONTROL press before Button::Left press.
+        let down_inputs = collect_mouse_button_inputs(
+            &mut pressed,
+            &mut modifiers,
+            &mut chords,
+            Button::Left,
+            true,
+            at,
+            ctrl,
+        );
+        assert_eq!(
+            down_inputs,
+            vec![
+                Input::Key {
+                    code: 0xA2,
+                    down: true,
+                },
+                Input::Button {
+                    at,
+                    button: Button::Left,
+                    down: true,
+                },
+            ]
+        );
+        assert!(modifiers[1]);
+        assert!(pressed.contains(&Button::Left));
+
+        // Releasing Left while Control stays held emits only Button::Left release.
+        let up_inputs = collect_mouse_button_inputs(
+            &mut pressed,
+            &mut modifiers,
+            &mut chords,
+            Button::Left,
+            false,
+            at,
+            ctrl,
+        );
+        assert_eq!(
+            up_inputs,
+            vec![Input::Button {
+                at,
+                button: Button::Left,
+                down: false,
+            }]
+        );
+        assert!(modifiers[1]);
+        assert!(pressed.is_empty());
+
+        // Releasing Control afterward emits VK_LCONTROL release.
+        let mod_up = collect_modifier_inputs(&mut modifiers, &mut chords, Modifiers::none());
+        assert_eq!(
+            mod_up,
+            vec![Input::Key {
+                code: 0xA2,
+                down: false,
+            }]
+        );
+        assert!(!modifiers[1]);
+    }
+
+    #[test]
+    fn ctrl_released_before_left_up_releases_both_without_sticking() {
+        let mut pressed = HashSet::new();
+        let mut modifiers = [false; 4];
+        let mut chords = HashSet::new();
+        let at = Point { x: 500, y: 600 };
+        let ctrl = Modifiers {
+            control: true,
+            ..Modifiers::none()
+        };
+
+        assert_eq!(
+            collect_modifier_inputs(&mut modifiers, &mut chords, ctrl),
+            vec![Input::Key {
+                code: 0xA2,
+                down: true,
+            }]
+        );
+        // Control already down -> only Button::Left press is sent.
+        assert_eq!(
+            collect_mouse_button_inputs(
+                &mut pressed,
+                &mut modifiers,
+                &mut chords,
+                Button::Left,
+                true,
+                at,
+                ctrl,
+            ),
+            vec![Input::Button {
+                at,
+                button: Button::Left,
+                down: true,
+            }]
+        );
+        // Control released before Left button up -> releases VK_LCONTROL then Button::Left.
+        assert_eq!(
+            collect_mouse_button_inputs(
+                &mut pressed,
+                &mut modifiers,
+                &mut chords,
+                Button::Left,
+                false,
+                at,
+                Modifiers::none(),
+            ),
+            vec![
+                Input::Key {
+                    code: 0xA2,
+                    down: false,
+                },
+                Input::Button {
+                    at,
+                    button: Button::Left,
+                    down: false,
+                },
+            ]
+        );
+        assert!(pressed.is_empty());
+        assert_eq!(modifiers, [false; 4]);
+    }
+
+    #[test]
+    fn right_click_and_cmd_left_click_keep_distinct_buttons_and_modifiers() {
+        let mut pressed = HashSet::new();
+        let mut modifiers = [false; 4];
+        let mut chords = HashSet::new();
+        let at = Point { x: 800, y: 900 };
+
+        // Normal Right-Click sends Button::Right without touching modifiers.
+        assert_eq!(
+            collect_mouse_button_inputs(
+                &mut pressed,
+                &mut modifiers,
+                &mut chords,
+                Button::Right,
+                true,
+                at,
+                Modifiers::none(),
+            ),
+            vec![Input::Button {
+                at,
+                button: Button::Right,
+                down: true,
+            }]
+        );
+        assert_eq!(
+            collect_mouse_button_inputs(
+                &mut pressed,
+                &mut modifiers,
+                &mut chords,
+                Button::Right,
+                false,
+                at,
+                Modifiers::none(),
+            ),
+            vec![Input::Button {
+                at,
+                button: Button::Right,
+                down: false,
+            }]
+        );
+
+        // Cmd+Left-Click maps platform modifier to VK_LWIN (0x5B) + Button::Left.
+        let cmd = Modifiers {
+            platform: true,
+            ..Modifiers::none()
+        };
+        assert_eq!(
+            collect_mouse_button_inputs(
+                &mut pressed,
+                &mut modifiers,
+                &mut chords,
+                Button::Left,
+                true,
+                at,
+                cmd,
+            ),
+            vec![
+                Input::Key {
+                    code: 0x5B,
+                    down: true,
+                },
+                Input::Button {
+                    at,
+                    button: Button::Left,
+                    down: true,
+                },
+            ]
+        );
+        assert_eq!(
+            collect_mouse_button_inputs(
+                &mut pressed,
+                &mut modifiers,
+                &mut chords,
+                Button::Left,
+                false,
+                at,
+                cmd,
+            ),
+            vec![Input::Button {
+                at,
+                button: Button::Left,
+                down: false,
+            }]
+        );
+
+        // Unmatched mouse-up (e.g. mouse_up_out for an unpressed button) emits nothing.
+        assert!(
+            collect_mouse_button_inputs(
+                &mut pressed,
+                &mut modifiers,
+                &mut chords,
+                Button::Middle,
+                false,
+                at,
+                Modifiers::none(),
+            )
+            .is_empty()
+        );
+        assert!(modifiers[3]);
+    }
 
     #[test]
     fn platform_chord_keys_release_when_command_releases_and_before_repress() {
