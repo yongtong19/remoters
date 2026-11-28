@@ -1,13 +1,13 @@
 use gpui::{ClipboardItem, Context, Div, FontWeight, div, prelude::*, px, rgb, rgba};
 use gpui_component::{
-    Disableable, Sizable,
+    Sizable,
     button::{Button, ButtonCustomVariant, ButtonVariants},
 };
 use remoters_core::account::DeviceRecord;
 
 use crate::{
     Desktop, i18n,
-    ui::{Palette, muted, refresh_icon},
+    ui::{Palette, PreviewCardProps, muted, os_icon, refresh_icon, screen_preview_card},
 };
 
 use super::{
@@ -16,13 +16,18 @@ use super::{
 };
 
 impl Desktop {
-    pub fn render_account_workspace(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub fn render_account_workspace(
+        &self,
+        narrow: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let s = i18n::tr();
         match &self.account.selection {
             AccountSelection::Auth => self.account_auth_panel(p, cx),
             AccountSelection::Device(_) => {
                 if let Some(device) = self.account.selected_device() {
-                    self.account_device_panel(device, p, cx)
+                    self.account_device_panel(device, narrow, p, cx)
                 } else {
                     div()
                         .w_full()
@@ -48,6 +53,7 @@ impl Desktop {
     fn account_device_panel(
         &self,
         device: &DeviceRecord,
+        narrow: bool,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -67,7 +73,7 @@ impl Desktop {
 
         let status_dot_color = if device.online { p.online } else { p.subtle };
         let status_text_color = if device.sharing && device.online {
-            p.online
+            p.ink
         } else if device.online {
             p.muted
         } else {
@@ -83,16 +89,24 @@ impl Desktop {
         }
         let meta_line = meta_parts.join(" · ");
 
-        let display_info = device.sharing.then(|| {
+        let display_info = if device.sharing {
             let trimmed = device.display_label.trim();
             if trimmed.is_empty() {
                 s.active_sharing_session.to_owned()
             } else {
                 device.display_label.clone()
             }
-        });
+        } else {
+            String::new()
+        };
 
+        let preview = self.previews.get(&device.device_id);
         let device_for_connect = device.clone();
+        let device_id_for_refresh = device.device_id.clone();
+        let addr_for_refresh = device.host_address.clone();
+        let code_for_refresh = device.pairing_code.clone();
+        let address_for_meta = address_to_copy.clone();
+        let address_for_bar = address_to_copy;
         let device_id_for_remove = device.device_id.clone();
 
         let remove_style = ButtonCustomVariant::new(cx)
@@ -103,139 +117,170 @@ impl Desktop {
 
         let block = div()
             .w_full()
-            .max_w(px(440.))
+            .max_w(px(640.))
             .mx_auto()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(16.))
             .child(
                 div()
                     .w_full()
                     .flex()
-                    .flex_col()
-                    .gap(px(6.))
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
                     .child(
                         div()
-                            .w_full()
                             .min_w_0()
+                            .flex_1()
                             .flex()
                             .items_center()
                             .gap(px(10.))
                             .child(
                                 div()
-                                    .min_w_0()
-                                    .text_size(px(22.))
-                                    .line_height(px(28.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.ink))
-                                    .truncate()
-                                    .child(device.name.clone()),
-                            )
-                            .child(
-                                div()
                                     .flex_none()
+                                    .h(px(24.))
+                                    .px(px(9.))
+                                    .rounded_full()
+                                    .bg(rgb(p.surface))
+                                    .border_1()
+                                    .border_color(rgb(p.border))
                                     .flex()
                                     .items_center()
                                     .gap(px(6.))
                                     .child(
-                                        div().size(px(6.)).rounded_full().bg(rgb(status_dot_color)),
+                                        div()
+                                            .size(px(6.))
+                                            .rounded_full()
+                                            .bg(rgb(status_dot_color)),
                                     )
                                     .child(
                                         div()
-                                            .text_xs()
+                                            .text_size(px(11.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(status_text_color))
                                             .child(status_label),
                                     ),
+                            )
+                            .child(
+                                os_icon(&device.platform)
+                                    .size(px(17.))
+                                    .flex_none()
+                                    .text_color(rgb(p.muted)),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(20.))
+                                    .line_height(px(26.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.ink))
+                                    .truncate()
+                                    .child(device.name.clone()),
                             ),
                     )
                     .child(
                         div()
-                            .id("account-device-copy-address")
-                            .w_full()
-                            .min_w_0()
-                            .text_xs()
-                            .font_family("monospace")
-                            .text_color(rgb(p.muted))
-                            .truncate()
-                            .when(has_address, |el| {
-                                el.cursor_pointer()
-                                    .hover(move |style| style.text_color(rgb(p.ink)))
-                                    .on_click(cx.listener(move |desktop, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            address_to_copy.clone(),
-                                        ));
-                                        desktop.status = Some((s.address_copied.into(), false));
-                                        cx.notify();
-                                    }))
-                            })
-                            .child(meta_line),
-                    )
-                    .when_some(display_info, |col, info| {
-                        col.child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .truncate()
-                                .child(info),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        Button::new("account-device-connect")
-                            .primary()
-                            .small()
-                            .h(px(30.))
-                            .px(px(14.))
-                            .disabled(!can_connect)
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
                             .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(s.connect_btn),
+                                Button::new("my-device-refresh")
+                                    .ghost()
+                                    .small()
+                                    .icon(refresh_icon())
+                                    .tooltip(s.refresh_my_devices)
+                                    .on_click(cx.listener(|desktop, _, _, _| {
+                                        desktop.account.runtime.refresh_devices();
+                                    })),
                             )
-                            .on_click(cx.listener(move |desktop, _, window, cx| {
-                                desktop.connect_to_account_device(&device_for_connect, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("account-device-remove")
-                            .custom(remove_style)
-                            .small()
-                            .h(px(30.))
-                            .child(div().text_size(px(13.)).child(s.remove))
-                            .on_click(cx.listener(move |desktop, _, _, cx| {
-                                desktop
-                                    .account
-                                    .runtime
-                                    .delete_device(device_id_for_remove.clone());
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("my-device-refresh")
-                            .ghost()
-                            .small()
-                            .icon(refresh_icon())
-                            .tooltip(s.refresh_my_devices)
-                            .on_click(cx.listener(|desktop, _, _, _| {
-                                desktop.account.runtime.refresh_devices();
-                            })),
+                            .child(
+                                Button::new("account-device-remove")
+                                    .custom(remove_style)
+                                    .small()
+                                    .h(px(28.))
+                                    .child(div().text_xs().child(s.remove))
+                                    .on_click(cx.listener(move |desktop, _, _, cx| {
+                                        desktop
+                                            .account
+                                            .runtime
+                                            .delete_device(device_id_for_remove.clone());
+                                        cx.notify();
+                                    })),
+                            ),
                     ),
             )
-            .when_some(disabled_reason, |col, reason| col.child(muted(reason, p)))
+            .child(screen_preview_card(
+                PreviewCardProps {
+                    id_prefix: "device",
+                    height: if narrow { 220. } else { 296. },
+                    platform: &device.platform,
+                    subtitle: &display_info,
+                    can_connect,
+                    has_address,
+                    can_refresh_preview: can_connect,
+                    disabled_reason: disabled_reason.as_deref(),
+                    preview,
+                    advanced_open: self.advanced_options_open,
+                },
+                p,
+                move |desktop, window, cx| {
+                    desktop.connect_to_account_device(&device_for_connect, window, cx);
+                },
+                move |desktop, _, cx| {
+                    desktop.ensure_device_preview(
+                        &device_id_for_refresh,
+                        addr_for_refresh.as_deref(),
+                        code_for_refresh.as_deref(),
+                        true,
+                    );
+                    cx.notify();
+                },
+                move |desktop, _, cx| {
+                    if has_address {
+                        cx.write_to_clipboard(ClipboardItem::new_string(address_for_bar.clone()));
+                        desktop.status = Some((s.address_copied.into(), false));
+                        cx.notify();
+                    }
+                },
+                |desktop, _, cx| {
+                    desktop.advanced_options_open = !desktop.advanced_options_open;
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(
+                div()
+                    .id("account-device-copy-address")
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .font_family("monospace")
+                    .text_color(rgb(p.muted))
+                    .truncate()
+                    .when(has_address, |el| {
+                        el.cursor_pointer()
+                            .hover(move |style| style.text_color(rgb(p.ink)))
+                            .on_click(cx.listener(move |desktop, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    address_for_meta.clone(),
+                                ));
+                                desktop.status = Some((s.address_copied.into(), false));
+                                cx.notify();
+                            }))
+                    })
+                    .child(if display_info.is_empty() {
+                        meta_line
+                    } else {
+                        format!("{meta_line} · {display_info}")
+                    }),
+            )
             .children(self.notice(p))
             .when(!is_this_device || device.sharing, |col| {
                 col.child(
                     div()
-                        .pt(px(16.))
+                        .pt(px(12.))
                         .border_t_1()
                         .border_color(rgb(p.border))
                         .child(self.advanced_stream_options("device", p, cx)),

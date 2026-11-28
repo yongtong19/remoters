@@ -614,6 +614,8 @@ pub fn host_platform() -> &'static str {
         "Windows"
     } else if cfg!(target_os = "macos") {
         "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
     } else {
         "Desktop"
     }

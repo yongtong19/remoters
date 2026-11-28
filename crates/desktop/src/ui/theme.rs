@@ -201,13 +201,13 @@ pub(crate) fn palette(window: &Window) -> Palette {
 pub(super) const SESSION_BACKGROUND: u32 = 0x000000;
 pub(super) const SESSION_ACCENT: u32 = 0x1B4DFF;
 pub(super) const SESSION_INK: u32 = 0xFFFFFF;
-pub(super) const SESSION_ONLINE: u32 = 0x30D158;
 pub(super) const SESSION_DANGER: u32 = 0xF87171;
 pub(super) const SESSION_SUBTLE: u32 = 0x8E8E8E;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct SessionHudPalette {
     pub is_dark: bool,
+    pub stats_bg: u32,
     pub menu_bg: u32,
     pub pill_bg: u32,
     pub pill_hover: u32,
@@ -233,76 +233,69 @@ pub(super) struct SessionHudPalette {
     pub toast_err_bg: u32,
     pub toast_err_border: u32,
     pub toast_err_ink: u32,
-    pub fs_strip: u32,
-    pub fs_btn_bg: u32,
-    pub fs_btn_hover: u32,
     pub base: Palette,
 }
 
 impl SessionHudPalette {
     pub const DARK: Self = Self {
         is_dark: true,
-        menu_bg: 0x161616F0,
-        pill_bg: 0x161616E6,
-        pill_hover: 0x242424F2,
-        restore_idle_bg: 0x161616B3,
-        restore_hover_bg: 0x1E1E1EF2,
-        border: 0xFFFFFF22,
-        border_hover: 0xFFFFFF38,
-        divider: 0xFFFFFF1A,
-        track_bg: 0x0B0B0BB8,
-        row_hover: 0xFFFFFF14,
-        badge_bg: 0xFFFFFF12,
-        badge_active_bg: 0xFFFFFF24,
+        stats_bg: 0x1010108C,
+        menu_bg: 0x141414BD,
+        pill_bg: 0x141414A6,
+        pill_hover: 0x222222C8,
+        restore_idle_bg: 0x14141480,
+        restore_hover_bg: 0x1E1E1EC8,
+        border: 0xFFFFFF2A,
+        border_hover: 0xFFFFFF44,
+        divider: 0xFFFFFF1C,
+        track_bg: 0x0A0A0A8C,
+        row_hover: 0xFFFFFF18,
+        badge_bg: 0xFFFFFF16,
+        badge_active_bg: 0xFFFFFF2A,
         badge_active_ink: 0xFFFFFF,
         ink: 0xFFFFFF,
-        muted: 0xFFFFFF99,
-        subtle: 0xFFFFFF88,
-        shortcut: 0xFFFFFF73,
+        muted: 0xFFFFFFB8,
+        subtle: 0xFFFFFFA6,
+        shortcut: 0xFFFFFF88,
         accent: 0x2E2E2E,
         accent_ink: 0xFFFFFF,
         online: 0x30D158,
         danger: 0xF87171,
         danger_hover: 0xC92A2A24,
-        toast_err_bg: 0x2A1215E8,
+        toast_err_bg: 0x2A1215CC,
         toast_err_border: 0xC92A2A66,
         toast_err_ink: 0xFCA5A5,
-        fs_strip: 0xFFFFFF4D,
-        fs_btn_bg: 0xFFFFFF14,
-        fs_btn_hover: 0xFFFFFF24,
         base: Palette::DARK,
     };
 
     pub const LIGHT: Self = Self {
         is_dark: false,
-        menu_bg: 0xFFFFFFF5,
-        pill_bg: 0xFFFFFFEB,
-        pill_hover: 0xF4F4F6F5,
-        restore_idle_bg: 0xFFFFFFC8,
-        restore_hover_bg: 0xFFFFFFF5,
-        border: 0x18181B22,
-        border_hover: 0x18181B38,
-        divider: 0x18181B14,
-        track_bg: 0xE8EAEFE6,
-        row_hover: 0x18181B0D,
-        badge_bg: 0x18181B10,
-        badge_active_bg: 0x18181B1A,
+        stats_bg: 0xFFFFFF94,
+        menu_bg: 0xFFFFFFC4,
+        pill_bg: 0xFFFFFFB3,
+        pill_hover: 0xF4F4F6CC,
+        restore_idle_bg: 0xFFFFFF8C,
+        restore_hover_bg: 0xFFFFFFCC,
+        border: 0x18181B26,
+        border_hover: 0x18181B3E,
+        divider: 0x18181B18,
+        track_bg: 0xE8EAEFA6,
+        row_hover: 0x18181B0F,
+        badge_bg: 0x18181B12,
+        badge_active_bg: 0x18181B1E,
         badge_active_ink: 0x18181B,
         ink: 0x18181B,
-        muted: 0x52525BFF,
-        subtle: 0x71717AFF,
-        shortcut: 0x71717ACC,
+        muted: 0x3F3F46FF,
+        subtle: 0x52525BFF,
+        shortcut: 0x52525BCC,
         accent: 0x18181B,
         accent_ink: 0xFFFFFF,
         online: 0x10B981,
         danger: 0xDC2626,
         danger_hover: 0xDC262614,
-        toast_err_bg: 0xFEF2F2F5,
+        toast_err_bg: 0xFEF2F2D6,
         toast_err_border: 0xFECACAE6,
         toast_err_ink: 0xDC2626,
-        fs_strip: 0x18181B4D,
-        fs_btn_bg: 0x18181B0F,
-        fs_btn_hover: 0x18181B1C,
         base: Palette::LIGHT,
     };
 
@@ -312,7 +305,6 @@ impl SessionHudPalette {
 }
 
 pub(super) const TITLEBAR_H: f32 = 40.0;
-pub(super) const FULLSCREEN_BAR_H: f32 = 38.0;
 pub(super) const PILL_W: f32 = 30.0;
 pub(super) const PILL_H: f32 = 30.0;
 pub(super) const PILL_DOCKED_W: f32 = 22.0;
@@ -321,8 +313,65 @@ pub(super) const CONTROL_MARGIN: f32 = 10.0;
 pub const REFRESH_ICON_PATH: &str = "icons/refresh-cw.svg";
 pub const REFRESH_CW_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>"#;
 
+pub const BRAND_DUAL_SCREEN_PATH: &str = "icons/brand-dual-screen.svg";
+pub const BRAND_DUAL_SCREEN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="11" height="8" rx="1.8" opacity="0.55"/><rect x="8.5" y="9.5" width="12.5" height="9" rx="2"/><path d="M12.5 21h4.5"/></svg>"#;
+
+pub const OS_MACOS_ICON_PATH: &str = "icons/os-macos.svg";
+pub const OS_MACOS_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M16.52 12.63c-.03-2.55 2.08-3.78 2.18-3.84-1.19-1.74-3.04-1.98-3.7-2.01-1.56-.16-3.07.93-3.86.93-.8 0-2.02-.91-3.33-.88-1.7.03-3.28 1-4.16 2.53-1.79 3.1-.46 7.68 1.27 10.19.86 1.23 1.87 2.6 3.2 2.55 1.29-.05 1.78-.83 3.34-.83 1.56 0 2 .83 3.35.8 1.39-.02 2.27-1.25 3.1-2.49.99-1.43 1.39-2.82 1.41-2.89-.03-.01-2.77-1.06-2.8-4.06ZM14 5.23c.7-.85 1.18-2.03 1.05-3.23-1.01.04-2.26.68-2.99 1.53-.65.74-1.23 1.95-1.08 3.1 1.14.09 2.31-.55 3.02-1.4Z"/></svg>"#;
+
+pub const OS_WINDOWS_ICON_PATH: &str = "icons/os-windows.svg";
+pub const OS_WINDOWS_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M3 4.5 11.2 3.3v7.9H3V4.5Zm9.4-1.4L21 2v9.2h-8.6V3.1ZM3 12.4h8.2v8.2L3 19.4v-7Zm9.4 0H21V22l-8.6-1.2v-8.4Z"/></svg>"#;
+
+pub const OS_LINUX_ICON_PATH: &str = "icons/os-linux.svg";
+pub const OS_LINUX_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M12 2.5c-2.6 0-4.2 1.9-4.2 4.7 0 1.4.4 2.5.4 2.5-.9 1.4-2.1 3.2-2.1 5.6 0 1.8.8 3.2 2.1 4.1-.4.4-.7.8-.7 1.3 0 .8.9 1.3 2.1 1.3 1 0 1.8-.3 2.4-.7.6.4 1.4.7 2.4.7 1.2 0 2.1-.5 2.1-1.3 0-.5-.3-.9-.7-1.3 1.3-.9 2.1-2.3 2.1-4.1 0-2.4-1.2-4.2-2.1-5.6 0 0 .4-1.1.4-2.5 0-2.8-1.6-4.7-4.2-4.7Zm-1.5 3.9a.75.75 0 1 1 0 1.5.75.75 0 0 1 0-1.5Zm3 0a.75.75 0 1 1 0 1.5.75.75 0 0 1 0-1.5ZM12 8.7c.9 0 1.7.4 1.7.9 0 .4-.8.9-1.7.9s-1.7-.5-1.7-.9c0-.5.8-.9 1.7-.9Zm0 3c1.9 0 3.3 1.7 3.3 4 0 1.9-1.3 3.2-3.3 3.2s-3.3-1.3-3.3-3.2c0-2.3 1.4-4 3.3-4Z"/></svg>"#;
+
+pub const OS_ANDROID_ICON_PATH: &str = "icons/os-android.svg";
+pub const OS_ANDROID_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M7.6 5.2 6.1 2.7a.55.55 0 1 1 .95-.55l1.56 2.68a8.9 8.9 0 0 1 6.78 0l1.56-2.68a.55.55 0 1 1 .95.55l-1.5 2.5A7.6 7.6 0 0 1 20 11.5v5.8a1.7 1.7 0 0 1-1.7 1.7H5.7A1.7 1.7 0 0 1 4 17.3v-5.8a7.6 7.6 0 0 1 3.6-6.3ZM9 8.7a.9.9 0 1 0 0 1.8.9.9 0 0 0 0-1.8Zm6 0a.9.9 0 1 0 0 1.8.9.9 0 0 0 0-1.8Z"/></svg>"#;
+
+pub const OS_DESKTOP_ICON_PATH: &str = "icons/os-desktop.svg";
+pub const OS_DESKTOP_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8"/><path d="M12 16v4"/></svg>"#;
+
+pub const CUSTOM_ICONS: &[(&str, &str)] = &[
+    (REFRESH_ICON_PATH, REFRESH_CW_SVG),
+    (BRAND_DUAL_SCREEN_PATH, BRAND_DUAL_SCREEN_SVG),
+    (OS_MACOS_ICON_PATH, OS_MACOS_SVG),
+    (OS_WINDOWS_ICON_PATH, OS_WINDOWS_SVG),
+    (OS_LINUX_ICON_PATH, OS_LINUX_SVG),
+    (OS_ANDROID_ICON_PATH, OS_ANDROID_SVG),
+    (OS_DESKTOP_ICON_PATH, OS_DESKTOP_SVG),
+];
+
 pub fn refresh_icon() -> Icon {
     Icon::empty().path(REFRESH_ICON_PATH)
+}
+
+pub fn brand_dual_screen_icon() -> Icon {
+    Icon::empty().path(BRAND_DUAL_SCREEN_PATH)
+}
+
+pub fn os_icon_path(platform: &str) -> &'static str {
+    let normalized = platform.trim().to_ascii_lowercase();
+    if normalized.contains("mac") || normalized.contains("darwin") || normalized.contains("osx") {
+        OS_MACOS_ICON_PATH
+    } else if normalized.contains("win") {
+        OS_WINDOWS_ICON_PATH
+    } else if normalized.contains("linux")
+        || normalized.contains("ubuntu")
+        || normalized.contains("debian")
+        || normalized.contains("fedora")
+        || normalized.contains("arch")
+        || normalized.contains("nixos")
+    {
+        OS_LINUX_ICON_PATH
+    } else if normalized.contains("android") {
+        OS_ANDROID_ICON_PATH
+    } else {
+        OS_DESKTOP_ICON_PATH
+    }
+}
+
+pub fn os_icon(platform: &str) -> Icon {
+    Icon::empty().path(os_icon_path(platform))
 }
 
 pub(super) fn codec_options() -> [(&'static str, CodecPreference); 4] {
@@ -426,8 +475,9 @@ mod tests {
     use gpui::WindowAppearance;
 
     use super::{
-        Palette, SESSION_BACKGROUND, SessionHudPalette, ThemePreference, load_theme_from_path,
-        save_theme_to_path,
+        OS_ANDROID_ICON_PATH, OS_DESKTOP_ICON_PATH, OS_LINUX_ICON_PATH, OS_MACOS_ICON_PATH,
+        OS_WINDOWS_ICON_PATH, Palette, SESSION_BACKGROUND, SessionHudPalette, ThemePreference,
+        load_theme_from_path, os_icon_path, save_theme_to_path,
     };
 
     fn assert_achromatic(rgb24: u32) {
@@ -444,18 +494,21 @@ mod tests {
         assert!(!light.is_dark);
         assert_eq!(light.base, Palette::LIGHT);
         assert_eq!(light.ink, Palette::LIGHT.ink);
+        assert!((light.stats_bg & 0xFF) < (light.menu_bg & 0xFF));
 
         let dark = SessionHudPalette::from_palette(Palette::DARK);
         assert!(dark.is_dark);
         assert_eq!(dark.base, Palette::DARK);
         assert_eq!(dark.ink, SESSION_INK_EXPECTED);
         assert_eq!(SESSION_BACKGROUND, 0x000000);
+        assert!((dark.stats_bg & 0xFF) < (dark.menu_bg & 0xFF));
         for color in [
             Palette::DARK.canvas,
             Palette::DARK.sidebar,
             Palette::DARK.surface,
             Palette::DARK.input_bg,
             Palette::DARK.border,
+            dark.stats_bg >> 8,
             dark.menu_bg >> 8,
             dark.pill_bg >> 8,
             dark.pill_hover >> 8,
@@ -463,6 +516,19 @@ mod tests {
         ] {
             assert_achromatic(color);
         }
+    }
+
+    #[test]
+    fn maps_platform_names_to_os_icons() {
+        assert_eq!(os_icon_path("macOS"), OS_MACOS_ICON_PATH);
+        assert_eq!(os_icon_path("Darwin"), OS_MACOS_ICON_PATH);
+        assert_eq!(os_icon_path("Windows"), OS_WINDOWS_ICON_PATH);
+        assert_eq!(os_icon_path("Windows 11"), OS_WINDOWS_ICON_PATH);
+        assert_eq!(os_icon_path("Linux"), OS_LINUX_ICON_PATH);
+        assert_eq!(os_icon_path("Ubuntu 24.04"), OS_LINUX_ICON_PATH);
+        assert_eq!(os_icon_path("Android"), OS_ANDROID_ICON_PATH);
+        assert_eq!(os_icon_path("FreeBSD"), OS_DESKTOP_ICON_PATH);
+        assert_eq!(os_icon_path(""), OS_DESKTOP_ICON_PATH);
     }
 
     const SESSION_INK_EXPECTED: u32 = 0xFFFFFF;

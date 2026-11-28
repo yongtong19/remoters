@@ -20,11 +20,12 @@ pub(crate) use theme::{Palette, palette};
 pub(crate) const TITLEBAR_HEIGHT: f32 = theme::TITLEBAR_H;
 #[allow(unused_imports)]
 pub use theme::{
-    REFRESH_CW_SVG, REFRESH_ICON_PATH, ThemePreference, configure_theme, refresh_icon,
-    set_theme_preference, sync_theme, theme_preference,
+    CUSTOM_ICONS, REFRESH_CW_SVG, REFRESH_ICON_PATH, ThemePreference, brand_dual_screen_icon,
+    configure_theme, os_icon, os_icon_path, refresh_icon, set_theme_preference, sync_theme,
+    theme_preference,
 };
 #[allow(unused_imports)]
-pub(crate) use widgets::{field, muted};
+pub(crate) use widgets::{PreviewCardProps, field, muted, screen_preview_card};
 #[allow(unused_imports)]
 pub(crate) use widgets::{format_bitrate_choice, quality_mode_label, quality_summary_label};
 
@@ -38,7 +39,7 @@ impl Render for Desktop {
         let active_session = self.active_session();
         let native_video = self.is_native_video_visible();
         let narrow = f32::from(window.viewport_size().width) < 915.0;
-        let sidebar_width = if narrow { 180. } else { 200. };
+        let sidebar_width = if narrow { 196. } else { 224. };
         let root = div()
             .size_full()
             .flex()
@@ -55,7 +56,7 @@ impl Render for Desktop {
 
         let padding = if narrow { 20. } else { 32. };
         let content = if self.account.is_active_workspace() {
-            self.render_account_workspace(p, cx)
+            self.render_account_workspace(narrow, p, cx)
         } else {
             match (self.role, self.sharing.is_some()) {
                 (Role::Connect, _) => self.connect_panel(narrow, p, cx),

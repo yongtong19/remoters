@@ -171,6 +171,11 @@ pub(super) const STRINGS: Strings = Strings {
     err_device_no_address: "This device has not reported a host address yet.",
     err_device_no_pairing_code: "This device has not published a pairing code.",
     err_device_invalid_pairing_code: "This device published an invalid pairing code.",
+    enter_desktop: "Enter desktop",
+    refresh_preview: "Refresh preview",
+    copy_address: "Copy address",
+    preview_unavailable: "Preview unavailable",
+    loading_preview: "Loading preview…",
 
     // Display & resolution labels
     main_display: "Main display",

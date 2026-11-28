@@ -3,19 +3,18 @@ use gpui::{
     point, prelude::*, px, rgb, rgba, size,
 };
 use gpui_component::{
-    Icon, IconName,
+    IconName,
     button::{Button, ButtonCustomVariant, ButtonVariants},
 };
 use remoters_core::session::CursorShape;
 
-use crate::{ActiveTab, CustomCursorRender, Desktop, SessionTab, i18n};
+use crate::{CustomCursorRender, Desktop, SessionTab, i18n};
 
 use super::{
     session_overlays::stats_hud,
     theme::{
-        CONTROL_MARGIN, FULLSCREEN_BAR_H, PILL_H, PILL_W, Palette, SESSION_ACCENT,
-        SESSION_BACKGROUND, SESSION_DANGER, SESSION_INK, SESSION_SUBTLE, SessionHudPalette,
-        TITLEBAR_H,
+        CONTROL_MARGIN, PILL_H, PILL_W, Palette, SESSION_ACCENT, SESSION_BACKGROUND,
+        SESSION_DANGER, SESSION_INK, SESSION_SUBTLE, SessionHudPalette, TITLEBAR_H,
     },
     widgets::monitor_mark,
 };
@@ -97,22 +96,6 @@ impl Desktop {
                         viewer.pill_dimmed = false;
                         viewer.menu_drag = Some(drag);
                         cx.stop_propagation();
-                        cx.notify();
-                        return;
-                    }
-                    if !fullscreen {
-                        if desktop.fullscreen_bar_revealed {
-                            desktop.fullscreen_bar_revealed = false;
-                            cx.notify();
-                        }
-                        return;
-                    }
-                    let y = f32::from(event.position.y);
-                    if !desktop.fullscreen_bar_revealed && y <= 8.0 {
-                        desktop.fullscreen_bar_revealed = true;
-                        cx.notify();
-                    } else if desktop.fullscreen_bar_revealed && y > 52.0 {
-                        desktop.fullscreen_bar_revealed = false;
                         cx.notify();
                     }
                 }),
@@ -212,9 +195,6 @@ impl Desktop {
             .when(tab.closed_notice.is_none(), |panel| {
                 panel.child(self.session_menu(viewer, fullscreen, layout, panel_h, hud, cx))
             })
-            .when(fullscreen, |panel| {
-                panel.child(self.fullscreen_top_bar(hud, cx))
-            })
             .when_some(
                 viewer.transfer_notice.as_ref(),
                 |panel, (message, error, _, _)| {
@@ -255,168 +235,6 @@ impl Desktop {
                     )
                 },
             )
-    }
-
-    fn fullscreen_top_bar(&self, hud: SessionHudPalette, cx: &mut Context<Self>) -> AnyElement {
-        if !self.fullscreen_bar_revealed {
-            return div()
-                .id("fullscreen-top-edge-strip")
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(8.))
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .mt(px(3.))
-                        .w(px(56.))
-                        .h(px(3.))
-                        .rounded_full()
-                        .bg(rgba(hud.fs_strip)),
-                )
-                .into_any_element();
-        }
-        let t = i18n::tr();
-        let home_active = self.active_tab == ActiveTab::Home;
-        let session_tabs: Vec<AnyElement> = self
-            .sessions
-            .iter()
-            .map(|tab| self.session_tab_pill_hud(tab, hud, cx))
-            .collect();
-
-        div()
-            .id("fullscreen-tab-bar")
-            .occlude()
-            .cursor(CursorStyle::Arrow)
-            .absolute()
-            .top(px(8.))
-            .left(px(14.))
-            .right(px(14.))
-            .h(px(FULLSCREEN_BAR_H))
-            .px(px(10.))
-            .rounded(px(8.))
-            .bg(rgba(hud.pill_bg))
-            .border_1()
-            .border_color(rgba(hud.border))
-            .shadow_lg()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .id("fs-tab-home")
-                            .h(px(26.))
-                            .flex_none()
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .px(px(9.))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_xs()
-                            .font_weight(if home_active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::MEDIUM
-                            })
-                            .text_color(rgb(if home_active { hud.accent_ink } else { hud.ink }))
-                            .when(home_active, |el| {
-                                el.bg(rgb(hud.accent))
-                                    .hover(move |style| style.bg(rgb(hud.accent)))
-                            })
-                            .when(!home_active, |el| {
-                                el.bg(rgba(hud.fs_btn_bg))
-                                    .hover(move |style| style.bg(rgba(hud.fs_btn_hover)))
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|desktop, _, window, cx| {
-                                desktop.activate_tab(ActiveTab::Home, window, cx);
-                            }))
-                            .child(
-                                Icon::new(IconName::LayoutDashboard)
-                                    .size(px(13.))
-                                    .text_color(rgb(if home_active {
-                                        hud.accent_ink
-                                    } else {
-                                        hud.ink
-                                    })),
-                            )
-                            .child(t.home_tab),
-                    )
-                    .children(session_tabs)
-                    .child(
-                        div()
-                            .id("fs-tab-new")
-                            .size(px(26.))
-                            .flex_none()
-                            .cursor_pointer()
-                            .rounded(px(6.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(rgba(hud.muted))
-                            .hover(move |style| {
-                                style.bg(rgba(hud.fs_btn_hover)).text_color(rgb(hud.ink))
-                            })
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                cx.stop_propagation();
-                            })
-                            .on_click(cx.listener(|desktop, _, window, cx| {
-                                desktop.open_new_session_tab(window, cx);
-                            }))
-                            .child(Icon::new(IconName::Plus).size(px(13.))),
-                    ),
-            )
-            .child(
-                div()
-                    .id("fs-exit-fullscreen")
-                    .h(px(26.))
-                    .flex_none()
-                    .cursor_pointer()
-                    .rounded(px(6.))
-                    .px(px(9.))
-                    .bg(rgba(hud.fs_btn_bg))
-                    .hover(move |style| style.bg(rgba(hud.fs_btn_hover)))
-                    .border_1()
-                    .border_color(rgba(hud.border))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_xs()
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(hud.ink))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(|desktop, _, window, cx| {
-                        desktop.fullscreen_bar_revealed = false;
-                        desktop.screen_bounds.set(None);
-                        if window.is_fullscreen() {
-                            window.toggle_fullscreen();
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        Icon::new(IconName::Minimize)
-                            .size(px(12.))
-                            .text_color(rgb(hud.ink)),
-                    )
-                    .child(t.exit_fullscreen),
-            )
-            .into_any_element()
     }
 
     fn finish_control_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {

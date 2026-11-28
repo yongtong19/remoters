@@ -451,6 +451,78 @@ impl Desktop {
         }
     }
 
+    pub(crate) fn ensure_device_preview(
+        &mut self,
+        key: &str,
+        address: Option<&str>,
+        pairing_code: Option<&str>,
+        force: bool,
+    ) {
+        if self
+            .previews
+            .ensure_remote_preview(key, address, pairing_code, force, &self.wake)
+        {
+            // Async fetch spawned; wake will drive poll() on completion.
+        }
+    }
+
+    fn capture_session_preview(&mut self, tab_id: u64, window: &mut Window) {
+        let Some(tab) = self.sessions.iter().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let Some(frame) = tab.viewer.frame.as_ref() else {
+            return;
+        };
+        let Some((png_bytes, image, width, height)) = crate::preview::snapshot_video_frame(frame)
+        else {
+            return;
+        };
+        let target_key = tab.target_key.clone();
+        let addr_str = tab.reconnect.address.to_string();
+        let matching_device_id = self
+            .account
+            .devices
+            .iter()
+            .find(|dev| {
+                dev.host_address
+                    .as_deref()
+                    .and_then(|raw| remoters_core::network::endpoint(raw).ok())
+                    .is_some_and(|addr| addr.to_string() == addr_str)
+            })
+            .map(|dev| dev.device_id.clone());
+
+        let mut replaced = Vec::new();
+        self.previews.store_snapshot(
+            &target_key,
+            &png_bytes,
+            image.clone(),
+            width,
+            height,
+            &mut replaced,
+        );
+        self.previews.store_snapshot(
+            &addr_str,
+            &png_bytes,
+            image.clone(),
+            width,
+            height,
+            &mut replaced,
+        );
+        if let Some(device_id) = matching_device_id {
+            self.previews.store_snapshot(
+                &device_id,
+                &png_bytes,
+                image,
+                width,
+                height,
+                &mut replaced,
+            );
+        }
+        for old in replaced {
+            let _ = window.drop_image(old);
+        }
+    }
+
     pub(crate) fn activate_tab(
         &mut self,
         next: ActiveTab,
@@ -459,6 +531,9 @@ impl Desktop {
     ) {
         if self.active_tab == next {
             return;
+        }
+        if let ActiveTab::Session(prev_id) = self.active_tab {
+            self.capture_session_preview(prev_id, window);
         }
         self.release_active_input();
         self.active_tab = next;
@@ -481,7 +556,6 @@ impl Desktop {
                 }
             }
         } else {
-            self.fullscreen_bar_revealed = false;
             if window.is_fullscreen() {
                 window.toggle_fullscreen();
             }
@@ -514,6 +588,7 @@ impl Desktop {
             return;
         };
         let closing_active = self.active_tab == ActiveTab::Session(id);
+        self.capture_session_preview(id, window);
         if closing_active {
             self.release_active_input();
         }
@@ -544,7 +619,6 @@ impl Desktop {
                     }
                 }
             } else {
-                self.fullscreen_bar_revealed = false;
                 if window.is_fullscreen() {
                     window.toggle_fullscreen();
                 }
@@ -1462,6 +1536,21 @@ impl Desktop {
                 }
                 let (account_changed, account_notice) = self.account.poll(window, cx);
                 if account_changed {
+                    changed = true;
+                    if let Some(device) = self.account.selected_device().cloned() {
+                        self.ensure_device_preview(
+                            &device.device_id,
+                            device.host_address.as_deref(),
+                            device.pairing_code.as_deref(),
+                            false,
+                        );
+                    }
+                }
+                let mut replaced_previews = Vec::new();
+                if self.previews.poll(&mut replaced_previews) {
+                    for old in replaced_previews {
+                        let _ = window.drop_image(old);
+                    }
                     changed = true;
                 }
                 if let Some(notice) = account_notice {

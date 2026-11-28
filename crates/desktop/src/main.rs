@@ -15,6 +15,7 @@ mod gamepad;
 mod i18n;
 mod metrics;
 mod platform;
+mod preview;
 mod privacy;
 mod sharing;
 mod ui;

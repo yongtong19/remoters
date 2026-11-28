@@ -3,7 +3,7 @@ use std::time::Instant;
 use gpui::{Context, CursorStyle, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
 use gpui_component::{Icon, IconName};
 
-use crate::{ActiveTab, Desktop, SessionTabStatus, Viewer, i18n, metrics::format_latency};
+use crate::{Desktop, SessionTabStatus, Viewer, i18n, metrics::format_latency};
 
 use super::{
     session::ControlLayout,
@@ -316,13 +316,13 @@ impl Desktop {
             })
             .when(show_session_switcher, |menu| {
                 let current_session_title = match self.active_tab {
-                    ActiveTab::Session(active_id) => self
+                    crate::ActiveTab::Session(active_id) => self
                         .sessions
                         .iter()
                         .find(|tab| tab.id == active_id)
                         .map(|tab| tab.title.clone())
                         .unwrap_or_default(),
-                    ActiveTab::Home => t.home_tab.to_owned(),
+                    crate::ActiveTab::Home => t.home_tab.to_owned(),
                 };
                 menu.child(
                     menu_row(
@@ -379,7 +379,7 @@ impl Desktop {
                                 viewer.session_menu_open = false;
                                 viewer.sessions_expanded = false;
                             }
-                            desktop.activate_tab(ActiveTab::Home, window, cx);
+                            desktop.activate_tab(crate::ActiveTab::Home, window, cx);
                         }))
                         .child(
                             Icon::new(IconName::LayoutDashboard)
@@ -397,7 +397,7 @@ impl Desktop {
                 );
                 for (index, tab) in self.sessions.iter().enumerate() {
                     let tab_id = tab.id;
-                    let is_current = self.active_tab == ActiveTab::Session(tab_id);
+                    let is_current = self.active_tab == crate::ActiveTab::Session(tab_id);
                     let status_color = match tab.status() {
                         SessionTabStatus::Connecting => CONNECTING_AMBER,
                         SessionTabStatus::Live => hud.online,
@@ -420,7 +420,7 @@ impl Desktop {
                                     viewer.session_menu_open = false;
                                     viewer.sessions_expanded = false;
                                 }
-                                desktop.activate_tab(ActiveTab::Session(tab_id), window, cx);
+                                desktop.activate_tab(crate::ActiveTab::Session(tab_id), window, cx);
                             }))
                             .child(
                                 div()
@@ -698,7 +698,6 @@ impl Desktop {
                             viewer.pill_dimmed = false;
                             refocus = viewer.controlling;
                         }
-                        desktop.fullscreen_bar_revealed = false;
                         desktop.screen_bounds.set(None);
                         window.toggle_fullscreen();
                         if refocus {

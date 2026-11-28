@@ -458,7 +458,7 @@ pub(super) fn stats_hud(stats: &SessionTelemetry, hud: SessionHudPalette) -> Div
         .shadow_lg()
         .border_1()
         .border_color(rgba(hud.border))
-        .bg(rgba(hud.pill_bg))
+        .bg(rgba(hud.stats_bg))
         .child(
             div()
                 .min_w_0()

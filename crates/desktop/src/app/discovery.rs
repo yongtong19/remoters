@@ -37,6 +37,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         let address = host.address.to_string();
+        self.previews.load_cached_sync(&address);
         self.address
             .update(cx, |input, cx| input.set_value(address, window, cx));
         if self.status.as_ref().is_some_and(|(_, error)| *error) {
@@ -91,6 +92,8 @@ pub(crate) fn host_platform() -> &'static str {
         "Windows"
     } else if cfg!(target_os = "macos") {
         "macOS"
+    } else if cfg!(target_os = "linux") {
+        "Linux"
     } else {
         "Desktop"
     }

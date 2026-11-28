@@ -199,10 +199,8 @@ pub(crate) struct DesktopAssets;
 
 impl AssetSource for DesktopAssets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
-        if path == ui::REFRESH_ICON_PATH {
-            return Ok(Some(std::borrow::Cow::Borrowed(
-                ui::REFRESH_CW_SVG.as_bytes(),
-            )));
+        if let Some((_, svg)) = ui::CUSTOM_ICONS.iter().find(|(icon_path, _)| *icon_path == path) {
+            return Ok(Some(std::borrow::Cow::Borrowed(svg.as_bytes())));
         }
         gpui_component_assets::Assets.load(path)
     }
@@ -210,9 +208,11 @@ impl AssetSource for DesktopAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = gpui_component_assets::Assets.list(path)?;
         if path.is_empty() || path == "icons" {
-            let custom: SharedString = ui::REFRESH_ICON_PATH.into();
-            if !items.contains(&custom) {
-                items.push(custom);
+            for (icon_path, _) in ui::CUSTOM_ICONS {
+                let custom: SharedString = (*icon_path).into();
+                if !items.contains(&custom) {
+                    items.push(custom);
+                }
             }
         }
         Ok(items)

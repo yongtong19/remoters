@@ -1,8 +1,14 @@
-use gpui::{Context, Div, FontWeight, Window, div, prelude::*, px, rgb, rgba};
+use std::sync::Arc;
 
-use crate::{Desktop, metrics::SessionTelemetry};
+use gpui::{
+    Bounds, Context, Div, FontWeight, MouseButton, RenderImage, SharedString, Window, canvas, div,
+    point, prelude::*, px, rgb, rgba, size,
+};
+use gpui_component::{Icon, IconName};
 
-use super::theme::{Palette, SESSION_INK};
+use crate::{Desktop, i18n, metrics::SessionTelemetry, preview::PreviewEntry};
+
+use super::theme::{Palette, SESSION_INK, os_icon, refresh_icon};
 
 impl Desktop {
     pub(crate) fn notice(&self, p: Palette) -> Option<Div> {
@@ -248,6 +254,322 @@ pub(crate) fn field(label: &str, element: impl IntoElement, p: Palette) -> Div {
                 .child(label.to_string()),
         )
         .child(element)
+}
+
+pub(crate) struct PreviewCardProps<'a> {
+    pub id_prefix: &'static str,
+    pub height: f32,
+    pub platform: &'a str,
+    pub subtitle: &'a str,
+    pub can_connect: bool,
+    pub has_address: bool,
+    pub can_refresh_preview: bool,
+    pub disabled_reason: Option<&'a str>,
+    pub preview: Option<&'a PreviewEntry>,
+    pub advanced_open: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn screen_preview_card(
+    props: PreviewCardProps<'_>,
+    p: Palette,
+    on_connect: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + Clone + 'static,
+    on_refresh_preview: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + Clone + 'static,
+    on_copy_address: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + 'static,
+    on_toggle_advanced: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + 'static,
+    cx: &mut Context<Desktop>,
+) -> Div {
+    let s = i18n::tr();
+    let preview_img: Option<Arc<RenderImage>> = props.preview.and_then(|entry| entry.image.clone());
+    let img_dims = props
+        .preview
+        .map(|entry| (entry.width.max(1) as f32, entry.height.max(1) as f32))
+        .unwrap_or((16.0, 9.0));
+    let is_loading = props.preview.is_some_and(|entry| entry.loading);
+    let can_connect = props.can_connect;
+    let can_refresh = props.can_refresh_preview;
+    let has_address = props.has_address;
+    let platform = props.platform.to_owned();
+    let subtitle = props.subtitle.to_owned();
+    let fallback_caption = props
+        .disabled_reason
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            if is_loading {
+                s.loading_preview.to_owned()
+            } else {
+                s.preview_unavailable.to_owned()
+            }
+        });
+
+    let on_hero_connect = on_connect.clone();
+    let on_hero_refresh = on_refresh_preview.clone();
+
+    let hero = div()
+        .id(SharedString::from(format!("{}-preview-hero", props.id_prefix)))
+        .w_full()
+        .h(px(props.height))
+        .relative()
+        .overflow_hidden()
+        .bg(rgb(if p.is_dark() { 0x161922 } else { 0x1E2430 }))
+        .when(can_connect, |el| {
+            el.cursor_pointer()
+                .on_click(cx.listener(move |desktop, _, window, cx| {
+                    on_hero_connect(desktop, window, cx);
+                }))
+        })
+        .child(if let Some(image) = preview_img {
+            div()
+                .size_full()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let scale = (f32::from(bounds.size.width) / img_dims.0)
+                                .max(f32::from(bounds.size.height) / img_dims.1);
+                            if scale > 0.0 {
+                                let fitted =
+                                    size(px(img_dims.0 * scale), px(img_dims.1 * scale));
+                                let origin = bounds.origin
+                                    + point(
+                                        (bounds.size.width - fitted.width) / 2.0,
+                                        (bounds.size.height - fitted.height) / 2.0,
+                                    );
+                                let _ = window.paint_image(
+                                    Bounds::new(origin, fitted),
+                                    gpui::Corners {
+                                        top_left: px(11.),
+                                        top_right: px(11.),
+                                        bottom_left: px(0.),
+                                        bottom_right: px(0.),
+                                    },
+                                    image,
+                                    0,
+                                    false,
+                                );
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .px_6()
+                .child(
+                    os_icon(&platform)
+                        .size(px(34.))
+                        .text_color(rgba(0xFFFFFF4D)),
+                )
+                .when(!subtitle.trim().is_empty(), |el| {
+                    el.child(
+                        div()
+                            .max_w(px(360.))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgba(0xFFFFFFB3))
+                            .truncate()
+                            .child(subtitle),
+                    )
+                })
+                .child(
+                    div()
+                        .max_w(px(360.))
+                        .text_size(px(11.))
+                        .text_color(rgba(0xFFFFFF66))
+                        .truncate()
+                        .child(fallback_caption),
+                )
+                .into_any_element()
+        })
+        .when(can_connect, |hero| {
+            hero.child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(64.))
+                    .bg(rgba(0x00000048))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .h(px(32.))
+                            .px(px(16.))
+                            .rounded_full()
+                            .bg(rgba(0x00000080))
+                            .border_1()
+                            .border_color(rgba(0xFFFFFF33))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(s.enter_desktop)
+                            .child("→"),
+                    ),
+            )
+        })
+        .when(can_refresh, |hero| {
+            hero.child(
+                div()
+                    .id(SharedString::from(format!(
+                        "{}-hero-refresh",
+                        props.id_prefix
+                    )))
+                    .absolute()
+                    .top(px(10.))
+                    .right(px(10.))
+                    .size(px(28.))
+                    .cursor_pointer()
+                    .rounded_full()
+                    .bg(rgba(0x00000066))
+                    .hover(|style| style.bg(rgba(0x00000099)))
+                    .border_1()
+                    .border_color(rgba(0xFFFFFF2A))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                        cx.stop_propagation();
+                        on_hero_refresh(desktop, window, cx);
+                    }))
+                    .child(
+                        refresh_icon()
+                            .size(px(13.))
+                            .text_color(rgb(0xFFFFFF)),
+                    ),
+            )
+        });
+
+    let divider = || div().w(px(1.)).h(px(18.)).flex_none().bg(rgb(p.border));
+    let on_bar_connect = on_connect;
+    let on_bar_refresh = on_refresh_preview;
+
+    let bar = div()
+        .w_full()
+        .h(px(44.))
+        .border_t_1()
+        .border_color(rgb(p.border))
+        .bg(rgb(p.canvas))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .child(preview_action_item(
+            SharedString::from(format!("{}-act-connect", props.id_prefix)),
+            Icon::new(IconName::ExternalLink),
+            s.enter_desktop,
+            can_connect,
+            false,
+            p,
+            on_bar_connect,
+            cx,
+        ))
+        .child(divider())
+        .child(preview_action_item(
+            SharedString::from(format!("{}-act-refresh", props.id_prefix)),
+            refresh_icon(),
+            s.refresh_preview,
+            can_refresh,
+            false,
+            p,
+            on_bar_refresh,
+            cx,
+        ))
+        .child(divider())
+        .child(preview_action_item(
+            SharedString::from(format!("{}-act-copy", props.id_prefix)),
+            Icon::new(IconName::Copy),
+            s.copy_address,
+            has_address,
+            false,
+            p,
+            on_copy_address,
+            cx,
+        ))
+        .child(divider())
+        .child(preview_action_item(
+            SharedString::from(format!("{}-act-options", props.id_prefix)),
+            Icon::new(IconName::Settings2),
+            s.advanced_options,
+            true,
+            props.advanced_open,
+            p,
+            on_toggle_advanced,
+            cx,
+        ));
+
+    div()
+        .w_full()
+        .rounded(px(12.))
+        .border_1()
+        .border_color(rgb(p.border))
+        .bg(rgb(p.canvas))
+        .shadow_xs()
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+        .child(hero)
+        .child(bar)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn preview_action_item(
+    id: SharedString,
+    icon: Icon,
+    label: &'static str,
+    enabled: bool,
+    active: bool,
+    p: Palette,
+    on_click: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + 'static,
+    cx: &mut Context<Desktop>,
+) -> gpui::Stateful<Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_w_0()
+        .h(px(32.))
+        .rounded(px(6.))
+        .px(px(6.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .bg(rgb(if active { p.surface } else { p.canvas }))
+        .when(enabled, |el| {
+            el.cursor_pointer()
+                .hover(move |style| style.bg(rgb(p.surface_hover)))
+                .on_click(cx.listener(move |desktop, _, window, cx| {
+                    on_click(desktop, window, cx);
+                }))
+        })
+        .when(!enabled, |el| el.opacity(0.42))
+        .child(
+            icon.size(px(13.))
+                .flex_none()
+                .text_color(rgb(if active { p.ink } else { p.muted })),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(p.ink))
+                .truncate()
+                .child(label),
+        )
 }
 
 pub(super) fn monitor_mark(width: f32, height: f32, tint: u32) -> Div {

@@ -15,8 +15,7 @@ use crate::{
 };
 
 use super::theme::{
-    self, Palette, SESSION_DANGER, SESSION_INK, SESSION_ONLINE, SessionHudPalette, TITLEBAR_H,
-    ThemePreference, refresh_icon,
+    Palette, TITLEBAR_H, ThemePreference, brand_dual_screen_icon, os_icon, refresh_icon,
 };
 
 const CONNECTING_AMBER: u32 = 0xD97706;
@@ -107,9 +106,25 @@ impl Desktop {
                     .cursor_pointer()
                     .flex()
                     .items_center()
+                    .gap(px(8.))
                     .on_click(cx.listener(|desktop, _, window, cx| {
                         desktop.activate_tab(ActiveTab::Home, window, cx);
                     }))
+                    .child(
+                        div()
+                            .size(px(19.))
+                            .flex_none()
+                            .rounded(px(5.))
+                            .bg(rgb(0x38BDF8))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(
+                                brand_dual_screen_icon()
+                                    .size(px(12.))
+                                    .text_color(rgb(0xFFFFFF)),
+                            ),
+                    )
                     .child(
                         div()
                             .min_w_0()
@@ -190,12 +205,12 @@ impl Desktop {
             .on_click(cx.listener(|desktop, _, window, cx| {
                 cx.stop_propagation();
                 desktop.locale_menu_open = false;
-                let next = if theme::palette(window).is_dark() {
+                let next = if super::theme::palette(window).is_dark() {
                     ThemePreference::Light
                 } else {
                     ThemePreference::Dark
                 };
-                theme::set_theme_preference(next, Some(window), cx);
+                super::theme::set_theme_preference(next, Some(window), cx);
                 cx.notify();
             }))
     }
@@ -340,31 +355,12 @@ impl Desktop {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        self.session_tab_pill_inner(tab, Some(p), cx)
-    }
-
-    pub(super) fn session_tab_pill_hud(
-        &self,
-        tab: &SessionTab,
-        hud: SessionHudPalette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let palette = (!hud.is_dark).then_some(hud.base);
-        self.session_tab_pill_inner(tab, palette, cx)
-    }
-
-    fn session_tab_pill_inner(
-        &self,
-        tab: &SessionTab,
-        palette: Option<Palette>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
         let tab_id = tab.id;
         let active = self.active_tab == ActiveTab::Session(tab_id);
         let dot_color = match tab.status() {
             SessionTabStatus::Connecting => CONNECTING_AMBER,
-            SessionTabStatus::Live => palette.map_or(SESSION_ONLINE, |p| p.online),
-            SessionTabStatus::Closed => palette.map_or(SESSION_DANGER, |p| p.danger),
+            SessionTabStatus::Live => p.online,
+            SessionTabStatus::Closed => p.danger,
         };
         div()
             .id(("tab-session", tab_id))
@@ -378,23 +374,13 @@ impl Desktop {
             .flex()
             .items_center()
             .gap(px(6.))
-            .when(active, |el| match palette {
-                Some(p) => el.bg(rgb(p.surface)).border_1().border_color(rgb(p.border)),
-                None => el
-                    .bg(rgba(0xFFFFFF24))
-                    .border_1()
-                    .border_color(rgba(0xFFFFFF38)),
+            .when(active, |el| {
+                el.bg(rgb(p.surface)).border_1().border_color(rgb(p.border))
             })
-            .when(!active, |el| match palette {
-                Some(p) => el
-                    .border_1()
+            .when(!active, |el| {
+                el.border_1()
                     .border_color(rgba(0x00000000))
-                    .hover(move |style| style.bg(rgb(p.surface_hover))),
-                None => el
-                    .bg(rgba(0xFFFFFF10))
-                    .border_1()
-                    .border_color(rgba(0x00000000))
-                    .hover(|style| style.bg(rgba(0xFFFFFF1C))),
+                    .hover(move |style| style.bg(rgb(p.surface_hover)))
             })
             .on_click(cx.listener(move |desktop, _, window, cx| {
                 desktop.activate_tab(ActiveTab::Session(tab_id), window, cx);
@@ -416,16 +402,7 @@ impl Desktop {
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(match palette {
-                        Some(p) => rgb(if active { p.ink } else { p.muted }).into(),
-                        None => {
-                            if active {
-                                rgb(SESSION_INK).into()
-                            } else {
-                                rgba(0xFFFFFFCC)
-                            }
-                        }
-                    })
+                    .text_color(rgb(if active { p.ink } else { p.muted }))
                     .truncate()
                     .child(tab.title.clone()),
             )
@@ -438,14 +415,8 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_color(match palette {
-                        Some(p) => rgb(p.subtle).into(),
-                        None => rgba(0xFFFFFF99),
-                    })
-                    .hover(move |style| match palette {
-                        Some(p) => style.bg(rgb(p.surface_active)).text_color(rgb(p.ink)),
-                        None => style.bg(rgba(0xFFFFFF22)).text_color(rgb(SESSION_INK)),
-                    })
+                    .text_color(rgb(p.subtle))
+                    .hover(move |style| style.bg(rgb(p.surface_active)).text_color(rgb(p.ink)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -500,7 +471,7 @@ impl Desktop {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(14.))
+                    .gap(px(12.))
                     .child(self.account_sidebar_section(p, cx))
                     .when(!self.discovered.is_empty(), |col| {
                         let mut rows = Vec::with_capacity(self.discovered.len());
@@ -513,7 +484,7 @@ impl Desktop {
                                 cx,
                             ));
                         }
-                        col.child(
+                        col.child(div().h(px(1.)).mx(px(4.)).bg(rgb(p.border))).child(
                             div()
                                 .flex()
                                 .flex_col()
@@ -546,21 +517,36 @@ impl Desktop {
                                 .children(rows),
                         )
                     })
-                    .child(div().h(px(1.)).bg(rgb(p.border)))
+                    .child(div().h(px(1.)).mx(px(4.)).bg(rgb(p.border)))
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(4.))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.subtle))
+                                    .child(t.remote_section),
+                            )
                             .children(navigation.into_iter().map(
                                 |(role, id, title, icon, active_dot)| {
                                     let selected = !account_active && self.role == role;
                                     div()
                                         .id(id)
                                         .w_full()
-                                        .rounded(px(6.))
+                                        .rounded(px(7.))
+                                        .border_1()
+                                        .border_color(if selected {
+                                            rgb(p.border).into()
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
                                         .px(px(10.))
-                                        .py(px(6.))
+                                        .py(px(6.5))
                                         .bg(rgb(if selected {
                                             p.surface_active
                                         } else {
@@ -579,7 +565,7 @@ impl Desktop {
                                         .flex()
                                         .items_center()
                                         .justify_between()
-                                        .gap_2()
+                                        .gap(px(8.))
                                         .on_click(cx.listener(move |desktop, _, _, cx| {
                                             if desktop.idle()
                                                 && (desktop.role != role
@@ -594,12 +580,15 @@ impl Desktop {
                                         .child(
                                             div()
                                                 .min_w_0()
+                                                .flex_1()
                                                 .flex()
                                                 .items_center()
-                                                .gap(px(8.))
-                                                .child(Icon::new(icon).size(px(14.)).text_color(
-                                                    rgb(if selected { p.ink } else { p.muted }),
-                                                ))
+                                                .gap(px(9.))
+                                                .child(
+                                                    Icon::new(icon).size(px(15.)).text_color(rgb(
+                                                        if selected { p.ink } else { p.muted },
+                                                    )),
+                                                )
                                                 .child(
                                                     div()
                                                         .text_size(px(13.))
@@ -650,9 +639,15 @@ impl Desktop {
             .id(("sidebar-device", index))
             .w_full()
             .cursor_pointer()
-            .rounded(px(6.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(if selected {
+                rgb(p.border).into()
+            } else {
+                rgba(0x00000000)
+            })
             .px(px(10.))
-            .py(px(6.))
+            .py(px(6.5))
             .bg(rgb(if selected {
                 p.surface_active
             } else {
@@ -667,6 +662,7 @@ impl Desktop {
             })
             .flex()
             .items_center()
+            .justify_between()
             .gap(px(8.))
             .on_click(cx.listener(move |desktop, _, window, cx| {
                 if desktop.idle() {
@@ -677,24 +673,38 @@ impl Desktop {
             }))
             .child(
                 div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(
+                        os_icon(&host.platform)
+                            .size(px(15.))
+                            .flex_none()
+                            .text_color(rgb(if selected { p.ink } else { p.muted })),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(13.))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(if selected { p.ink } else { p.muted }))
+                            .truncate()
+                            .child(host.host_name.clone()),
+                    ),
+            )
+            .child(
+                div()
                     .size(px(6.))
                     .flex_none()
                     .rounded_full()
                     .bg(rgb(p.online)),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .text_size(px(13.))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(rgb(if selected { p.ink } else { p.muted }))
-                    .truncate()
-                    .child(host.host_name.clone()),
             )
             .into_any_element()
     }

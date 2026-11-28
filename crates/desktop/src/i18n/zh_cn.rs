@@ -171,6 +171,11 @@ pub(super) const STRINGS: Strings = Strings {
     err_device_no_address: "该设备尚未上报主机地址。",
     err_device_no_pairing_code: "该设备尚未发布配对码。",
     err_device_invalid_pairing_code: "该设备发布了无效的配对码。",
+    enter_desktop: "进入桌面",
+    refresh_preview: "刷新预览",
+    copy_address: "复制地址",
+    preview_unavailable: "暂无画面预览",
+    loading_preview: "正在加载预览…",
 
     // Display & resolution labels
     main_display: "主显示器",

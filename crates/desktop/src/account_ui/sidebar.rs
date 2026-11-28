@@ -1,4 +1,4 @@
-use gpui::{AnyElement, Context, Div, FontWeight, div, prelude::*, px, rgb};
+use gpui::{AnyElement, Context, Div, FontWeight, div, prelude::*, px, rgb, rgba};
 use gpui_component::{
     Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
@@ -7,7 +7,7 @@ use remoters_core::account::DeviceRecord;
 
 use crate::{
     Desktop, Role,
-    ui::{Palette, refresh_icon},
+    ui::{Palette, os_icon, refresh_icon},
 };
 
 use super::state::AccountSelection;
@@ -16,6 +16,8 @@ impl Desktop {
     pub fn account_sidebar_section(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let s = crate::i18n::tr();
         let signed_in = self.account.user.is_some();
+        let online_count = self.account.devices.iter().filter(|d| d.online).count();
+        let total_count = self.account.devices.len();
         div()
             .flex()
             .flex_col()
@@ -29,10 +31,25 @@ impl Desktop {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(p.subtle))
-                            .child(s.my_devices),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.subtle))
+                                    .child(s.my_devices),
+                            )
+                            .when(signed_in && total_count > 0, |hdr| {
+                                hdr.child(
+                                    div()
+                                        .text_size(px(10.))
+                                        .font_family("monospace")
+                                        .text_color(rgb(p.subtle))
+                                        .child(format!("{online_count}/{total_count}")),
+                                )
+                            }),
                     )
                     .when(signed_in, |header| {
                         header.child(
@@ -132,14 +149,29 @@ impl Desktop {
             AccountSelection::Device(id) if id == &device.device_id
         );
         let device_id = device.device_id.clone();
+        let host_address = device.host_address.clone();
+        let pairing_code = device.pairing_code.clone();
+        let icon_color = if selected {
+            p.ink
+        } else if device.online {
+            p.muted
+        } else {
+            p.subtle
+        };
 
         div()
             .id(("my-device-row", index))
             .w_full()
             .cursor_pointer()
-            .rounded(px(6.))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(if selected {
+                rgb(p.border).into()
+            } else {
+                rgba(0x00000000)
+            })
             .px(px(10.))
-            .py(px(6.))
+            .py(px(6.5))
             .bg(rgb(if selected {
                 p.surface_active
             } else {
@@ -154,39 +186,61 @@ impl Desktop {
             })
             .flex()
             .items_center()
+            .justify_between()
             .gap(px(8.))
             .on_click(cx.listener(move |desktop, _, _, cx| {
                 if desktop.idle() {
                     desktop.role = Role::Connect;
                     desktop.account.selection = AccountSelection::Device(device_id.clone());
                     desktop.status = None;
+                    desktop.ensure_device_preview(
+                        &device_id,
+                        host_address.as_deref(),
+                        pairing_code.as_deref(),
+                        false,
+                    );
                     cx.notify();
                 }
             }))
             .child(
                 div()
-                    .size(px(6.))
-                    .flex_none()
-                    .rounded_full()
-                    .bg(rgb(if device.online { p.online } else { p.subtle })),
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .child(
+                        os_icon(&device.platform)
+                            .size(px(15.))
+                            .flex_none()
+                            .text_color(rgb(icon_color)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(13.))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(rgb(if selected || device.online {
+                                p.ink
+                            } else {
+                                p.muted
+                            }))
+                            .truncate()
+                            .child(device.name.clone()),
+                    ),
             )
             .child(
                 div()
-                    .min_w_0()
-                    .flex_1()
-                    .text_size(px(13.))
-                    .font_weight(if selected {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(rgb(if selected || device.online {
-                        p.ink
-                    } else {
-                        p.muted
-                    }))
-                    .truncate()
-                    .child(device.name.clone()),
+                    .size(px(6.))
+                    .flex_none()
+                    .rounded_full()
+                    .bg(rgb(if device.online { p.online } else { p.subtle }))
+                    .when(!device.online, |dot| dot.opacity(0.45)),
             )
             .into_any_element()
     }
@@ -209,10 +263,24 @@ impl Desktop {
                     div()
                         .min_w_0()
                         .flex_1()
-                        .text_xs()
-                        .text_color(rgb(p.muted))
-                        .truncate()
-                        .child(format!("@{}", user.username)),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            Icon::new(IconName::User)
+                                .size(px(13.))
+                                .flex_none()
+                                .text_color(rgb(p.muted)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgb(p.muted))
+                                .truncate()
+                                .child(format!("@{}", user.username)),
+                        ),
                 )
                 .child(
                     div()

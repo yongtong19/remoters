@@ -27,7 +27,7 @@ use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::{
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::{mpsc, oneshot},
     task::JoinHandle,
     time::timeout,
@@ -52,8 +52,12 @@ use crate::{
 
 const SEND_TIMEOUT: Duration = Duration::from_millis(100);
 const HTTP_OFFER_MAX_BYTES: usize = 128 * 1024;
+const HTTP_PREVIEW_REQUEST_MAX_BYTES: usize = 4 * 1024;
+const HTTP_PREVIEW_RESPONSE_MAX_BYTES: usize = 2 * 1024 * 1024;
 const HTTP_OFFER_TIMEOUT: Duration = Duration::from_secs(15);
+const HTTP_PREVIEW_TIMEOUT: Duration = Duration::from_millis(2500);
 const JSON_CONTENT_TYPE: &str = "application/json";
+const PNG_CONTENT_TYPE: &str = "image/png";
 const NDJSON_CONTENT_TYPE: &str = "application/x-ndjson; charset=utf-8";
 const DEFAULT_DEBUG_STREAM_INTERVAL_MS: u64 = 250;
 const MIN_DEBUG_STREAM_INTERVAL_MS: u64 = 50;
@@ -629,6 +633,70 @@ struct HttpErrorBody<'a> {
 /// Optional read-only HTTP GET handler for `/api/debug/*` diagnostic endpoints.
 pub type DebugHttpHandler = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 
+/// Optional authenticated HTTP POST handler for `/api/preview` desktop thumbnails.
+pub type PreviewHttpHandler = Arc<dyn Fn() -> Option<Vec<u8>> + Send + Sync>;
+
+#[derive(Deserialize)]
+struct PreviewRequest {
+    code: String,
+}
+
+#[derive(Serialize)]
+struct PreviewRequestOut<'a> {
+    code: &'a str,
+}
+
+/// Fetches a host desktop preview PNG from `quic_address` (`ip:(port+1)` `/api/preview`)
+/// authenticated with `pairing_code`.
+pub async fn fetch_host_preview_png(
+    quic_address: SocketAddrV4,
+    pairing_code: &str,
+) -> Result<Vec<u8>> {
+    let http_port = quic_address
+        .port()
+        .checked_add(1)
+        .context("Host QUIC port has no HTTP port + 1 for preview.")?;
+    let http_addr = SocketAddrV4::new(*quic_address.ip(), http_port);
+    let payload = serde_json::to_vec(&PreviewRequestOut { code: pairing_code })
+        .context("Could not serialize preview request.")?;
+    timeout(HTTP_PREVIEW_TIMEOUT, async move {
+        let stream = TcpStream::connect(http_addr)
+            .await
+            .with_context(|| format!("Could not connect to preview endpoint at {http_addr}."))?;
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+            .await
+            .context("Preview HTTP handshake failed.")?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/api/preview")
+            .header(hyper::header::HOST, http_addr.to_string())
+            .header(CONTENT_TYPE, JSON_CONTENT_TYPE)
+            .body(Full::new(Bytes::from(payload)))
+            .context("Could not build preview HTTP request.")?;
+        let resp = sender
+            .send_request(req)
+            .await
+            .context("Preview HTTP request failed.")?;
+        let status = resp.status();
+        let body = Limited::new(resp.into_body(), HTTP_PREVIEW_RESPONSE_MAX_BYTES)
+            .collect()
+            .await
+            .map_err(|_| anyhow::anyhow!("Preview response exceeded max allowed size."))?
+            .to_bytes();
+        ensure!(
+            status == StatusCode::OK,
+            "Preview endpoint returned HTTP {status}."
+        );
+        ensure!(!body.is_empty(), "Preview endpoint returned an empty image.");
+        Ok(body.to_vec())
+    })
+    .await
+    .context("Timed out fetching host desktop preview.")?
+}
+
 /// Lightweight HTTP/1.1 WebRTC signaling & static PWA server bound alongside QUIC on `ip:(port+1)`.
 pub struct WebRtcHttpServer {
     address: SocketAddrV4,
@@ -641,7 +709,7 @@ impl WebRtcHttpServer {
         pairing_code: String,
         assets: &'static [WebRtcStaticAsset],
     ) -> Result<(Self, mpsc::Receiver<IncomingWebRtcOffer>)> {
-        Self::bind_with_debug(address, pairing_code, assets, None)
+        Self::bind_with_handlers(address, pairing_code, assets, None, None)
     }
 
     pub fn bind_with_debug(
@@ -649,6 +717,16 @@ impl WebRtcHttpServer {
         pairing_code: String,
         assets: &'static [WebRtcStaticAsset],
         debug_handler: Option<DebugHttpHandler>,
+    ) -> Result<(Self, mpsc::Receiver<IncomingWebRtcOffer>)> {
+        Self::bind_with_handlers(address, pairing_code, assets, debug_handler, None)
+    }
+
+    pub fn bind_with_handlers(
+        address: SocketAddrV4,
+        pairing_code: String,
+        assets: &'static [WebRtcStaticAsset],
+        debug_handler: Option<DebugHttpHandler>,
+        preview_handler: Option<PreviewHttpHandler>,
     ) -> Result<(Self, mpsc::Receiver<IncomingWebRtcOffer>)> {
         ensure!(
             network::is_allowed_ip(*address.ip()),
@@ -675,11 +753,13 @@ impl WebRtcHttpServer {
                 let expected = expected_code.clone();
                 let offers = offers_tx.clone();
                 let debug_handler = debug_handler.clone();
+                let preview_handler = preview_handler.clone();
                 tokio::spawn(async move {
                     let service = service_fn(move |request| {
                         let expected = expected.clone();
                         let offers = offers.clone();
                         let debug_handler = debug_handler.clone();
+                        let preview_handler = preview_handler.clone();
                         async move {
                             Ok::<_, Infallible>(
                                 handle_http_request(
@@ -689,6 +769,7 @@ impl WebRtcHttpServer {
                                     &offers,
                                     assets,
                                     debug_handler.as_ref(),
+                                    preview_handler.as_ref(),
                                 )
                                 .await,
                             )
@@ -784,6 +865,7 @@ async fn handle_http_request(
     offers: &mpsc::Sender<IncomingWebRtcOffer>,
     assets: &'static [WebRtcStaticAsset],
     debug_handler: Option<&DebugHttpHandler>,
+    preview_handler: Option<&PreviewHttpHandler>,
 ) -> Response<BoxBody<Bytes, Infallible>> {
     let (parts, body) = request.into_parts();
     let path = parts.uri.path();
@@ -794,6 +876,14 @@ async fn handle_http_request(
         return boxed_response(match method {
             Method::OPTIONS => cors_preflight_response(),
             Method::POST => handle_webrtc_offer(body, peer_address, expected_code, offers).await,
+            _ => json_error_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed."),
+        });
+    }
+
+    if path == "/api/preview" {
+        return boxed_response(match method {
+            Method::OPTIONS => cors_preflight_response(),
+            Method::POST => handle_preview_request(body, expected_code, preview_handler).await,
             _ => json_error_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed."),
         });
     }
@@ -854,6 +944,57 @@ async fn handle_http_request(
     }
 
     boxed_response(json_error_response(StatusCode::NOT_FOUND, "Not found."))
+}
+
+async fn handle_preview_request(
+    body: Incoming,
+    expected_code: &str,
+    preview_handler: Option<&PreviewHttpHandler>,
+) -> Response<Full<Bytes>> {
+    let bytes = match Limited::new(body, HTTP_PREVIEW_REQUEST_MAX_BYTES)
+        .collect()
+        .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(_) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                "Preview request body is too large or unreadable.",
+            );
+        }
+    };
+    let payload: PreviewRequest = match serde_json::from_slice(&bytes) {
+        Ok(parsed) => parsed,
+        Err(error) => {
+            return json_error_response(
+                StatusCode::BAD_REQUEST,
+                &format!("Invalid JSON body: {error}"),
+            );
+        }
+    };
+    if !verify_pairing_code(expected_code, &payload.code) {
+        return json_error_response(StatusCode::FORBIDDEN, "Invalid pairing code.");
+    }
+    let Some(handler) = preview_handler.cloned() else {
+        return json_error_response(StatusCode::NOT_FOUND, "Preview endpoint unavailable.");
+    };
+    let captured = tokio::task::spawn_blocking(move || (handler)()).await;
+    match captured {
+        Ok(Some(png_bytes)) if !png_bytes.is_empty() => {
+            let mut resp = Response::new(Full::new(Bytes::from(png_bytes)));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static(PNG_CONTENT_TYPE));
+            resp.headers_mut()
+                .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            add_cors_headers(&mut resp);
+            resp
+        }
+        _ => json_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Desktop preview is temporarily unavailable.",
+        ),
+    }
 }
 
 async fn handle_webrtc_offer(
@@ -1274,6 +1415,37 @@ mod tests {
         }
         drop(resp);
         drop(sender);
+        drop(server);
+    }
+
+    #[tokio::test]
+    async fn webrtc_http_server_serves_authenticated_preview_png() {
+        let (pairing, _, _) = Pairing::identity().unwrap();
+        let (wrong_pairing, _, _) = Pairing::identity().unwrap();
+        let sample_png = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1, 2, 3, 4];
+        let png_for_handler = sample_png.clone();
+        let preview_handler: super::PreviewHttpHandler =
+            Arc::new(move || Some(png_for_handler.clone()));
+        let (server, _rx) = WebRtcHttpServer::bind_with_handlers(
+            SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+            pairing.code(),
+            TEST_ASSETS,
+            None,
+            Some(preview_handler),
+        )
+        .expect("bind signaling server with preview");
+        let addr = server.address();
+
+        let bad_body: &'static str =
+            Box::leak(format!(r#"{{"code":"{}"}}"#, wrong_pairing.code()).into_boxed_str());
+        let (status, _, _) = send_http(addr, Method::POST, "/api/preview", bad_body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let fake_quic_addr = SocketAddrV4::new(*addr.ip(), addr.port() - 1);
+        let fetched = super::fetch_host_preview_png(fake_quic_addr, &pairing.code())
+            .await
+            .expect("authenticated preview fetch succeeds");
+        assert_eq!(fetched, sample_png);
         drop(server);
     }
 }

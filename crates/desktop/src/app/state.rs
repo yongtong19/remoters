@@ -212,8 +212,8 @@ pub(crate) struct Desktop {
     pub(crate) reveal: bool,
     pub(crate) locale_menu_open: bool,
     pub(crate) advanced_options_open: bool,
-    pub(crate) fullscreen_bar_revealed: bool,
     pub(crate) account: AccountState,
+    pub(crate) previews: crate::preview::PreviewStore,
     pub(crate) wake: Arc<Notify>,
     pub(crate) vsync_frame_scheduled: bool,
     #[cfg(target_os = "macos")]
@@ -506,8 +506,8 @@ impl Desktop {
             reveal: false,
             locale_menu_open: false,
             advanced_options_open: false,
-            fullscreen_bar_revealed: false,
             account,
+            previews: crate::preview::PreviewStore::new(),
             wake,
             vsync_frame_scheduled: false,
             #[cfg(any(target_os = "macos", target_os = "windows"))]

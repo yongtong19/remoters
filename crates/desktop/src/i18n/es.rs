@@ -171,6 +171,11 @@ pub(super) const STRINGS: Strings = Strings {
     err_device_no_address: "Este dispositivo aún no ha reportado una dirección.",
     err_device_no_pairing_code: "Este dispositivo no ha publicado un código de enlace.",
     err_device_invalid_pairing_code: "Este dispositivo publicó un código de enlace no válido.",
+    enter_desktop: "Entrar al escritorio",
+    refresh_preview: "Actualizar vista previa",
+    copy_address: "Copiar dirección",
+    preview_unavailable: "Vista previa no disponible",
+    loading_preview: "Cargando vista previa…",
 
     // Display & resolution labels
     main_display: "Pantalla principal",

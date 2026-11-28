@@ -171,6 +171,11 @@ pub(super) const STRINGS: Strings = Strings {
     err_device_no_address: "이 기기는 아직 호스트 주소를 보고하지 않았습니다.",
     err_device_no_pairing_code: "이 기기는 페어링 코드를 게시하지 않았습니다.",
     err_device_invalid_pairing_code: "이 기기가 유효하지 않은 페어링 코드를 게시했습니다.",
+    enter_desktop: "데스크톱 열기",
+    refresh_preview: "미리보기 새로고침",
+    copy_address: "주소 복사",
+    preview_unavailable: "미리보기 없음",
+    loading_preview: "미리보기 불러오는 중…",
 
     // Display & resolution labels
     main_display: "주 디스플레이",

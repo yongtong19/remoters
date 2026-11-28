@@ -49,6 +49,7 @@ pub const STATIC_ASSETS: &[WebRtcStaticAsset] = &[
 pub fn start_signaling_server(
     quic_address: SocketAddrV4,
     pairing_code: String,
+    preview_display_id: Option<u32>,
 ) -> Option<(WebRtcHttpServer, mpsc::Receiver<IncomingWebRtcOffer>)> {
     let Some(http_port) = quic_address.port().checked_add(1) else {
         eprintln!(
@@ -64,7 +65,15 @@ pub fn start_signaling_server(
         "/api/debug/viewer" => Some(crate::debug::viewer_stats_json()),
         _ => None,
     });
-    match WebRtcHttpServer::bind_with_debug(http_addr, pairing_code, STATIC_ASSETS, Some(debug_handler)) {
+    let preview_handler: remoters_core::session::webrtc::PreviewHttpHandler =
+        Arc::new(move || crate::preview::capture_host_preview_png(preview_display_id));
+    match WebRtcHttpServer::bind_with_handlers(
+        http_addr,
+        pairing_code,
+        STATIC_ASSETS,
+        Some(debug_handler),
+        Some(preview_handler),
+    ) {
         Ok(pair) => Some(pair),
         Err(error) => {
             eprintln!(

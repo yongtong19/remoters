@@ -156,9 +156,13 @@ impl Host {
         };
         let address = host.address()?;
         let code = host.pairing_code();
+        let preview_display_id = match target {
+            HostDisplayTarget::Fixed { display_id, .. } => Some(display_id),
+            HostDisplayTarget::Virtual(_) => None,
+        };
         let webrtc_signaling = {
             let _entered = runtime.enter();
-            crate::webrtc_http::start_signaling_server(address, code.clone())
+            crate::webrtc_http::start_signaling_server(address, code.clone(), preview_display_id)
         };
         let (clipboard, mut outgoing_clipboard) = mpsc::channel::<ClipboardData>(16);
         let control_mode_state = Arc::new(AtomicU8::new(control_mode.as_u8()));

@@ -171,6 +171,11 @@ pub(super) const STRINGS: Strings = Strings {
     err_device_no_address: "Cet appareil n’a pas encore signalé d’adresse hôte.",
     err_device_no_pairing_code: "Cet appareil n’a pas publié de code d’appairage.",
     err_device_invalid_pairing_code: "Cet appareil a publié un code d’appairage invalide.",
+    enter_desktop: "Ouvrir le bureau",
+    refresh_preview: "Actualiser l’aperçu",
+    copy_address: "Copier l’adresse",
+    preview_unavailable: "Aperçu indisponible",
+    loading_preview: "Chargement de l’aperçu…",
 
     // Display & resolution labels
     main_display: "Écran principal",

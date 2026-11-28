@@ -171,6 +171,11 @@ pub(super) const STRINGS: Strings = Strings {
     err_device_no_address: "このデバイスはまだホストアドレスを報告していません。",
     err_device_no_pairing_code: "このデバイスはペアリングコードを公開していません。",
     err_device_invalid_pairing_code: "このデバイスが無効なペアリングコードを公開しました。",
+    enter_desktop: "デスクトップに入る",
+    refresh_preview: "プレビューを更新",
+    copy_address: "アドレスをコピー",
+    preview_unavailable: "プレビューなし",
+    loading_preview: "プレビューを読み込み中…",
 
     // Display & resolution labels
     main_display: "メインディスプレイ",

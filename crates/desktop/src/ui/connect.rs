@@ -1,38 +1,58 @@
-use gpui::{Context, Div, FontWeight, SharedString, div, prelude::*, px, rgb};
+use gpui::{ClipboardItem, Context, Div, FontWeight, SharedString, div, prelude::*, px, rgb};
 use gpui_component::{
     Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     input::Input,
     select::Select,
 };
-use remoters_core::session::CodecPreference;
+use remoters_core::{network::Pairing, session::CodecPreference};
 
 use crate::{Desktop, i18n, platform::display::ViewerResolution};
 
 use super::{
     theme::{
         Palette, bitrate_options, codec_options, dynamic_range_options, fps_options,
-        frame_pacing_options,
+        frame_pacing_options, os_icon,
     },
-    widgets::{field, muted, quality_control_row, segmented_control},
+    widgets::{PreviewCardProps, field, muted, quality_control_row, screen_preview_card, segmented_control},
 };
 
 impl Desktop {
-    pub(super) fn connect_panel(&self, _narrow: bool, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub(super) fn connect_panel(&self, narrow: bool, p: Palette, cx: &mut Context<Self>) -> Div {
         let s = i18n::tr();
         let selected_address = self.address.read(cx).value().trim().to_string();
+        let entered_code = self.code.read(cx).value().trim().to_string();
         let selected_host = self
             .discovered
             .iter()
             .find(|host| host.address.to_string() == selected_address);
+        let pairing_ready = Pairing::parse(&entered_code).is_ok();
+        let host_preview = selected_host.and_then(|host| {
+            let addr = host.address.to_string();
+            self.previews.get(&addr).or_else(|| {
+                self.account
+                    .devices
+                    .iter()
+                    .find(|dev| {
+                        dev.host_address
+                            .as_deref()
+                            .and_then(|raw| remoters_core::network::endpoint(raw).ok())
+                            .is_some_and(|ep| ep == host.address)
+                    })
+                    .and_then(|dev| self.previews.get(&dev.device_id))
+            })
+        });
+        let code_for_preview = entered_code.clone();
+        let addr_for_preview = selected_address.clone();
+        let addr_for_copy = selected_address.clone();
 
         let form = div()
             .w_full()
-            .max_w(px(460.))
+            .max_w(px(if selected_host.is_some() { 560. } else { 460. }))
             .mx_auto()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(18.))
             .child(
                 div()
                     .w_full()
@@ -41,13 +61,29 @@ impl Desktop {
                     .gap(px(4.))
                     .child(
                         div()
-                            .text_size(px(20.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(p.ink))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .when_some(selected_host, |row, host| {
+                                row.child(
+                                    os_icon(&host.platform)
+                                        .size(px(17.))
+                                        .flex_none()
+                                        .text_color(rgb(p.muted)),
+                                )
+                            })
                             .child(
-                                selected_host
-                                    .map(|host| host.host_name.clone())
-                                    .unwrap_or_else(|| s.title_connect_to_device.to_string()),
+                                div()
+                                    .min_w_0()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.ink))
+                                    .truncate()
+                                    .child(
+                                        selected_host
+                                            .map(|host| host.host_name.clone())
+                                            .unwrap_or_else(|| s.title_connect_to_device.to_string()),
+                                    ),
                             ),
                     )
                     .when_some(selected_host, |header, host| {
@@ -68,6 +104,53 @@ impl Desktop {
                         )
                     }),
             )
+            .when_some(selected_host, |col, host| {
+                let disabled_reason = if !pairing_ready {
+                    Some(s.pairing_code_placeholder)
+                } else {
+                    None
+                };
+                let refresh_addr = addr_for_preview.clone();
+                let refresh_code = code_for_preview.clone();
+                let copy_addr = addr_for_copy.clone();
+                col.child(screen_preview_card(
+                    PreviewCardProps {
+                        id_prefix: "connect",
+                        height: if narrow { 180. } else { 220. },
+                        platform: &host.platform,
+                        subtitle: &host.display_label,
+                        can_connect: pairing_ready,
+                        has_address: !copy_addr.is_empty(),
+                        can_refresh_preview: !refresh_code.is_empty(),
+                        disabled_reason,
+                        preview: host_preview,
+                        advanced_open: self.advanced_options_open,
+                    },
+                    p,
+                    |desktop, window, cx| desktop.connect(window, cx),
+                    move |desktop, _, cx| {
+                        desktop.ensure_device_preview(
+                            &refresh_addr,
+                            Some(&refresh_addr),
+                            Some(&refresh_code),
+                            true,
+                        );
+                        cx.notify();
+                    },
+                    move |desktop, _, cx| {
+                        if !copy_addr.is_empty() {
+                            cx.write_to_clipboard(ClipboardItem::new_string(copy_addr.clone()));
+                            desktop.status = Some((s.address_copied.into(), false));
+                            cx.notify();
+                        }
+                    },
+                    |desktop, _, cx| {
+                        desktop.advanced_options_open = !desktop.advanced_options_open;
+                        cx.notify();
+                    },
+                    cx,
+                ))
+            })
             .child(
                 div()
                     .flex()
