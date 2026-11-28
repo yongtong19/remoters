@@ -652,6 +652,31 @@ impl Desktop {
         self.account.sync_sharing(snapshot);
     }
 
+    pub(crate) fn sync_tray(&mut self) {
+        let Some(tray) = self.tray.as_mut() else {
+            return;
+        };
+        let (sharing, peers) = match &self.sharing {
+            Some(sharing) => (true, sharing.peers.len()),
+            None => (false, 0),
+        };
+        let snapshot = crate::tray::TraySnapshot::build(sharing, peers);
+        if self.last_tray_snapshot.as_ref() != Some(&snapshot) {
+            tray.update(&snapshot);
+            self.last_tray_snapshot = Some(snapshot);
+        }
+    }
+
+    pub(crate) fn stop_sharing(&mut self, cx: &mut Context<Self>) {
+        self.sharing = None;
+        self.reveal = false;
+        self.last_clipboard_hash = None;
+        self.status = Some((i18n::tr().sharing_stopped.into(), false));
+        self.sync_account_sharing();
+        self.sync_tray();
+        cx.notify();
+    }
+
     pub(crate) fn share(&mut self, cx: &mut Context<Self>) {
         let view_only = self.view_only;
         let control_mode = self.host_control_mode;
@@ -815,6 +840,7 @@ impl Desktop {
                 self.sharing = Some(sharing);
                 self.status = None;
                 self.sync_account_sharing();
+                self.sync_tray();
             }
             Err(err) => self.status = Some((format!("{err:#}"), true)),
         }
@@ -1323,6 +1349,52 @@ impl Desktop {
         let mut mute_dirty = false;
         let mut active_closed = false;
 
+        let mut tray_commands = Vec::new();
+        if let Some(tray) = self.tray.as_ref() {
+            while let Some(cmd) = tray.try_recv() {
+                tray_commands.push(cmd);
+            }
+        }
+        for cmd in tray_commands {
+            match cmd {
+                crate::tray::TrayCommand::ShowWindow => {
+                    crate::tray::show_main_window(window, cx);
+                    changed = true;
+                }
+                crate::tray::TrayCommand::ToggleSharing => {
+                    if self.sharing.is_some() {
+                        self.stop_sharing(cx);
+                    } else {
+                        self.role = Role::Share;
+                        self.active_tab = ActiveTab::Home;
+                        self.share(cx);
+                        if self.sharing.is_none() {
+                            crate::tray::show_main_window(window, cx);
+                        }
+                    }
+                    changed = true;
+                }
+                crate::tray::TrayCommand::CopyInvite => {
+                    if let Some(sharing) = &self.sharing {
+                        let text = format!("{}  {}", sharing.host.address, sharing.host.code);
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                        self.status = Some((i18n::tr().address_copied.into(), false));
+                        changed = true;
+                    }
+                }
+                crate::tray::TrayCommand::Quit => {
+                    self.allow_quit
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    self.release_active_input();
+                    self.sharing = None;
+                    self.sessions.clear();
+                    self.tray = None;
+                    cx.quit();
+                    return;
+                }
+            }
+        }
+
         for tab in &mut self.sessions {
             let is_active = self.active_tab == ActiveTab::Session(tab.id);
             let mut closed = None;
@@ -1576,6 +1648,7 @@ impl Desktop {
         if schedule_vsync {
             self.schedule_vsync_present(window, cx);
         }
+        self.sync_tray();
         if changed {
             cx.notify();
         }

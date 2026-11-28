@@ -6,6 +6,8 @@ fn main() {
             println!("cargo:rerun-if-changed=native/macos_audio.m");
             println!("cargo:rerun-if-changed=native/macos_gamepad.m");
             println!("cargo:rerun-if-changed=native/macos_privacy.m");
+            println!("cargo:rerun-if-changed=native/macos_power.m");
+            println!("cargo:rerun-if-changed=native/macos_tray.m");
             cc::Build::new()
                 .flag("-fobjc-arc")
                 .file("native/macos_display.m")
@@ -13,6 +15,8 @@ fn main() {
                 .file("native/macos_audio.m")
                 .file("native/macos_gamepad.m")
                 .file("native/macos_privacy.m")
+                .file("native/macos_power.m")
+                .file("native/macos_tray.m")
                 .compile("remoters_macos_display");
             println!("cargo:rustc-link-lib=framework=Foundation");
             println!("cargo:rustc-link-lib=framework=CoreGraphics");
@@ -20,6 +24,8 @@ fn main() {
             println!("cargo:rustc-link-lib=framework=AudioToolbox");
             println!("cargo:rustc-link-lib=framework=CoreMedia");
             println!("cargo:rustc-link-lib=framework=GameController");
+            println!("cargo:rustc-link-lib=framework=IOKit");
+            println!("cargo:rustc-link-lib=framework=SystemConfiguration");
             // ScreenCaptureKit uses Swift concurrency from the macOS runtime.
             println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
         }
@@ -27,6 +33,7 @@ fn main() {
             println!("cargo:rerun-if-changed=native/windows_display.cpp");
             println!("cargo:rerun-if-changed=native/windows_audio.cpp");
             println!("cargo:rerun-if-changed=native/windows_gamepad.cpp");
+            println!("cargo:rerun-if-changed=native/windows_tray.cpp");
             cc::Build::new()
                 .cpp(true)
                 .std("c++17")
@@ -34,8 +41,9 @@ fn main() {
                 .file("native/windows_display.cpp")
                 .file("native/windows_audio.cpp")
                 .file("native/windows_gamepad.cpp")
+                .file("native/windows_tray.cpp")
                 .compile("remoters_windows_display");
-            for library in ["ole32", "user32", "gdi32", "setupapi"] {
+            for library in ["ole32", "user32", "gdi32", "setupapi", "shell32"] {
                 println!("cargo:rustc-link-lib={library}");
             }
             embed_windows_icon();

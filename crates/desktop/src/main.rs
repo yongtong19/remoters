@@ -12,12 +12,15 @@ mod clipboard;
 mod codec;
 mod debug;
 mod gamepad;
+mod headless;
 mod i18n;
+mod macos_service;
 mod metrics;
 mod platform;
 mod preview;
 mod privacy;
 mod sharing;
+mod tray;
 mod ui;
 mod viewer;
 mod webrtc_http;
@@ -39,7 +42,36 @@ fn main() {
         return;
     }
     let startup = std::rc::Rc::new(app::StartupOptions::from_args());
+    if let Some(config_dir) = startup.config_dir.as_deref() {
+        // Applied once before spawning background runtimes or threads.
+        unsafe {
+            std::env::set_var(remoters_core::account::CONFIG_DIR_ENV, config_dir);
+        }
+    }
     debug::init_logging(startup.debug_log.as_deref());
+    #[cfg(target_os = "macos")]
+    if startup.macos_daemon {
+        if let Err(error) = macos_service::run_macos_daemon(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if startup.macos_agent {
+        if let Err(error) = macos_service::run_macos_agent(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if startup.headless {
+        if let Err(error) = headless::run_headless_host(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     Application::new()
         .with_assets(app::DesktopAssets)
         .run(move |app: &mut App| {
@@ -67,6 +99,18 @@ fn main() {
                         })
                         .detach();
                     let desktop = app.new(|cx| Desktop::new(window, &startup, cx));
+                    let desktop_handle = desktop.downgrade();
+                    window.on_window_should_close(app, move |window, cx| {
+                        let allow_close = desktop_handle
+                            .read_with(cx, |desktop, _| desktop.should_allow_window_close())
+                            .unwrap_or(true);
+                        if allow_close {
+                            true
+                        } else {
+                            tray::hide_main_window(window, cx);
+                            false
+                        }
+                    });
                     app.new(|cx| Root::new(desktop, window, cx))
                 },
             )

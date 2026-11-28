@@ -313,8 +313,12 @@ pub(super) const CONTROL_MARGIN: f32 = 10.0;
 pub const REFRESH_ICON_PATH: &str = "icons/refresh-cw.svg";
 pub const REFRESH_CW_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>"#;
 
+pub const APP_ICON_PNG_PATH: &str = "icons/remoters-app-64.png";
+pub const APP_ICON_PNG_BYTES: &[u8] =
+    include_bytes!("../../../../packaging/icons/hicolor/64x64/apps/remoters.png");
+
 pub const BRAND_DUAL_SCREEN_PATH: &str = "icons/brand-dual-screen.svg";
-pub const BRAND_DUAL_SCREEN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="11" height="8" rx="1.8" opacity="0.55"/><rect x="8.5" y="9.5" width="12.5" height="9" rx="2"/><path d="M12.5 21h4.5"/></svg>"#;
+pub const BRAND_DUAL_SCREEN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M9.5 14H4a1.8 1.8 0 0 1-1.8-1.8V4.8A1.8 1.8 0 0 1 4 3h9.5a1.8 1.8 0 0 1 1.8 1.8V7.5" opacity="0.6"/><rect x="8.5" y="7.5" width="13.3" height="9.5" rx="2"/><path d="M15.15 17v3.2"/><path d="M12.2 20.4h5.9"/><path d="m12.3 10.2 1.9 2.05-1.9 2.05" opacity="0.55"/><path d="m15.6 10.2 1.9 2.05-1.9 2.05"/></svg>"#;
 
 pub const OS_MACOS_ICON_PATH: &str = "icons/os-macos.svg";
 pub const OS_MACOS_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="currentColor"><path d="M16.52 12.63c-.03-2.55 2.08-3.78 2.18-3.84-1.19-1.74-3.04-1.98-3.7-2.01-1.56-.16-3.07.93-3.86.93-.8 0-2.02-.91-3.33-.88-1.7.03-3.28 1-4.16 2.53-1.79 3.1-.46 7.68 1.27 10.19.86 1.23 1.87 2.6 3.2 2.55 1.29-.05 1.78-.83 3.34-.83 1.56 0 2 .83 3.35.8 1.39-.02 2.27-1.25 3.1-2.49.99-1.43 1.39-2.82 1.41-2.89-.03-.01-2.77-1.06-2.8-4.06ZM14 5.23c.7-.85 1.18-2.03 1.05-3.23-1.01.04-2.26.68-2.99 1.53-.65.74-1.23 1.95-1.08 3.1 1.14.09 2.31-.55 3.02-1.4Z"/></svg>"#;
@@ -345,6 +349,7 @@ pub fn refresh_icon() -> Icon {
     Icon::empty().path(REFRESH_ICON_PATH)
 }
 
+#[allow(dead_code)]
 pub fn brand_dual_screen_icon() -> Icon {
     Icon::empty().path(BRAND_DUAL_SCREEN_PATH)
 }

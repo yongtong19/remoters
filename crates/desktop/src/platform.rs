@@ -27,6 +27,8 @@ use xcap::Monitor;
 mod macos_mouse;
 #[cfg(target_os = "macos")]
 pub use macos_mouse::install_drag_handlers;
+#[cfg(target_os = "macos")]
+pub mod macos_power;
 #[cfg(any(target_os = "macos", test))]
 pub mod macos_video_layer;
 #[cfg(any(target_os = "windows", test))]

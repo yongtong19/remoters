@@ -293,6 +293,15 @@ pub struct Strings {
     pub host_default: &'static str,
     pub virtual_display_match_viewer: &'static str,
     pub virtual_display: &'static str,
+
+    // System tray
+    pub tray_open: &'static str,
+    pub tray_status_idle: &'static str,
+    pub tray_status_waiting: &'static str,
+    pub tray_start_sharing: &'static str,
+    pub tray_stop_sharing: &'static str,
+    pub tray_copy_invite: &'static str,
+    pub tray_quit: &'static str,
 }
 
 pub fn locale() -> Locale {
@@ -416,6 +425,29 @@ pub fn fmt_gamepads_connected(count: u8) -> String {
         }
         Locale::Ja => format!("{count} 台接続中"),
         Locale::Ko => format!("{count}개 연결됨"),
+    }
+}
+
+pub fn fmt_tray_sharing_peers(count: usize) -> String {
+    match locale() {
+        Locale::En => format!("Sharing · {count} connected"),
+        Locale::ZhCn => format!("正在共享 · {count} 台已连接"),
+        Locale::Es => {
+            if count == 1 {
+                "Compartiendo · 1 conectado".to_string()
+            } else {
+                format!("Compartiendo · {count} conectados")
+            }
+        }
+        Locale::Fr => {
+            if count == 1 {
+                "Partage · 1 connecté".to_string()
+            } else {
+                format!("Partage · {count} connectés")
+            }
+        }
+        Locale::Ja => format!("共有中 · {count} 台接続中"),
+        Locale::Ko => format!("공유 중 · {count}대 연결됨"),
     }
 }
 
@@ -555,6 +587,12 @@ fn detect_locale_from_sources(
 }
 
 pub(crate) fn app_config_dir() -> Option<PathBuf> {
+    if let Some(override_dir) = std::env::var_os(remoters_core::account::CONFIG_DIR_ENV) {
+        let path = PathBuf::from(override_dir.to_string_lossy().trim());
+        if !path.as_os_str().is_empty() {
+            return Some(path);
+        }
+    }
     config_base_dir().map(|dir| dir.join("remoters"))
 }
 
@@ -836,6 +874,13 @@ mod tests {
             host_default,
             virtual_display_match_viewer,
             virtual_display,
+            tray_open,
+            tray_status_idle,
+            tray_status_waiting,
+            tray_start_sharing,
+            tray_stop_sharing,
+            tray_copy_invite,
+            tray_quit,
         } = *s;
 
         vec![
@@ -1011,6 +1056,13 @@ mod tests {
             host_default,
             virtual_display_match_viewer,
             virtual_display,
+            tray_open,
+            tray_status_idle,
+            tray_status_waiting,
+            tray_start_sharing,
+            tray_stop_sharing,
+            tray_copy_invite,
+            tray_quit,
         ]
     }
 
@@ -1180,6 +1232,8 @@ mod tests {
                 assert_ne!(table.hide_control_bar, en.hide_control_bar);
                 assert_ne!(table.show_control_bar, en.show_control_bar);
                 assert_ne!(table.switch_session, en.switch_session);
+                assert_ne!(table.tray_open, en.tray_open);
+                assert_ne!(table.tray_quit, en.tray_quit);
             }
         }
 

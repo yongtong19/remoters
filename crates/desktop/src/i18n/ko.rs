@@ -186,4 +186,13 @@ pub(super) const STRINGS: Strings = Strings {
     host_default: "호스트 기본값",
     virtual_display_match_viewer: "가상 디스플레이 · 뷰어에 맞춤",
     virtual_display: "가상 디스플레이",
+
+    // System tray
+    tray_open: "Remote.rs 열기",
+    tray_status_idle: "상태: 대기 중",
+    tray_status_waiting: "공유 중 · 연결 대기 중",
+    tray_start_sharing: "공유 시작",
+    tray_stop_sharing: "공유 중지",
+    tray_copy_invite: "주소 및 코드 복사",
+    tray_quit: "Remote.rs 종료",
 };

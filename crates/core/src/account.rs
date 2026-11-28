@@ -20,6 +20,21 @@ use tokio::{net::TcpStream, time::timeout};
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8787";
 pub const ONLINE_WINDOW_MS: u64 = 45_000;
+pub const CONFIG_DIR_ENV: &str = "REMOTERS_CONFIG_DIR";
+
+/// Returns the configuration directory for Remote.rs (`$REMOTERS_CONFIG_DIR` when non-empty,
+/// otherwise `<user_config_dir>/remoters`).
+pub fn app_config_dir() -> Result<PathBuf> {
+    if let Some(override_dir) = std::env::var_os(CONFIG_DIR_ENV) {
+        let path = PathBuf::from(override_dir.to_string_lossy().trim());
+        if !path.as_os_str().is_empty() {
+            return Ok(path);
+        }
+    }
+    let dir =
+        dirs::config_dir().context("Could not determine the user configuration directory.")?;
+    Ok(dir.join("remoters"))
+}
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 512 * 1024;
@@ -164,11 +179,9 @@ fn default_server_url() -> String {
 }
 
 impl AccountStorage {
-    /// Returns the default `account.json` path under the user's configuration directory.
+    /// Returns the default `account.json` path under [`app_config_dir`].
     pub fn default_path() -> Result<PathBuf> {
-        let dir =
-            dirs::config_dir().context("Could not determine the user configuration directory.")?;
-        Ok(dir.join("remoters").join("account.json"))
+        Ok(app_config_dir()?.join("account.json"))
     }
 
     /// Loads `account.json` from the default user configuration directory, initializing a persistent `device_id` if absent.
@@ -721,5 +734,41 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_config_dir_honors_env_override_and_ignores_blank() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let previous = std::env::var_os(super::CONFIG_DIR_ENV);
+        struct Restore(Option<std::ffi::OsString>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(val) => std::env::set_var(super::CONFIG_DIR_ENV, val),
+                        None => std::env::remove_var(super::CONFIG_DIR_ENV),
+                    }
+                }
+            }
+        }
+        let _restore = Restore(previous);
+
+        let custom = std::env::temp_dir().join("remoters-custom-config-dir");
+        unsafe {
+            std::env::set_var(super::CONFIG_DIR_ENV, &custom);
+        }
+        assert_eq!(super::app_config_dir().unwrap(), custom);
+        assert_eq!(
+            AccountStorage::default_path().unwrap(),
+            custom.join("account.json")
+        );
+
+        unsafe {
+            std::env::set_var(super::CONFIG_DIR_ENV, "   ");
+        }
+        let fallback = super::app_config_dir().unwrap();
+        assert_ne!(fallback, PathBuf::from("   "));
+        assert!(fallback.ends_with("remoters"));
     }
 }

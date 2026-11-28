@@ -313,6 +313,11 @@ fn rgba_to_bgra(mut image: RgbaImage) -> RgbaImage {
 
 /// Captures and downscales the active host display into a PNG thumbnail (cached for 3s).
 pub fn capture_host_preview_png(display_id: Option<u32>) -> Option<Vec<u8>> {
+    #[cfg(target_os = "macos")]
+    if crate::platform::macos_power::is_screen_locked() {
+        return None;
+    }
+
     let now = Instant::now();
     if let Ok(guard) = HOST_PREVIEW_CACHE.lock()
         && let Some((cached_id, captured_at, ref bytes)) = *guard

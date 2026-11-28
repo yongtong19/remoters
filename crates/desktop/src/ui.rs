@@ -20,9 +20,9 @@ pub(crate) use theme::{Palette, palette};
 pub(crate) const TITLEBAR_HEIGHT: f32 = theme::TITLEBAR_H;
 #[allow(unused_imports)]
 pub use theme::{
-    CUSTOM_ICONS, REFRESH_CW_SVG, REFRESH_ICON_PATH, ThemePreference, brand_dual_screen_icon,
-    configure_theme, os_icon, os_icon_path, refresh_icon, set_theme_preference, sync_theme,
-    theme_preference,
+    APP_ICON_PNG_BYTES, APP_ICON_PNG_PATH, CUSTOM_ICONS, REFRESH_CW_SVG, REFRESH_ICON_PATH,
+    ThemePreference, brand_dual_screen_icon, configure_theme, os_icon, os_icon_path, refresh_icon,
+    set_theme_preference, sync_theme, theme_preference,
 };
 #[allow(unused_imports)]
 pub(crate) use widgets::{PreviewCardProps, field, muted, screen_preview_card};

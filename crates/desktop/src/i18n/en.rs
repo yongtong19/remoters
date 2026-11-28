@@ -186,4 +186,13 @@ pub(super) const STRINGS: Strings = Strings {
     host_default: "Host default",
     virtual_display_match_viewer: "Virtual display · Match viewer",
     virtual_display: "Virtual display",
+
+    // System tray
+    tray_open: "Open Remote.rs",
+    tray_status_idle: "Status: Idle",
+    tray_status_waiting: "Sharing · Waiting for connection",
+    tray_start_sharing: "Start Sharing",
+    tray_stop_sharing: "Stop Sharing",
+    tray_copy_invite: "Copy Address & Code",
+    tray_quit: "Quit Remote.rs",
 };

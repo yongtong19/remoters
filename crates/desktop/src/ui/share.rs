@@ -418,11 +418,7 @@ impl Desktop {
                                     .child(s.stop_sharing),
                             )
                             .on_click(cx.listener(|desktop, _, _, cx| {
-                                desktop.sharing = None;
-                                desktop.reveal = false;
-                                desktop.status = Some((i18n::tr().sharing_stopped.into(), false));
-                                desktop.sync_account_sharing();
-                                cx.notify();
+                                desktop.stop_sharing(cx);
                             })),
                     ),
             );

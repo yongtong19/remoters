@@ -13,6 +13,13 @@ use crate::{
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct StartupOptions {
     pub(crate) share: bool,
+    pub(crate) headless: bool,
+    pub(crate) view_only: bool,
+    pub(crate) config_dir: Option<std::path::PathBuf>,
+    pub(crate) macos_daemon: bool,
+    pub(crate) macos_agent: bool,
+    pub(crate) service_socket: Option<std::path::PathBuf>,
+    pub(crate) service_config: Option<std::path::PathBuf>,
     pub(crate) bind_ip: Option<Ipv4Addr>,
     pub(crate) bind_port: Option<u16>,
     pub(crate) display: Option<DisplaySource>,
@@ -44,7 +51,53 @@ impl StartupOptions {
             let arg = arg.as_ref();
             match arg {
                 "--share" => options.share = true,
+                "--headless" => options.headless = true,
+                "--view-only" => options.view_only = true,
+                "--macos-daemon" => options.macos_daemon = true,
+                "--macos-agent" => options.macos_agent = true,
                 "--privacy-screen" => options.privacy_screen = true,
+                "--config-dir" => {
+                    options.config_dir = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                _ if arg.starts_with("--config-dir=") => {
+                    options.config_dir = arg
+                        .strip_prefix("--config-dir=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                "--service-socket" => {
+                    options.service_socket = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                _ if arg.starts_with("--service-socket=") => {
+                    options.service_socket = arg
+                        .strip_prefix("--service-socket=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                "--service-config" => {
+                    options.service_config = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                _ if arg.starts_with("--service-config=") => {
+                    options.service_config = arg
+                        .strip_prefix("--service-config=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
                 "--bind" => {
                     if let Some(value) = args.next() {
                         let value = value.as_ref();
@@ -192,6 +245,35 @@ mod tests {
         );
         assert_eq!(connect.bitrate_mbps, Some(40));
         assert_eq!(connect.fps_cap, Some(120));
+
+        let service = StartupOptions::from_iter([
+            "--headless",
+            "--share",
+            "--view-only",
+            "--config-dir=/Library/Application Support/remoters",
+            "--macos-daemon",
+            "--macos-agent",
+            "--service-socket",
+            "/tmp/remoters-daemon.sock",
+            "--service-config=/tmp/service.json",
+        ]);
+        assert!(service.headless);
+        assert!(service.share);
+        assert!(service.view_only);
+        assert!(service.macos_daemon);
+        assert!(service.macos_agent);
+        assert_eq!(
+            service.config_dir,
+            Some(std::path::PathBuf::from("/Library/Application Support/remoters"))
+        );
+        assert_eq!(
+            service.service_socket,
+            Some(std::path::PathBuf::from("/tmp/remoters-daemon.sock"))
+        );
+        assert_eq!(
+            service.service_config,
+            Some(std::path::PathBuf::from("/tmp/service.json"))
+        );
     }
 }
 
@@ -199,6 +281,9 @@ pub(crate) struct DesktopAssets;
 
 impl AssetSource for DesktopAssets {
     fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if path == ui::APP_ICON_PNG_PATH {
+            return Ok(Some(std::borrow::Cow::Borrowed(ui::APP_ICON_PNG_BYTES)));
+        }
         if let Some((_, svg)) = ui::CUSTOM_ICONS.iter().find(|(icon_path, _)| *icon_path == path) {
             return Ok(Some(std::borrow::Cow::Borrowed(svg.as_bytes())));
         }
@@ -208,6 +293,10 @@ impl AssetSource for DesktopAssets {
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {
         let mut items = gpui_component_assets::Assets.list(path)?;
         if path.is_empty() || path == "icons" {
+            let app_icon: SharedString = ui::APP_ICON_PNG_PATH.into();
+            if !items.contains(&app_icon) {
+                items.push(app_icon);
+            }
             for (icon_path, _) in ui::CUSTOM_ICONS {
                 let custom: SharedString = (*icon_path).into();
                 if !items.contains(&custom) {

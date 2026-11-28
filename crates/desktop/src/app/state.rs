@@ -215,6 +215,9 @@ pub(crate) struct Desktop {
     pub(crate) account: AccountState,
     pub(crate) previews: crate::preview::PreviewStore,
     pub(crate) wake: Arc<Notify>,
+    pub(crate) tray: Option<crate::tray::TrayHandle>,
+    pub(crate) last_tray_snapshot: Option<crate::tray::TraySnapshot>,
+    pub(crate) allow_quit: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) vsync_frame_scheduled: bool,
     #[cfg(target_os = "macos")]
     pub(crate) native_video_layer: Option<platform::macos_video_layer::MacosVideoLayer>,
@@ -329,6 +332,8 @@ impl Desktop {
         })
         .detach();
         let wake = Arc::new(Notify::new());
+        let tray = crate::tray::TrayHandle::start(wake.clone());
+        let allow_quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let account = AccountState::new(window, startup.account_server.clone(), wake.clone(), cx);
         let ui_wake = wake.clone();
         cx.spawn_in(window, async move |handle, cx| {
@@ -509,6 +514,9 @@ impl Desktop {
             account,
             previews: crate::preview::PreviewStore::new(),
             wake,
+            tray,
+            last_tray_snapshot: None,
+            allow_quit,
             vsync_frame_scheduled: false,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             native_video_layer,
@@ -579,7 +587,12 @@ impl Desktop {
                 }
             }
         }
+        desktop.sync_tray();
         desktop
+    }
+
+    pub(crate) fn should_allow_window_close(&self) -> bool {
+        self.allow_quit.load(std::sync::atomic::Ordering::Acquire) || self.tray.is_none()
     }
 
     pub(crate) fn idle(&self) -> bool {

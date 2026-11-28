@@ -1123,6 +1123,8 @@ struct ActiveBroadcast {
     virtual_display: Option<display::VirtualDisplay>,
     privacy_target: PrivacyTarget,
     privacy_screen: Option<PrivacyScreenGuard>,
+    #[cfg(target_os = "macos")]
+    _display_awake: Option<crate::platform::macos_power::ActiveDisplayAwakeGuard>,
     aux_peers: Arc<StdMutex<Vec<PeerAux>>>,
     peer_events_tx: mpsc::Sender<PeerEvent>,
     peer_events_rx: mpsc::Receiver<PeerEvent>,
@@ -2150,6 +2152,8 @@ fn finalize_broadcast(
         virtual_display,
         privacy_target,
         privacy_screen: privacy_guard,
+        #[cfg(target_os = "macos")]
+        _display_awake: crate::platform::macos_power::ActiveDisplayAwakeGuard::acquire(),
         aux_peers,
         peer_events_tx,
         peer_events_rx,
@@ -2183,6 +2187,8 @@ async fn start_first_broadcast(
         Arc<crate::platform::wayland_portal::WaylandPortalSession>,
     >,
 ) -> Result<ActiveBroadcast> {
+    #[cfg(target_os = "macos")]
+    crate::platform::macos_power::wake_display_once();
     let pref = pending.stream_preference();
     let prepared = match prepare_broadcast_media(
         pref,
@@ -2238,6 +2244,8 @@ async fn start_first_webrtc_broadcast(
         Arc<crate::platform::wayland_portal::WaylandPortalSession>,
     >,
 ) -> Result<(String, Format, bool, ActiveBroadcast)> {
+    #[cfg(target_os = "macos")]
+    crate::platform::macos_power::wake_display_once();
     let pref = pending.stream_preference();
     let prepared = prepare_broadcast_media(
         pref,

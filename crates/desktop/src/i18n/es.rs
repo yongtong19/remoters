@@ -186,4 +186,13 @@ pub(super) const STRINGS: Strings = Strings {
     host_default: "Predeterminado del anfitrión",
     virtual_display_match_viewer: "Pantalla virtual · Ajustar al visor",
     virtual_display: "Pantalla virtual",
+
+    // System tray
+    tray_open: "Abrir Remote.rs",
+    tray_status_idle: "Estado: Inactivo",
+    tray_status_waiting: "Compartiendo · Esperando conexión",
+    tray_start_sharing: "Iniciar uso compartido",
+    tray_stop_sharing: "Detener uso compartido",
+    tray_copy_invite: "Copiar dirección y código",
+    tray_quit: "Salir de Remote.rs",
 };

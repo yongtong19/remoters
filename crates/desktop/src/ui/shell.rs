@@ -15,7 +15,7 @@ use crate::{
 };
 
 use super::theme::{
-    Palette, TITLEBAR_H, ThemePreference, brand_dual_screen_icon, os_icon, refresh_icon,
+    APP_ICON_PNG_PATH, Palette, TITLEBAR_H, ThemePreference, os_icon, refresh_icon,
 };
 
 const CONNECTING_AMBER: u32 = 0xD97706;
@@ -110,21 +110,7 @@ impl Desktop {
                     .on_click(cx.listener(|desktop, _, window, cx| {
                         desktop.activate_tab(ActiveTab::Home, window, cx);
                     }))
-                    .child(
-                        div()
-                            .size(px(19.))
-                            .flex_none()
-                            .rounded(px(5.))
-                            .bg(rgb(0x38BDF8))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                brand_dual_screen_icon()
-                                    .size(px(12.))
-                                    .text_color(rgb(0xFFFFFF)),
-                            ),
-                    )
+                    .child(gpui::img(APP_ICON_PNG_PATH).size(px(20.)).flex_none())
                     .child(
                         div()
                             .min_w_0()

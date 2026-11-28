@@ -186,4 +186,13 @@ pub(super) const STRINGS: Strings = Strings {
     host_default: "主机默认",
     virtual_display_match_viewer: "虚拟显示器 · 匹配来宾",
     virtual_display: "虚拟显示器",
+
+    // System tray
+    tray_open: "打开 Remote.rs",
+    tray_status_idle: "状态：空闲",
+    tray_status_waiting: "正在共享 · 等待连接",
+    tray_start_sharing: "开始共享",
+    tray_stop_sharing: "停止共享",
+    tray_copy_invite: "复制地址和配对码",
+    tray_quit: "退出 Remote.rs",
 };

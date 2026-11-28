@@ -186,4 +186,13 @@ pub(super) const STRINGS: Strings = Strings {
     host_default: "ホストのデフォルト",
     virtual_display_match_viewer: "仮想ディスプレイ · ビューアーに合わせる",
     virtual_display: "仮想ディスプレイ",
+
+    // System tray
+    tray_open: "Remote.rs を開く",
+    tray_status_idle: "状態：待機中",
+    tray_status_waiting: "共有中 · 接続待機中",
+    tray_start_sharing: "共有を開始",
+    tray_stop_sharing: "共有を停止",
+    tray_copy_invite: "アドレスとコードをコピー",
+    tray_quit: "Remote.rs を終了",
 };
