@@ -47,9 +47,7 @@ use crate::{
     session::{
         delay_cc::HostDelayState,
         fec,
-        udp_video::{
-            HostUdpVideoChannel, RAW_UDP_MAX_FEC_SHARD_SIZE, UDP_VIDEO_OVERHEAD, UdpVideoOffer,
-        },
+        udp_video::{HostUdpVideoChannel, RAW_UDP_MAX_FEC_SHARD_SIZE, UdpVideoOffer},
     },
     video::{AccessUnit, Format},
 };
@@ -328,6 +326,22 @@ impl PendingHostSession {
             .as_ref()
             .map(HostUdpVideoChannel::tx_packets_handle)
             .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+        let gso_batches_sent = udp_video
+            .as_ref()
+            .map(HostUdpVideoChannel::gso_batches_sent_handle)
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+        let gso_fallback_active = udp_video
+            .as_ref()
+            .map(HostUdpVideoChannel::gso_fallback_active_handle)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
+        let udp_dropped_frames = udp_video
+            .as_ref()
+            .map(HostUdpVideoChannel::dropped_frames_handle)
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(0)));
+        let udp_recovery_requested = udp_video
+            .as_ref()
+            .map(HostUdpVideoChannel::recovery_requested_handle)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
 
         reply.set_priority(10)?;
         reply
@@ -343,18 +357,27 @@ impl PendingHostSession {
             .map(|mbps| u64::from(mbps).saturating_mul(1_000_000))
             .unwrap_or(default_bitrate_bps)
             .clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
+        let target_bitrate_bps = udp_video
+            .as_ref()
+            .map(HostUdpVideoChannel::target_bitrate_bps_handle)
+            .unwrap_or_else(|| Arc::new(AtomicU64::new(initial_bitrate_bps)));
+        target_bitrate_bps.store(initial_bitrate_bps, Ordering::Relaxed);
         let now = StdInstant::now();
         let telemetry = Arc::new(HostTransportTelemetry {
             min_rtt: MinRttTracker::default(),
             dropped_frames: AtomicU64::new(0),
+            udp_dropped_frames,
+            udp_recovery_requested,
             fec_recovered_frames: AtomicU64::new(0),
             fec_erased_frames: AtomicU64::new(0),
             default_bitrate_bps,
-            target_bitrate_bps: AtomicU64::new(initial_bitrate_bps),
+            target_bitrate_bps,
             adaptive_fec: StdMutex::new(fec::AdaptiveFecController::new(now)),
             udp_video_active,
             udp_tx_bytes,
             udp_tx_packets,
+            gso_batches_sent,
+            gso_fallback_active,
             quic_video_datagrams_sent: AtomicU64::new(0),
             delay_state: StdMutex::new(HostDelayState::default()),
             pending_recovery: StdMutex::new(None),
@@ -394,7 +417,6 @@ impl PendingHostSession {
                 _guard: guard.clone(),
                 connection: self.connection.clone(),
                 udp_video,
-                udp_scratch: Vec::with_capacity(RAW_UDP_MAX_FEC_SHARD_SIZE + UDP_VIDEO_OVERHEAD),
                 requests,
                 cursor: cursor_tx,
                 audio: audio_queue,
@@ -460,14 +482,18 @@ impl Drop for HostConnectionGuard {
 struct HostTransportTelemetry {
     min_rtt: MinRttTracker,
     dropped_frames: AtomicU64,
+    udp_dropped_frames: Arc<AtomicU64>,
+    udp_recovery_requested: Arc<AtomicBool>,
     fec_recovered_frames: AtomicU64,
     fec_erased_frames: AtomicU64,
     default_bitrate_bps: u64,
-    target_bitrate_bps: AtomicU64,
+    target_bitrate_bps: Arc<AtomicU64>,
     adaptive_fec: StdMutex<fec::AdaptiveFecController>,
     udp_video_active: Arc<AtomicBool>,
     udp_tx_bytes: Arc<AtomicU64>,
     udp_tx_packets: Arc<AtomicU64>,
+    gso_batches_sent: Arc<AtomicU64>,
+    gso_fallback_active: Arc<AtomicBool>,
     quic_video_datagrams_sent: AtomicU64,
     delay_state: StdMutex<HostDelayState>,
     pending_recovery: StdMutex<Option<RecoveryRequest>>,
@@ -475,6 +501,13 @@ struct HostTransportTelemetry {
 }
 
 impl HostTransportTelemetry {
+    fn sync_udp_recovery(&self, requests: &mpsc::Sender<()>) {
+        if self.udp_recovery_requested.swap(false, Ordering::AcqRel) {
+            self.record_keyframe_recovery();
+            let _ = requests.try_send(());
+        }
+    }
+
     fn record_keyframe_recovery(&self) {
         let mut slot = self
             .pending_recovery
@@ -509,6 +542,9 @@ impl HostTransportTelemetry {
     }
 
     fn take_recovery_request(&self) -> Option<RecoveryRequest> {
+        if self.udp_recovery_requested.swap(false, Ordering::AcqRel) {
+            self.record_keyframe_recovery();
+        }
         self.pending_recovery
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -516,6 +552,9 @@ impl HostTransportTelemetry {
     }
 
     fn keyframe_requested(&self) -> bool {
+        if self.udp_recovery_requested.swap(false, Ordering::AcqRel) {
+            self.record_keyframe_recovery();
+        }
         matches!(
             *self
                 .pending_recovery
@@ -536,7 +575,6 @@ pub struct HostVideoSender {
     _guard: Arc<HostConnectionGuard>,
     pub(super) connection: Connection,
     pub(super) udp_video: Option<HostUdpVideoChannel>,
-    udp_scratch: Vec<u8>,
     requests: mpsc::Sender<()>,
     cursor: watch::Sender<Option<CursorUpdate>>,
     audio: Arc<AudioSendQueue>,
@@ -646,6 +684,16 @@ impl HostVideoSender {
         self.telemetry.udp_tx_packets.load(Ordering::Relaxed)
     }
 
+    /// Returns total UDP GSO super-datagram batches sent on the raw UDP video socket.
+    pub fn gso_batches_sent(&self) -> u64 {
+        self.telemetry.gso_batches_sent.load(Ordering::Relaxed)
+    }
+
+    /// Returns whether UDP GSO was disabled at runtime in favor of per-packet fallback.
+    pub fn gso_fallback_active(&self) -> bool {
+        self.telemetry.gso_fallback_active.load(Ordering::Relaxed)
+    }
+
     /// Returns total FEC shard datagrams sent over QUIC `send_datagram`.
     pub fn quic_video_datagrams_sent(&self) -> u64 {
         self.telemetry
@@ -677,6 +725,7 @@ impl HostVideoSender {
     /// Returns cumulative frames skipped on the host due to datagram backlog or timeout.
     pub fn dropped_frames(&self) -> u64 {
         self.telemetry.dropped_frames.load(Ordering::Relaxed)
+            + self.telemetry.udp_dropped_frames.load(Ordering::Relaxed)
     }
 
     /// Returns cumulative frames recovered via 0-RTT RS FEC reported by the viewer.
@@ -763,33 +812,8 @@ impl HostVideoSender {
         }
     }
 
-    async fn send_paced_udp_shard(
-        &mut self,
-        peer: SocketAddr,
-        shard: &[u8],
-        rfi_recovery: bool,
-        frame_deadline: TokioInstant,
-    ) -> Result<bool> {
-        let wire_len = shard.len() + UDP_VIDEO_OVERHEAD;
-        let now = StdInstant::now();
-        let delay = self.pacer.take_or_delay(wire_len, now);
-        if !delay.is_zero() {
-            let wake_at = TokioInstant::now() + delay;
-            if wake_at >= frame_deadline {
-                return Ok(false);
-            }
-            self.sleep_pacing_until(now + delay, wake_at).await;
-            self.pacer.consume_after_sleep(wire_len, StdInstant::now());
-        }
-        let Some(udp) = &self.udp_video else {
-            return Ok(false);
-        };
-        udp.send_shard(peer, shard, rfi_recovery, &mut self.udp_scratch)
-            .await?;
-        Ok(true)
-    }
-
     pub async fn send(&mut self, unit: &AccessUnit) -> Result<bool> {
+        self.telemetry.sync_udp_recovery(&self.requests);
         ensure!(
             self.previous.is_none_or(|last| unit.sequence > last),
             "Video sequence must increase."
@@ -830,9 +854,11 @@ impl HostVideoSender {
         let rfi_recovery = unit.is_rfi_recovery();
 
         // Primary independent data plane: encrypted raw UDP video channel (bypasses QUIC's
-        // single-flow cwnd and ACK loop once authenticated UDP_HELLO has been received).
-        if let Some(udp_peer) = self.udp_video.as_ref().and_then(|u| u.active_peer()) {
-            if let Some(encoder) = fec::FecFrameEncoder::new(
+        // single-flow cwnd and ACK loop once authenticated UDP_HELLO has been received)
+        // paced on the dedicated high-priority OS thread with UDP GSO batching.
+        if let Some(udp) = self.udp_video.as_ref()
+            && let Some(udp_peer) = udp.active_peer()
+            && let Some(encoder) = fec::FecFrameEncoder::new(
                 unit.sequence,
                 timestamp,
                 host_latency_us,
@@ -841,30 +867,34 @@ impl HostVideoSender {
                 parity_ratio,
             )?
             .map(|e| e.with_rfi_recovery(rfi_recovery))
-            {
-                let est_wire_bytes = (unit.bytes().len() as f64) * (1.0 + f64::from(parity_ratio));
-                let paced_bytes_per_sec = self.pacer.rate_bytes_per_sec().max(1.0);
-                let expected_pacing = Duration::from_secs_f64(est_wire_bytes / paced_bytes_per_sec);
-                let frame_budget = VIDEO_WRITE_TIMEOUT
-                    .max(expected_pacing.saturating_add(Duration::from_millis(80)))
-                    .min(MAX_FRAME_PACING_TIMEOUT);
-                let frame_deadline = TokioInstant::now() + frame_budget;
-                for pkt in encoder.data_shards().chain(encoder.parity_shards()) {
-                    if !self
-                        .send_paced_udp_shard(udp_peer, &pkt, rfi_recovery, frame_deadline)
-                        .await?
-                    {
-                        self.telemetry
-                            .dropped_frames
-                            .fetch_add(1, Ordering::Relaxed);
-                        self.telemetry.record_keyframe_recovery();
-                        let _ = self.requests.try_send(());
-                        return Ok(false);
-                    }
-                }
-                self.previous = Some(unit.sequence);
-                return Ok(true);
+        {
+            let est_wire_bytes = (unit.bytes().len() as f64) * (1.0 + f64::from(parity_ratio));
+            let paced_bytes_per_sec = self.pacer.rate_bytes_per_sec().max(1.0);
+            let expected_pacing = Duration::from_secs_f64(est_wire_bytes / paced_bytes_per_sec);
+            let frame_budget = VIDEO_WRITE_TIMEOUT
+                .max(expected_pacing.saturating_add(Duration::from_millis(80)))
+                .min(MAX_FRAME_PACING_TIMEOUT);
+            let frame_deadline = now + frame_budget;
+            let shards: Vec<Bytes> = encoder
+                .data_shards()
+                .chain(encoder.parity_shards())
+                .collect();
+            let evicted = udp.enqueue_frame(
+                unit.sequence,
+                udp_peer,
+                shards,
+                rfi_recovery,
+                frame_deadline,
+            );
+            if evicted > 0 {
+                self.telemetry
+                    .dropped_frames
+                    .fetch_add(evicted as u64, Ordering::Relaxed);
+                self.telemetry.record_keyframe_recovery();
+                let _ = self.requests.try_send(());
             }
+            self.previous = Some(unit.sequence);
+            return Ok(true);
         } else {
             // Transparent QUIC datagram fallback when raw UDP is unavailable or blocked.
             // Skip stale delta frames immediately when QUIC's datagram send queue already holds
@@ -1150,6 +1180,14 @@ impl HostSession {
 
     pub fn udp_video_packets_sent(&self) -> u64 {
         self.video.udp_video_packets_sent()
+    }
+
+    pub fn gso_batches_sent(&self) -> u64 {
+        self.video.gso_batches_sent()
+    }
+
+    pub fn gso_fallback_active(&self) -> bool {
+        self.video.gso_fallback_active()
     }
 
     pub fn quic_video_datagrams_sent(&self) -> u64 {

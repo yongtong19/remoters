@@ -1717,3 +1717,83 @@ async fn blocked_udp_port_falls_back_transparently_to_quic_datagrams() -> Result
     })
     .await?
 }
+
+#[tokio::test]
+async fn dedicated_udp_pacer_delivers_high_rate_bursts_and_shuts_down_cleanly() -> Result<()> {
+    timeout(Duration::from_secs(8), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 3840,
+            height: 2160,
+            frames_per_second: 120,
+            hdr: false,
+        };
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, format, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+
+        let upgrade_deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+        while !sender.udp_video_active() && tokio::time::Instant::now() < upgrade_deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(sender.udp_video_active());
+        sender.set_target_bitrate_bps(120_000_000);
+
+        // Send a keyframe + 19 rapid P-frames back-to-back without awaiting receiver in between,
+        // verifying the dedicated OS pacer thread handles high-rate bursts with accurate counts.
+        let mut expected_frames = Vec::with_capacity(20);
+        for seq in 0..20u64 {
+            let is_idr = seq == 0;
+            let size = if is_idr { 120 * 1024 } else { 18 * 1024 };
+            let payload = synthetic_h264_frame(is_idr, size, (seq as u8).wrapping_add(10));
+            let unit = AccessUnit::from_annex_b(Codec::H264, seq, payload.clone().into())?
+                .with_rtp_timestamp((seq + 1) * 750);
+            assert!(sender.send(&unit).await?);
+            expected_frames.push(payload);
+        }
+
+        for (seq, expected) in expected_frames.iter().enumerate() {
+            let got = timeout(Duration::from_secs(3), receiver.recv())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for frame {seq}"))?
+                .expect("expected burst frame");
+            assert_eq!(&*got.bytes, expected.as_slice());
+        }
+
+        // Wait briefly for any trailing parity shards of the final frame to drain.
+        let count_deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        while sender.udp_video_packets_sent() < receiver.udp_video_packets_received()
+            && tokio::time::Instant::now() < count_deadline
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let sent_pkts = sender.udp_video_packets_sent();
+        let recv_pkts = receiver.udp_video_packets_received();
+        assert!(
+            sent_pkts >= 400,
+            "expected >= 400 encrypted shards, got {sent_pkts}"
+        );
+        assert!(
+            recv_pkts <= sent_pkts,
+            "received ({recv_pkts}) must not exceed sent ({sent_pkts})"
+        );
+        assert_eq!(sender.quic_video_datagrams_sent(), 0);
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        assert_eq!(sender.gso_batches_sent(), 0);
+
+        // Dropping HostSession / HostVideoSender must signal, wake, and join the OS pacer
+        // thread cleanly without hanging.
+        let drop_start = std::time::Instant::now();
+        drop(sender);
+        assert!(
+            drop_start.elapsed() < Duration::from_millis(500),
+            "HostSession drop took {:?} (expected clean OS pacer join)",
+            drop_start.elapsed()
+        );
+        receiver.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

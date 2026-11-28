@@ -1095,6 +1095,9 @@ async fn quic_raw_udp_video_auto_upgrade_and_disabled_fallback() -> Result<()> {
         }
         assert!(receiver.udp_video_active());
         assert!(sender.udp_video_packets_sent() > 0);
+        assert!(!sender.gso_fallback_active());
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+        assert_eq!(sender.gso_batches_sent(), 0);
         assert_eq!(sender.quic_video_datagrams_sent(), 0);
         assert_eq!(receiver.quic_video_datagrams_received(), 0);
         assert!(!sender.delay_congested());

@@ -4,7 +4,7 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::Result;
@@ -42,22 +42,9 @@ pub(super) const CLOSE_NORMAL: VarInt = VarInt::from_u32(0);
 pub(super) const CLOSE_REJECTED: VarInt = VarInt::from_u32(1);
 pub(super) const FRAME_EXPIRED: VarInt = VarInt::from_u32(2);
 
-/// Micro-burst pacing granularity (~0.6 ms) so every frame ships in 5–10 packet flights
-/// rather than dumping 48–195 back-to-back UDP packets into consumer Wi-Fi AP/NIC queues.
-const PACING_BURST_DURATION: Duration = Duration::from_micros(600);
-/// Maximum elapsed sleep duration credited after a deliberate pacing wait oversleeps,
-/// keeping wakeups bounded to 2x micro-burst (24 KiB) so OS timer jitter never reintroduces
-/// large multi-packet bursts over Wi-Fi.
-const PACING_OVERSLEEP_CAP_DURATION: Duration = Duration::from_millis(4);
-/// Pacing gain: 2.5x target bitrate so frames drain cleanly with headroom while preventing
-/// unpaced line-rate blasts into Wi-Fi airtime.
-const PACING_GAIN_NUM: u64 = 5;
-const PACING_GAIN_DEN: u64 = 2;
-pub(super) const MIN_PACING_TARGET_BPS: u64 = 5_000_000;
-pub(super) const MAX_PACING_TARGET_BPS: u64 = 200_000_000;
-const MIN_PACING_BURST_BYTES: usize = 6 * 1024;
-const MAX_PACING_BURST_BYTES: usize = 12 * 1024;
-const MAX_PACING_OVERSLEEP_BYTES: usize = MAX_PACING_BURST_BYTES * 2;
+pub(super) use crate::session::udp_video::{
+    MAX_PACING_TARGET_BPS, MIN_PACING_TARGET_BPS, PacketPacer,
+};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TransportStats {
@@ -122,120 +109,6 @@ pub(super) fn datagram_backlog_limit_bytes(target_bitrate_bps: u64, fps: u16) ->
     let two_frame_bytes = (target_bitrate_bps / 8 / fps).saturating_mul(2);
     (two_frame_bytes.min(usize::MAX as u64) as usize)
         .clamp(MIN_DATAGRAM_BACKLOG_LIMIT, MAX_DATAGRAM_BACKLOG_LIMIT)
-}
-
-/// Application-layer token-bucket packet pacer emitting ~0.6 ms (6–12 KiB) micro-bursts
-/// at 2.5x the active target bitrate so both P-frames and keyframes drain smoothly without
-/// saturating Wi-Fi TX/AP queues or tail-dropping FEC blocks.
-#[derive(Clone, Debug)]
-pub(super) struct PacketPacer {
-    target_bitrate_bps: u64,
-    rate_bytes_per_sec: f64,
-    burst_bytes: f64,
-    tokens: f64,
-    last_refill: Instant,
-}
-
-impl PacketPacer {
-    pub(super) fn new(target_bitrate_bps: u64, now: Instant) -> Self {
-        let clamped = target_bitrate_bps.clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
-        let (rate_bytes_per_sec, burst_bytes) = Self::compute_params(clamped);
-        Self {
-            target_bitrate_bps: clamped,
-            rate_bytes_per_sec,
-            burst_bytes,
-            tokens: burst_bytes,
-            last_refill: now,
-        }
-    }
-
-    fn compute_params(target_bitrate_bps: u64) -> (f64, f64) {
-        let paced_bps = target_bitrate_bps.saturating_mul(PACING_GAIN_NUM) / PACING_GAIN_DEN;
-        let rate_bytes_per_sec = (paced_bps as f64) / 8.0;
-        let burst = (rate_bytes_per_sec * PACING_BURST_DURATION.as_secs_f64())
-            .clamp(MIN_PACING_BURST_BYTES as f64, MAX_PACING_BURST_BYTES as f64);
-        (rate_bytes_per_sec, burst)
-    }
-
-    pub(super) fn set_target_bitrate_bps(&mut self, target_bitrate_bps: u64, now: Instant) {
-        let clamped = target_bitrate_bps.clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
-        if clamped == self.target_bitrate_bps {
-            return;
-        }
-        self.refill(now);
-        let (rate_bytes_per_sec, burst_bytes) = Self::compute_params(clamped);
-        self.target_bitrate_bps = clamped;
-        self.rate_bytes_per_sec = rate_bytes_per_sec;
-        self.burst_bytes = burst_bytes;
-        self.tokens = self.tokens.min(self.burst_bytes);
-    }
-
-    pub(super) fn rate_bytes_per_sec(&self) -> f64 {
-        self.rate_bytes_per_sec
-    }
-
-    #[cfg(test)]
-    pub(super) fn burst_bytes(&self) -> usize {
-        self.burst_bytes as usize
-    }
-
-    #[cfg(test)]
-    pub(super) fn pacing_rate_bps(&self) -> u64 {
-        (self.rate_bytes_per_sec * 8.0).round() as u64
-    }
-
-    fn oversleep_cap_bytes(&self) -> f64 {
-        (self.rate_bytes_per_sec * PACING_OVERSLEEP_CAP_DURATION.as_secs_f64())
-            .clamp(self.burst_bytes, MAX_PACING_OVERSLEEP_BYTES as f64)
-    }
-
-    fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last_refill);
-        if !elapsed.is_zero() {
-            // Preserve earned post-sleep catch-up credit while actively draining packets,
-            // but clamp back to the 6–12 KiB micro-burst after an idle gap (>= 0.6 ms)
-            // so waking from an idle desktop never dumps a large burst.
-            let cap = if elapsed >= PACING_BURST_DURATION {
-                self.burst_bytes
-            } else {
-                self.burst_bytes.max(self.tokens)
-            };
-            self.tokens = (self.tokens + elapsed.as_secs_f64() * self.rate_bytes_per_sec).min(cap);
-            self.last_refill = now;
-        }
-    }
-
-    /// Attempts to consume `bytes` tokens immediately.
-    ///
-    /// Returns `Duration::ZERO` if the packet can be sent immediately inside the current
-    /// micro-burst, or the sleep duration required to accumulate a fresh ~0.6 ms burst
-    /// before sending.
-    pub(super) fn take_or_delay(&mut self, bytes: usize, now: Instant) -> Duration {
-        self.refill(now);
-        let needed = bytes as f64;
-        if self.tokens >= needed {
-            self.tokens -= needed;
-            return Duration::ZERO;
-        }
-        let target_tokens = self.burst_bytes.max(needed);
-        let deficit = (target_tokens - self.tokens).max(0.0);
-        Duration::from_secs_f64(deficit / self.rate_bytes_per_sec)
-    }
-
-    /// Consumes `bytes` tokens immediately after waking from the delay returned by
-    /// [`Self::take_or_delay`].
-    ///
-    /// Credits the actual elapsed sleep duration up to the 24 KiB catch-up cap so normal
-    /// timer jitter keeps throughput steady without unleashing multi-frame bursts.
-    pub(super) fn consume_after_sleep(&mut self, bytes: usize, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last_refill);
-        if !elapsed.is_zero() {
-            let cap = self.oversleep_cap_bytes();
-            self.tokens = (self.tokens + elapsed.as_secs_f64() * self.rate_bytes_per_sec).min(cap);
-            self.last_refill = now;
-        }
-        self.tokens -= bytes as f64;
-    }
 }
 
 pub(super) fn transport(server: bool) -> Arc<TransportConfig> {
