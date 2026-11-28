@@ -341,7 +341,22 @@ impl Desktop {
         let wake = Arc::new(Notify::new());
         let tray = crate::tray::TrayHandle::start(wake.clone());
         let allow_quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let account = AccountState::new(window, startup.account_server.clone(), wake.clone(), cx);
+        #[cfg(target_os = "macos")]
+        let macos_service_status = crate::macos_service::query_service_status();
+        #[cfg(target_os = "macos")]
+        let suppress_idle_heartbeat = matches!(
+            macos_service_status,
+            crate::macos_service::MacosServiceStatus::Installed { running: true }
+        );
+        #[cfg(not(target_os = "macos"))]
+        let suppress_idle_heartbeat = false;
+        let account = AccountState::new(
+            window,
+            startup.account_server.clone(),
+            suppress_idle_heartbeat,
+            wake.clone(),
+            cx,
+        );
         let ui_wake = wake.clone();
         cx.spawn_in(window, async move |handle, cx| {
             loop {
@@ -526,7 +541,7 @@ impl Desktop {
             allow_quit,
             vsync_frame_scheduled: false,
             #[cfg(target_os = "macos")]
-            macos_service_status: crate::macos_service::query_service_status(),
+            macos_service_status,
             #[cfg(target_os = "macos")]
             macos_service_busy: false,
             #[cfg(target_os = "macos")]

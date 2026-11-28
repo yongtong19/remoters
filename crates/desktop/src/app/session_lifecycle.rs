@@ -638,6 +638,20 @@ impl Desktop {
         }
     }
 
+    fn should_suppress_idle_heartbeat(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            matches!(
+                self.macos_service_status,
+                crate::macos_service::MacosServiceStatus::Installed { running: true }
+            )
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            false
+        }
+    }
+
     pub(crate) fn sync_account_sharing(&self) {
         let snapshot = match &self.sharing {
             Some(sharing) => LocalSharingSnapshot {
@@ -646,8 +660,12 @@ impl Desktop {
                 pairing_code: Some(sharing.host.code.clone()),
                 view_only: self.view_only,
                 display_label: sharing.display_summary.clone(),
+                suppress_heartbeat: false,
             },
-            None => LocalSharingSnapshot::default(),
+            None => LocalSharingSnapshot {
+                suppress_heartbeat: self.should_suppress_idle_heartbeat(),
+                ..Default::default()
+            },
         };
         self.account.sync_sharing(snapshot);
     }
@@ -1738,6 +1756,7 @@ impl Desktop {
             let s = i18n::tr();
             match result.outcome {
                 Ok(()) => {
+                    self.sync_account_sharing();
                     if result.install && self.sharing.is_some() {
                         self.stop_sharing(cx);
                     }

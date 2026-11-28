@@ -62,10 +62,18 @@ impl AccountState {
     pub fn new(
         window: &mut Window,
         cli_server_override: Option<String>,
+        suppress_idle_heartbeat: bool,
         wake: std::sync::Arc<tokio::sync::Notify>,
         cx: &mut Context<Desktop>,
     ) -> Self {
-        let runtime = AccountRuntime::start(cli_server_override, wake);
+        let runtime = AccountRuntime::start_with_snapshot(
+            cli_server_override,
+            LocalSharingSnapshot {
+                suppress_heartbeat: suppress_idle_heartbeat,
+                ..Default::default()
+            },
+            wake,
+        );
         let initial_server = runtime.initial_server_url().to_owned();
         let initial_user = runtime.initial_user().cloned();
 

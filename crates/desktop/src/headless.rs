@@ -139,6 +139,7 @@ impl RunningHeadlessHost {
             pairing_code: Some(pairing_code),
             view_only: config.view_only,
             display_label: display_summary.clone(),
+            suppress_heartbeat: false,
         });
 
         let beacon = start_discovery_beacon(address, bound_address.port(), &display_summary, config.view_only);

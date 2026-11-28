@@ -32,6 +32,43 @@ pub struct LocalSharingSnapshot {
     pub pairing_code: Option<String>,
     pub view_only: bool,
     pub display_label: String,
+    pub suppress_heartbeat: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct HeartbeatGuardState {
+    local_was_sharing: bool,
+    external_host_sharing: bool,
+}
+
+impl HeartbeatGuardState {
+    pub(crate) fn observe_devices(
+        &mut self,
+        local_device_id: &str,
+        devices: &[DeviceRecord],
+        local_sharing: bool,
+    ) {
+        if local_sharing || self.local_was_sharing {
+            self.external_host_sharing = false;
+            return;
+        }
+        self.external_host_sharing = devices
+            .iter()
+            .any(|d| d.device_id == local_device_id && d.online && d.sharing);
+    }
+
+    pub(crate) fn should_send_heartbeat(&mut self, snapshot: &LocalSharingSnapshot) -> bool {
+        if snapshot.sharing {
+            self.local_was_sharing = true;
+            self.external_host_sharing = false;
+            return true;
+        }
+        if self.local_was_sharing {
+            self.local_was_sharing = false;
+            return !snapshot.suppress_heartbeat;
+        }
+        !snapshot.suppress_heartbeat && !self.external_host_sharing
+    }
 }
 
 impl LocalSharingSnapshot {
@@ -107,7 +144,16 @@ pub struct AccountRuntime {
 }
 
 impl AccountRuntime {
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn start(cli_server_override: Option<String>, wake: Arc<Notify>) -> Self {
+        Self::start_with_snapshot(cli_server_override, LocalSharingSnapshot::default(), wake)
+    }
+
+    pub fn start_with_snapshot(
+        cli_server_override: Option<String>,
+        initial_sharing: LocalSharingSnapshot,
+        wake: Arc<Notify>,
+    ) -> Self {
         let mut storage = match AccountStorage::load() {
             Ok(storage) => storage,
             Err(_) => AccountStorage {
@@ -130,7 +176,7 @@ impl AccountRuntime {
         let (events_tx, events) = channel();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = oneshot::channel();
-        let sharing_state = Arc::new(Mutex::new(LocalSharingSnapshot::default()));
+        let sharing_state = Arc::new(Mutex::new(initial_sharing));
         let worker_sharing = sharing_state.clone();
 
         let spawn_result = thread::Builder::new()
@@ -245,8 +291,17 @@ async fn run_account_loop(
     heartbeat_tick.tick().await;
     refresh_tick.tick().await;
 
+    let mut guard = HeartbeatGuardState::default();
     if storage.session.is_some() {
-        sync_heartbeat_and_devices(&mut storage, &sharing_state, &events_tx, &wake, true).await;
+        sync_heartbeat_and_devices(
+            &mut storage,
+            &sharing_state,
+            &mut guard,
+            &events_tx,
+            &wake,
+            true,
+        )
+        .await;
     }
 
     loop {
@@ -257,16 +312,17 @@ async fn run_account_loop(
                     command,
                     &mut storage,
                     &sharing_state,
+                    &mut guard,
                     &events_tx,
                     &wake,
                 )
                 .await;
             }
             _ = heartbeat_tick.tick(), if storage.session.is_some() => {
-                send_heartbeat(&mut storage, &sharing_state, &events_tx, &wake).await;
+                send_heartbeat(&mut storage, &sharing_state, &mut guard, &events_tx, &wake).await;
             }
             _ = refresh_tick.tick(), if storage.session.is_some() => {
-                refresh_devices(&mut storage, &events_tx, &wake).await;
+                refresh_devices(&mut storage, &sharing_state, &mut guard, &events_tx, &wake).await;
             }
         }
     }
@@ -276,6 +332,7 @@ async fn handle_command(
     command: AccountCommand,
     storage: &mut AccountStorage,
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
+    guard: &mut HeartbeatGuardState,
     events_tx: &Sender<AccountEvent>,
     wake: &Arc<Notify>,
 ) {
@@ -288,6 +345,7 @@ async fn handle_command(
             authenticate(
                 storage,
                 sharing_state,
+                guard,
                 events_tx,
                 wake,
                 server_url,
@@ -304,6 +362,7 @@ async fn handle_command(
             authenticate(
                 storage,
                 sharing_state,
+                guard,
                 events_tx,
                 wake,
                 server_url,
@@ -333,7 +392,7 @@ async fn handle_command(
         }
         AccountCommand::RefreshDevices => {
             if storage.session.is_some() {
-                refresh_devices(storage, events_tx, wake).await;
+                refresh_devices(storage, sharing_state, guard, events_tx, wake).await;
             }
         }
         AccountCommand::DeleteDevice(device_id) => {
@@ -351,7 +410,7 @@ async fn handle_command(
             match client.delete_device(&token, &device_id).await {
                 Ok(()) => {
                     emit(events_tx, wake, AccountEvent::DeviceRemoved(device_id));
-                    refresh_devices(storage, events_tx, wake).await;
+                    refresh_devices(storage, sharing_state, guard, events_tx, wake).await;
                 }
                 Err(error) => {
                     if is_unauthorized_error(&error) {
@@ -368,7 +427,15 @@ async fn handle_command(
         }
         AccountCommand::SendHeartbeatNow => {
             if storage.session.is_some() {
-                sync_heartbeat_and_devices(storage, sharing_state, events_tx, wake, false).await;
+                sync_heartbeat_and_devices(
+                    storage,
+                    sharing_state,
+                    guard,
+                    events_tx,
+                    wake,
+                    false,
+                )
+                .await;
             }
         }
     }
@@ -389,6 +456,7 @@ enum AuthRequest {
 async fn authenticate(
     storage: &mut AccountStorage,
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
+    guard: &mut HeartbeatGuardState,
     events_tx: &Sender<AccountEvent>,
     wake: &Arc<Notify>,
     server_url: String,
@@ -441,7 +509,8 @@ async fn authenticate(
                     user: session.user,
                 },
             );
-            sync_heartbeat_and_devices(storage, sharing_state, events_tx, wake, false).await;
+            sync_heartbeat_and_devices(storage, sharing_state, guard, events_tx, wake, false)
+                .await;
         }
         Err(error) => {
             emit(events_tx, wake, AccountEvent::AuthBusy(false));
@@ -457,6 +526,7 @@ async fn authenticate(
 async fn sync_heartbeat_and_devices(
     storage: &mut AccountStorage,
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
+    guard: &mut HeartbeatGuardState,
     events_tx: &Sender<AccountEvent>,
     wake: &Arc<Notify>,
     validate_session: bool,
@@ -493,16 +563,45 @@ async fn sync_heartbeat_and_devices(
         }
     }
 
-    let heartbeat = current_heartbeat(sharing_state, &storage.device_id);
-    if let Err(error) = client.heartbeat(&token, &heartbeat).await
-        && is_unauthorized_error(&error)
-    {
-        expire_session(storage, events_tx, wake);
+    let snapshot = snapshot_sharing(sharing_state);
+    if !snapshot.sharing && !guard.local_was_sharing {
+        match client.list_devices(&token).await {
+            Ok(devices) => {
+                guard.observe_devices(&storage.device_id, &devices, snapshot.sharing);
+                emit(events_tx, wake, AccountEvent::DevicesUpdated(devices));
+            }
+            Err(error) if is_unauthorized_error(&error) => {
+                expire_session(storage, events_tx, wake);
+                return;
+            }
+            Err(_) => {}
+        }
+        if guard.should_send_heartbeat(&snapshot) {
+            let heartbeat = snapshot.to_heartbeat(&storage.device_id);
+            if let Err(error) = client.heartbeat(&token, &heartbeat).await
+                && is_unauthorized_error(&error)
+            {
+                expire_session(storage, events_tx, wake);
+            }
+        }
         return;
     }
 
+    if guard.should_send_heartbeat(&snapshot) {
+        let heartbeat = snapshot.to_heartbeat(&storage.device_id);
+        if let Err(error) = client.heartbeat(&token, &heartbeat).await
+            && is_unauthorized_error(&error)
+        {
+            expire_session(storage, events_tx, wake);
+            return;
+        }
+    }
+
     match client.list_devices(&token).await {
-        Ok(devices) => emit(events_tx, wake, AccountEvent::DevicesUpdated(devices)),
+        Ok(devices) => {
+            guard.observe_devices(&storage.device_id, &devices, snapshot.sharing);
+            emit(events_tx, wake, AccountEvent::DevicesUpdated(devices));
+        }
         Err(error) if is_unauthorized_error(&error) => {
             expire_session(storage, events_tx, wake);
         }
@@ -513,16 +612,21 @@ async fn sync_heartbeat_and_devices(
 async fn send_heartbeat(
     storage: &mut AccountStorage,
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
+    guard: &mut HeartbeatGuardState,
     events_tx: &Sender<AccountEvent>,
     wake: &Arc<Notify>,
 ) {
+    let snapshot = snapshot_sharing(sharing_state);
+    if !guard.should_send_heartbeat(&snapshot) {
+        return;
+    }
     let Some(token) = storage.session.as_ref().map(|s| s.token.clone()) else {
         return;
     };
     let Ok(client) = AccountClient::new(&storage.server_url) else {
         return;
     };
-    let heartbeat = current_heartbeat(sharing_state, &storage.device_id);
+    let heartbeat = snapshot.to_heartbeat(&storage.device_id);
     if let Err(error) = client.heartbeat(&token, &heartbeat).await
         && is_unauthorized_error(&error)
     {
@@ -532,6 +636,8 @@ async fn send_heartbeat(
 
 async fn refresh_devices(
     storage: &mut AccountStorage,
+    sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
+    guard: &mut HeartbeatGuardState,
     events_tx: &Sender<AccountEvent>,
     wake: &Arc<Notify>,
 ) {
@@ -541,8 +647,12 @@ async fn refresh_devices(
     let Ok(client) = AccountClient::new(&storage.server_url) else {
         return;
     };
+    let local_sharing = snapshot_sharing(sharing_state).sharing;
     match client.list_devices(&token).await {
-        Ok(devices) => emit(events_tx, wake, AccountEvent::DevicesUpdated(devices)),
+        Ok(devices) => {
+            guard.observe_devices(&storage.device_id, &devices, local_sharing);
+            emit(events_tx, wake, AccountEvent::DevicesUpdated(devices));
+        }
         Err(error) if is_unauthorized_error(&error) => {
             expire_session(storage, events_tx, wake);
         }
@@ -550,15 +660,11 @@ async fn refresh_devices(
     }
 }
 
-fn current_heartbeat(
-    sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
-    device_id: &str,
-) -> DeviceHeartbeat {
-    let snapshot = sharing_state
+fn snapshot_sharing(sharing_state: &Arc<Mutex<LocalSharingSnapshot>>) -> LocalSharingSnapshot {
+    sharing_state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    snapshot.to_heartbeat(device_id)
+        .clone()
 }
 
 fn expire_session(
@@ -661,7 +767,11 @@ pub fn resolve_heartbeat_address(sharing_addr: Option<SocketAddrV4>) -> Option<S
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
 
-    use super::{LocalSharingSnapshot, resolve_heartbeat_address, resolve_server_url};
+    use remoters_core::account::DeviceRecord;
+
+    use super::{
+        HeartbeatGuardState, LocalSharingSnapshot, resolve_heartbeat_address, resolve_server_url,
+    };
 
     #[test]
     fn resolve_server_url_prefers_cli_then_env_then_stored_then_default() {
@@ -719,6 +829,7 @@ mod tests {
             pairing_code: Some("ABCD-1234".to_owned()),
             view_only: true,
             display_label: "Virtual display · Match viewer".to_owned(),
+            suppress_heartbeat: false,
         }
         .to_heartbeat("dev-1");
         assert!(sharing.sharing);
@@ -726,5 +837,66 @@ mod tests {
         assert_eq!(sharing.host_address.as_deref(), Some("10.0.0.8:47821"));
         assert_eq!(sharing.pairing_code.as_deref(), Some("ABCD-1234"));
         assert_eq!(sharing.display_label, "Virtual display · Match viewer");
+    }
+
+    #[test]
+    fn heartbeat_guard_suppresses_idle_heartbeat_when_background_service_shares() {
+        let mut guard = HeartbeatGuardState::default();
+        let suppressed = LocalSharingSnapshot {
+            suppress_heartbeat: true,
+            ..Default::default()
+        };
+        assert!(!guard.should_send_heartbeat(&suppressed));
+
+        let idle = LocalSharingSnapshot::default();
+        assert!(guard.should_send_heartbeat(&idle));
+
+        let external_record = DeviceRecord {
+            device_id: "dev-1".to_owned(),
+            name: "host".to_owned(),
+            platform: "macOS".to_owned(),
+            host_address: Some("100.64.0.11:47821".to_owned()),
+            pairing_code: Some("CODE".to_owned()),
+            sharing: true,
+            view_only: false,
+            display_label: "Virtual".to_owned(),
+            last_seen_unix_ms: 1,
+            online: true,
+        };
+        guard.observe_devices("dev-1", std::slice::from_ref(&external_record), false);
+        assert!(!guard.should_send_heartbeat(&idle));
+
+        let stopped_external = DeviceRecord {
+            sharing: false,
+            ..external_record
+        };
+        guard.observe_devices("dev-1", &[stopped_external], false);
+        assert!(guard.should_send_heartbeat(&idle));
+    }
+
+    #[test]
+    fn heartbeat_guard_sends_stop_transition_unless_suppressed_for_handover() {
+        let mut guard = HeartbeatGuardState::default();
+        let active = LocalSharingSnapshot {
+            sharing: true,
+            bind_address: Some(SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 8), 47821)),
+            pairing_code: Some("CODE".to_owned()),
+            view_only: false,
+            display_label: "Main".to_owned(),
+            suppress_heartbeat: false,
+        };
+        assert!(guard.should_send_heartbeat(&active));
+
+        let normal_stop = LocalSharingSnapshot::default();
+        assert!(guard.should_send_heartbeat(&normal_stop));
+        assert!(guard.should_send_heartbeat(&normal_stop));
+
+        assert!(guard.should_send_heartbeat(&active));
+        let handover_stop = LocalSharingSnapshot {
+            suppress_heartbeat: true,
+            ..Default::default()
+        };
+        assert!(!guard.should_send_heartbeat(&handover_stop));
+        assert!(!guard.should_send_heartbeat(&handover_stop));
     }
 }
