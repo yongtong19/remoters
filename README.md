@@ -2,6 +2,15 @@
 
 Rust 编写的跨平台低延迟远程桌面系统（仓库与核心 crate 名为 `remoters`）。桌面端在 macOS、Windows 和 Ubuntu 共用同一套 Rust + GPUI 客户端，同时提供 **共享**（被控）和 **连接**（主控）能力；另提供 Android 客户端、Web PWA 浏览器主控端，以及可选的自托管账号与信令服务。
 
+## 安装与打包
+
+完整平台安装说明与安装包构建方法见 [docs/INSTALL.md](docs/INSTALL.md)：
+
+- **macOS**：`bash scripts/package-macos-dmg.sh` 生成拖拽式 `dist/Remote.rs-<ver>-macos-arm64.dmg`；或直接运行 `bash scripts/install-macos.sh --open` 本地签名安装到 `/Applications/Remote.rs.app`。
+- **Windows**：`pwsh -File scripts/package-windows-installer.ps1` 生成便携免管理员安装 zip（`Install.cmd` / `Install-Remote.rs.ps1`）及 Inno Setup 安装包 `Remote.rs-Setup-<ver>-x64.exe`。
+- **Ubuntu / Debian**：`bash scripts/package-linux-deb.sh` 生成 `dist/remoters_<ver>_<arch>.deb`，使用 `sudo apt install ./dist/remoters_*.deb` 安装。
+- **Android**：`bash scripts/package-android-apk.sh --install` 编译 JNI 并构建/安装 `dist/Remote.rs-<ver>-android*.apk`。
+
 ## 使用方式
 
 ### 局域网 / VPN 直连
@@ -93,7 +102,7 @@ cd android && ./gradlew assembleDebug
 
 ### CI
 
-提交和拉取请求会自动构建 [Windows x64](https://github.com/yongtong19/remoters/actions/workflows/desktop.yml)。日常在本机验证 Mac；需要 Apple Silicon 构建产物时，可手动运行 [macOS 工作流](https://github.com/yongtong19/remoters/actions/workflows/macos.yml)。
+提交和拉取请求会自动构建 [Windows x64 安装包与 Ubuntu `.deb`](https://github.com/yongtong19/remoters/actions/workflows/desktop.yml)。日常在本机验证 Mac；需要 Apple Silicon `.dmg` / `.app` 构建产物时，可手动触发 [Desktop packages](https://github.com/yongtong19/remoters/actions/workflows/desktop.yml) 或 [macOS 工作流](https://github.com/yongtong19/remoters/actions/workflows/macos.yml)。
 
 ## 后续阶段
 

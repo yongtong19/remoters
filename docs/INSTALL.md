@@ -1,0 +1,122 @@
+# Installing Remote.rs
+
+Pre-built packages and local packaging scripts are provided for macOS, Windows, Ubuntu/Debian, and Android. All packaging outputs are written to `dist/` alongside a `.sha256` checksum.
+
+---
+
+## macOS (Apple Silicon / Intel, macOS 14+)
+
+### Option A: Drag-and-drop `.dmg`
+
+1. Open `Remote.rs-<version>-macos-arm64.dmg`.
+2. Drag **Remote.rs.app** onto **Applications**.
+3. Open **Remote.rs** from Applications.
+4. When hosting (sharing your Mac screen), grant **Screen Recording** and **Accessibility** in **System Settings → Privacy & Security**.
+
+### Option B: Build & install locally in one command
+
+```sh
+bash scripts/install-macos.sh --open
+```
+
+Useful flags:
+
+- `--skip-build` — reuse an existing `target/release/remoters` binary.
+- `--restart` — quit a running `Remote.rs`, reinstall, and reopen it.
+- `--refresh-dock` — restart the Dock if macOS caches an older icon.
+
+`scripts/install-macos.sh` delegates signing to `scripts/package-macos-app.sh`, which uses a persistent local signing certificate (`Remote.rs Local Sign`) so **Screen Recording** and **Accessibility** permissions survive across rebuilds.
+
+To build a `.dmg` locally:
+
+```sh
+bash scripts/package-macos-dmg.sh            # builds release + creates dist/Remote.rs-<ver>-macos-arm64.dmg
+bash scripts/package-macos-dmg.sh --skip-build --finder-layout  # reuse binary and lay out Finder window
+```
+
+---
+
+## Windows (Windows 10 1903+ x64)
+
+### Option A: Setup `.exe` (Inno Setup)
+
+Run `Remote.rs-Setup-<version>-x64.exe`.
+
+- Installs machine-wide to `%ProgramFiles%\Remote.rs` by default, or select **Install for me only** (`%LOCALAPPDATA%\Programs\Remote.rs`) without administrator privileges.
+- Optionally creates a Desktop shortcut and (for machine-wide installs) adds Windows Firewall rules for TCP/UDP `47821–47822` on Private/Domain networks.
+- Uninstall cleanly from **Settings → Apps → Remote.rs**.
+
+### Option B: Portable zero-dependency PowerShell installer zip
+
+Extract `Remote.rs-<version>-windows-x64-installer.zip` and double-click **`Install.cmd`** (no administrator rights or Inno Setup required), or run from PowerShell:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-Remote.rs.ps1 -Launch
+```
+
+This installs to `%LOCALAPPDATA%\Programs\Remote.rs`, creates Start Menu and Desktop shortcuts with the app icon, clears Mark-of-the-Web on extracted files, and registers **Settings → Apps → Remote.rs → Uninstall** (`Uninstall-Remote.rs.ps1`). Pass `-RemoveUserData` to `Uninstall-Remote.rs.ps1` if you also want to remove `%APPDATA%\remoters`.
+
+### Build Windows installers locally
+
+```powershell
+pwsh -File scripts/package-windows-installer.ps1
+```
+
+Always creates `dist/Remote.rs-<ver>-windows-x64-installer.zip`, and also creates `dist/Remote.rs-Setup-<ver>-x64.exe` when Inno Setup 6 (`ISCC.exe`, e.g. `winget install JRSoftware.InnoSetup`) is installed.
+
+> **Tip (Virtual Display):** Hosting virtual displays on Windows uses [SudoVDA](https://github.com/SudoMaker/SudoVDA).
+
+---
+
+## Ubuntu / Debian (`.deb`)
+
+### Install from `.deb`
+
+```sh
+sudo apt update
+sudo apt install ./dist/remoters_<version>_amd64.deb
+```
+
+Using `sudo apt install ./file.deb` automatically resolves runtime dependencies (`ffmpeg`, Vulkan drivers, PipeWire/PulseAudio tools, and clipboard utilities), installs `/usr/bin/remoters`, registers the desktop launcher (`remoters.desktop`), and installs all available `hicolor` icons.
+
+Uninstall with:
+
+```sh
+sudo apt remove remoters
+```
+
+### Build `.deb` locally
+
+```sh
+./packaging/linux/ubuntu-build.sh --install-deps
+./scripts/package-linux-deb.sh --skip-build
+```
+
+See [packaging/linux/README.md](../packaging/linux/README.md) for Wayland/X11 notes, hardware codec overrides, and `/dev/uinput` gamepad udev rules.
+
+---
+
+## Android (8.0+ / API 26, `arm64-v8a` & `armeabi-v7a`)
+
+### Install an APK via `adb`
+
+```sh
+adb install -r dist/Remote.rs-<version>-android.apk
+```
+
+### Build & install locally
+
+Prerequisites: Android SDK (`compileSdk 36`), NDK `27.3.13750724`, and `cargo-ndk` (`cargo install cargo-ndk`).
+
+```sh
+# Build JNI libs + debug APK and copy to dist/Remote.rs-<ver>-android-debug.apk
+bash scripts/package-android-apk.sh
+
+# Build + install directly to a connected device (pass --serial <id> if multiple devices)
+bash scripts/package-android-apk.sh --install
+
+# Faster local iteration (arm64-v8a only)
+bash scripts/package-android-apk.sh --abi-arm64-only --install
+```
+
+For a signed release APK (`dist/Remote.rs-<ver>-android.apk`), provide keystore environment variables (`REMOTERS_ANDROID_KEYSTORE`, `REMOTERS_ANDROID_KEY_ALIAS`, `REMOTERS_ANDROID_KEYSTORE_PASS`, and optionally `REMOTERS_ANDROID_KEY_PASS`) and pass `--release`.

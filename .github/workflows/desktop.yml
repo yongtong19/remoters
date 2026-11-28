@@ -1,4 +1,4 @@
-name: Windows desktop
+name: Desktop packages
 
 on: [push, pull_request, workflow_dispatch]
 
@@ -6,7 +6,7 @@ permissions:
   contents: read
 
 jobs:
-  build:
+  windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,8 +18,64 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build desktop app
         run: cargo build --release --locked -p remoters
+      - name: Install Inno Setup
+        run: choco install innosetup -y --no-progress
+      - name: Package Windows installers
+        shell: pwsh
+        run: ./scripts/package-windows-installer.ps1 -SkipBuild -RequireInno
       - uses: actions/upload-artifact@v4
         with:
           name: remoters-windows-x64
-          path: target/release/remoters.exe
+          path: |
+            dist/Remote.rs-Setup-*-x64.exe
+            dist/Remote.rs-*-windows-x64-installer.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Rust
+        run: rustup default stable
+      - name: Install Ubuntu dependencies
+        run: bash packaging/linux/ubuntu-build.sh --install-deps --check-only
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run tests
+        run: cargo test --workspace --locked
+      - name: Build desktop app
+        run: cargo build --release --locked -p remoters
+      - name: Package .deb
+        run: bash scripts/package-linux-deb.sh --skip-build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remoters-linux-amd64-deb
+          path: |
+            dist/remoters_*.deb
+            dist/remoters_*.deb.sha256
+          if-no-files-found: error
+
+  macos:
+    # Keep macOS CI strictly manually triggered (workflow_dispatch only).
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Select Rust
+        run: rustup default stable
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run tests
+        run: cargo test --release --workspace --locked
+      - name: Build desktop app
+        run: cargo build --release --locked -p remoters
+      - name: Package .dmg
+        run: bash scripts/package-macos-dmg.sh --skip-build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remoters-macos-dmg
+          path: |
+            dist/Remote.rs-*.dmg
+            dist/Remote.rs-*.dmg.sha256
           if-no-files-found: error
