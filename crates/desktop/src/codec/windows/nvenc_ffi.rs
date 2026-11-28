@@ -148,6 +148,7 @@ pub struct NvencFrameInfo {
 pub enum WinEncoderPreference {
     Auto,
     Nvenc,
+    Amf,
     Mft,
 }
 
@@ -155,6 +156,7 @@ pub fn parse_encoder_preference(value: Option<&str>) -> WinEncoderPreference {
     match value.map(str::trim) {
         Some(v) if v.eq_ignore_ascii_case("mft") => WinEncoderPreference::Mft,
         Some(v) if v.eq_ignore_ascii_case("nvenc") => WinEncoderPreference::Nvenc,
+        Some(v) if v.eq_ignore_ascii_case("amf") => WinEncoderPreference::Amf,
         _ => WinEncoderPreference::Auto,
     }
 }
@@ -162,6 +164,27 @@ pub fn parse_encoder_preference(value: Option<&str>) -> WinEncoderPreference {
 pub fn env_encoder_preference() -> WinEncoderPreference {
     let val = std::env::var("REMOTERS_WIN_ENCODER").ok();
     parse_encoder_preference(val.as_deref())
+}
+
+/// PCI vendor IDs used for automatic Windows GPU encoder routing.
+pub const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
+pub const PCI_VENDOR_AMD: u32 = 0x1002;
+
+/// Primary direct hardware encoder tried before Media Foundation MFT fallback
+/// when `REMOTERS_WIN_ENCODER=auto`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AutoVendorBackend {
+    Nvenc,
+    Amf,
+    Mft,
+}
+
+pub const fn select_auto_backend(vendor_id: Option<u32>) -> AutoVendorBackend {
+    match vendor_id {
+        Some(PCI_VENDOR_NVIDIA) => AutoVendorBackend::Nvenc,
+        Some(PCI_VENDOR_AMD) => AutoVendorBackend::Amf,
+        _ => AutoVendorBackend::Mft,
+    }
 }
 
 pub fn parse_nvenc_intra_refresh(value: Option<&str>) -> bool {
@@ -1870,9 +1893,28 @@ mod tests {
             WinEncoderPreference::Nvenc
         );
         assert_eq!(
+            parse_encoder_preference(Some("amf")),
+            WinEncoderPreference::Amf
+        );
+        assert_eq!(
+            parse_encoder_preference(Some(" AMF ")),
+            WinEncoderPreference::Amf
+        );
+        assert_eq!(
             parse_encoder_preference(Some("auto")),
             WinEncoderPreference::Auto
         );
+
+        assert_eq!(
+            select_auto_backend(Some(PCI_VENDOR_NVIDIA)),
+            AutoVendorBackend::Nvenc
+        );
+        assert_eq!(
+            select_auto_backend(Some(PCI_VENDOR_AMD)),
+            AutoVendorBackend::Amf
+        );
+        assert_eq!(select_auto_backend(Some(0x8086)), AutoVendorBackend::Mft);
+        assert_eq!(select_auto_backend(None), AutoVendorBackend::Mft);
     }
 
     #[test]

@@ -1,6 +1,8 @@
 //! Windows desktop capture, GPU surface conversion, and hardware video
-//! encoding/decoding (direct NVENC SDK + Media Foundation MFT fallback).
+//! encoding/decoding (direct NVENC SDK, AMD AMF, and Media Foundation MFT fallback).
 
+mod amf;
+mod amf_ffi;
 mod capture;
 mod capture_dda;
 mod capture_wgc;

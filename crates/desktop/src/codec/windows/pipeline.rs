@@ -1,6 +1,6 @@
 //! Windows desktop capture & hardware encode pipeline orchestrating DDA/WGC
 //! latest-frame handoff, monotonic PTS clamping, static-screen keepalive frames,
-//! and direct NVENC (with transparent Media Foundation MFT fallback).
+//! and direct NVENC / AMD AMF (with transparent Media Foundation MFT fallback).
 
 use std::{
     collections::VecDeque,
@@ -51,20 +51,23 @@ use crate::codec::{
 };
 
 use super::{
+    amf::AmfEncoder,
+    amf_ffi::AmfFrameInfo,
     capture::CaptureBackend,
     capture_dda::DdaCapture,
     capture_wgc::WgcCapture,
     common::{
         CaptureWake, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16B16A16_FLOAT, OwnedHandle,
-        TimerResolutionGuard, VideoDevice, enable_per_monitor_dpi_v2, find_monitor_output,
-        query_qpc_100ns, remoters_nudge_monitor, remoters_nudge_pointer, resolve_monitor_handle,
+        TimerResolutionGuard, VideoDevice, device_adapter_vendor_id, enable_per_monitor_dpi_v2,
+        find_monitor_output, query_qpc_100ns, remoters_nudge_monitor, remoters_nudge_pointer,
+        resolve_monitor_handle,
     },
     d3d_convert::SurfaceConverter,
     mft_encoder::{MftBackend, apply_bitrate_settings, set_codec_u32},
     nvenc::{ASYNC_WAIT_TIMEOUT_MS, NvencEncoder},
     nvenc_ffi::{
-        NVENC_ASYNC_RING_LEN, NvencFrameInfo, RfiOutcome, WinEncoderPreference,
-        env_encoder_preference,
+        AutoVendorBackend, NVENC_ASYNC_RING_LEN, NvencFrameInfo, RfiOutcome, WinEncoderPreference,
+        env_encoder_preference, select_auto_backend,
     },
 };
 
@@ -324,6 +327,7 @@ struct InFlightNvencFrame {
 
 enum EncoderBackend {
     Nvenc(NvencEncoder),
+    Amf(AmfEncoder),
     Mft(MftBackend),
 }
 
@@ -331,6 +335,7 @@ impl EncoderBackend {
     fn name(&self) -> &'static str {
         match self {
             Self::Nvenc(_) => "nvenc",
+            Self::Amf(_) => "amf",
             Self::Mft(_) => "mft",
         }
     }
@@ -377,8 +382,8 @@ fn create_encoder_backend(
             let use_p010 = nv.uses_p010();
             Ok((EncoderBackend::Nvenc(nv), use_p010))
         }
-        WinEncoderPreference::Auto => {
-            match NvencEncoder::new(
+        WinEncoderPreference::Amf => {
+            let amf = AmfEncoder::new(
                 &gpu.device,
                 codec_kind,
                 hdr,
@@ -387,31 +392,81 @@ fn create_encoder_backend(
                 fps,
                 bitrate,
                 log_enabled,
-            ) {
-                Ok(nv) => {
-                    let use_p010 = nv.uses_p010();
-                    Ok((EncoderBackend::Nvenc(nv), use_p010))
-                }
-                Err(err) => {
-                    if log_enabled {
-                        eprintln!(
-                            "[remoters:win] direct nvenc unavailable ({err:#}); falling back to Media Foundation MFT"
-                        );
-                    }
-                    let (mft, use_p010) = MftBackend::new(
-                        gpu,
+            )?;
+            let use_p010 = amf.uses_p010();
+            Ok((EncoderBackend::Amf(amf), use_p010))
+        }
+        WinEncoderPreference::Auto => {
+            let vendor_id = device_adapter_vendor_id(&gpu.device);
+            match select_auto_backend(vendor_id) {
+                AutoVendorBackend::Nvenc => {
+                    match NvencEncoder::new(
+                        &gpu.device,
                         codec_kind,
                         hdr,
                         width,
                         height,
                         fps,
                         bitrate,
-                        wake,
                         log_enabled,
-                    )?;
-                    Ok((EncoderBackend::Mft(mft), use_p010))
+                    ) {
+                        Ok(nv) => {
+                            let use_p010 = nv.uses_p010();
+                            return Ok((EncoderBackend::Nvenc(nv), use_p010));
+                        }
+                        Err(err) => {
+                            if log_enabled {
+                                eprintln!(
+                                    "[remoters:win] direct nvenc unavailable ({err:#}); falling back to Media Foundation MFT"
+                                );
+                            }
+                        }
+                    }
+                }
+                AutoVendorBackend::Amf => {
+                    match AmfEncoder::new(
+                        &gpu.device,
+                        codec_kind,
+                        hdr,
+                        width,
+                        height,
+                        fps,
+                        bitrate,
+                        log_enabled,
+                    ) {
+                        Ok(amf) => {
+                            let use_p010 = amf.uses_p010();
+                            return Ok((EncoderBackend::Amf(amf), use_p010));
+                        }
+                        Err(err) => {
+                            if log_enabled {
+                                eprintln!(
+                                    "[remoters:win] direct amf unavailable ({err:#}); falling back to Media Foundation MFT"
+                                );
+                            }
+                        }
+                    }
+                }
+                AutoVendorBackend::Mft => {
+                    if log_enabled {
+                        eprintln!(
+                            "[remoters:win] adapter vendor_id={vendor_id:?} using Media Foundation MFT"
+                        );
+                    }
                 }
             }
+            let (mft, use_p010) = MftBackend::new(
+                gpu,
+                codec_kind,
+                hdr,
+                width,
+                height,
+                fps,
+                bitrate,
+                wake,
+                log_enabled,
+            )?;
+            Ok((EncoderBackend::Mft(mft), use_p010))
         }
     }
 }
@@ -454,8 +509,10 @@ struct NativeEncoder {
 impl Drop for NativeEncoder {
     fn drop(&mut self) {
         self.nvenc_in_flight.clear();
-        if let EncoderBackend::Nvenc(nv) = &mut self.backend {
-            nv.clear_registered_surfaces();
+        match &mut self.backend {
+            EncoderBackend::Nvenc(nv) => nv.clear_registered_surfaces(),
+            EncoderBackend::Amf(amf) => amf.flush(),
+            EncoderBackend::Mft(_) => {}
         }
         self.converter.clear();
     }
@@ -670,6 +727,20 @@ impl NativeEncoder {
                     p010: s.p010,
                 }
             }
+            EncoderBackend::Amf(amf) => {
+                let s = amf.config_summary();
+                crate::debug::DebugEncoderInfo {
+                    capture_backend: capture.name(),
+                    encoder_backend: backend.name(),
+                    api_version: Some(s.api_version.clone()),
+                    preset: s.preset,
+                    rc_mode: s.rc_mode,
+                    multipass: s.multipass,
+                    vbv_kb: s.vbv_kb,
+                    intra_refresh: s.intra_refresh,
+                    p010: s.p010,
+                }
+            }
             EncoderBackend::Mft(_) => crate::debug::DebugEncoderInfo {
                 capture_backend: capture.name(),
                 encoder_backend: backend.name(),
@@ -823,23 +894,29 @@ impl NativeEncoder {
             acquired.source_width,
             acquired.source_height,
             || {
-                if let EncoderBackend::Nvenc(nv) = backend {
-                    if let Some(out) = out {
-                        if let Err(err) = drain_all_nvenc_parts(
-                            nv,
-                            nvenc_in_flight,
-                            out,
-                            stats,
-                            capture_name,
-                            log_enabled,
-                        ) {
-                            drain_err = Some(err);
+                match backend {
+                    EncoderBackend::Nvenc(nv) => {
+                        if let Some(out) = out {
+                            if let Err(err) = drain_all_nvenc_parts(
+                                nv,
+                                nvenc_in_flight,
+                                out,
+                                stats,
+                                capture_name,
+                                log_enabled,
+                            ) {
+                                drain_err = Some(err);
+                            }
+                        } else {
+                            nvenc_in_flight.clear();
+                            nv.drain_pending_discard();
                         }
-                    } else {
-                        nvenc_in_flight.clear();
-                        nv.drain_pending_discard();
+                        nv.clear_registered_surfaces();
                     }
-                    nv.clear_registered_surfaces();
+                    EncoderBackend::Amf(amf) => {
+                        amf.flush();
+                    }
+                    EncoderBackend::Mft(_) => {}
                 }
             },
         )?;
@@ -934,7 +1011,7 @@ impl NativeEncoder {
                 nv.invalidate_frames_after(last_good_seq),
                 nv.rfi_usable_dpb_window(),
             ),
-            EncoderBackend::Mft(_) => (RfiOutcome::FallbackKeyframe, 0),
+            EncoderBackend::Amf(_) | EncoderBackend::Mft(_) => (RfiOutcome::FallbackKeyframe, 0),
         };
         match outcome {
             RfiOutcome::Invalidated { count } => {
@@ -971,6 +1048,7 @@ impl NativeEncoder {
         }
         match self.backend {
             EncoderBackend::Nvenc(_) => self.poll_nvenc(wait_ms, state),
+            EncoderBackend::Amf(_) => self.poll_amf(wait_ms, state),
             EncoderBackend::Mft(_) => self.poll_mft(wait_ms, state),
         }
     }
@@ -1090,7 +1168,7 @@ impl NativeEncoder {
             EncoderBackend::Nvenc(nv) => {
                 (nv.in_flight_count(), nv.ring_len(), nv.poll_oldest_ready())
             }
-            EncoderBackend::Mft(_) => return Ok(()),
+            EncoderBackend::Amf(_) | EncoderBackend::Mft(_) => return Ok(()),
         };
         if in_flight == 0 {
             return Ok(());
@@ -1115,7 +1193,7 @@ impl NativeEncoder {
             let _ = self.submit_nvenc_frame(next_frame, out)?;
             let now_full = match &self.backend {
                 EncoderBackend::Nvenc(nv) => nv.in_flight_count() >= nv.ring_len(),
-                EncoderBackend::Mft(_) => false,
+                EncoderBackend::Amf(_) | EncoderBackend::Mft(_) => false,
             };
             if now_full {
                 let _ = self.complete_oldest_nvenc(out, false)?;
@@ -1125,7 +1203,7 @@ impl NativeEncoder {
 
         let oldest_event = match &self.backend {
             EncoderBackend::Nvenc(nv) => nv.oldest_completion_event(),
-            EncoderBackend::Mft(_) => None,
+            EncoderBackend::Amf(_) | EncoderBackend::Mft(_) => None,
         };
         let Some(oldest_event) = oldest_event else {
             let _ = self.complete_oldest_nvenc(out, false)?;
@@ -1144,7 +1222,7 @@ impl NativeEncoder {
                 let _ = self.submit_nvenc_frame(next_frame, out)?;
                 let now_full = match &self.backend {
                     EncoderBackend::Nvenc(nv) => nv.in_flight_count() >= nv.ring_len(),
-                    EncoderBackend::Mft(_) => false,
+                    EncoderBackend::Amf(_) | EncoderBackend::Mft(_) => false,
                 };
                 if now_full {
                     let _ = self.complete_oldest_nvenc(out, false)?;
@@ -1188,7 +1266,7 @@ impl NativeEncoder {
         loop {
             let ready = match &mut self.backend {
                 EncoderBackend::Nvenc(nv) => nv.poll_oldest_ready(),
-                EncoderBackend::Mft(_) => false,
+                EncoderBackend::Amf(_) | EncoderBackend::Mft(_) => false,
             };
             if !ready {
                 break;
@@ -1201,7 +1279,7 @@ impl NativeEncoder {
         let wake_seen = self.wake.snapshot();
         let can_submit = match &self.backend {
             EncoderBackend::Nvenc(nv) => nv.can_submit(),
-            EncoderBackend::Mft(_) => false,
+            EncoderBackend::Amf(_) | EncoderBackend::Mft(_) => false,
         };
         if can_submit && let Some(frame) = self.prepare_captured_frame(Some(out))? {
             let _ = self.submit_nvenc_frame(frame, out)?;
@@ -1213,7 +1291,7 @@ impl NativeEncoder {
         //    as soon as NVENC signals completion (zero static-screen latency).
         let has_in_flight = match &self.backend {
             EncoderBackend::Nvenc(nv) => nv.in_flight_count() > 0,
-            EncoderBackend::Mft(_) => false,
+            EncoderBackend::Amf(_) | EncoderBackend::Mft(_) => false,
         };
         if has_in_flight {
             return self.overlap_or_drain_nvenc_async(out);
@@ -1243,6 +1321,118 @@ impl NativeEncoder {
         Ok(())
     }
 
+    fn encode_amf_frame(
+        &mut self,
+        frame: PreparedFrame,
+        out: &mut EncodedOutput<'_>,
+    ) -> Result<()> {
+        let target_bitrate =
+            effective_bitrate_from_raw(self.format, self.bitrate_override.load(Ordering::Acquire));
+        let tex = self.converter.texture(frame.surface_idx);
+        let dxgi_fmt = if self.use_p010 {
+            DXGI_FORMAT_P010.0
+        } else {
+            DXGI_FORMAT_NV12.0
+        };
+        let duration = self.duration;
+        let force_keyframe = self.keyframe;
+        let submit_at = Instant::now();
+        let mut emitted = false;
+        let mut encode_elapsed = Duration::ZERO;
+        let mut encode_complete_100ns = 0i64;
+        let mut last_info = AmfFrameInfo::default();
+        let completed = {
+            let EncoderBackend::Amf(amf) = &mut self.backend else {
+                unreachable!()
+            };
+            if target_bitrate != self.active_bitrate {
+                match amf.set_bitrate(target_bitrate) {
+                    Ok(vbv_kb) => crate::debug::update_host_vbv_kb(vbv_kb),
+                    Err(err) if self.log_enabled => {
+                        eprintln!("[remoters:win] amf set_bitrate failed: {err:#}");
+                    }
+                    Err(_) => {}
+                }
+                self.active_bitrate = target_bitrate;
+            }
+            amf.encode_texture(
+                &tex,
+                dxgi_fmt,
+                frame.time,
+                duration,
+                force_keyframe,
+                |slice, out_time, info| {
+                    encode_elapsed = submit_at.elapsed();
+                    encode_complete_100ns = query_qpc_100ns();
+                    last_info = info;
+                    let encode_us = encode_elapsed.as_micros().min(u128::from(u32::MAX)) as u32;
+                    let host_latency_us = host_latency_us_from_100ns(
+                        encode_complete_100ns,
+                        frame.arrived_100ns,
+                        encode_us,
+                    );
+                    if !slice.is_empty() {
+                        out.emit(slice, &[], out_time, encode_us, host_latency_us, false);
+                        emitted = true;
+                    }
+                },
+            )?
+        };
+
+        self.pending_cap_age_ms = frame.cap_age_ms;
+        self.pending_queue_ms = frame.queue_ms;
+        self.pending_conv_ms = frame.conv_ms;
+        self.pending_present_100ns = frame.present_100ns;
+        self.pending_arrived_100ns = frame.arrived_100ns;
+        self.pending_is_keepalive = frame.is_keepalive;
+        self.keyframe = false;
+        self.urgent_rfi = false;
+        self.has_encoded = true;
+        self.last_time = frame.time;
+        self.submit_at = submit_at;
+        self.last_submit = submit_at;
+
+        if completed && emitted {
+            let enc_ms = encode_elapsed.as_secs_f64() * 1000.0;
+            crate::debug::record_encoder_frame(
+                last_info.bytes,
+                force_keyframe || last_info.is_keyframe,
+                last_info.avg_qp,
+                enc_ms,
+                frame.cap_age_ms,
+                frame.conv_ms,
+                frame.is_keepalive,
+            );
+            if self.log_enabled && !frame.is_keepalive {
+                let total_ms = ((encode_complete_100ns - frame.present_100ns) as f64 / 10_000.0)
+                    .max(0.0);
+                self.record_frame_stats(enc_ms, total_ms);
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_amf(&mut self, wait_ms: u32, out: &mut EncodedOutput<'_>) -> Result<()> {
+        let wake_seen = self.wake.snapshot();
+        let mut pace_remaining = None;
+        if let Some(frame) = self.prepare_frame(&mut pace_remaining)? {
+            return self.encode_amf_frame(frame, out);
+        }
+
+        if wait_ms > 0 {
+            let mut wait_dur = Duration::from_millis(u64::from(wait_ms));
+            if let Some(rem) = pace_remaining {
+                wait_dur = wait_dur.min(rem);
+            }
+            self.wake.wait_timeout(wake_seen, wait_dur);
+            let mut ignored = None;
+            if let Some(frame) = self.prepare_frame(&mut ignored)? {
+                return self.encode_amf_frame(frame, out);
+            }
+        }
+        Ok(())
+    }
+
     fn poll_mft(&mut self, wait_ms: u32, state: &mut EncodedOutput<'_>) -> Result<()> {
         let mut produced = false;
         self.update_mft_events(state, &mut produced)?;
@@ -1254,7 +1444,7 @@ impl NativeEncoder {
 
         let has_pending = match &self.backend {
             EncoderBackend::Mft(mft) => mft.has_pending_events(),
-            EncoderBackend::Nvenc(_) => false,
+            EncoderBackend::Nvenc(_) | EncoderBackend::Amf(_) => false,
         };
         if wait_ms > 0 && !has_pending {
             let wake_event = self.wake.raw_event();
@@ -1382,7 +1572,7 @@ impl NativeEncoder {
     fn receive_mft(&mut self, out: &mut EncodedOutput<'_>) -> Result<()> {
         let (transform, output_id) = match &self.backend {
             EncoderBackend::Mft(mft) => (mft.transform.clone(), mft.output_id),
-            EncoderBackend::Nvenc(_) => return Ok(()),
+            EncoderBackend::Nvenc(_) | EncoderBackend::Amf(_) => return Ok(()),
         };
         let info: MFT_OUTPUT_STREAM_INFO = unsafe { transform.GetOutputStreamInfo(output_id) }?;
         let provides =

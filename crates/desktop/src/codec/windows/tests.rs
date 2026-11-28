@@ -1,10 +1,10 @@
 //! Windows codec unit tests and hardware probes (MFT VBV/PTS, direct NVENC,
-//! AV1 hardware encode/decode, and HDR10 P010 VideoProcessor roundtrip).
+//! direct AMD AMF, AV1 hardware encode/decode, and HDR10 P010 VideoProcessor roundtrip).
 
-use std::{mem::ManuallyDrop, time::Duration};
+use std::{mem::ManuallyDrop, sync::Arc, time::Duration};
 
-use gpui::ID3D11Texture2D;
-use remoters_core::video::{AccessUnit, Codec};
+use gpui::{ID3D11Device, ID3D11Texture2D};
+use remoters_core::video::{AccessUnit, Codec, ReceivedFrame};
 use windows::Win32::{
     Foundation::TRUE,
     Graphics::{
@@ -17,23 +17,29 @@ use windows::Win32::{
             D3D11_VIDEO_USAGE_PLAYBACK_NORMAL, D3D11_VPIV_DIMENSION_TEXTURE2D,
             D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11VideoContext1,
         },
-        Dxgi::Common::{
-            DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+        Dxgi::{
+            Common::{
+                DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
+            },
+            CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1,
         },
     },
 };
 use windows_core::Interface;
 
 use super::{
+    amf::{self, AmfEncoder},
     common::{
         DXGI_CS_RGB_FULL_G10_NONE_P709, DXGI_CS_RGB_FULL_G22_NONE_P709,
         DXGI_CS_YCBCR_STUDIO_G2084_LEFT_P2020, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16B16A16_FLOAT,
-        VideoDevice, supports_av1_hardware_decoder, supports_av1_hardware_encoder,
+        PCI_VENDOR_AMD, VideoDevice, device_adapter_vendor_id, supports_av1_hardware_decoder,
+        supports_av1_hardware_encoder, supports_hevc_hardware_decoder,
     },
     d3d_convert::{
         Fp16ShaderConverter, SurfaceConverter, compute_fp16_uv_scale,
         compute_video_processor_rects, create_p010_rtvs, video_processor_supports_input,
     },
+    mft_decoder::Decoder,
     mft_encoder::{mft_max_bitrate, mft_vbv_buffer_bytes},
     nvenc::NvencEncoder,
     nvenc_ffi::{
@@ -1261,4 +1267,465 @@ fn nvenc_rfi_hardware_invalidation_probe() {
             assert_eq!(enc.invalidate_frames_after(0), RfiOutcome::FallbackKeyframe);
         }
     }
+}
+
+/// Enumerates DXGI adapters to locate the first hardware AMD GPU (`VendorId == 0x1002`),
+/// allowing AMD AMF integration tests to run on hybrid multi-GPU hosts even when the
+/// primary display is connected to another vendor's GPU.
+fn find_amd_adapter() -> Option<(IDXGIAdapter1, String)> {
+    const DXGI_ADAPTER_FLAG_SOFTWARE_BIT: u32 = 2;
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    for idx in 0u32.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(idx) }) else {
+            break;
+        };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if desc.VendorId == PCI_VENDOR_AMD && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE_BIT) == 0 {
+            let end = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            return Some((adapter, name));
+        }
+    }
+    None
+}
+
+fn open_amd_video_device() -> Option<(VideoDevice, String)> {
+    let (adapter, name) = find_amd_adapter()?;
+    let gpu = VideoDevice::new_with_adapter(None, Some(&adapter)).ok()?;
+    assert_eq!(
+        device_adapter_vendor_id(&gpu.device),
+        Some(PCI_VENDOR_AMD),
+        "AMD VideoDevice must report PCI vendor 0x1002"
+    );
+    Some((gpu, name))
+}
+
+fn make_bgra_pattern_texture(
+    device: &ID3D11Device,
+    width: u32,
+    height: u32,
+    variant: u8,
+) -> ID3D11Texture2D {
+    let mut pixels = vec![0u8; (width * height * 4) as usize];
+    let shift = variant.wrapping_mul(37);
+    for y in 0..height {
+        let bottom = y >= height / 2;
+        let row = (y * width * 4) as usize;
+        for x in 0..width {
+            let right = x >= width / 2;
+            let (b, g, r) = match (bottom, right) {
+                (false, false) => (220u8.wrapping_sub(shift / 3), 235, 245),
+                (false, true) => (40, 60u8.wrapping_add(shift / 2), 210),
+                (true, false) => (50, 195, 70u8.wrapping_add(shift / 2)),
+                (true, true) => (180u8.wrapping_sub(shift / 3), 45, 55),
+            };
+            let idx = row + (x * 4) as usize;
+            pixels[idx] = b;
+            pixels[idx + 1] = g;
+            pixels[idx + 2] = r;
+            pixels[idx + 3] = 255;
+        }
+    }
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: width,
+        Height: height,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+        ..Default::default()
+    };
+    let init = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(),
+        SysMemPitch: width * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut tex = None;
+    unsafe { device.CreateTexture2D(&desc, Some(&init), Some(&mut tex)) }.unwrap();
+    tex.unwrap()
+}
+
+fn run_amf_nv12_encode_decode_roundtrip(codec: Codec, require_decode: bool) {
+    let Some((gpu, adapter_name)) = open_amd_video_device() else {
+        println!("Skipping AMD AMF {codec:?} roundtrip: no hardware AMD DXGI adapter (0x1002).");
+        return;
+    };
+    if !amf::probe_codec_support(&gpu.device, codec) {
+        println!(
+            "Skipping AMD AMF {codec:?} roundtrip: AMF runtime or {codec:?} HW encode unavailable on {adapter_name}."
+        );
+        return;
+    }
+
+    let (width, height, fps) = (1280u32, 720u32, 60u32);
+    let step_100ns = 10_000_000i64 / i64::from(fps);
+    let mut converter = SurfaceConverter::new(width, height, false);
+    let mut enc = AmfEncoder::new(
+        &gpu.device,
+        codec,
+        false,
+        width,
+        height,
+        fps,
+        20_000_000,
+        true,
+    )
+    .unwrap_or_else(|e| panic!("AMF {codec:?} encoder init failed on {adapter_name}: {e:#}"));
+    assert!(
+        !enc.uses_p010(),
+        "SDR NV12 AMF {codec:?} encoder should not enable P010"
+    );
+
+    let mut encoded_packets: Vec<(u64, Vec<u8>)> = Vec::new();
+    for seq in 0..4u64 {
+        let src = make_bgra_pattern_texture(&gpu.device, width, height, seq as u8);
+        let slot = converter
+            .convert(&gpu, &src, width as i32, height as i32, || enc.flush())
+            .expect("BGRA8 -> NV12 SurfaceConverter on AMD device should succeed");
+        let nv12 = converter.texture(slot);
+        let pts = seq as i64 * step_100ns;
+        let force_idr = seq == 0;
+        let mut got = false;
+        let produced = enc
+            .encode_texture(
+                &nv12,
+                DXGI_FORMAT_NV12.0,
+                pts,
+                step_100ns,
+                force_idr,
+                |bytes, out_pts, info| {
+                    assert!(!bytes.is_empty(), "AMF {codec:?} emitted empty bitstream");
+                    assert_eq!(info.bytes, bytes.len());
+                    assert_eq!(out_pts, pts, "AMF {codec:?} PTS roundtrip mismatch");
+                    let unit = AccessUnit::from_annex_b(codec, seq, bytes.to_vec().into())
+                        .unwrap_or_else(|e| {
+                            panic!("AMF {codec:?} frame {seq} Annex-B parse failed: {e:#}")
+                        });
+                    if force_idr {
+                        assert!(
+                            unit.is_random_access(),
+                            "AMF {codec:?} initial IDR frame must be random-access"
+                        );
+                        assert!(info.is_keyframe);
+                    }
+                    encoded_packets.push((pts as u64 * 9 / 1_000, bytes.to_vec()));
+                    got = true;
+                },
+            )
+            .unwrap_or_else(|e| panic!("AMF {codec:?} encode_texture(seq={seq}) failed: {e:#}"));
+        assert!(produced && got, "expected AMF {codec:?} output for seq={seq}");
+    }
+
+    let mut decoder = Decoder::new(gpu.device.clone());
+    let mut decoded_frames = 0usize;
+    let mut decode_err: Option<anyhow::Error> = None;
+    for (rtp_ts, packet) in encoded_packets {
+        let frame = ReceivedFrame {
+            codec,
+            rtp_timestamp: rtp_ts,
+            host_latency_us: 0,
+            rfi_recovery: false,
+            bytes: Arc::from(packet),
+        };
+        match decoder.decode(&frame) {
+            Ok(Some(video_frame)) => {
+                assert_eq!(
+                    (video_frame.width, video_frame.height),
+                    (width, height),
+                    "decoded AMF {codec:?} frame dimensions must match encoded size"
+                );
+                decoded_frames += 1;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                decode_err = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = decode_err {
+        if require_decode {
+            panic!("AMF {codec:?} decode roundtrip failed on {adapter_name}: {err:#}");
+        }
+        println!(
+            "AMF {codec:?} encode verified on {adapter_name}; MFT decoder unavailable ({err:#})."
+        );
+    } else {
+        assert!(
+            decoded_frames > 0,
+            "expected at least 1 decoded frame from AMF {codec:?} roundtrip on {adapter_name}"
+        );
+        println!(
+            "AMD AMF {codec:?} NV12 encode+decode roundtrip succeeded on {adapter_name} (api={}, decoded={decoded_frames} frames).",
+            enc.config_summary().api_version
+        );
+    }
+}
+
+#[test]
+fn amf_h264_nv12_encode_decode_roundtrip() {
+    run_amf_nv12_encode_decode_roundtrip(Codec::H264, true);
+}
+
+#[test]
+fn amf_hevc_nv12_encode_decode_roundtrip() {
+    run_amf_nv12_encode_decode_roundtrip(Codec::Hevc, supports_hevc_hardware_decoder());
+}
+
+#[test]
+fn amf_hevc_p010_10bit_encode_probe() {
+    let Some((gpu, adapter_name)) = open_amd_video_device() else {
+        println!("Skipping AMD AMF HEVC P010 test: no hardware AMD DXGI adapter (0x1002).");
+        return;
+    };
+    if !amf::probe_codec_support(&gpu.device, Codec::Hevc) {
+        println!(
+            "Skipping AMD AMF HEVC P010 test: AMF runtime or HEVC HW encode unavailable on {adapter_name}."
+        );
+        return;
+    }
+
+    let (width, height, fps) = (1280u32, 720u32, 60u32);
+    let step_100ns = 10_000_000i64 / i64::from(fps);
+    let mut enc = AmfEncoder::new(
+        &gpu.device,
+        Codec::Hevc,
+        true,
+        width,
+        height,
+        fps,
+        20_000_000,
+        true,
+    )
+    .unwrap_or_else(|e| panic!("AMF HEVC HDR init failed on {adapter_name}: {e:#}"));
+
+    let use_p010 = enc.uses_p010();
+    let dxgi_fmt = if use_p010 {
+        DXGI_FORMAT_P010.0
+    } else {
+        DXGI_FORMAT_NV12.0
+    };
+    let mut converter = SurfaceConverter::new(width, height, use_p010);
+    for seq in 0..2u64 {
+        let src = make_bgra_pattern_texture(&gpu.device, width, height, seq as u8);
+        let slot = converter
+            .convert(&gpu, &src, width as i32, height as i32, || enc.flush())
+            .expect("SurfaceConverter for AMD HEVC HDR/P010 should succeed");
+        let tex = converter.texture(slot);
+        let pts = seq as i64 * step_100ns;
+        let force_idr = seq == 0;
+        let mut got = false;
+        enc.encode_texture(&tex, dxgi_fmt, pts, step_100ns, force_idr, |bytes, _, info| {
+            let unit = AccessUnit::from_annex_b(Codec::Hevc, seq, bytes.to_vec().into())
+                .expect("AMF HEVC P010/HDR access unit should parse cleanly");
+            if force_idr {
+                assert!(unit.is_random_access());
+                assert!(info.is_keyframe);
+            }
+            got = true;
+        })
+        .expect("AMF HEVC HDR/P010 encode_texture should succeed");
+        assert!(got);
+    }
+    println!(
+        "AMD AMF HEVC HDR probe succeeded on {adapter_name} (api={}, p010={use_p010}).",
+        enc.config_summary().api_version
+    );
+}
+
+#[test]
+fn amf_dynamic_bitrate_and_forced_idr() {
+    let Some((gpu, adapter_name)) = open_amd_video_device() else {
+        println!("Skipping AMD AMF dynamic bitrate/IDR test: no hardware AMD DXGI adapter (0x1002).");
+        return;
+    };
+
+    let (width, height, fps) = (1280u32, 720u32, 60u32);
+    let step_100ns = 10_000_000i64 / i64::from(fps);
+    let mut tested_any = false;
+
+    for codec in [Codec::H264, Codec::Hevc] {
+        if !amf::probe_codec_support(&gpu.device, codec) {
+            println!("Skipping AMF dynamic bitrate/IDR for {codec:?} on {adapter_name}: unsupported.");
+            continue;
+        }
+        tested_any = true;
+        let mut converter = SurfaceConverter::new(width, height, false);
+        let mut enc = AmfEncoder::new(
+            &gpu.device,
+            codec,
+            false,
+            width,
+            height,
+            fps,
+            20_000_000,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("AMF {codec:?} init failed on {adapter_name}: {e:#}"));
+
+        let encode_one = |enc: &mut AmfEncoder,
+                          converter: &mut SurfaceConverter,
+                          seq: u64,
+                          force_idr: bool|
+         -> (bool, usize) {
+            let src = make_bgra_pattern_texture(&gpu.device, width, height, seq as u8);
+            let slot = converter
+                .convert(&gpu, &src, width as i32, height as i32, || enc.flush())
+                .expect("SurfaceConverter should succeed");
+            let nv12 = converter.texture(slot);
+            let pts = seq as i64 * step_100ns;
+            let mut result = None;
+            enc.encode_texture(
+                &nv12,
+                DXGI_FORMAT_NV12.0,
+                pts,
+                step_100ns,
+                force_idr,
+                |bytes, _, info| {
+                    let unit = AccessUnit::from_annex_b(codec, seq, bytes.to_vec().into())
+                        .expect("AMF access unit should parse cleanly");
+                    result = Some((unit.is_random_access(), info.bytes));
+                },
+            )
+            .unwrap_or_else(|e| panic!("AMF {codec:?} encode seq={seq} failed: {e:#}"));
+            result.expect("AMF must deliver output bytes")
+        };
+
+        // Frame 0: initial IDR
+        let (is_ra0, len0) = encode_one(&mut enc, &mut converter, 0, true);
+        assert!(is_ra0 && len0 > 0, "AMF {codec:?} frame 0 must be IDR");
+
+        // Frame 1: normal P-frame
+        let (is_ra1, len1) = encode_one(&mut enc, &mut converter, 1, false);
+        assert!(
+            !is_ra1 && len1 > 0,
+            "AMF {codec:?} frame 1 should be a P-frame"
+        );
+
+        // Dynamic bitrate raise (20 -> 30 Mbps)
+        let vbv_high = enc
+            .set_bitrate(30_000_000)
+            .expect("AMF dynamic set_bitrate(30 Mbps) should succeed");
+        assert!(vbv_high >= 64);
+        let (_, len2) = encode_one(&mut enc, &mut converter, 2, false);
+        assert!(len2 > 0);
+
+        // Dynamic bitrate drop (30 -> 12 Mbps)
+        let vbv_low = enc
+            .set_bitrate(12_000_000)
+            .expect("AMF dynamic set_bitrate(12 Mbps) should succeed");
+        assert!(vbv_low >= 64);
+
+        // Forced mid-stream IDR keyframe
+        let (is_ra3, len3) = encode_one(&mut enc, &mut converter, 3, true);
+        assert!(
+            is_ra3 && len3 > 0,
+            "AMF {codec:?} mid-stream forced IDR must produce a random-access keyframe"
+        );
+
+        // Follow-up P-frame after forced IDR
+        let (is_ra4, len4) = encode_one(&mut enc, &mut converter, 4, false);
+        assert!(
+            !is_ra4 && len4 > 0,
+            "AMF {codec:?} frame after forced IDR should return to P-frames"
+        );
+
+        println!(
+            "AMD AMF {codec:?} dynamic bitrate + forced IDR verified on {adapter_name} (vbv={vbv_high}->{vbv_low} KiB)."
+        );
+    }
+
+    if !tested_any {
+        println!(
+            "Skipping AMD AMF dynamic bitrate/IDR test: AMF runtime unavailable on {adapter_name}."
+        );
+    }
+}
+
+#[test]
+fn amf_av1_probe_and_graceful_handling() {
+    let Some((gpu, adapter_name)) = open_amd_video_device() else {
+        println!("Skipping AMD AMF AV1 probe test: no hardware AMD DXGI adapter (0x1002).");
+        return;
+    };
+
+    let supported = amf::probe_codec_support(&gpu.device, Codec::Av1);
+    let (width, height, fps) = (1280u32, 720u32, 60u32);
+    if !supported {
+        let res = AmfEncoder::new(
+            &gpu.device,
+            Codec::Av1,
+            false,
+            width,
+            height,
+            fps,
+            20_000_000,
+            true,
+        );
+        assert!(
+            res.is_err(),
+            "AMF AV1 encoder init must return Err cleanly when probe_codec_support is false on {adapter_name}"
+        );
+        println!(
+            "AMD AMF AV1 unsupported on {adapter_name}: probe=false and init failed cleanly as expected."
+        );
+        return;
+    }
+
+    let step_100ns = 10_000_000i64 / i64::from(fps);
+    let mut converter = SurfaceConverter::new(width, height, false);
+    let mut enc = AmfEncoder::new(
+        &gpu.device,
+        Codec::Av1,
+        false,
+        width,
+        height,
+        fps,
+        20_000_000,
+        true,
+    )
+    .unwrap_or_else(|e| panic!("AMF AV1 init failed despite probe=true on {adapter_name}: {e:#}"));
+
+    for seq in 0..2u64 {
+        let src = make_bgra_pattern_texture(&gpu.device, width, height, seq as u8);
+        let slot = converter
+            .convert(&gpu, &src, width as i32, height as i32, || enc.flush())
+            .expect("SurfaceConverter for AMD AV1 should succeed");
+        let nv12 = converter.texture(slot);
+        let pts = seq as i64 * step_100ns;
+        let force_idr = seq == 0;
+        let mut got = false;
+        enc.encode_texture(
+            &nv12,
+            DXGI_FORMAT_NV12.0,
+            pts,
+            step_100ns,
+            force_idr,
+            |bytes, _, info| {
+                let unit = AccessUnit::from_annex_b(Codec::Av1, seq, bytes.to_vec().into())
+                    .expect("AMF AV1 access unit should parse cleanly");
+                if force_idr {
+                    assert!(unit.is_random_access());
+                    assert!(info.is_keyframe);
+                }
+                got = true;
+            },
+        )
+        .expect("AMF AV1 encode_texture should succeed");
+        assert!(got);
+    }
+    println!(
+        "AMD AMF AV1 hardware encode verified on {adapter_name} (api={}).",
+        enc.config_summary().api_version
+    );
 }

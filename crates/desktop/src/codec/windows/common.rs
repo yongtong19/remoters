@@ -59,7 +59,17 @@ use windows::Win32::{
 };
 use windows_core::{BOOL, GUID, Interface, PCSTR, PCWSTR};
 
-use super::{nvenc, nvenc_ffi};
+use super::{amf, nvenc, nvenc_ffi};
+
+pub(super) use super::nvenc_ffi::{PCI_VENDOR_AMD, PCI_VENDOR_NVIDIA};
+
+/// Queries the PCI vendor ID of the DXGI adapter backing `device`.
+pub(super) fn device_adapter_vendor_id(device: &ID3D11Device) -> Option<u32> {
+    let dxgi_device: IDXGIDevice = device.cast().ok()?;
+    let adapter = unsafe { dxgi_device.GetAdapter() }.ok()?;
+    let desc = unsafe { adapter.GetDesc() }.ok()?;
+    Some(desc.VendorId)
+}
 
 pub struct CursorDetector {
     standard: Vec<(HCURSOR, CursorShape)>,
@@ -757,14 +767,40 @@ fn probe_hardware_mft(subtype: GUID, is_encoder: bool, flags: MFT_ENUM_FLAG) -> 
 }
 
 fn probe_nvenc_encoder(codec: Codec) -> bool {
-    if nvenc_ffi::env_encoder_preference() == nvenc_ffi::WinEncoderPreference::Mft {
+    if matches!(
+        nvenc_ffi::env_encoder_preference(),
+        nvenc_ffi::WinEncoderPreference::Mft | nvenc_ffi::WinEncoderPreference::Amf
+    ) {
         return false;
     }
     std::thread::spawn(move || {
         let Ok(gpu) = VideoDevice::new(None) else {
             return false;
         };
+        if matches!(device_adapter_vendor_id(&gpu.device), Some(v) if v != PCI_VENDOR_NVIDIA) {
+            return false;
+        }
         nvenc::probe_codec_support(&gpu.device, codec)
+    })
+    .join()
+    .unwrap_or(false)
+}
+
+fn probe_amf_encoder(codec: Codec) -> bool {
+    if matches!(
+        nvenc_ffi::env_encoder_preference(),
+        nvenc_ffi::WinEncoderPreference::Mft | nvenc_ffi::WinEncoderPreference::Nvenc
+    ) {
+        return false;
+    }
+    std::thread::spawn(move || {
+        let Ok(gpu) = VideoDevice::new(None) else {
+            return false;
+        };
+        if matches!(device_adapter_vendor_id(&gpu.device), Some(v) if v != PCI_VENDOR_AMD) {
+            return false;
+        }
+        amf::probe_codec_support(&gpu.device, codec)
     })
     .join()
     .unwrap_or(false)
@@ -778,6 +814,7 @@ pub fn supports_av1_hardware_encoder() -> bool {
             true,
             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
         ) || probe_nvenc_encoder(Codec::Av1)
+            || probe_amf_encoder(Codec::Av1)
     })
 }
 
@@ -803,6 +840,7 @@ pub fn supports_hevc_hardware_encoder() -> bool {
             true,
             MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
         ) || probe_nvenc_encoder(Codec::Hevc)
+            || probe_amf_encoder(Codec::Hevc)
     })
 }
 
