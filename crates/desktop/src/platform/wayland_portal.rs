@@ -1,3 +1,5 @@
+#[cfg(any(target_os = "linux", test))]
+use std::time::Duration;
 #[cfg(target_os = "linux")]
 use std::{
     os::fd::OwnedFd,
@@ -6,7 +8,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::Instant,
 };
 
 #[cfg(target_os = "linux")]
@@ -382,16 +384,175 @@ fn save_restore_token(token: &str) {
     let _ = std::fs::write(path, token);
 }
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PORTAL_DBUS_STEP_TIMEOUT: Duration = Duration::from_secs(6);
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PORTAL_RESTORE_START_TIMEOUT: Duration = Duration::from_secs(12);
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PORTAL_INTERACTIVE_START_TIMEOUT: Duration = Duration::from_secs(120);
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const PORTAL_RESTART_COOLDOWN: Duration = Duration::from_secs(60);
+
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PortalOpenFailure {
+    TimedOut,
+    Other,
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn portal_start_timeout(has_restore_token: bool) -> Duration {
+    if has_restore_token {
+        PORTAL_RESTORE_START_TIMEOUT
+    } else {
+        PORTAL_INTERACTIVE_START_TIMEOUT
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn should_attempt_portal_restart(
+    failure: PortalOpenFailure,
+    has_restore_token: bool,
+    last_restart_elapsed: Option<Duration>,
+) -> bool {
+    failure == PortalOpenFailure::TimedOut
+        && has_restore_token
+        && last_restart_elapsed.is_none_or(|elapsed| elapsed >= PORTAL_RESTART_COOLDOWN)
+}
+
+#[cfg(target_os = "linux")]
+struct PortalStepError {
+    error: anyhow::Error,
+    timed_out: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl From<anyhow::Error> for PortalStepError {
+    fn from(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            timed_out: false,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn portal_step<T, E, Fut>(
+    timeout_dur: Duration,
+    label: &str,
+    fut: Fut,
+) -> std::result::Result<T, PortalStepError>
+where
+    Fut: std::future::Future<Output = std::result::Result<T, E>>,
+    anyhow::Error: From<E>,
+{
+    match tokio::time::timeout(timeout_dur, fut).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(err)) => Err(PortalStepError {
+            error: anyhow::Error::from(err).context(label.to_owned()),
+            timed_out: false,
+        }),
+        Err(_) => Err(PortalStepError {
+            error: anyhow!("{label} timed out after {}s.", timeout_dur.as_secs()),
+            timed_out: true,
+        }),
+    }
+}
+
+#[cfg(target_os = "linux")]
+static LAST_PORTAL_RESTART: Mutex<Option<Instant>> = Mutex::new(None);
+
+#[cfg(target_os = "linux")]
+async fn restart_xdg_desktop_portal() -> Result<()> {
+    let task = tokio::task::spawn_blocking(|| {
+        std::process::Command::new("systemctl")
+            .args([
+                "--user",
+                "restart",
+                "xdg-desktop-portal",
+                "xdg-desktop-portal-gnome",
+            ])
+            .output()
+    });
+    match tokio::time::timeout(PORTAL_DBUS_STEP_TIMEOUT, task).await {
+        Ok(Ok(Ok(output))) if output.status.success() => {
+            tokio::time::sleep(Duration::from_millis(800)).await;
+            Ok(())
+        }
+        Ok(Ok(Ok(output))) => {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            anyhow::bail!(
+                "systemctl --user restart xdg-desktop-portal exited {}: {}",
+                output.status,
+                stderr
+            )
+        }
+        Ok(Ok(Err(err))) => Err(err).context("Failed to invoke systemctl --user"),
+        Ok(Err(err)) => Err(err).context("Portal restart task failed"),
+        Err(_) => anyhow::bail!("Timed out restarting xdg-desktop-portal services."),
+    }
+}
+
 #[cfg(target_os = "linux")]
 impl WaylandPortalSession {
     pub async fn open(allow_input: bool) -> Result<Self> {
         let restore_token = load_restore_token();
-        let screencast = Screencast::new()
-            .await
-            .context("Failed to connect to xdg-desktop-portal ScreenCast.")?;
-        let cursor_pref = screencast
-            .available_cursor_modes()
-            .await
+        match Self::open_once(allow_input, restore_token.as_deref()).await {
+            Ok(session) => Ok(session),
+            Err(err) => {
+                let elapsed = LAST_PORTAL_RESTART
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .map(|t| t.elapsed());
+                let failure = if err.timed_out {
+                    PortalOpenFailure::TimedOut
+                } else {
+                    PortalOpenFailure::Other
+                };
+                if should_attempt_portal_restart(failure, restore_token.is_some(), elapsed) {
+                    eprintln!(
+                        "Wayland portal timed out ({:#}); restarting xdg-desktop-portal and retrying once...",
+                        err.error
+                    );
+                    *LAST_PORTAL_RESTART
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+                    if let Err(restart_err) = restart_xdg_desktop_portal().await {
+                        eprintln!("Wayland portal restart failed: {restart_err:#}");
+                        return Err(err.error);
+                    }
+                    return Self::open_once(allow_input, restore_token.as_deref())
+                        .await
+                        .map_err(|retry_err| retry_err.error);
+                }
+                Err(err.error)
+            }
+        }
+    }
+
+    async fn open_once(
+        allow_input: bool,
+        restore_token: Option<&str>,
+    ) -> std::result::Result<Self, PortalStepError> {
+        let screencast = portal_step(
+            PORTAL_DBUS_STEP_TIMEOUT,
+            "Failed to connect to xdg-desktop-portal ScreenCast.",
+            Screencast::new(),
+        )
+        .await?;
+        let cursor_modes_res = tokio::time::timeout(
+            PORTAL_DBUS_STEP_TIMEOUT,
+            screencast.available_cursor_modes(),
+        )
+        .await
+        .map_err(|_| PortalStepError {
+            error: anyhow!(
+                "Querying Wayland ScreenCast cursor modes timed out after {}s.",
+                PORTAL_DBUS_STEP_TIMEOUT.as_secs()
+            ),
+            timed_out: true,
+        })?;
+        let cursor_pref = cursor_modes_res
             .ok()
             .map(|modes| {
                 select_cursor_preference(
@@ -407,6 +568,7 @@ impl WaylandPortalSession {
             PortalCursorPreference::Hidden => CursorMode::Hidden,
             PortalCursorPreference::Embedded => CursorMode::Embedded,
         };
+        let start_timeout = portal_start_timeout(restore_token.is_some());
 
         let (input_tx, mut input_rx) = mpsc::unbounded_channel();
         let (open_pw_tx, mut open_pw_rx) =
@@ -416,37 +578,49 @@ impl WaylandPortalSession {
         let closed = Arc::new(Mutex::new(None));
 
         if allow_input {
-            let remote = RemoteDesktop::new()
-                .await
-                .context("Failed to connect to xdg-desktop-portal RemoteDesktop.")?;
-            let session = remote
-                .create_session()
-                .await
-                .context("Failed to create Wayland RemoteDesktop portal session.")?;
-            remote
-                .select_devices(
+            let remote = portal_step(
+                PORTAL_DBUS_STEP_TIMEOUT,
+                "Failed to connect to xdg-desktop-portal RemoteDesktop.",
+                RemoteDesktop::new(),
+            )
+            .await?;
+            let session = portal_step(
+                PORTAL_DBUS_STEP_TIMEOUT,
+                "Failed to create Wayland RemoteDesktop portal session.",
+                remote.create_session(),
+            )
+            .await?;
+            portal_step(
+                PORTAL_DBUS_STEP_TIMEOUT,
+                "Failed to select Wayland remote input devices.",
+                remote.select_devices(
                     &session,
                     DeviceType::Keyboard | DeviceType::Pointer,
-                    restore_token.as_deref(),
+                    restore_token,
                     PersistMode::ExplicitlyRevoked,
-                )
-                .await
-                .context("Failed to select Wayland remote input devices.")?;
-            screencast
-                .select_sources(
+                ),
+            )
+            .await?;
+            portal_step(
+                PORTAL_DBUS_STEP_TIMEOUT,
+                "Failed to select Wayland screencast sources.",
+                screencast.select_sources(
                     &session,
                     cursor_mode,
                     SourceType::Monitor.into(),
                     false,
                     None,
                     PersistMode::DoNot,
-                )
-                .await
-                .context("Failed to select Wayland screencast sources.")?;
-            let selected = remote
-                .start(&session, None)
-                .await
-                .context("Failed to start Wayland RemoteDesktop session.")?
+                ),
+            )
+            .await?;
+            let start_req = portal_step(
+                start_timeout,
+                "Failed to start Wayland RemoteDesktop session.",
+                remote.start(&session, None),
+            )
+            .await?;
+            let selected = start_req
                 .response()
                 .context("Wayland RemoteDesktop authorization was cancelled or denied.")?;
             if let Some(new_token) = selected.restore_token() {
@@ -462,18 +636,32 @@ impl WaylandPortalSession {
                 .map(|(w, h)| (u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0)))
                 .unwrap_or((0, 0));
             let mapping_id = stream.mapping_id().map(str::to_owned);
-            let pw_fd = screencast
-                .open_pipe_wire_remote(&session)
-                .await
-                .context("Failed to open PipeWire remote fd from portal.")?;
+            let pw_fd = portal_step(
+                PORTAL_DBUS_STEP_TIMEOUT,
+                "Failed to open PipeWire remote fd from portal.",
+                screencast.open_pipe_wire_remote(&session),
+            )
+            .await?;
             let input_enabled = selected.devices().contains(DeviceType::Pointer)
                 || selected.devices().contains(DeviceType::Keyboard);
             let eis_init = if input_enabled && crate::platform::wayland_ei::is_available() {
-                match remote.connect_to_eis(&session).await {
-                    Ok(eis_fd) => Some((eis_fd, mapping_id)),
-                    Err(err) => {
+                match tokio::time::timeout(
+                    PORTAL_DBUS_STEP_TIMEOUT,
+                    remote.connect_to_eis(&session),
+                )
+                .await
+                {
+                    Ok(Ok(eis_fd)) => Some((eis_fd, mapping_id)),
+                    Ok(Err(err)) => {
                         eprintln!(
                             "Wayland ConnectToEIS unavailable ({err}); falling back to D-Bus input."
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        eprintln!(
+                            "Wayland ConnectToEIS timed out after {}s; falling back to D-Bus input.",
+                            PORTAL_DBUS_STEP_TIMEOUT.as_secs()
                         );
                         None
                     }
@@ -666,7 +854,8 @@ impl WaylandPortalSession {
                         }
                         let _ = closed_done_tx.send(true);
                     });
-                })?;
+                })
+                .context("Failed to spawn Wayland RemoteDesktop portal worker thread.")?;
             ready_rx
                 .recv()
                 .map_err(|_| anyhow!("Wayland portal thread exited."))??;
@@ -692,25 +881,32 @@ impl WaylandPortalSession {
         }
 
         // View-only ScreenCast session
-        let session = screencast
-            .create_session()
-            .await
-            .context("Failed to create Wayland ScreenCast session.")?;
-        screencast
-            .select_sources(
+        let session = portal_step(
+            PORTAL_DBUS_STEP_TIMEOUT,
+            "Failed to create Wayland ScreenCast session.",
+            screencast.create_session(),
+        )
+        .await?;
+        portal_step(
+            PORTAL_DBUS_STEP_TIMEOUT,
+            "Failed to select Wayland screencast sources.",
+            screencast.select_sources(
                 &session,
                 cursor_mode,
                 SourceType::Monitor.into(),
                 false,
-                restore_token.as_deref(),
+                restore_token,
                 PersistMode::ExplicitlyRevoked,
-            )
-            .await
-            .context("Failed to select Wayland screencast sources.")?;
-        let streams = screencast
-            .start(&session, None)
-            .await
-            .context("Failed to start Wayland ScreenCast session.")?
+            ),
+        )
+        .await?;
+        let start_req = portal_step(
+            start_timeout,
+            "Failed to start Wayland ScreenCast session.",
+            screencast.start(&session, None),
+        )
+        .await?;
+        let streams = start_req
             .response()
             .context("Wayland ScreenCast authorization was cancelled or denied.")?;
         if let Some(new_token) = streams.restore_token() {
@@ -725,10 +921,12 @@ impl WaylandPortalSession {
             .size()
             .map(|(w, h)| (u32::try_from(w).unwrap_or(0), u32::try_from(h).unwrap_or(0)))
             .unwrap_or((0, 0));
-        let pw_fd = screencast
-            .open_pipe_wire_remote(&session)
-            .await
-            .context("Failed to open PipeWire remote fd from portal.")?;
+        let pw_fd = portal_step(
+            PORTAL_DBUS_STEP_TIMEOUT,
+            "Failed to open PipeWire remote fd from portal.",
+            screencast.open_pipe_wire_remote(&session),
+        )
+        .await?;
 
         let worker_closed = closed.clone();
         let open_pw_tx_ret = open_pw_tx.clone();
@@ -787,7 +985,8 @@ impl WaylandPortalSession {
                     }
                     let _ = closed_done_tx.send(true);
                 });
-            })?;
+            })
+            .context("Failed to spawn Wayland ScreenCast keepalive thread.")?;
 
         Ok(Self {
             pipewire_fd: Mutex::new(Some(pw_fd)),
@@ -919,8 +1118,10 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        PortalCursorPreference, PortalInputCommand, PortalScrollAxis, coalesce_command,
-        select_cursor_preference, vk_to_evdev,
+        PORTAL_DBUS_STEP_TIMEOUT, PORTAL_INTERACTIVE_START_TIMEOUT, PORTAL_RESTART_COOLDOWN,
+        PORTAL_RESTORE_START_TIMEOUT, PortalCursorPreference, PortalInputCommand, PortalOpenFailure,
+        PortalScrollAxis, coalesce_command, portal_start_timeout, select_cursor_preference,
+        should_attempt_portal_restart, vk_to_evdev,
     };
 
     #[test]
@@ -1082,5 +1283,40 @@ mod tests {
         );
         assert_eq!(deferred, None);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn portal_start_timeout_and_restart_cooldown_behave_as_expected() {
+        use std::time::Duration;
+
+        assert!(PORTAL_DBUS_STEP_TIMEOUT < PORTAL_RESTORE_START_TIMEOUT);
+        assert_eq!(portal_start_timeout(true), PORTAL_RESTORE_START_TIMEOUT);
+        assert_eq!(portal_start_timeout(false), PORTAL_INTERACTIVE_START_TIMEOUT);
+
+        assert!(should_attempt_portal_restart(
+            PortalOpenFailure::TimedOut,
+            true,
+            None
+        ));
+        assert!(!should_attempt_portal_restart(
+            PortalOpenFailure::TimedOut,
+            false,
+            None
+        ));
+        assert!(!should_attempt_portal_restart(
+            PortalOpenFailure::Other,
+            true,
+            None
+        ));
+        assert!(!should_attempt_portal_restart(
+            PortalOpenFailure::TimedOut,
+            true,
+            Some(PORTAL_RESTART_COOLDOWN - Duration::from_secs(1))
+        ));
+        assert!(should_attempt_portal_restart(
+            PortalOpenFailure::TimedOut,
+            true,
+            Some(PORTAL_RESTART_COOLDOWN)
+        ));
     }
 }
