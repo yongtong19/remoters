@@ -329,6 +329,10 @@ impl Desktop {
             .overflow_hidden()
             .cursor(cursor_style)
             .track_focus(&self.remote_focus)
+            .when(
+                viewer.controlling && viewer.menu_drag.is_none(),
+                |el| el.key_context(crate::app::REMOTE_SCREEN_KEY_CONTEXT),
+            )
             .child(
                 canvas(
                     move |bounds, _, _| capture_bounds.set(Some(bounds)),

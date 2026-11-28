@@ -1,12 +1,26 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use gpui::{Context, Keystroke, Modifiers, Pixels, ScrollDelta, Window};
+use gpui::{Context, KeyBinding, Keystroke, Modifiers, NoAction, Pixels, ScrollDelta, Window};
 use remoters_core::{Button, Input, Point};
 
 use crate::i18n;
 
 use super::state::Desktop;
+
+pub(crate) const REMOTE_SCREEN_KEY_CONTEXT: &str = "RemoteScreen";
+
+const REMOTE_PASSTHROUGH_KEYS: [&str; 4] = ["tab", "shift-tab", "cmd-alt-i", "ctrl-shift-i"];
+
+/// Keybindings in [`REMOTE_SCREEN_KEY_CONTEXT`] that shadow window-level focus
+/// navigation (`Tab` / `Shift-Tab`) and inspector shortcuts with [`NoAction`] so
+/// those keystrokes reach the remote desktop session handler untouched.
+pub(crate) fn remote_screen_passthrough_bindings() -> Vec<KeyBinding> {
+    REMOTE_PASSTHROUGH_KEYS
+        .into_iter()
+        .map(|keystroke| KeyBinding::new(keystroke, NoAction, Some(REMOTE_SCREEN_KEY_CONTEXT)))
+        .collect()
+}
 
 impl Desktop {
     pub(crate) fn send(&mut self, input: Input, window: &mut Window, cx: &mut Context<Self>) {
@@ -163,6 +177,7 @@ impl Desktop {
             return;
         }
         let Some(mapped) = wire_key_info(&key.key) else {
+            window.prevent_default();
             cx.stop_propagation();
             return;
         };
@@ -179,12 +194,14 @@ impl Desktop {
             if needs_release_before_press {
                 self.send(Input::Key { code, down: false }, window, cx);
                 if !self.is_controlling() {
+                    window.prevent_default();
                     cx.stop_propagation();
                     return;
                 }
             }
             self.send(Input::Key { code, down }, window, cx);
         }
+        window.prevent_default();
         cx.stop_propagation();
     }
 
@@ -531,5 +548,42 @@ mod tests {
 
         let dash = wire_key_info("-").unwrap();
         assert!(!resolve_key_modifiers(Modifiers::none(), dash).shift);
+    }
+
+    #[test]
+    fn remote_screen_context_unbinds_root_tab_and_inspector_shortcuts() {
+        gpui::actions!(test_root, [Tab, TabPrev, ToggleInspector]);
+
+        let mut keymap = gpui::Keymap::default();
+        keymap.add_bindings([
+            gpui::KeyBinding::new("tab", Tab, Some("Root")),
+            gpui::KeyBinding::new("shift-tab", TabPrev, Some("Root")),
+            gpui::KeyBinding::new("cmd-alt-i", ToggleInspector, None),
+            gpui::KeyBinding::new("ctrl-shift-i", ToggleInspector, None),
+        ]);
+        keymap.add_bindings(super::remote_screen_passthrough_bindings());
+
+        let root_ctx = gpui::KeyContext::parse("Root").unwrap();
+        let mut remote_ctx = gpui::KeyContext::default();
+        remote_ctx.add(super::REMOTE_SCREEN_KEY_CONTEXT);
+
+        let root_stack = [root_ctx.clone()];
+        let remote_stack = [root_ctx, remote_ctx];
+
+        for stroke in ["tab", "shift-tab", "cmd-alt-i", "ctrl-shift-i"] {
+            let keystroke = gpui::Keystroke::parse(stroke).unwrap();
+            let (root_matches, _) = keymap.bindings_for_input(&[keystroke.clone()], &root_stack);
+            assert!(
+                !root_matches.is_empty(),
+                "{stroke} should remain bound in Root context"
+            );
+
+            let (remote_matches, _) = keymap.bindings_for_input(&[keystroke], &remote_stack);
+            assert!(
+                remote_matches.is_empty(),
+                "{stroke} must resolve to NoAction inside RemoteScreen context"
+            );
+        }
+        assert_eq!(wire_key_info("tab").unwrap().code, 0x09);
     }
 }

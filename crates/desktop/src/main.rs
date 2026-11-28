@@ -92,6 +92,7 @@ fn main() {
         .with_assets(app::DesktopAssets)
         .run(move |app: &mut App| {
             gpui_component::init(app);
+            app.bind_keys(app::remote_screen_passthrough_bindings());
             ui::configure_theme(app);
             let bounds = Bounds::centered(None, size(px(1110.), px(705.)), app);
             let startup = startup.clone();
