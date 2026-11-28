@@ -46,6 +46,10 @@ impl From<Bounds<ScaledPixels>> for PodBounds {
 struct SurfaceParams {
     bounds: PodBounds,
     content_mask: PodBounds,
+    color_space: u32,
+    is_full_range: u32,
+    pad0: u32,
+    pad1: u32,
 }
 
 #[derive(blade_macros::ShaderData)]
@@ -122,7 +126,7 @@ struct PathRasterizationVertex {
     bounds: Bounds<ScaledPixels>,
 }
 
-struct BladePipelines {
+pub(super) struct BladePipelines {
     quads: gpu::RenderPipeline,
     shadows: gpu::RenderPipeline,
     path_rasterization: gpu::RenderPipeline,
@@ -134,7 +138,7 @@ struct BladePipelines {
 }
 
 impl BladePipelines {
-    fn new(gpu: &gpu::Context, surface_info: gpu::SurfaceInfo, path_sample_count: u32) -> Self {
+    pub(super) fn new(gpu: &gpu::Context, surface_info: gpu::SurfaceInfo, path_sample_count: u32) -> Self {
         use gpu::ShaderData as _;
 
         log::info!(
@@ -303,7 +307,7 @@ impl BladePipelines {
         }
     }
 
-    fn destroy(&mut self, gpu: &gpu::Context) {
+    pub(super) fn destroy(&mut self, gpu: &gpu::Context) {
         gpu.destroy_render_pipeline(&mut self.quads);
         gpu.destroy_render_pipeline(&mut self.shadows);
         gpu.destroy_render_pipeline(&mut self.path_rasterization);
@@ -340,6 +344,8 @@ pub struct BladeRenderer {
     path_intermediate_texture_view: gpu::TextureView,
     path_intermediate_msaa_texture: Option<gpu::Texture>,
     path_intermediate_msaa_texture_view: Option<gpu::TextureView>,
+    #[cfg(target_os = "linux")]
+    retained_surfaces: Vec<super::LinuxSurface>,
     rendering_parameters: RenderingParameters,
 }
 
@@ -426,6 +432,8 @@ impl BladeRenderer {
             path_intermediate_texture_view,
             path_intermediate_msaa_texture,
             path_intermediate_msaa_texture_view,
+            #[cfg(target_os = "linux")]
+            retained_surfaces: Vec::new(),
             rendering_parameters,
         })
     }
@@ -550,6 +558,11 @@ impl BladeRenderer {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn gpu_device(&self) -> super::LinuxGpuDevice {
+        super::LinuxGpuDevice::from_arc(Arc::clone(&self.gpu))
+    }
+
     #[cfg(target_os = "macos")]
     pub fn layer(&self) -> metal::MetalLayer {
         unsafe { foreign_types::ForeignType::from_ptr(self.layer_ptr()) }
@@ -623,6 +636,8 @@ impl BladeRenderer {
 
     pub fn destroy(&mut self) {
         self.wait_for_gpu();
+        #[cfg(target_os = "linux")]
+        self.retained_surfaces.clear();
         self.atlas.destroy();
         self.gpu.destroy_sampler(self.atlas_sampler);
         self.instance_belt.destroy(&self.gpu);
@@ -643,6 +658,30 @@ impl BladeRenderer {
     pub fn draw(&mut self, scene: &Scene) {
         self.command_encoder.start();
         self.atlas.before_frame(&mut self.command_encoder);
+        #[cfg(target_os = "linux")]
+        let pending_surfaces = {
+            let mut unique: Vec<super::LinuxSurface> = Vec::new();
+            let mut any_needs_upload = false;
+            for surface in &scene.surfaces {
+                let id = surface.image_buffer.ptr_id();
+                if !unique.iter().any(|existing| existing.ptr_id() == id) {
+                    surface
+                        .image_buffer
+                        .ensure_initialized(&mut self.command_encoder);
+                    if surface.image_buffer.needs_upload() {
+                        any_needs_upload = true;
+                    }
+                    unique.push(surface.image_buffer.clone());
+                }
+            }
+            if any_needs_upload {
+                let mut transfers = self.command_encoder.transfer("upload video surfaces");
+                for surface in &unique {
+                    surface.record_upload_if_needed(&mut transfers);
+                }
+            }
+            unique
+        };
 
         let frame = {
             profiling::scope!("acquire frame");
@@ -817,11 +856,35 @@ impl BladeRenderer {
                     let mut _encoder = pass.with(&self.pipelines.surfaces);
 
                     for surface in surfaces {
-                        #[cfg(not(target_os = "macos"))]
+                        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
                         {
                             let _ = surface;
                             continue;
                         };
+
+                        #[cfg(target_os = "linux")]
+                        {
+                            _encoder.bind(
+                                0,
+                                &ShaderSurfacesData {
+                                    globals,
+                                    surface_locals: SurfaceParams {
+                                        bounds: surface.bounds.into(),
+                                        content_mask: surface.content_mask.bounds.into(),
+                                        color_space: surface.image_buffer.color_space(),
+                                        is_full_range: u32::from(
+                                            surface.image_buffer.is_full_range(),
+                                        ),
+                                        pad0: 0,
+                                        pad1: 0,
+                                    },
+                                    t_y: surface.image_buffer.y_view(),
+                                    t_cb_cr: surface.image_buffer.uv_view(),
+                                    s_surface: self.atlas_sampler,
+                                },
+                            );
+                            _encoder.draw(0, 4, 0, 1);
+                        }
 
                         #[cfg(target_os = "macos")]
                         {
@@ -891,6 +954,10 @@ impl BladeRenderer {
                                     surface_locals: SurfaceParams {
                                         bounds: surface.bounds.into(),
                                         content_mask: surface.content_mask.bounds.into(),
+                                        color_space: 1,
+                                        is_full_range: 1,
+                                        pad0: 0,
+                                        pad1: 0,
                                     },
                                     t_y,
                                     t_cb_cr,
@@ -915,7 +982,50 @@ impl BladeRenderer {
 
         self.wait_for_gpu();
         self.last_sync_point = Some(sync_point);
+        #[cfg(target_os = "linux")]
+        {
+            self.retained_surfaces = pending_surfaces;
+        }
     }
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn draw_single_linux_surface(
+    pass: &mut gpu::RenderCommandEncoder,
+    pipelines: &BladePipelines,
+    sampler: gpu::Sampler,
+    surface: &super::LinuxSurface,
+    viewport_w: f32,
+    viewport_h: f32,
+) {
+    let globals = GlobalParams {
+        viewport_size: [viewport_w, viewport_h],
+        premultiplied_alpha: 1,
+        pad: 0,
+    };
+    let bounds = PodBounds {
+        origin: [0.0, 0.0],
+        size: [viewport_w, viewport_h],
+    };
+    let mut encoder = pass.with(&pipelines.surfaces);
+    encoder.bind(
+        0,
+        &ShaderSurfacesData {
+            globals,
+            surface_locals: SurfaceParams {
+                bounds,
+                content_mask: bounds,
+                color_space: surface.color_space(),
+                is_full_range: u32::from(surface.is_full_range()),
+                pad0: 0,
+                pad1: 0,
+            },
+            t_y: surface.y_view(),
+            t_cb_cr: surface.uv_view(),
+            s_surface: sampler,
+        },
+    );
+    encoder.draw(0, 4, 0, 1);
 }
 
 fn create_path_intermediate_texture(

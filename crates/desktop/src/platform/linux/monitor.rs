@@ -7,7 +7,7 @@ use anyhow::{Result, anyhow};
 use remoters_core::session::{CursorShape, CursorUpdate};
 use xcap::Monitor;
 
-use crate::platform::VideoFrame;
+use crate::platform::{VideoFrame, linux_video_layer::LinuxVideoSurface};
 
 static WAYLAND_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static LATEST_WAYLAND_CURSOR: Mutex<Option<CursorUpdate>> = Mutex::new(None);
@@ -28,7 +28,15 @@ pub fn clear_wayland_cursor() {
 
 pub fn make_video_frame(surface: Arc<gpui::RenderImage>, width: u32, height: u32) -> VideoFrame {
     VideoFrame {
-        surface,
+        surface: LinuxVideoSurface::Software(surface),
+        width,
+        height,
+    }
+}
+
+pub fn make_gpu_video_frame(surface: gpui::LinuxSurface, width: u32, height: u32) -> VideoFrame {
+    VideoFrame {
+        surface: LinuxVideoSurface::Gpu(surface),
         width,
         height,
     }

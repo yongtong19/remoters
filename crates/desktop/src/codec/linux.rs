@@ -3,6 +3,10 @@
 #[cfg(target_os = "linux")]
 mod capture;
 #[cfg(target_os = "linux")]
+mod cuvid_decoder;
+#[cfg(any(target_os = "linux", test))]
+mod cuvid_ffi;
+#[cfg(target_os = "linux")]
 mod decoder;
 #[cfg(target_os = "linux")]
 mod encoder;

@@ -34,6 +34,9 @@ pub mod macos_video_layer;
 #[cfg(any(target_os = "windows", test))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub mod windows_video_layer;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod linux_video_layer;
 
 pub fn request_host_permissions(view_only: bool) -> Result<()> {
     #[cfg(target_os = "macos")]
@@ -383,7 +386,7 @@ pub struct VideoFrame {
     #[cfg(target_os = "macos")]
     pub surface: screencapturekit::cv::CVPixelBuffer,
     #[cfg(target_os = "linux")]
-    pub surface: std::sync::Arc<gpui::RenderImage>,
+    pub surface: linux_video_layer::LinuxVideoSurface,
     pub width: u32,
     pub height: u32,
 }

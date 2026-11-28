@@ -495,3 +495,253 @@ fn linux_direct_nvenc_encodes_live_frames_when_gpu_available() {
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_zero_copy_nvdec_decodes_and_renders_h264_hevc_and_av1_on_gpu() {
+    use remoters_core::video::{Format, ReceivedFrame};
+
+    use crate::platform::linux_video_layer::LinuxDecodePath;
+
+    let Ok(gpu) = gpui::LinuxGpuDevice::new_headless() else {
+        eprintln!("Skipping Linux zero-copy GPU test: headless Vulkan device unavailable");
+        return;
+    };
+    if gpu.is_software_emulated() {
+        eprintln!(
+            "Skipping Linux zero-copy GPU test on software adapter '{}'",
+            gpu.device_name()
+        );
+        return;
+    }
+
+    let make_bgr0_frame = |w: u32, h: u32, b: u8, g: u8, r: u8| -> Vec<u8> {
+        let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
+        for px in buf.chunks_exact_mut(4) {
+            px[0] = b;
+            px[1] = g;
+            px[2] = r;
+            px[3] = 255;
+        }
+        buf
+    };
+
+    for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+        if !super::nvenc::probe_direct_nvenc(codec)
+            || !super::cuvid_decoder::probe_direct_cuvid(codec)
+        {
+            continue;
+        }
+        let mut enc =
+            super::nvenc::DirectNvencEncoder::new(codec, 640, 360, 60, 10_000_000, "bgr0")
+                .expect("direct NVENC init should succeed");
+        let mut dec = super::Decoder::with_gpu_and_format(
+            Some(gpu.clone()),
+            Format {
+                codec,
+                width: 640,
+                height: 360,
+                frames_per_second: 60,
+                hdr: false,
+            },
+        );
+
+        // Vivid orange-gold BGR0 (B=40, G=180, R=220) exercises both Y and Cb/Cr planes.
+        let src = make_bgr0_frame(640, 360, 40, 180, 220);
+        let mut decoded_frame = None;
+        for seq in 0..4u64 {
+            let encoded = enc
+                .encode_frame(&src, seq == 0)
+                .expect("NVENC frame encode should succeed");
+            let rf = ReceivedFrame {
+                codec,
+                rtp_timestamp: seq * 1500,
+                host_latency_us: 0,
+                rfi_recovery: false,
+                bytes: encoded.into(),
+            };
+            if let Some(frame) = dec.decode(&rf).expect("zero-copy decode should succeed") {
+                decoded_frame = Some(frame);
+            }
+        }
+        let frame = decoded_frame.unwrap_or_else(|| {
+            panic!("{codec:?} zero-copy NVDEC produced no output frame");
+        });
+        assert_eq!(dec.active_path(), LinuxDecodePath::ZeroCopyCuvid);
+        assert_eq!((frame.width, frame.height), (640, 360));
+        assert!(frame.surface.is_zero_copy(), "{codec:?} must use GPU surface");
+        assert!(
+            frame.surface.as_bytes(0).is_none(),
+            "{codec:?} zero-copy surface must never expose CPU pixel readback"
+        );
+        assert!(frame.surface.software_image().is_none());
+
+        let gpu_surface = frame
+            .surface
+            .gpu_surface()
+            .expect("expected gpui::LinuxSurface");
+        let rendered = gpu
+            .render_surface_offscreen_rgba(gpu_surface, 640, 360)
+            .expect("Vulkan Blade fs_surface render should succeed");
+        assert_eq!(rendered.len(), 640 * 360 * 4);
+        let center = (180 * 640 + 320) * 4;
+        let (r, g, b, a) = (
+            rendered[center],
+            rendered[center + 1],
+            rendered[center + 2],
+            rendered[center + 3],
+        );
+        eprintln!(
+            "Zero-copy {codec:?} on '{}': rendered center RGBA=({r}, {g}, {b}, {a})",
+            gpu.device_name()
+        );
+        assert!(
+            r >= 175 && g >= 135 && b <= 90 && a == 255,
+            "{codec:?} rendered color mismatch (expected ~220,180,40,255, got {r},{g},{b},{a})"
+        );
+    }
+
+    // Verify dynamic resolution switch (640x360 -> 1280x720) and zero FD leaks across cycles.
+    if super::nvenc::probe_direct_nvenc(Codec::H264)
+        && super::cuvid_decoder::probe_direct_cuvid(Codec::H264)
+    {
+        let count_open_fds = || -> usize {
+            std::fs::read_dir("/proc/self/fd")
+                .map(|entries| entries.count())
+                .unwrap_or(0)
+        };
+
+        let run_cycle = |gpu: &gpui::LinuxGpuDevice| {
+            let mut dec = super::Decoder::with_gpu_and_format(
+                Some(gpu.clone()),
+                Format {
+                    codec: Codec::H264,
+                    width: 640,
+                    height: 360,
+                    frames_per_second: 60,
+                    hdr: false,
+                },
+            );
+            let mut enc_small =
+                super::nvenc::DirectNvencEncoder::new(Codec::H264, 640, 360, 60, 8_000_000, "bgr0")
+                    .expect("small NVENC init");
+            let small_src = make_bgr0_frame(640, 360, 210, 80, 40);
+            let mut small_out = None;
+            for seq in 0..3u64 {
+                let bytes = enc_small.encode_frame(&small_src, seq == 0).unwrap();
+                if let Some(frame) = dec
+                    .decode(&ReceivedFrame {
+                        codec: Codec::H264,
+                        rtp_timestamp: seq * 1500,
+                        host_latency_us: 0,
+                        rfi_recovery: false,
+                        bytes: bytes.into(),
+                    })
+                    .unwrap()
+                {
+                    small_out = Some(frame);
+                }
+            }
+            let small = small_out.expect("expected 640x360 zero-copy frame");
+            assert_eq!((small.width, small.height), (640, 360));
+            assert!(small.surface.is_zero_copy());
+
+            // Mid-stream resolution switch to 1280x720 on the same Decoder instance.
+            dec.set_dimensions(1280, 720);
+            let mut enc_hd = super::nvenc::DirectNvencEncoder::new(
+                Codec::H264,
+                1280,
+                720,
+                60,
+                16_000_000,
+                "bgr0",
+            )
+            .expect("HD NVENC init");
+            let hd_src = make_bgr0_frame(1280, 720, 50, 210, 60);
+            let mut hd_out = None;
+            for seq in 3..6u64 {
+                let bytes = enc_hd.encode_frame(&hd_src, seq == 3).unwrap();
+                if let Some(frame) = dec
+                    .decode(&ReceivedFrame {
+                        codec: Codec::H264,
+                        rtp_timestamp: seq * 1500,
+                        host_latency_us: 0,
+                        rfi_recovery: false,
+                        bytes: bytes.into(),
+                    })
+                    .unwrap()
+                {
+                    hd_out = Some(frame);
+                }
+            }
+            let hd = hd_out.expect("expected 1280x720 zero-copy frame after resize");
+            assert_eq!((hd.width, hd.height), (1280, 720));
+            assert!(hd.surface.is_zero_copy());
+            let rgba = gpu
+                .render_surface_offscreen_rgba(hd.surface.gpu_surface().unwrap(), 1280, 720)
+                .expect("offscreen render after resize");
+            let center = (360 * 1280 + 640) * 4;
+            assert!(
+                rgba[center + 1] >= 165 && rgba[center] <= 105 && rgba[center + 2] <= 105,
+                "resized green frame mismatch: got {:?}",
+                &rgba[center..center + 4]
+            );
+        };
+
+        // Warm-up cycle so one-time driver FDs are already open.
+        run_cycle(&gpu);
+        let fds_before = count_open_fds();
+        for _ in 0..3 {
+            run_cycle(&gpu);
+        }
+        let fds_after = count_open_fds();
+        assert_eq!(
+            fds_before, fds_after,
+            "Vulkan/CUDA OPAQUE_FD leak detected across decode/resize cycles ({fds_before} -> {fds_after})"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_decoder_falls_back_to_ffmpeg_when_gpu_context_is_absent() {
+    use remoters_core::video::{Format, ReceivedFrame};
+
+    use crate::platform::linux_video_layer::LinuxDecodePath;
+
+    if !super::nvenc::probe_direct_nvenc(Codec::H264) {
+        return;
+    }
+    let mut enc =
+        super::nvenc::DirectNvencEncoder::new(Codec::H264, 640, 360, 60, 8_000_000, "bgr0")
+            .expect("NVENC init");
+    let mut dec = super::Decoder::with_format(Format {
+        codec: Codec::H264,
+        width: 640,
+        height: 360,
+        frames_per_second: 60,
+        hdr: false,
+    });
+    let src = vec![0x60u8; 640 * 360 * 4];
+    let mut output = None;
+    for seq in 0..24u64 {
+        let bytes = enc.encode_frame(&src, seq == 0).unwrap();
+        if let Some(frame) = dec
+            .decode(&ReceivedFrame {
+                codec: Codec::H264,
+                rtp_timestamp: seq * 1500,
+                host_latency_us: 0,
+                rfi_recovery: false,
+                bytes: bytes.into(),
+            })
+            .expect("ffmpeg fallback decode should succeed")
+        {
+            output = Some(frame);
+            break;
+        }
+    }
+    let frame = output.expect("expected ffmpeg fallback frame");
+    assert_eq!(dec.active_path(), LinuxDecodePath::FfmpegFallback);
+    assert!(!frame.surface.is_zero_copy());
+    assert!(frame.surface.as_bytes(0).is_some());
+}

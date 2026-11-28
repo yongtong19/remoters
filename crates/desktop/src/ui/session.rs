@@ -363,13 +363,27 @@ impl Desktop {
                                 }
                                 #[cfg(target_os = "linux")]
                                 {
-                                    let _ = window.paint_image(
-                                        Bounds::new(origin, fitted),
-                                        gpui::Corners::default(),
-                                        surface,
-                                        0,
-                                        false,
-                                    );
+                                    match surface {
+                                        crate::platform::linux_video_layer::LinuxVideoSurface::Gpu(
+                                            gpu_surface,
+                                        ) => {
+                                            window.paint_surface(
+                                                Bounds::new(origin, fitted),
+                                                gpu_surface,
+                                            );
+                                        }
+                                        crate::platform::linux_video_layer::LinuxVideoSurface::Software(
+                                            image,
+                                        ) => {
+                                            let _ = window.paint_image(
+                                                Bounds::new(origin, fitted),
+                                                gpui::Corners::default(),
+                                                image,
+                                                0,
+                                                false,
+                                            );
+                                        }
+                                    }
                                 }
                             }
                             if let Some((image, width, height, hotspot_x, hotspot_y, pos)) =
@@ -579,7 +593,7 @@ pub(super) fn sync_linux_video_atlas(viewer: Option<&crate::Viewer>, window: &mu
 
     let current = viewer
         .and_then(|v| v.frame.as_ref())
-        .map(|frame| frame.surface.clone());
+        .and_then(|frame| frame.surface.software_image().cloned());
 
     ACTIVE_IMAGE.with(|cell| {
         let mut slot = cell.borrow_mut();

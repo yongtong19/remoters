@@ -74,6 +74,11 @@ pub use keystroke::*;
 
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) use linux::*;
+#[cfg(all(target_os = "linux", any(feature = "x11", feature = "wayland")))]
+pub use blade::{
+    LINUX_SURFACE_COLOR_SPACE_BT601, LINUX_SURFACE_COLOR_SPACE_BT709,
+    LINUX_SURFACE_COLOR_SPACE_BT2020, LinuxGpuDevice, LinuxSurface,
+};
 #[cfg(target_os = "macos")]
 pub(crate) use mac::*;
 pub use semantic_version::SemanticVersion;
@@ -555,6 +560,11 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     #[cfg(target_os = "windows")]
     fn d3d11_device(&self) -> Option<crate::ID3D11Device> {
+        None
+    }
+
+    #[cfg(all(target_os = "linux", any(feature = "x11", feature = "wayland")))]
+    fn linux_gpu_device(&self) -> Option<crate::LinuxGpuDevice> {
         None
     }
 

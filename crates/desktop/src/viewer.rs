@@ -851,6 +851,8 @@ impl Connection {
         let device = _window
             .d3d11_device()
             .ok_or_else(|| anyhow::anyhow!("The window has no Direct3D video device."))?;
+        #[cfg(target_os = "linux")]
+        let linux_gpu = _window.linux_gpu_device();
         let (sink, mut commands) = command_channel();
         let gamepad_sink = sink.clone();
         let (events, receiver) = channel();
@@ -921,6 +923,8 @@ impl Connection {
                                     worker_frame_pacing,
                                     #[cfg(target_os = "windows")]
                                     device,
+                                    #[cfg(target_os = "linux")]
+                                    linux_gpu,
                                 ) => result,
                             };
                             drop(_gamepad_reader);
@@ -1062,6 +1066,7 @@ async fn run(
     audio_muted: Arc<AtomicBool>,
     frame_pacing: Arc<AtomicU8>,
     #[cfg(target_os = "windows")] device: gpui::ID3D11Device,
+    #[cfg(target_os = "linux")] linux_gpu: Option<gpui::LinuxGpuDevice>,
 ) -> Result<()> {
     let format = session.format();
     telemetry.set_format(format);
@@ -1106,7 +1111,7 @@ async fn run(
                 #[cfg(target_os = "windows")]
                 let mut decoder = Decoder::with_format(device, format);
                 #[cfg(target_os = "linux")]
-                let mut decoder = Decoder::with_format(format);
+                let mut decoder = Decoder::with_gpu_and_format(linux_gpu, format);
 
                 let publish_decoded = |decoded: VideoFrame,
                                        received_at: Instant,

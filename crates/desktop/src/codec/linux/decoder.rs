@@ -1,4 +1,5 @@
-//! Linux video decoder and GPUI `Surface` wrapper (CUVID / software FFmpeg).
+//! Linux video decoder: true zero-copy NVDEC (CUVID) -> Vulkan `LinuxSurface` primary path
+//! with automatic fallback to FFmpeg (`cuvid` / software) -> `gpui::RenderImage`.
 
 use std::{
     io::{Read, Write},
@@ -11,7 +12,10 @@ use std::{
 use anyhow::{Context, Result, anyhow, ensure};
 use remoters_core::video::{Codec, Format, ReceivedFrame};
 
+use crate::platform::linux_video_layer::{self, LinuxDecodePath};
+
 use super::{
+    cuvid_decoder::CuvidZeroCopyDecoder,
     ffmpeg_args::{LinuxDecodeBackend, build_decoder_args_for, spawn_ffmpeg},
     ivf::{ivf_file_header, ivf_frame_header},
 };
@@ -201,6 +205,9 @@ impl Drop for DecoderProcess {
 pub struct Decoder {
     width: u32,
     height: u32,
+    gpu: Option<gpui::LinuxGpuDevice>,
+    cuvid: Option<CuvidZeroCopyDecoder>,
+    zero_copy_failed: bool,
     process: Option<DecoderProcess>,
 }
 
@@ -210,11 +217,29 @@ impl Decoder {
         Self::default()
     }
 
+    #[allow(dead_code)]
     pub fn with_format(format: Format) -> Self {
+        Self::with_gpu_and_format(None, format)
+    }
+
+    pub fn with_gpu_and_format(gpu: Option<gpui::LinuxGpuDevice>, format: Format) -> Self {
         Self {
             width: u32::from(format.width),
             height: u32::from(format.height),
+            gpu,
+            cuvid: None,
+            zero_copy_failed: false,
             process: None,
+        }
+    }
+
+    /// Returns which decode/presentation path is currently active.
+    #[allow(dead_code)]
+    pub fn active_path(&self) -> LinuxDecodePath {
+        if self.cuvid.is_some() {
+            LinuxDecodePath::ZeroCopyCuvid
+        } else {
+            LinuxDecodePath::FfmpegFallback
         }
     }
 
@@ -227,6 +252,69 @@ impl Decoder {
         }
     }
 
+    fn try_decode_zero_copy(
+        &mut self,
+        frame: &ReceivedFrame,
+    ) -> Option<Result<Option<crate::platform::VideoFrame>>> {
+        if self.zero_copy_failed || !linux_video_layer::env_enabled() {
+            self.cuvid = None;
+            return None;
+        }
+        let gpu = self.gpu.as_ref()?;
+        if gpu.is_software_emulated() {
+            self.zero_copy_failed = true;
+            return None;
+        }
+        let needs_new_cuvid = self
+            .cuvid
+            .as_ref()
+            .is_none_or(|dec| dec.codec() != frame.codec);
+        if needs_new_cuvid {
+            self.cuvid = None;
+            match CuvidZeroCopyDecoder::new(frame.codec, gpu.clone()) {
+                Ok(dec) => {
+                    self.process = None;
+                    crate::debug::record_event(
+                        "linux_zero_copy",
+                        format!(
+                            "initialized direct NVDEC/CUVID -> Vulkan zero-copy decoder ({:?}) on {}",
+                            frame.codec,
+                            gpu.device_name()
+                        ),
+                    );
+                    self.cuvid = Some(dec);
+                }
+                Err(err) => {
+                    crate::debug::record_event(
+                        "linux_zero_copy",
+                        format!(
+                            "direct NVDEC/CUVID zero-copy unavailable ({:?}), falling back to ffmpeg: {err:#}",
+                            frame.codec
+                        ),
+                    );
+                    self.zero_copy_failed = true;
+                    return None;
+                }
+            }
+        }
+        let dec = self.cuvid.as_mut().unwrap();
+        match dec.decode_packet(&frame.bytes) {
+            Ok(decoded) => Some(Ok(decoded)),
+            Err(err) => {
+                crate::debug::record_event(
+                    "linux_zero_copy",
+                    format!(
+                        "direct NVDEC/CUVID runtime error ({:?}), falling back to ffmpeg: {err:#}",
+                        frame.codec
+                    ),
+                );
+                self.cuvid = None;
+                self.zero_copy_failed = true;
+                None
+            }
+        }
+    }
+
     pub fn decode(&mut self, frame: &ReceivedFrame) -> Result<Option<crate::platform::VideoFrame>> {
         if frame.bytes.is_empty() {
             return Ok(None);
@@ -235,6 +323,9 @@ impl Decoder {
             self.width >= 2 && self.height >= 2,
             "Linux video decoder requires negotiated stream dimensions."
         );
+        if let Some(result) = self.try_decode_zero_copy(frame) {
+            return result;
+        }
         let needs_restart = self.process.as_ref().is_none_or(|proc_state| {
             proc_state.codec != frame.codec
                 || proc_state.width != self.width

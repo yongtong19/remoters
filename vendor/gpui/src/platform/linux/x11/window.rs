@@ -1667,4 +1667,9 @@ impl PlatformWindow for X11Window {
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.0.state.borrow().renderer.gpu_specs().into()
     }
+
+    #[cfg(target_os = "linux")]
+    fn linux_gpu_device(&self) -> Option<crate::LinuxGpuDevice> {
+        Some(self.0.state.borrow().renderer.gpu_device())
+    }
 }

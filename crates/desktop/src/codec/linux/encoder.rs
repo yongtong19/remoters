@@ -31,7 +31,7 @@ use super::{
 
 const NO_RFI_REQUEST: u64 = u64::MAX;
 
-struct RfiSharedState {
+pub(super) struct RfiSharedState {
     last_good_seq: Arc<AtomicU64>,
     supports_rfi: Arc<AtomicBool>,
 }

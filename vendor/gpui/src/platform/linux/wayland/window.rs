@@ -1097,6 +1097,11 @@ impl PlatformWindow for WaylandWindow {
     fn gpu_specs(&self) -> Option<GpuSpecs> {
         self.borrow().renderer.gpu_specs().into()
     }
+
+    #[cfg(target_os = "linux")]
+    fn linux_gpu_device(&self) -> Option<crate::LinuxGpuDevice> {
+        Some(self.borrow().renderer.gpu_device())
+    }
 }
 
 fn update_window(mut state: RefMut<WaylandWindowState>) {

@@ -3219,6 +3219,25 @@ impl Window {
         });
     }
 
+    /// Returns a handle to the Vulkan/Blade GPU context that renders this Linux window.
+    #[cfg(all(target_os = "linux", any(feature = "x11", feature = "wayland")))]
+    pub fn linux_gpu_device(&self) -> Option<crate::LinuxGpuDevice> {
+        self.platform_window.linux_gpu_device()
+    }
+
+    /// Paint a zero-copy GPU NV12 surface allocated on this window's Blade GPU device.
+    #[cfg(all(target_os = "linux", any(feature = "x11", feature = "wayland")))]
+    pub fn paint_surface(&mut self, bounds: Bounds<Pixels>, image_buffer: crate::LinuxSurface) {
+        self.invalidator.debug_assert_paint();
+        let scale = self.scale_factor();
+        self.next_frame.scene.insert_primitive(crate::PaintSurface {
+            order: 0,
+            bounds: bounds.scale(scale),
+            content_mask: self.content_mask().scale(scale),
+            image_buffer,
+        });
+    }
+
     /// Removes an image from the sprite atlas.
     pub fn drop_image(&mut self, data: Arc<RenderImage>) -> Result<()> {
         for frame_index in 0..data.frame_count() {

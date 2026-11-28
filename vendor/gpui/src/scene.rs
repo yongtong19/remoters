@@ -662,6 +662,8 @@ pub(crate) struct PaintSurface {
     pub image_buffer: core_video::pixel_buffer::CVPixelBuffer,
     #[cfg(target_os = "windows")]
     pub image_buffer: crate::ID3D11Texture2D,
+    #[cfg(all(target_os = "linux", any(feature = "x11", feature = "wayland")))]
+    pub image_buffer: crate::LinuxSurface,
 }
 
 impl From<PaintSurface> for Primitive {
