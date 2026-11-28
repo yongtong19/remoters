@@ -1,0 +1,12 @@
+# Offline SVG -> PNG rasterizer used by scripts/generate-icons.py.
+# Standalone (not a workspace member) so it never affects the app build.
+[package]
+name = "remoters-icon-render"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+resvg = { version = "=0.45.1", default-features = false, features = ["text", "system-fonts"] }
+
+[workspace]
