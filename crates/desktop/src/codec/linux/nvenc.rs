@@ -230,6 +230,15 @@ fn nvenc_err(rt: &NvencRuntime, encoder: *mut c_void, op: &str, status: u32) -> 
     }
 }
 
+#[cfg(target_os = "linux")]
+const fn to_nv_codec(codec: Codec) -> NvCodec {
+    match codec {
+        Codec::H264 => NvCodec::H264,
+        Codec::Hevc => NvCodec::Hevc,
+        Codec::Av1 => NvCodec::Av1,
+    }
+}
+
 /// Probes whether direct NVENC hardware encoding is available for `codec` (8-bit SDR).
 #[cfg(target_os = "linux")]
 pub fn probe_direct_nvenc(codec: Codec) -> bool {
@@ -293,7 +302,7 @@ fn probe_direct_nvenc_uncached(codec: Codec) -> bool {
 
 #[cfg(target_os = "linux")]
 fn codec_and_rgb_supported(rt: &NvencRuntime, encoder: *mut c_void, codec: Codec) -> Result<bool> {
-    let target = codec_guid(codec);
+    let target = codec_guid(to_nv_codec(codec));
     let get_count = rt
         .nvenc
         .nv_enc_get_encode_guid_count
@@ -378,17 +387,56 @@ fn query_encode_cap(
     if st == NV_ENC_SUCCESS { val } else { 0 }
 }
 
+/// Encoded frame payload and Reference Frame Invalidation metadata produced by
+/// `DirectNvencEncoder`.
+#[cfg(target_os = "linux")]
+pub struct NvencEncodedFrame {
+    pub bytes: Vec<u8>,
+    pub rfi_recovery: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct NvencSlot {
+    dev_ptr: u64,
+    dev_pitch: usize,
+    registered_resource: *mut c_void,
+    bitstream_buffer: *mut c_void,
+}
+
+#[cfg(target_os = "linux")]
+impl NvencSlot {
+    fn destroy(&mut self, rt: &NvencRuntime, encoder: *mut c_void, defer_cuda_free: bool) {
+        if !self.registered_resource.is_null()
+            && !encoder.is_null()
+            && let Some(unreg) = rt.nvenc.nv_enc_unregister_resource
+        {
+            let _ = unsafe { unreg(encoder, self.registered_resource) };
+            self.registered_resource = ptr::null_mut();
+        }
+        if !self.bitstream_buffer.is_null()
+            && !encoder.is_null()
+            && let Some(destroy_bs) = rt.nvenc.nv_enc_destroy_bitstream_buffer
+        {
+            let _ = unsafe { destroy_bs(encoder, self.bitstream_buffer) };
+            self.bitstream_buffer = ptr::null_mut();
+        }
+        if !defer_cuda_free && self.dev_ptr != 0 {
+            let _ = unsafe { (rt.cuda.cu_mem_free_v2)(self.dev_ptr) };
+            self.dev_ptr = 0;
+        }
+    }
+}
+
 /// Direct NVIDIA NVENC hardware encoder operating on a CUDA context with
-/// pitched GPU VRAM upload (`NV_ENC_BUFFER_FORMAT_ARGB` / `ABGR`).
+/// double-buffered pitched GPU VRAM upload (`NV_ENC_BUFFER_FORMAT_ARGB` / `ABGR`)
+/// and Reference Frame Invalidation (`nvEncInvalidateRefFrames`).
 #[cfg(target_os = "linux")]
 pub struct DirectNvencEncoder {
     rt: &'static NvencRuntime,
     cu_ctx: *mut c_void,
     encoder: *mut c_void,
-    dev_ptr: u64,
-    dev_pitch: usize,
-    registered_resource: *mut c_void,
-    bitstream_buffer: *mut c_void,
+    slots: Vec<NvencSlot>,
+    next_slot: usize,
     encode_config: Box<NvEncConfig>,
     init_params: NvEncInitializeParams,
     codec: Codec,
@@ -400,6 +448,10 @@ pub struct DirectNvencEncoder {
     swap_rb_on_upload: bool,
     scratch_rb: Vec<u8>,
     frame_idx: u32,
+    rfi_tracker: RfiTracker,
+    rfi_supported: bool,
+    next_rfi_seq: u64,
+    next_frame_is_rfi_recovery: bool,
 }
 
 #[cfg(target_os = "linux")]
@@ -483,7 +535,8 @@ impl DirectNvencEncoder {
         input_pix_fmt: &'static str,
         desired_fmt: u32,
     ) -> Result<Self> {
-        let encode_guid = codec_guid(codec);
+        let nv_codec = to_nv_codec(codec);
+        let encode_guid = codec_guid(nv_codec);
         let supported_formats = query_input_formats(rt, encoder, encode_guid)?;
         let (nv_buffer_format, swap_rb_on_upload) = if supported_formats.contains(&desired_fmt) {
             (desired_fmt, false)
@@ -519,86 +572,176 @@ impl DirectNvencEncoder {
             return Err(nvenc_err(rt, encoder, "GetEncodePresetConfigEx", st));
         }
 
-        let supports_ir =
+        let caps_ir =
             query_encode_cap(rt, encoder, encode_guid, NV_ENC_CAPS_SUPPORT_INTRA_REFRESH) > 0;
+        let caps_rfi = query_encode_cap(
+            rt,
+            encoder,
+            encode_guid,
+            NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION,
+        ) > 0
+            && rt.nvenc.nv_enc_invalidate_ref_frames.is_some();
+        let caps_multi_ref = query_encode_cap(
+            rt,
+            encoder,
+            encode_guid,
+            NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES,
+        ) > 0;
 
-        let mut encode_config = Box::new(preset_cfg.preset_cfg);
-        configure_ultra_low_latency(&mut encode_config, codec, fps, bitrate_bps, supports_ir);
+        let intra_refresh = NvencIntraRefreshConfig::resolve(
+            env_nvenc_intra_refresh(),
+            caps_ir,
+            u32::from(fps.max(1)),
+        );
+        let initial_rfi = NvencRfiConfig::resolve_for_codec(
+            env_nvenc_rfi(),
+            caps_rfi,
+            nv_codec,
+            NVENC_RFI_MAX_REF_FRAMES,
+        );
+        let rfi_plan = nvenc_rfi_init_plan(initial_rfi);
 
-        let mut init_params: NvEncInitializeParams = unsafe { std::mem::zeroed() };
-        init_params.version = NV_ENC_INITIALIZE_PARAMS_VER;
-        init_params.encode_guid = encode_guid;
-        init_params.preset_guid = NV_ENC_PRESET_P1_GUID;
-        init_params.encode_width = width;
-        init_params.encode_height = height;
-        init_params.dar_width = width;
-        init_params.dar_height = height;
-        init_params.frame_rate_num = u32::from(fps.max(1));
-        init_params.frame_rate_den = 1;
-        init_params.enable_encode_async = 0;
-        init_params.enable_ptd = 1;
-        init_params.encode_config = encode_config.as_mut();
-        init_params.max_encode_width = width;
-        init_params.max_encode_height = height;
-        init_params.tuning_info = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+        let mut chosen: Option<(NvencRfiConfig, Box<NvEncConfig>, NvEncInitializeParams)> = None;
+        let mut last_status = NV_ENC_SUCCESS;
+        for (idx, rfi_cfg) in rfi_plan.iter().copied().enumerate() {
+            let mut encode_config = Box::new(preset_cfg.preset_cfg);
+            configure_ultra_low_latency(
+                &mut encode_config,
+                nv_codec,
+                fps,
+                bitrate_bps,
+                intra_refresh,
+                rfi_cfg,
+            );
 
-        let st =
-            unsafe { (rt.nvenc.nv_enc_initialize_encoder.unwrap())(encoder, &mut init_params) };
-        if st != NV_ENC_SUCCESS {
-            return Err(nvenc_err(rt, encoder, "InitializeEncoder", st));
+            let mut init_params: NvEncInitializeParams = unsafe { std::mem::zeroed() };
+            init_params.version = NV_ENC_INITIALIZE_PARAMS_VER;
+            init_params.encode_guid = encode_guid;
+            init_params.preset_guid = NV_ENC_PRESET_P1_GUID;
+            init_params.encode_width = width;
+            init_params.encode_height = height;
+            init_params.dar_width = width;
+            init_params.dar_height = height;
+            init_params.frame_rate_num = u32::from(fps.max(1));
+            init_params.frame_rate_den = 1;
+            // Linux NVENC does not support Windows completion-event async encoding.
+            init_params.enable_encode_async = NVENC_LINUX_ENABLE_ENCODE_ASYNC;
+            init_params.enable_ptd = 1;
+            init_params.encode_config = encode_config.as_mut();
+            init_params.max_encode_width = width;
+            init_params.max_encode_height = height;
+            init_params.tuning_info = NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY;
+
+            let st =
+                unsafe { (rt.nvenc.nv_enc_initialize_encoder.unwrap())(encoder, &mut init_params) };
+            if st == NV_ENC_SUCCESS {
+                chosen = Some((rfi_cfg, encode_config, init_params));
+                break;
+            }
+            last_status = st;
+            if let Some(next_rfi) = rfi_plan.get(idx + 1) {
+                eprintln!(
+                    "Linux NVENC InitializeEncoder failed with rfi={}({}) (status={st}); \
+                     retrying rfi={}({})",
+                    rfi_cfg.enabled,
+                    rfi_cfg.max_ref_frames,
+                    next_rfi.enabled,
+                    next_rfi.max_ref_frames,
+                );
+            }
         }
+
+        let (rfi_cfg, encode_config, init_params) = match chosen {
+            Some(ok) => ok,
+            None => return Err(nvenc_err(rt, encoder, "InitializeEncoder", last_status)),
+        };
 
         let width_bytes = usize::try_from(width)? * 4;
         let height_usize = usize::try_from(height)?;
-        let mut dev_ptr = 0u64;
-        let mut dev_pitch = 0usize;
-        let rc = unsafe {
-            (rt.cuda.cu_mem_alloc_pitch_v2)(
-                &mut dev_ptr,
-                &mut dev_pitch,
-                width_bytes,
-                height_usize,
-                4,
-            )
-        };
-        ensure!(
-            rc == CU_SUCCESS && dev_ptr != 0,
-            "cuMemAllocPitch_v2 failed (rc={rc})."
-        );
-
-        let mut reg: NvEncRegisterResource = unsafe { std::mem::zeroed() };
-        reg.version = NV_ENC_REGISTER_RESOURCE_VER;
-        reg.resource_type = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
-        reg.width = width;
-        reg.height = height;
-        reg.pitch = u32::try_from(dev_pitch).context("CUDA pitch overflowed u32.")?;
-        reg.resource_to_register = dev_ptr as *mut c_void;
-        reg.buffer_format = nv_buffer_format;
-        reg.buffer_usage = NV_ENC_INPUT_IMAGE;
-
-        let st = unsafe { (rt.nvenc.nv_enc_register_resource.unwrap())(encoder, &mut reg) };
-        if st != NV_ENC_SUCCESS {
-            let _ = unsafe { (rt.cuda.cu_mem_free_v2)(dev_ptr) };
-            return Err(nvenc_err(rt, encoder, "RegisterResource", st));
-        }
-
-        let mut bs: NvEncCreateBitstreamBuffer = unsafe { std::mem::zeroed() };
-        bs.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
-        let st = unsafe { (rt.nvenc.nv_enc_create_bitstream_buffer.unwrap())(encoder, &mut bs) };
-        if st != NV_ENC_SUCCESS {
-            if let Some(unreg) = rt.nvenc.nv_enc_unregister_resource {
-                let _ = unsafe { unreg(encoder, reg.registered_resource) };
+        let mut slots = Vec::with_capacity(NVENC_RING_LEN);
+        for _ in 0..NVENC_RING_LEN {
+            let mut dev_ptr = 0u64;
+            let mut dev_pitch = 0usize;
+            let rc = unsafe {
+                (rt.cuda.cu_mem_alloc_pitch_v2)(
+                    &mut dev_ptr,
+                    &mut dev_pitch,
+                    width_bytes,
+                    height_usize,
+                    4,
+                )
+            };
+            if rc != CU_SUCCESS || dev_ptr == 0 {
+                for mut slot in slots {
+                    slot.destroy(rt, encoder, false);
+                }
+                bail!("cuMemAllocPitch_v2 failed (rc={rc}).");
             }
-            let _ = unsafe { (rt.cuda.cu_mem_free_v2)(dev_ptr) };
-            return Err(nvenc_err(rt, encoder, "CreateBitstreamBuffer", st));
+
+            let mut reg: NvEncRegisterResource = unsafe { std::mem::zeroed() };
+            reg.version = NV_ENC_REGISTER_RESOURCE_VER;
+            reg.resource_type = NV_ENC_INPUT_RESOURCE_TYPE_CUDADEVICEPTR;
+            reg.width = width;
+            reg.height = height;
+            reg.pitch = match u32::try_from(dev_pitch) {
+                Ok(p) => p,
+                Err(_) => {
+                    let _ = unsafe { (rt.cuda.cu_mem_free_v2)(dev_ptr) };
+                    for mut slot in slots {
+                        slot.destroy(rt, encoder, false);
+                    }
+                    bail!("CUDA pitch overflowed u32.");
+                }
+            };
+            reg.resource_to_register = dev_ptr as *mut c_void;
+            reg.buffer_format = nv_buffer_format;
+            reg.buffer_usage = NV_ENC_INPUT_IMAGE;
+
+            let st = unsafe { (rt.nvenc.nv_enc_register_resource.unwrap())(encoder, &mut reg) };
+            if st != NV_ENC_SUCCESS {
+                let _ = unsafe { (rt.cuda.cu_mem_free_v2)(dev_ptr) };
+                for mut slot in slots {
+                    slot.destroy(rt, encoder, false);
+                }
+                return Err(nvenc_err(rt, encoder, "RegisterResource", st));
+            }
+
+            let mut bs: NvEncCreateBitstreamBuffer = unsafe { std::mem::zeroed() };
+            bs.version = NV_ENC_CREATE_BITSTREAM_BUFFER_VER;
+            let st =
+                unsafe { (rt.nvenc.nv_enc_create_bitstream_buffer.unwrap())(encoder, &mut bs) };
+            if st != NV_ENC_SUCCESS {
+                if let Some(unreg) = rt.nvenc.nv_enc_unregister_resource {
+                    let _ = unsafe { unreg(encoder, reg.registered_resource) };
+                }
+                let _ = unsafe { (rt.cuda.cu_mem_free_v2)(dev_ptr) };
+                for mut slot in slots {
+                    slot.destroy(rt, encoder, false);
+                }
+                return Err(nvenc_err(rt, encoder, "CreateBitstreamBuffer", st));
+            }
+
+            slots.push(NvencSlot {
+                dev_ptr,
+                dev_pitch,
+                registered_resource: reg.registered_resource,
+                bitstream_buffer: bs.bitstream_buffer,
+            });
         }
 
         eprintln!(
             "Linux direct NVENC active: codec={codec:?} {width}x{height}@{fps} \
-             bitrate={}Mbps vbv={}KB fmt={input_pix_fmt} intra_refresh={supports_ir} \
-             driver_nvenc={}.{}",
+             bitrate={}Mbps vbv={}KB fmt={input_pix_fmt} ring={} async={} \
+             rfi={}({}) multi_ref={caps_multi_ref} ir={}({}/{}) driver_nvenc={}.{}",
             bitrate_bps / 1_000_000,
             encode_config.rc_params.vbv_buffer_size / 8_192,
+            slots.len(),
+            NVENC_LINUX_ENABLE_ENCODE_ASYNC,
+            rfi_cfg.enabled,
+            rfi_cfg.max_ref_frames,
+            intra_refresh.enabled,
+            intra_refresh.period,
+            intra_refresh.count,
             rt.driver_version.0,
             rt.driver_version.1,
         );
@@ -607,10 +750,8 @@ impl DirectNvencEncoder {
             rt,
             cu_ctx,
             encoder,
-            dev_ptr,
-            dev_pitch,
-            registered_resource: reg.registered_resource,
-            bitstream_buffer: bs.bitstream_buffer,
+            slots,
+            next_slot: 0,
             encode_config,
             init_params,
             codec,
@@ -622,6 +763,10 @@ impl DirectNvencEncoder {
             swap_rb_on_upload,
             scratch_rb: Vec::new(),
             frame_idx: 0,
+            rfi_tracker: RfiTracker::new(rfi_cfg.enabled, rfi_cfg.max_ref_frames),
+            rfi_supported: rfi_cfg.enabled,
+            next_rfi_seq: 0,
+            next_frame_is_rfi_recovery: false,
         })
     }
 
@@ -643,6 +788,47 @@ impl DirectNvencEncoder {
 
     pub fn codec(&self) -> Codec {
         self.codec
+    }
+
+    pub fn supports_rfi(&self) -> bool {
+        self.rfi_supported
+    }
+
+    pub fn rfi_usable_dpb_window(&self) -> usize {
+        self.rfi_tracker.usable_dpb_window()
+    }
+
+    /// Invalidates all reference frames encoded after `last_good_seq` in NVENC's
+    /// DPB so the next encoded P-frame predicts strictly from `<= last_good_seq`
+    /// without forcing a bandwidth-heavy IDR keyframe.
+    pub fn invalidate_frames_after(&mut self, last_good_seq: u64) -> RfiOutcome {
+        if !self.rfi_tracker.is_enabled() {
+            return RfiOutcome::FallbackKeyframe;
+        }
+        let Some(invalidate_fn) = self.rt.nvenc.nv_enc_invalidate_ref_frames else {
+            return RfiOutcome::FallbackKeyframe;
+        };
+        let encoder = self.encoder;
+        if encoder.is_null() {
+            return RfiOutcome::FallbackKeyframe;
+        }
+        let Ok(_guard) = CudaCtxGuard::push(self.rt.cuda, self.cu_ctx) else {
+            return RfiOutcome::FallbackKeyframe;
+        };
+        let outcome = self
+            .rfi_tracker
+            .invalidate_after(last_good_seq, |ts| unsafe {
+                invalidate_fn(encoder, ts) == NV_ENC_SUCCESS
+            });
+        match outcome {
+            RfiOutcome::Invalidated { .. } => {
+                self.next_frame_is_rfi_recovery = true;
+            }
+            RfiOutcome::FallbackKeyframe => {
+                self.next_frame_is_rfi_recovery = false;
+            }
+        }
+        outcome
     }
 
     /// Reconfigures target bitrate and single-frame VBV live without restarting NVENC.
@@ -675,8 +861,22 @@ impl DirectNvencEncoder {
         Ok(())
     }
 
-    /// Uploads a raw 32-bit RGBA/BGRA frame directly to CUDA VRAM and encodes one access unit.
+    /// Uploads a raw 32-bit RGBA/BGRA frame directly to the next CUDA ring slot
+    /// and encodes one access unit using an auto-incremented RFI sequence.
+    #[allow(dead_code)]
     pub fn encode_frame(&mut self, pixels: &[u8], force_keyframe: bool) -> Result<Vec<u8>> {
+        let seq = self.next_rfi_seq;
+        Ok(self.encode_unit_frame(pixels, force_keyframe, seq)?.bytes)
+    }
+
+    /// Uploads a raw 32-bit RGBA/BGRA frame directly to the next CUDA ring slot,
+    /// encodes one access unit, and records `(unit_seq, nvenc_timestamp)` in `RfiTracker`.
+    pub fn encode_unit_frame(
+        &mut self,
+        pixels: &[u8],
+        force_keyframe: bool,
+        unit_seq: u64,
+    ) -> Result<NvencEncodedFrame> {
         let row_bytes = usize::try_from(self.width)? * 4;
         let expected_len = row_bytes * usize::try_from(self.height)?;
         ensure!(
@@ -702,6 +902,17 @@ impl DirectNvencEncoder {
             pixels.as_ptr()
         };
 
+        let slot_idx = self.next_slot;
+        let (dev_ptr, dev_pitch, registered_resource, bitstream_buffer) = {
+            let slot = &self.slots[slot_idx];
+            (
+                slot.dev_ptr,
+                slot.dev_pitch,
+                slot.registered_resource,
+                slot.bitstream_buffer,
+            )
+        };
+
         let _guard = CudaCtxGuard::push(self.rt.cuda, self.cu_ctx)?;
 
         let copy = CudaMemcpy2d {
@@ -716,9 +927,9 @@ impl DirectNvencEncoder {
             dst_y: 0,
             dst_memory_type: CU_MEMORYTYPE_DEVICE,
             dst_host: ptr::null_mut(),
-            dst_device: self.dev_ptr,
+            dst_device: dev_ptr,
             dst_array: ptr::null_mut(),
-            dst_pitch: self.dev_pitch,
+            dst_pitch: dev_pitch,
             width_in_bytes: row_bytes,
             height: usize::try_from(self.height)?,
         };
@@ -727,7 +938,7 @@ impl DirectNvencEncoder {
 
         let mut map: NvEncMapInputResource = unsafe { std::mem::zeroed() };
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
-        map.registered_resource = self.registered_resource;
+        map.registered_resource = registered_resource;
         let st =
             unsafe { (self.rt.nvenc.nv_enc_map_input_resource.unwrap())(self.encoder, &mut map) };
         if st != NV_ENC_SUCCESS {
@@ -735,34 +946,47 @@ impl DirectNvencEncoder {
         }
         let mapped = map.mapped_resource;
 
-        let encode_res = (|| -> Result<Vec<u8>> {
+        let encode_res = (|| -> Result<NvencEncodedFrame> {
+            let force_idr = force_keyframe || self.frame_idx == 0;
+            let pending_rfi_recovery = !force_idr && self.next_frame_is_rfi_recovery;
+            let nvenc_timestamp = u64::from(self.frame_idx);
+
             let mut pic: NvEncPicParams = unsafe { std::mem::zeroed() };
             pic.version = NV_ENC_PIC_PARAMS_VER;
             pic.input_width = self.width;
             pic.input_height = self.height;
-            pic.input_pitch = u32::try_from(self.dev_pitch)?;
-            pic.encode_pic_flags = if force_keyframe || self.frame_idx == 0 {
+            pic.input_pitch = u32::try_from(dev_pitch)?;
+            pic.encode_pic_flags = if force_idr {
                 NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS
             } else {
                 0
             };
             pic.frame_idx = self.frame_idx;
-            pic.input_timestamp = u64::from(self.frame_idx);
+            pic.input_timestamp = nvenc_timestamp;
             pic.input_duration = 1;
             pic.input_buffer = mapped;
-            pic.output_bitstream = self.bitstream_buffer;
+            pic.output_bitstream = bitstream_buffer;
+            pic.completion_event = ptr::null_mut();
             pic.buffer_fmt = map.mapped_buffer_fmt;
             pic.picture_struct = NV_ENC_PIC_STRUCT_FRAME;
+            pic.picture_type = if force_idr {
+                NV_ENC_PIC_TYPE_IDR
+            } else {
+                NV_ENC_PIC_TYPE_UNKNOWN
+            };
 
             let st =
                 unsafe { (self.rt.nvenc.nv_enc_encode_picture.unwrap())(self.encoder, &mut pic) };
             if st != NV_ENC_SUCCESS {
                 return Err(nvenc_err(self.rt, self.encoder, "EncodePicture", st));
             }
+            if force_idr || pending_rfi_recovery {
+                self.next_frame_is_rfi_recovery = false;
+            }
 
             let mut lock: NvEncLockBitstream = unsafe { std::mem::zeroed() };
             lock.version = NV_ENC_LOCK_BITSTREAM_VER;
-            lock.output_bitstream = self.bitstream_buffer;
+            lock.output_bitstream = bitstream_buffer;
             let st =
                 unsafe { (self.rt.nvenc.nv_enc_lock_bitstream.unwrap())(self.encoder, &mut lock) };
             if st != NV_ENC_SUCCESS {
@@ -781,15 +1005,29 @@ impl DirectNvencEncoder {
             } else {
                 Vec::new()
             };
+            let is_idr = force_idr || lock.picture_type == NV_ENC_PIC_TYPE_IDR;
 
             let _ = unsafe {
-                (self.rt.nvenc.nv_enc_unlock_bitstream.unwrap())(
-                    self.encoder,
-                    self.bitstream_buffer,
-                )
+                (self.rt.nvenc.nv_enc_unlock_bitstream.unwrap())(self.encoder, bitstream_buffer)
             };
+
+            let rfi_recovery = if !bytes.is_empty() {
+                self.next_rfi_seq = unit_seq.wrapping_add(1);
+                self.rfi_tracker
+                    .record_frame(unit_seq, nvenc_timestamp, is_idr);
+                pending_rfi_recovery && !is_idr
+            } else {
+                self.rfi_tracker
+                    .record_unemitted_frame(nvenc_timestamp, is_idr);
+                false
+            };
+
             self.frame_idx = self.frame_idx.wrapping_add(1);
-            Ok(bytes)
+            self.next_slot = (slot_idx + 1) % self.slots.len();
+            Ok(NvencEncodedFrame {
+                bytes,
+                rfi_recovery,
+            })
         })();
 
         if let Some(unmap) = self.rt.nvenc.nv_enc_unmap_input_resource {
@@ -809,23 +1047,19 @@ impl Drop for DirectNvencEncoder {
             if let Some(encode_pic) = self.rt.nvenc.nv_enc_encode_picture {
                 let _ = unsafe { encode_pic(self.encoder, &mut eos) };
             }
-            if !self.registered_resource.is_null()
-                && let Some(unreg) = self.rt.nvenc.nv_enc_unregister_resource
-            {
-                let _ = unsafe { unreg(self.encoder, self.registered_resource) };
-            }
-            if !self.bitstream_buffer.is_null()
-                && let Some(destroy_bs) = self.rt.nvenc.nv_enc_destroy_bitstream_buffer
-            {
-                let _ = unsafe { destroy_bs(self.encoder, self.bitstream_buffer) };
+            for slot in &mut self.slots {
+                slot.destroy(self.rt, self.encoder, true);
             }
             if !self.encoder.is_null()
                 && let Some(destroy) = self.rt.nvenc.nv_enc_destroy_encoder
             {
                 let _ = unsafe { destroy(self.encoder) };
             }
-            if self.dev_ptr != 0 {
-                let _ = unsafe { (self.rt.cuda.cu_mem_free_v2)(self.dev_ptr) };
+            for slot in &mut self.slots {
+                if slot.dev_ptr != 0 {
+                    let _ = unsafe { (self.rt.cuda.cu_mem_free_v2)(slot.dev_ptr) };
+                    slot.dev_ptr = 0;
+                }
             }
         }
         if !self.cu_ctx.is_null() {
@@ -834,259 +1068,5 @@ impl Drop for DirectNvencEncoder {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use std::mem::{offset_of, size_of};
-
-    use remoters_core::video::Codec;
-
-    use super::super::nvenc_ffi::*;
-
-    #[test]
-    fn nvenc_12_0_abi_struct_sizes_and_offsets_match_official_header() {
-        // Exact sizes & field offsets verified with clang against official nvEncodeAPI.h v12.0
-        // and dynlink_cuda.h on LP64 platforms (Linux x86_64/aarch64, macOS arm64).
-        assert_eq!(size_of::<CudaMemcpy2d>(), 128);
-        assert_eq!(offset_of!(CudaMemcpy2d, src_memory_type), 16);
-        assert_eq!(offset_of!(CudaMemcpy2d, src_host), 24);
-        assert_eq!(offset_of!(CudaMemcpy2d, src_pitch), 48);
-        assert_eq!(offset_of!(CudaMemcpy2d, dst_memory_type), 72);
-        assert_eq!(offset_of!(CudaMemcpy2d, dst_device), 88);
-        assert_eq!(offset_of!(CudaMemcpy2d, dst_pitch), 104);
-        assert_eq!(offset_of!(CudaMemcpy2d, width_in_bytes), 112);
-        assert_eq!(offset_of!(CudaMemcpy2d, height), 120);
-
-        assert_eq!(size_of::<NvEncGuid>(), 16);
-        assert_eq!(size_of::<NvEncodeApiFunctionList>(), 2552);
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_guid_count),
-            16
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_guids),
-            40
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_get_input_format_count),
-            48
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_get_input_formats),
-            56
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_caps),
-            64
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_initialize_encoder),
-            96
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_create_bitstream_buffer),
-            120
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_encode_picture),
-            136
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_lock_bitstream),
-            144
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_map_input_resource),
-            208
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_destroy_encoder),
-            224
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_open_encode_session_ex),
-            240
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_register_resource),
-            248
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_reconfigure_encoder),
-            264
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_get_last_error_string),
-            304
-        );
-        assert_eq!(
-            offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_preset_config_ex),
-            320
-        );
-
-        assert_eq!(size_of::<NvEncOpenEncodeSessionExParams>(), 1552);
-        assert_eq!(offset_of!(NvEncOpenEncodeSessionExParams, device), 8);
-        assert_eq!(offset_of!(NvEncOpenEncodeSessionExParams, api_version), 24);
-
-        assert_eq!(size_of::<NvEncRcParams>(), 128);
-        assert_eq!(offset_of!(NvEncRcParams, average_bit_rate), 20);
-        assert_eq!(offset_of!(NvEncRcParams, vbv_buffer_size), 28);
-        assert_eq!(offset_of!(NvEncRcParams, vbv_initial_delay), 32);
-        assert_eq!(offset_of!(NvEncRcParams, flags), 36);
-        assert_eq!(offset_of!(NvEncRcParams, low_delay_key_frame_scale), 92);
-        assert_eq!(offset_of!(NvEncRcParams, multi_pass), 100);
-
-        assert_eq!(size_of::<NvEncConfigVuiParameters>(), 112);
-        assert_eq!(size_of::<NvEncConfigH264>(), 1792);
-        assert_eq!(offset_of!(NvEncConfigH264, idr_period), 8);
-        assert_eq!(offset_of!(NvEncConfigH264, intra_refresh_period), 52);
-        assert_eq!(offset_of!(NvEncConfigH264, intra_refresh_cnt), 56);
-        assert_eq!(offset_of!(NvEncConfigH264, h264_vui_parameters), 72);
-        assert_eq!(offset_of!(NvEncConfigH264, chroma_format_idc), 192);
-
-        assert_eq!(size_of::<NvEncConfigHevc>(), 1560);
-        assert_eq!(offset_of!(NvEncConfigHevc, flags), 16);
-        assert_eq!(offset_of!(NvEncConfigHevc, idr_period), 20);
-        assert_eq!(offset_of!(NvEncConfigHevc, intra_refresh_period), 24);
-        assert_eq!(offset_of!(NvEncConfigHevc, intra_refresh_cnt), 28);
-        assert_eq!(offset_of!(NvEncConfigHevc, hevc_vui_parameters), 64);
-
-        assert_eq!(size_of::<NvEncConfigAv1>(), 1552);
-        assert_eq!(offset_of!(NvEncConfigAv1, flags), 16);
-        assert_eq!(offset_of!(NvEncConfigAv1, idr_period), 20);
-        assert_eq!(offset_of!(NvEncConfigAv1, intra_refresh_period), 24);
-        assert_eq!(offset_of!(NvEncConfigAv1, intra_refresh_cnt), 28);
-        assert_eq!(offset_of!(NvEncConfigAv1, color_primaries), 68);
-        assert_eq!(offset_of!(NvEncConfigAv1, color_range), 80);
-
-        assert_eq!(size_of::<NvEncCodecConfig>(), 1792);
-        assert_eq!(size_of::<NvEncConfig>(), 3584);
-        assert_eq!(offset_of!(NvEncConfig, rc_params), 40);
-        assert_eq!(offset_of!(NvEncConfig, encode_codec_config), 168);
-
-        assert_eq!(size_of::<NvEncPresetConfig>(), 5128);
-        assert_eq!(offset_of!(NvEncPresetConfig, preset_cfg), 8);
-
-        assert_eq!(size_of::<NvEncInitializeParams>(), 1808);
-        assert_eq!(offset_of!(NvEncInitializeParams, encode_width), 36);
-        assert_eq!(offset_of!(NvEncInitializeParams, encode_config), 88);
-        assert_eq!(offset_of!(NvEncInitializeParams, tuning_info), 136);
-
-        assert_eq!(size_of::<NvEncReconfigureParams>(), 1824);
-        assert_eq!(offset_of!(NvEncReconfigureParams, re_init_encode_params), 8);
-        assert_eq!(offset_of!(NvEncReconfigureParams, flags), 1816);
-
-        assert_eq!(size_of::<NvEncRegisterResource>(), 1536);
-        assert_eq!(offset_of!(NvEncRegisterResource, resource_to_register), 24);
-        assert_eq!(offset_of!(NvEncRegisterResource, registered_resource), 32);
-        assert_eq!(offset_of!(NvEncRegisterResource, buffer_format), 40);
-
-        assert_eq!(size_of::<NvEncMapInputResource>(), 1544);
-        assert_eq!(offset_of!(NvEncMapInputResource, registered_resource), 16);
-        assert_eq!(offset_of!(NvEncMapInputResource, mapped_resource), 24);
-        assert_eq!(offset_of!(NvEncMapInputResource, mapped_buffer_fmt), 32);
-
-        assert_eq!(size_of::<NvEncCreateBitstreamBuffer>(), 776);
-        assert_eq!(offset_of!(NvEncCreateBitstreamBuffer, bitstream_buffer), 16);
-
-        assert_eq!(size_of::<NvEncPicParams>(), 3360);
-        assert_eq!(offset_of!(NvEncPicParams, input_buffer), 40);
-        assert_eq!(offset_of!(NvEncPicParams, output_bitstream), 48);
-        assert_eq!(offset_of!(NvEncPicParams, buffer_fmt), 64);
-        assert_eq!(offset_of!(NvEncPicParams, picture_struct), 68);
-        assert_eq!(offset_of!(NvEncPicParams, picture_type), 72);
-
-        assert_eq!(size_of::<NvEncLockBitstream>(), 1544);
-        assert_eq!(offset_of!(NvEncLockBitstream, output_bitstream), 8);
-        assert_eq!(offset_of!(NvEncLockBitstream, frame_idx), 24);
-        assert_eq!(offset_of!(NvEncLockBitstream, bitstream_size_in_bytes), 36);
-        assert_eq!(offset_of!(NvEncLockBitstream, bitstream_buffer_ptr), 56);
-        assert_eq!(offset_of!(NvEncLockBitstream, picture_type), 64);
-
-        assert_eq!(size_of::<NvEncCapsParam>(), 256);
-    }
-
-    #[test]
-    fn nvenc_version_macros_and_driver_negotiation_are_exact() {
-        assert_eq!(NVENCAPI_VERSION, 0x0000_000c);
-        assert_eq!(NV_ENCODE_API_FUNCTION_LIST_VER, 0x7002_000c);
-        assert_eq!(NV_ENC_CONFIG_VER, 0xf008_000c);
-        assert_eq!(NV_ENC_INITIALIZE_PARAMS_VER, 0xf005_000c);
-        assert_eq!(NV_ENC_RECONFIGURE_PARAMS_VER, 0xf001_000c);
-        assert_eq!(NV_ENC_PRESET_CONFIG_VER, 0xf004_000c);
-        assert_eq!(NV_ENC_PIC_PARAMS_VER, 0xf006_000c);
-        assert_eq!(NV_ENC_LOCK_BITSTREAM_VER, 0x7002_000c);
-
-        assert_eq!(parse_driver_nvenc_version((12 << 4) | 2), (12, 2));
-        assert!(driver_supports_nvenc_12(12 << 4));
-        assert!(driver_supports_nvenc_12((12 << 4) | 2));
-        assert!(driver_supports_nvenc_12(13 << 4));
-        assert!(!driver_supports_nvenc_12((11 << 4) | 1));
-    }
-
-    #[test]
-    fn single_frame_vbv_and_intra_refresh_configs_are_sunshine_grade() {
-        // 20 Mbps @ 60fps -> (20_000_000 / 60) * 1.25 = 416_666 bits
-        assert_eq!(single_frame_vbv_bits(20_000_000, 60), 416_666);
-        // 70 Mbps @ 120fps -> (70_000_000 / 120) * 1.25 = 729_166 bits
-        assert_eq!(single_frame_vbv_bits(70_000_000, 120), 729_166);
-        // Low bitrate clamped cleanly to floor
-        assert_eq!(single_frame_vbv_bits(500_000, 120), 65_536);
-
-        assert_eq!(intra_refresh_params(60), (120, 15));
-        assert_eq!(intra_refresh_params(120), (240, 30));
-        let (p, c) = intra_refresh_params(1);
-        assert!(c >= 1 && c < p);
-
-        assert_eq!(
-            pixel_format_to_nvenc("bgr0"),
-            Some(NV_ENC_BUFFER_FORMAT_ARGB)
-        );
-        assert_eq!(
-            pixel_format_to_nvenc("bgra"),
-            Some(NV_ENC_BUFFER_FORMAT_ARGB)
-        );
-        assert_eq!(
-            pixel_format_to_nvenc("rgb0"),
-            Some(NV_ENC_BUFFER_FORMAT_ABGR)
-        );
-        assert_eq!(
-            pixel_format_to_nvenc("rgba"),
-            Some(NV_ENC_BUFFER_FORMAT_ABGR)
-        );
-        assert_eq!(pixel_format_to_nvenc("nv12"), None);
-
-        for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
-            let mut cfg: NvEncConfig = unsafe { std::mem::zeroed() };
-            cfg.rc_params.flags = RC_FLAG_ENABLE_LOOKAHEAD;
-            configure_ultra_low_latency(&mut cfg, codec, 60, 35_000_000, true);
-            assert_eq!(cfg.version, NV_ENC_CONFIG_VER);
-            assert_eq!(cfg.profile_guid, profile_guid(codec));
-            assert_eq!(cfg.gop_length, NVENC_INFINITE_GOPLENGTH);
-            assert_eq!(cfg.frame_interval_p, 1);
-            assert_eq!(cfg.rc_params.rate_control_mode, NV_ENC_PARAMS_RC_CBR);
-            assert_eq!(cfg.rc_params.average_bit_rate, 35_000_000);
-            assert_eq!(cfg.rc_params.max_bit_rate, 35_000_000);
-            assert_eq!(
-                cfg.rc_params.vbv_buffer_size,
-                single_frame_vbv_bits(35_000_000, 60)
-            );
-            assert_eq!(
-                cfg.rc_params.vbv_initial_delay,
-                cfg.rc_params.vbv_buffer_size
-            );
-            assert_eq!(cfg.rc_params.flags & RC_FLAG_ENABLE_LOOKAHEAD, 0);
-            assert_ne!(cfg.rc_params.flags & RC_FLAG_ZERO_REORDER_DELAY, 0);
-
-            apply_live_bitrate(&mut cfg, 60, 50_000_000);
-            assert_eq!(cfg.rc_params.average_bit_rate, 50_000_000);
-            assert_eq!(
-                cfg.rc_params.vbv_buffer_size,
-                single_frame_vbv_bits(50_000_000, 60)
-            );
-            assert_eq!(
-                cfg.rc_params.vbv_initial_delay,
-                cfg.rc_params.vbv_buffer_size
-            );
-        }
-    }
-}
+// Pure ABI layout, RFI tracker, and rate-control unit tests live in `nvenc_ffi.rs`
+// so they also run standalone via `rustc --edition 2024 --test -D warnings`.

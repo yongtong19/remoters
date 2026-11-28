@@ -1,11 +1,24 @@
-//! Official NVENC 12.0 & CUDA Driver API C ABI definitions, GUIDs, version macros,
-//! and Sunshine-grade ultra-low-latency configuration helpers.
+//! Official NVENC 12.0 / 12.1 & CUDA Driver API C ABI definitions, GUIDs, version
+//! macros, Reference Frame Invalidation (RFI) DPB tracking, and Sunshine-grade
+//! ultra-low-latency configuration helpers.
+//!
+//! Deliberately dependency-free (std only) so the ABI layout assertions and pure
+//! RFI / intra-refresh unit tests also run standalone via
+//! `rustc --edition 2024 --test -D warnings crates/desktop/src/codec/linux/nvenc_ffi.rs`.
 
-#![cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#![cfg_attr(any(not(target_os = "linux"), test), allow(dead_code))]
 
 use core::ffi::c_void;
+use std::collections::VecDeque;
 
-use remoters_core::video::Codec;
+/// NVENC codec selector mirrored from `remoters_core::video::Codec` so this ABI
+/// module stays crate-independent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NvCodec {
+    H264,
+    Hevc,
+    Av1,
+}
 
 pub const NVENC_TARGET_MAJOR: u32 = 12;
 pub const NVENC_TARGET_MINOR: u32 = 0;
@@ -56,7 +69,32 @@ pub const NV_ENC_PIC_STRUCT_FRAME: u32 = 0x1;
 pub const NV_ENC_PIC_FLAG_FORCEIDR: u32 = 0x2;
 pub const NV_ENC_PIC_FLAG_OUTPUT_SPSPPS: u32 = 0x4;
 pub const NV_ENC_PIC_FLAG_EOS: u32 = 0x8;
+pub const NV_ENC_PIC_TYPE_IDR: u32 = 3;
+pub const NV_ENC_PIC_TYPE_UNKNOWN: u32 = 0xff;
 pub const NV_ENC_CAPS_SUPPORT_INTRA_REFRESH: u32 = 25;
+pub const NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION: u32 = 28;
+pub const NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES: u32 = 47;
+
+/// Number of registered CUDA input surfaces + bitstream buffers cycled per frame.
+///
+/// Linux NVENC only supports synchronous encode (`enableEncodeAsync` is a
+/// Windows-only completion-event feature and MUST stay `0` on Linux), so the
+/// ring alternates slots: the next frame's host->VRAM upload never targets the
+/// surface or bitstream buffer that NVENC last mapped/locked.
+pub const NVENC_RING_LEN: usize = 2;
+/// Linux NVENC requires synchronous mode (`NV_ENC_INITIALIZE_PARAMS::enableEncodeAsync = 0`).
+pub const NVENC_LINUX_ENABLE_ENCODE_ASYNC: u32 = 0;
+/// Default DPB reference frame capacity configured when NVENC Reference Frame
+/// Invalidation (RFI) is enabled for H.264/HEVC (`usable_dpb_window = 11`).
+pub const NVENC_RFI_MAX_REF_FRAMES: u32 = 12;
+/// AV1 NVENC retains fewer short-term reference slots; cap AV1 RFI DPB at 6
+/// (`usable_dpb_window = 5`) with direct fallback `6 -> disabled`.
+pub const NVENC_RFI_AV1_MAX_REF_FRAMES: u32 = 6;
+/// Conservative DPB depth retried before disabling RFI when the driver rejects
+/// the default 12-frame H.264/HEVC DPB allocation.
+pub const NVENC_RFI_FALLBACK_MAX_REF_FRAMES: u32 = 6;
+/// Number of recent encoded `(seq, nvenc_timestamp)` entries tracked by `RfiTracker`.
+pub const NVENC_RFI_HISTORY_CAPACITY: usize = 24;
 
 // VUI BT.709 color constants
 pub const NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED: u32 = 5;
@@ -150,19 +188,19 @@ pub const NV_ENC_PRESET_P1_GUID: NvEncGuid = NvEncGuid {
     data4: [0x80, 0xc7, 0x29, 0x88, 0x71, 0x59, 0x0e, 0xbf],
 };
 
-pub fn codec_guid(codec: Codec) -> NvEncGuid {
+pub fn codec_guid(codec: NvCodec) -> NvEncGuid {
     match codec {
-        Codec::H264 => NV_ENC_CODEC_H264_GUID,
-        Codec::Hevc => NV_ENC_CODEC_HEVC_GUID,
-        Codec::Av1 => NV_ENC_CODEC_AV1_GUID,
+        NvCodec::H264 => NV_ENC_CODEC_H264_GUID,
+        NvCodec::Hevc => NV_ENC_CODEC_HEVC_GUID,
+        NvCodec::Av1 => NV_ENC_CODEC_AV1_GUID,
     }
 }
 
-pub fn profile_guid(codec: Codec) -> NvEncGuid {
+pub fn profile_guid(codec: NvCodec) -> NvEncGuid {
     match codec {
-        Codec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
-        Codec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
-        Codec::Av1 => NV_ENC_AV1_PROFILE_MAIN_GUID,
+        NvCodec::H264 => NV_ENC_H264_PROFILE_HIGH_GUID,
+        NvCodec::Hevc => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+        NvCodec::Av1 => NV_ENC_AV1_PROFILE_MAIN_GUID,
     }
 }
 
@@ -196,12 +234,277 @@ pub fn single_frame_vbv_bits(bitrate_bps: u32, fps: u16) -> u32 {
     vbv.clamp(65_536, bitrate) as u32
 }
 
-/// Computes `(intra_refresh_period, intra_refresh_cnt)` in frames for gradual decoder refresh.
-pub fn intra_refresh_params(fps: u16) -> (u32, u32) {
-    let fps = u32::from(fps.max(1));
-    let period = fps.saturating_mul(2).max(2);
-    let count = (fps / 4).clamp(5, 30).min(period - 1).max(1);
+/// Computes periodic intra-refresh `(period_frames, count_frames)` matching the
+/// Windows NVENC tuning: a ~3-second refresh cycle (`period = 3 * fps`, floor 60)
+/// with a smooth ~1/3-second rolling intra wave (`count = fps / 3`, clamped
+/// `10..=60`), always guaranteeing `0 < count < period`.
+pub fn nvenc_intra_refresh_params(fps: u32) -> (u32, u32) {
+    let fps = fps.max(1);
+    let period = fps.saturating_mul(3).max(60);
+    let count = (fps / 3).clamp(10, 60).min(period.saturating_sub(1));
     (period, count)
+}
+
+fn is_true_token(v: &str) -> bool {
+    v == "1"
+        || v.eq_ignore_ascii_case("true")
+        || v.eq_ignore_ascii_case("yes")
+        || v.eq_ignore_ascii_case("on")
+}
+
+fn is_false_token(v: &str) -> bool {
+    v == "0"
+        || v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+        || v.eq_ignore_ascii_case("off")
+}
+
+/// `REMOTERS_NVENC_INTRA_REFRESH` is opt-in (default off), identical to Windows:
+/// infinite-GOP + RFI/IDR-on-request is the default loss-recovery strategy.
+pub fn parse_nvenc_intra_refresh(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(is_true_token)
+}
+
+pub fn env_nvenc_intra_refresh() -> bool {
+    let val = std::env::var("REMOTERS_NVENC_INTRA_REFRESH").ok();
+    parse_nvenc_intra_refresh(val.as_deref())
+}
+
+/// `REMOTERS_NVENC_RFI` defaults to enabled and accepts standard false tokens.
+pub fn parse_nvenc_rfi(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(is_false_token)
+}
+
+pub fn env_nvenc_rfi() -> bool {
+    let val = std::env::var("REMOTERS_NVENC_RFI").ok();
+    parse_nvenc_rfi(val.as_deref())
+}
+
+/// Resolved periodic intra-refresh configuration applied to H.264/HEVC/AV1.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NvencIntraRefreshConfig {
+    pub enabled: bool,
+    pub period: u32,
+    pub count: u32,
+}
+
+impl NvencIntraRefreshConfig {
+    pub fn resolve(requested: bool, caps_intra_refresh: bool, fps: u32) -> Self {
+        if !(requested && caps_intra_refresh) {
+            return Self::default();
+        }
+        let (period, count) = nvenc_intra_refresh_params(fps);
+        Self {
+            enabled: true,
+            period,
+            count,
+        }
+    }
+}
+
+/// Resolved Reference Frame Invalidation (RFI) DPB configuration.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NvencRfiConfig {
+    pub enabled: bool,
+    pub max_ref_frames: u32,
+}
+
+impl NvencRfiConfig {
+    pub fn resolve(requested: bool, caps_rfi: bool, max_ref_frames: u32) -> Self {
+        if !(requested && caps_rfi) {
+            return Self::default();
+        }
+        Self {
+            enabled: true,
+            max_ref_frames: max_ref_frames.clamp(2, 16),
+        }
+    }
+
+    /// Resolves RFI DPB depth for `codec`, capping AV1 at
+    /// `NVENC_RFI_AV1_MAX_REF_FRAMES` (6) so the NVENC codec struct and
+    /// `RfiTracker` agree on the exact DPB capacity.
+    pub fn resolve_for_codec(
+        requested: bool,
+        caps_rfi: bool,
+        codec: NvCodec,
+        max_ref_frames: u32,
+    ) -> Self {
+        let codec_cap = if codec == NvCodec::Av1 {
+            NVENC_RFI_AV1_MAX_REF_FRAMES
+        } else {
+            16
+        };
+        Self::resolve(requested, caps_rfi, max_ref_frames.min(codec_cap))
+    }
+
+    /// Next more conservative configuration to retry when
+    /// `nvEncInitializeEncoder` rejects the current DPB depth:
+    /// `12 -> 6 -> disabled` for H.264/HEVC, `<=6 -> disabled` (including AV1).
+    pub const fn fallback(self) -> Option<Self> {
+        if !self.enabled {
+            return None;
+        }
+        if self.max_ref_frames > NVENC_RFI_FALLBACK_MAX_REF_FRAMES {
+            Some(Self {
+                enabled: true,
+                max_ref_frames: NVENC_RFI_FALLBACK_MAX_REF_FRAMES,
+            })
+        } else {
+            Some(Self {
+                enabled: false,
+                max_ref_frames: 0,
+            })
+        }
+    }
+}
+
+/// Ordered `nvEncInitializeEncoder` RFI attempt schedule: the initial config
+/// followed by every `fallback()` step, always ending with RFI disabled
+/// (`12 -> 6 -> disabled`, `6 -> disabled`, or just `disabled`).
+pub fn nvenc_rfi_init_plan(initial: NvencRfiConfig) -> Vec<NvencRfiConfig> {
+    let mut plan = Vec::with_capacity(3);
+    let mut next = Some(initial);
+    while let Some(cfg) = next {
+        plan.push(cfg);
+        next = cfg.fallback();
+    }
+    plan
+}
+
+/// Outcome of attempting NVENC Reference Frame Invalidation for a viewer loss
+/// report (`last_good_seq`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RfiOutcome {
+    /// Reference frames after `last_good_seq` were invalidated in NVENC's DPB;
+    /// the next encoded P-frame recovers cleanly without an IDR spike.
+    Invalidated { count: usize },
+    /// RFI cannot satisfy `last_good_seq` (disabled/unsupported, outside DPB
+    /// window, already invalidated, or driver error); caller must force an IDR.
+    FallbackKeyframe,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RfiFrameEntry {
+    pub seq: Option<u64>,
+    pub nvenc_timestamp: u64,
+    pub invalidated: bool,
+}
+
+/// Pure DPB reference-frame history tracker mapping the last
+/// `NVENC_RFI_HISTORY_CAPACITY` (24) encoded frames to their exact NVENC
+/// `inputTimeStamp` values (identical semantics to the Windows tracker).
+#[derive(Clone, Debug)]
+pub struct RfiTracker {
+    enabled: bool,
+    dpb_depth: usize,
+    history: VecDeque<RfiFrameEntry>,
+}
+
+impl RfiTracker {
+    pub fn new(enabled: bool, dpb_depth: u32) -> Self {
+        let dpb_depth = if enabled { dpb_depth as usize } else { 0 };
+        Self {
+            enabled: enabled && dpb_depth >= 2,
+            dpb_depth,
+            history: VecDeque::with_capacity(NVENC_RFI_HISTORY_CAPACITY),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn dpb_depth(&self) -> usize {
+        self.dpb_depth
+    }
+
+    /// Maximum number of stored reference frames guaranteed present in NVENC's
+    /// DPB when the next frame is encoded (reserves 1 slot for the current picture).
+    pub fn usable_dpb_window(&self) -> usize {
+        if !self.enabled {
+            return 0;
+        }
+        self.dpb_depth.saturating_sub(1).max(1)
+    }
+
+    pub fn len(&self) -> usize {
+        self.history.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.history.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        self.history.clear();
+    }
+
+    /// Records an emitted frame `(seq, nvenc_timestamp)`. An IDR flushes all prior
+    /// history because neither encoder nor decoder retains pre-IDR references.
+    pub fn record_frame(&mut self, seq: u64, nvenc_timestamp: u64, is_idr: bool) {
+        self.push_entry(Some(seq), nvenc_timestamp, is_idr);
+    }
+
+    /// Records a frame NVENC encoded into its DPB but whose bitstream was never
+    /// emitted. It still occupies a DPB slot and must be invalidated if an
+    /// earlier `last_good_seq` is requested.
+    pub fn record_unemitted_frame(&mut self, nvenc_timestamp: u64, is_idr: bool) {
+        self.push_entry(None, nvenc_timestamp, is_idr);
+    }
+
+    fn push_entry(&mut self, seq: Option<u64>, nvenc_timestamp: u64, is_idr: bool) {
+        if is_idr {
+            self.history.clear();
+        }
+        if self.history.len() >= NVENC_RFI_HISTORY_CAPACITY {
+            self.history.pop_front();
+        }
+        self.history.push_back(RfiFrameEntry {
+            seq,
+            nvenc_timestamp,
+            invalidated: false,
+        });
+    }
+
+    /// Validates that `last_good_seq` is still inside NVENC's DPB window and
+    /// invokes `invalidate_ts(nvenc_timestamp)` in chronological order for every
+    /// non-invalidated frame encoded after `last_good_seq`.
+    pub fn invalidate_after<F>(&mut self, last_good_seq: u64, mut invalidate_ts: F) -> RfiOutcome
+    where
+        F: FnMut(u64) -> bool,
+    {
+        if !self.enabled || self.dpb_depth < 2 {
+            return RfiOutcome::FallbackKeyframe;
+        }
+        let Some(good_idx) = self
+            .history
+            .iter()
+            .position(|entry| entry.seq == Some(last_good_seq))
+        else {
+            return RfiOutcome::FallbackKeyframe;
+        };
+        if self.history[good_idx].invalidated {
+            return RfiOutcome::FallbackKeyframe;
+        }
+        let entries_from_good = self.history.len() - good_idx;
+        if entries_from_good > self.usable_dpb_window() {
+            return RfiOutcome::FallbackKeyframe;
+        }
+
+        let mut count = 0usize;
+        for idx in (good_idx + 1)..self.history.len() {
+            if self.history[idx].invalidated {
+                continue;
+            }
+            let ts = self.history[idx].nvenc_timestamp;
+            if !invalidate_ts(ts) {
+                return RfiOutcome::FallbackKeyframe;
+            }
+            self.history[idx].invalidated = true;
+            count += 1;
+        }
+        RfiOutcome::Invalidated { count }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -629,7 +932,7 @@ pub struct NvEncodeApiFunctionList {
         Option<unsafe extern "C" fn(*mut c_void, *mut NvEncMapInputResource) -> u32>,
     pub nv_enc_unmap_input_resource: Option<unsafe extern "C" fn(*mut c_void, *mut c_void) -> u32>,
     pub nv_enc_destroy_encoder: Option<unsafe extern "C" fn(*mut c_void) -> u32>,
-    pub nv_enc_invalidate_ref_frames: *mut c_void,
+    pub nv_enc_invalidate_ref_frames: PNvEncInvalidateRefFrames,
     pub nv_enc_open_encode_session_ex:
         Option<unsafe extern "C" fn(*mut NvEncOpenEncodeSessionExParams, *mut *mut c_void) -> u32>,
     pub nv_enc_register_resource:
@@ -648,29 +951,56 @@ pub struct NvEncodeApiFunctionList {
         unsafe extern "C" fn(*mut c_void, NvEncGuid, NvEncGuid, u32, *mut NvEncPresetConfig) -> u32,
     >,
     pub nv_enc_get_sequence_param_ex: *mut c_void,
-    pub reserved2: [*mut c_void; 277],
+    pub nv_enc_restore_encoder_state: *mut c_void,
+    pub nv_enc_lookahead_picture: *mut c_void,
+    pub reserved2: [*mut c_void; 275],
 }
 
-/// Applies Sunshine-grade ultra-low-latency CBR + single-frame VBV + periodic
-/// intra-refresh parameters onto a preset `NvEncConfig`.
+/// `NVENCSTATUS NvEncInvalidateRefFrames(void* encoder, uint64_t invalidRefFrameTimeStamp)`.
+pub type PNvEncInvalidateRefFrames = Option<unsafe extern "C" fn(*mut c_void, u64) -> u32>;
+
+// Compile-time ABI layout assertions for the NVENC RFI FFI slot, DPB fields, and
+// synchronous-mode init field (Video Codec SDK 12.0 / 12.1 `nvEncodeAPI.h`, LP64).
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(NV_ENC_CAPS_SUPPORT_INTRA_REFRESH == 25);
+    assert!(NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION == 28);
+    assert!(NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES == 47);
+    assert!(offset_of!(NvEncodeApiFunctionList, nv_enc_destroy_encoder) == 224);
+    assert!(offset_of!(NvEncodeApiFunctionList, nv_enc_invalidate_ref_frames) == 232);
+    assert!(offset_of!(NvEncodeApiFunctionList, nv_enc_open_encode_session_ex) == 240);
+    assert!(offset_of!(NvEncodeApiFunctionList, nv_enc_reconfigure_encoder) == 264);
+    assert!(size_of::<NvEncodeApiFunctionList>() == 2552);
+    assert!(offset_of!(NvEncConfigH264, max_num_ref_frames) == 60);
+    assert!(offset_of!(NvEncConfigHevc, max_num_ref_frames_in_dpb) == 32);
+    assert!(offset_of!(NvEncConfigAv1, max_num_ref_frames_in_dpb) == 32);
+    assert!(offset_of!(NvEncInitializeParams, enable_encode_async) == 60);
+    assert!(offset_of!(NvEncInitializeParams, enable_ptd) == 64);
+    assert!(offset_of!(NvEncLockBitstream, picture_type) == 64);
+    assert!(NVENC_LINUX_ENABLE_ENCODE_ASYNC == 0);
+    assert!(NVENC_RING_LEN == 2);
+};
+
+/// Applies Sunshine-grade ultra-low-latency CBR + single-frame VBV, infinite GOP,
+/// optional periodic intra-refresh, and the RFI DPB depth onto a preset `NvEncConfig`.
+///
+/// Mirrors the Windows NVENC policy: the GOP/IDR period is always infinite, so
+/// keyframes are only emitted on the first frame or on explicit request
+/// (viewer recovery when RFI cannot satisfy the loss report).
 pub fn configure_ultra_low_latency(
     cfg: &mut NvEncConfig,
-    codec: Codec,
+    codec: NvCodec,
     fps: u16,
     bitrate_bps: u32,
-    supports_intra_refresh: bool,
+    intra_refresh: NvencIntraRefreshConfig,
+    rfi: NvencRfiConfig,
 ) {
     let fps = fps.max(1);
     let vbv_bits = single_frame_vbv_bits(bitrate_bps, fps);
-    let (ir_period, ir_cnt) = intra_refresh_params(fps);
 
     cfg.version = NV_ENC_CONFIG_VER;
     cfg.profile_guid = profile_guid(codec);
-    cfg.gop_length = if supports_intra_refresh {
-        NVENC_INFINITE_GOPLENGTH
-    } else {
-        u32::from(fps) * 2
-    };
+    cfg.gop_length = NVENC_INFINITE_GOPLENGTH;
     cfg.frame_interval_p = 1; // 0 B-frames (IPPP...)
     cfg.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
 
@@ -685,68 +1015,85 @@ pub fn configure_ultra_low_latency(
     cfg.rc_params.lookahead_depth = 0;
     cfg.rc_params.low_delay_key_frame_scale = 1;
 
+    let (ir_period, ir_cnt) = if intra_refresh.enabled {
+        (intra_refresh.period, intra_refresh.count)
+    } else {
+        (0, 0)
+    };
+    let dpb = rfi_dpb_frames(codec, rfi);
+
     match codec {
-        Codec::H264 => {
+        NvCodec::H264 => {
             let h264 = unsafe { &mut cfg.encode_codec_config.h264 };
-            h264.flags = (h264.flags & !H264_FLAG_ENABLE_FILLER_DATA)
+            h264.flags = (h264.flags
+                & !(H264_FLAG_ENABLE_FILLER_DATA | H264_FLAG_ENABLE_INTRA_REFRESH))
                 | H264_FLAG_OUTPUT_AUD
                 | H264_FLAG_REPEAT_SPSPPS;
-            if supports_intra_refresh {
+            if intra_refresh.enabled {
                 h264.flags |= H264_FLAG_ENABLE_INTRA_REFRESH;
-                h264.idr_period = NVENC_INFINITE_GOPLENGTH;
-                h264.intra_refresh_period = ir_period;
-                h264.intra_refresh_cnt = ir_cnt;
-            } else {
-                h264.flags &= !H264_FLAG_ENABLE_INTRA_REFRESH;
-                h264.idr_period = cfg.gop_length;
             }
+            h264.idr_period = NVENC_INFINITE_GOPLENGTH;
+            h264.intra_refresh_period = ir_period;
+            h264.intra_refresh_cnt = ir_cnt;
+            h264.max_num_ref_frames = dpb;
             h264.chroma_format_idc = 1;
             apply_bt709_vui(&mut h264.h264_vui_parameters);
         }
-        Codec::Hevc => {
+        NvCodec::Hevc => {
             let hevc = unsafe { &mut cfg.encode_codec_config.hevc };
             hevc.flags = (hevc.flags
                 & !(HEVC_CHROMA_FORMAT_MASK
                     | HEVC_BIT_DEPTH_MINUS8_MASK
-                    | HEVC_FLAG_ENABLE_FILLER_DATA))
+                    | HEVC_FLAG_ENABLE_FILLER_DATA
+                    | HEVC_FLAG_ENABLE_INTRA_REFRESH))
                 | HEVC_FLAG_OUTPUT_AUD
                 | HEVC_FLAG_REPEAT_SPSPPS
                 | (1u32 << HEVC_CHROMA_FORMAT_SHIFT);
-            if supports_intra_refresh {
+            if intra_refresh.enabled {
                 hevc.flags |= HEVC_FLAG_ENABLE_INTRA_REFRESH;
-                hevc.idr_period = NVENC_INFINITE_GOPLENGTH;
-                hevc.intra_refresh_period = ir_period;
-                hevc.intra_refresh_cnt = ir_cnt;
-            } else {
-                hevc.flags &= !HEVC_FLAG_ENABLE_INTRA_REFRESH;
-                hevc.idr_period = cfg.gop_length;
             }
+            hevc.idr_period = NVENC_INFINITE_GOPLENGTH;
+            hevc.intra_refresh_period = ir_period;
+            hevc.intra_refresh_cnt = ir_cnt;
+            hevc.max_num_ref_frames_in_dpb = dpb;
             apply_bt709_vui(&mut hevc.hevc_vui_parameters);
         }
-        Codec::Av1 => {
+        NvCodec::Av1 => {
             let av1 = unsafe { &mut cfg.encode_codec_config.av1 };
             av1.flags = (av1.flags
                 & !(AV1_FLAG_OUTPUT_ANNEX_B
                     | AV1_CHROMA_FORMAT_MASK
                     | AV1_INPUT_BIT_DEPTH_MINUS8_MASK
-                    | AV1_PIXEL_BIT_DEPTH_MINUS8_MASK))
+                    | AV1_PIXEL_BIT_DEPTH_MINUS8_MASK
+                    | AV1_FLAG_ENABLE_INTRA_REFRESH))
                 | AV1_FLAG_REPEAT_SEQ_HDR
                 | (1u32 << AV1_CHROMA_FORMAT_SHIFT);
-            if supports_intra_refresh {
+            if intra_refresh.enabled {
                 av1.flags |= AV1_FLAG_ENABLE_INTRA_REFRESH;
-                av1.idr_period = NVENC_INFINITE_GOPLENGTH;
-                av1.intra_refresh_period = ir_period;
-                av1.intra_refresh_cnt = ir_cnt;
-            } else {
-                av1.flags &= !AV1_FLAG_ENABLE_INTRA_REFRESH;
-                av1.idr_period = cfg.gop_length;
             }
+            av1.idr_period = NVENC_INFINITE_GOPLENGTH;
+            av1.intra_refresh_period = ir_period;
+            av1.intra_refresh_cnt = ir_cnt;
+            av1.max_num_ref_frames_in_dpb = dpb;
             av1.color_primaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
             av1.transfer_characteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
             av1.matrix_coefficients = NV_ENC_VUI_MATRIX_COEFFS_BT709;
             av1.color_range = 0; // studio swing
         }
     }
+}
+
+/// DPB depth written into the codec config for `rfi` (`0` = driver default).
+pub fn rfi_dpb_frames(codec: NvCodec, rfi: NvencRfiConfig) -> u32 {
+    if !rfi.enabled {
+        return 0;
+    }
+    let cap = if codec == NvCodec::Av1 {
+        NVENC_RFI_AV1_MAX_REF_FRAMES
+    } else {
+        16
+    };
+    rfi.max_ref_frames.clamp(2, cap)
 }
 
 fn apply_bt709_vui(vui: &mut NvEncConfigVuiParameters) {
@@ -766,4 +1113,453 @@ pub fn apply_live_bitrate(cfg: &mut NvEncConfig, fps: u16, bitrate_bps: u32) {
     cfg.rc_params.max_bit_rate = bitrate_bps;
     cfg.rc_params.vbv_buffer_size = vbv_bits;
     cfg.rc_params.vbv_initial_delay = vbv_bits;
+}
+
+#[cfg(test)]
+mod tests {
+    use core::mem::{offset_of, size_of};
+
+    use super::*;
+
+    #[test]
+    fn nvenc_abi_struct_sizes_and_rfi_offsets_match_sdk_12() {
+        assert_eq!(size_of::<CudaMemcpy2d>(), 128);
+        assert_eq!(offset_of!(CudaMemcpy2d, src_memory_type), 16);
+        assert_eq!(offset_of!(CudaMemcpy2d, src_host), 24);
+        assert_eq!(offset_of!(CudaMemcpy2d, src_pitch), 48);
+        assert_eq!(offset_of!(CudaMemcpy2d, dst_memory_type), 72);
+        assert_eq!(offset_of!(CudaMemcpy2d, dst_device), 88);
+        assert_eq!(offset_of!(CudaMemcpy2d, dst_pitch), 104);
+        assert_eq!(offset_of!(CudaMemcpy2d, width_in_bytes), 112);
+        assert_eq!(offset_of!(CudaMemcpy2d, height), 120);
+
+        assert_eq!(size_of::<NvEncGuid>(), 16);
+        assert_eq!(size_of::<NvEncodeApiFunctionList>(), 2552);
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_guid_count),
+            16
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_guids),
+            40
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_get_input_format_count),
+            48
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_get_input_formats),
+            56
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_caps),
+            64
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_initialize_encoder),
+            96
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_create_bitstream_buffer),
+            120
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_encode_picture),
+            136
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_lock_bitstream),
+            144
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_map_input_resource),
+            208
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_destroy_encoder),
+            224
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_invalidate_ref_frames),
+            232
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_open_encode_session_ex),
+            240
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_register_resource),
+            248
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_reconfigure_encoder),
+            264
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_get_last_error_string),
+            304
+        );
+        assert_eq!(
+            offset_of!(NvEncodeApiFunctionList, nv_enc_get_encode_preset_config_ex),
+            320
+        );
+
+        assert_eq!(NV_ENC_CAPS_SUPPORT_INTRA_REFRESH, 25);
+        assert_eq!(NV_ENC_CAPS_SUPPORT_REF_PIC_INVALIDATION, 28);
+        assert_eq!(NV_ENC_CAPS_SUPPORT_MULTIPLE_REF_FRAMES, 47);
+
+        assert_eq!(size_of::<NvEncOpenEncodeSessionExParams>(), 1552);
+        assert_eq!(offset_of!(NvEncOpenEncodeSessionExParams, device), 8);
+        assert_eq!(offset_of!(NvEncOpenEncodeSessionExParams, api_version), 24);
+
+        assert_eq!(size_of::<NvEncRcParams>(), 128);
+        assert_eq!(offset_of!(NvEncRcParams, average_bit_rate), 20);
+        assert_eq!(offset_of!(NvEncRcParams, vbv_buffer_size), 28);
+        assert_eq!(offset_of!(NvEncRcParams, vbv_initial_delay), 32);
+        assert_eq!(offset_of!(NvEncRcParams, flags), 36);
+        assert_eq!(offset_of!(NvEncRcParams, low_delay_key_frame_scale), 92);
+        assert_eq!(offset_of!(NvEncRcParams, multi_pass), 100);
+
+        assert_eq!(size_of::<NvEncConfigVuiParameters>(), 112);
+        assert_eq!(size_of::<NvEncConfigH264>(), 1792);
+        assert_eq!(offset_of!(NvEncConfigH264, idr_period), 8);
+        assert_eq!(offset_of!(NvEncConfigH264, intra_refresh_period), 52);
+        assert_eq!(offset_of!(NvEncConfigH264, intra_refresh_cnt), 56);
+        assert_eq!(offset_of!(NvEncConfigH264, max_num_ref_frames), 60);
+        assert_eq!(offset_of!(NvEncConfigH264, h264_vui_parameters), 72);
+        assert_eq!(offset_of!(NvEncConfigH264, chroma_format_idc), 192);
+
+        assert_eq!(size_of::<NvEncConfigHevc>(), 1560);
+        assert_eq!(offset_of!(NvEncConfigHevc, flags), 16);
+        assert_eq!(offset_of!(NvEncConfigHevc, idr_period), 20);
+        assert_eq!(offset_of!(NvEncConfigHevc, intra_refresh_period), 24);
+        assert_eq!(offset_of!(NvEncConfigHevc, intra_refresh_cnt), 28);
+        assert_eq!(offset_of!(NvEncConfigHevc, max_num_ref_frames_in_dpb), 32);
+        assert_eq!(offset_of!(NvEncConfigHevc, hevc_vui_parameters), 64);
+
+        assert_eq!(size_of::<NvEncConfigAv1>(), 1552);
+        assert_eq!(offset_of!(NvEncConfigAv1, flags), 16);
+        assert_eq!(offset_of!(NvEncConfigAv1, idr_period), 20);
+        assert_eq!(offset_of!(NvEncConfigAv1, intra_refresh_period), 24);
+        assert_eq!(offset_of!(NvEncConfigAv1, intra_refresh_cnt), 28);
+        assert_eq!(offset_of!(NvEncConfigAv1, max_num_ref_frames_in_dpb), 32);
+        assert_eq!(offset_of!(NvEncConfigAv1, color_primaries), 68);
+        assert_eq!(offset_of!(NvEncConfigAv1, color_range), 80);
+
+        assert_eq!(size_of::<NvEncCodecConfig>(), 1792);
+        assert_eq!(size_of::<NvEncConfig>(), 3584);
+        assert_eq!(offset_of!(NvEncConfig, rc_params), 40);
+        assert_eq!(offset_of!(NvEncConfig, encode_codec_config), 168);
+
+        assert_eq!(size_of::<NvEncPresetConfig>(), 5128);
+        assert_eq!(offset_of!(NvEncPresetConfig, preset_cfg), 8);
+
+        assert_eq!(size_of::<NvEncInitializeParams>(), 1808);
+        assert_eq!(offset_of!(NvEncInitializeParams, encode_width), 36);
+        assert_eq!(offset_of!(NvEncInitializeParams, enable_encode_async), 60);
+        assert_eq!(offset_of!(NvEncInitializeParams, enable_ptd), 64);
+        assert_eq!(offset_of!(NvEncInitializeParams, encode_config), 88);
+        assert_eq!(offset_of!(NvEncInitializeParams, tuning_info), 136);
+
+        assert_eq!(size_of::<NvEncReconfigureParams>(), 1824);
+        assert_eq!(offset_of!(NvEncReconfigureParams, re_init_encode_params), 8);
+        assert_eq!(offset_of!(NvEncReconfigureParams, flags), 1816);
+
+        assert_eq!(size_of::<NvEncRegisterResource>(), 1536);
+        assert_eq!(offset_of!(NvEncRegisterResource, resource_to_register), 24);
+        assert_eq!(offset_of!(NvEncRegisterResource, registered_resource), 32);
+        assert_eq!(offset_of!(NvEncRegisterResource, buffer_format), 40);
+
+        assert_eq!(size_of::<NvEncMapInputResource>(), 1544);
+        assert_eq!(offset_of!(NvEncMapInputResource, registered_resource), 16);
+        assert_eq!(offset_of!(NvEncMapInputResource, mapped_resource), 24);
+        assert_eq!(offset_of!(NvEncMapInputResource, mapped_buffer_fmt), 32);
+
+        assert_eq!(size_of::<NvEncCreateBitstreamBuffer>(), 776);
+        assert_eq!(offset_of!(NvEncCreateBitstreamBuffer, bitstream_buffer), 16);
+
+        assert_eq!(size_of::<NvEncPicParams>(), 3360);
+        assert_eq!(offset_of!(NvEncPicParams, input_buffer), 40);
+        assert_eq!(offset_of!(NvEncPicParams, output_bitstream), 48);
+        assert_eq!(offset_of!(NvEncPicParams, buffer_fmt), 64);
+        assert_eq!(offset_of!(NvEncPicParams, picture_struct), 68);
+        assert_eq!(offset_of!(NvEncPicParams, picture_type), 72);
+
+        assert_eq!(size_of::<NvEncLockBitstream>(), 1544);
+        assert_eq!(offset_of!(NvEncLockBitstream, output_bitstream), 8);
+        assert_eq!(offset_of!(NvEncLockBitstream, frame_idx), 24);
+        assert_eq!(offset_of!(NvEncLockBitstream, bitstream_size_in_bytes), 36);
+        assert_eq!(offset_of!(NvEncLockBitstream, bitstream_buffer_ptr), 56);
+        assert_eq!(offset_of!(NvEncLockBitstream, picture_type), 64);
+
+        assert_eq!(size_of::<NvEncCapsParam>(), 256);
+    }
+
+    #[test]
+    fn nvenc_version_macros_and_driver_negotiation_are_exact() {
+        assert_eq!(NVENCAPI_VERSION, 0x0000_000c);
+        assert_eq!(NV_ENCODE_API_FUNCTION_LIST_VER, 0x7002_000c);
+        assert_eq!(NV_ENC_CONFIG_VER, 0xf008_000c);
+        assert_eq!(NV_ENC_INITIALIZE_PARAMS_VER, 0xf005_000c);
+        assert_eq!(NV_ENC_RECONFIGURE_PARAMS_VER, 0xf001_000c);
+        assert_eq!(NV_ENC_PRESET_CONFIG_VER, 0xf004_000c);
+        assert_eq!(NV_ENC_PIC_PARAMS_VER, 0xf006_000c);
+        assert_eq!(NV_ENC_LOCK_BITSTREAM_VER, 0x7002_000c);
+
+        assert_eq!(parse_driver_nvenc_version((12 << 4) | 2), (12, 2));
+        assert!(driver_supports_nvenc_12(12 << 4));
+        assert!(driver_supports_nvenc_12((12 << 4) | 2));
+        assert!(driver_supports_nvenc_12(13 << 4));
+        assert!(!driver_supports_nvenc_12((11 << 4) | 1));
+    }
+
+    #[test]
+    fn intra_refresh_and_rfi_env_and_fallback_plan_match_windows() {
+        assert_eq!(NVENC_RING_LEN, 2);
+        assert_eq!(NVENC_LINUX_ENABLE_ENCODE_ASYNC, 0);
+        assert_eq!(NVENC_RFI_MAX_REF_FRAMES, 12);
+        assert_eq!(NVENC_RFI_AV1_MAX_REF_FRAMES, 6);
+        assert_eq!(NVENC_RFI_FALLBACK_MAX_REF_FRAMES, 6);
+        assert_eq!(NVENC_RFI_HISTORY_CAPACITY, 24);
+
+        assert_eq!(nvenc_intra_refresh_params(30), (90, 10));
+        assert_eq!(nvenc_intra_refresh_params(60), (180, 20));
+        assert_eq!(nvenc_intra_refresh_params(120), (360, 40));
+        assert_eq!(nvenc_intra_refresh_params(144), (432, 48));
+        let (p1, c1) = nvenc_intra_refresh_params(1);
+        assert!(c1 >= 1 && c1 < p1);
+
+        assert!(!parse_nvenc_intra_refresh(None));
+        assert!(!parse_nvenc_intra_refresh(Some("0")));
+        assert!(parse_nvenc_intra_refresh(Some("1")));
+        assert!(parse_nvenc_intra_refresh(Some("true")));
+        assert!(parse_nvenc_intra_refresh(Some("Yes")));
+        assert!(parse_nvenc_intra_refresh(Some(" on ")));
+
+        assert!(parse_nvenc_rfi(None));
+        assert!(parse_nvenc_rfi(Some("1")));
+        assert!(!parse_nvenc_rfi(Some("0")));
+        assert!(!parse_nvenc_rfi(Some("false")));
+        assert!(!parse_nvenc_rfi(Some("Off")));
+
+        let h264_rfi =
+            NvencRfiConfig::resolve_for_codec(true, true, NvCodec::H264, NVENC_RFI_MAX_REF_FRAMES);
+        assert_eq!(
+            nvenc_rfi_init_plan(h264_rfi),
+            vec![
+                NvencRfiConfig {
+                    enabled: true,
+                    max_ref_frames: 12,
+                },
+                NvencRfiConfig {
+                    enabled: true,
+                    max_ref_frames: 6,
+                },
+                NvencRfiConfig::default(),
+            ]
+        );
+
+        let av1_rfi =
+            NvencRfiConfig::resolve_for_codec(true, true, NvCodec::Av1, NVENC_RFI_MAX_REF_FRAMES);
+        assert_eq!(
+            nvenc_rfi_init_plan(av1_rfi),
+            vec![
+                NvencRfiConfig {
+                    enabled: true,
+                    max_ref_frames: 6,
+                },
+                NvencRfiConfig::default(),
+            ]
+        );
+    }
+
+    #[test]
+    fn configure_ultra_low_latency_sets_infinite_gop_rfi_dpb_and_intra_refresh() {
+        assert_eq!(single_frame_vbv_bits(20_000_000, 60), 416_666);
+        assert_eq!(single_frame_vbv_bits(70_000_000, 120), 729_166);
+        assert_eq!(single_frame_vbv_bits(500_000, 120), 65_536);
+
+        assert_eq!(
+            pixel_format_to_nvenc("bgr0"),
+            Some(NV_ENC_BUFFER_FORMAT_ARGB)
+        );
+        assert_eq!(
+            pixel_format_to_nvenc("bgra"),
+            Some(NV_ENC_BUFFER_FORMAT_ARGB)
+        );
+        assert_eq!(
+            pixel_format_to_nvenc("rgb0"),
+            Some(NV_ENC_BUFFER_FORMAT_ABGR)
+        );
+        assert_eq!(
+            pixel_format_to_nvenc("rgba"),
+            Some(NV_ENC_BUFFER_FORMAT_ABGR)
+        );
+        assert_eq!(pixel_format_to_nvenc("nv12"), None);
+
+        let ir = NvencIntraRefreshConfig::resolve(true, true, 60);
+        assert_eq!(
+            ir,
+            NvencIntraRefreshConfig {
+                enabled: true,
+                period: 180,
+                count: 20
+            }
+        );
+
+        for codec in [NvCodec::H264, NvCodec::Hevc, NvCodec::Av1] {
+            let rfi =
+                NvencRfiConfig::resolve_for_codec(true, true, codec, NVENC_RFI_MAX_REF_FRAMES);
+            let mut cfg: NvEncConfig = unsafe { core::mem::zeroed() };
+            cfg.rc_params.flags = RC_FLAG_ENABLE_LOOKAHEAD;
+            configure_ultra_low_latency(&mut cfg, codec, 60, 35_000_000, ir, rfi);
+            assert_eq!(cfg.version, NV_ENC_CONFIG_VER);
+            assert_eq!(cfg.profile_guid, profile_guid(codec));
+            assert_eq!(cfg.gop_length, NVENC_INFINITE_GOPLENGTH);
+            assert_eq!(cfg.frame_interval_p, 1);
+            assert_eq!(cfg.rc_params.rate_control_mode, NV_ENC_PARAMS_RC_CBR);
+            assert_eq!(cfg.rc_params.average_bit_rate, 35_000_000);
+            assert_eq!(cfg.rc_params.max_bit_rate, 35_000_000);
+            assert_eq!(
+                cfg.rc_params.vbv_buffer_size,
+                single_frame_vbv_bits(35_000_000, 60)
+            );
+            assert_eq!(
+                cfg.rc_params.vbv_initial_delay,
+                cfg.rc_params.vbv_buffer_size
+            );
+            assert_eq!(cfg.rc_params.flags & RC_FLAG_ENABLE_LOOKAHEAD, 0);
+            assert_ne!(cfg.rc_params.flags & RC_FLAG_ZERO_REORDER_DELAY, 0);
+
+            unsafe {
+                match codec {
+                    NvCodec::H264 => {
+                        assert_eq!(
+                            cfg.encode_codec_config.h264.idr_period,
+                            NVENC_INFINITE_GOPLENGTH
+                        );
+                        assert_eq!(cfg.encode_codec_config.h264.max_num_ref_frames, 12);
+                        assert_eq!(cfg.encode_codec_config.h264.intra_refresh_period, 180);
+                        assert_eq!(cfg.encode_codec_config.h264.intra_refresh_cnt, 20);
+                        assert_ne!(
+                            cfg.encode_codec_config.h264.flags & H264_FLAG_ENABLE_INTRA_REFRESH,
+                            0
+                        );
+                    }
+                    NvCodec::Hevc => {
+                        assert_eq!(
+                            cfg.encode_codec_config.hevc.idr_period,
+                            NVENC_INFINITE_GOPLENGTH
+                        );
+                        assert_eq!(cfg.encode_codec_config.hevc.max_num_ref_frames_in_dpb, 12);
+                        assert_eq!(cfg.encode_codec_config.hevc.intra_refresh_period, 180);
+                        assert_eq!(cfg.encode_codec_config.hevc.intra_refresh_cnt, 20);
+                        assert_ne!(
+                            cfg.encode_codec_config.hevc.flags & HEVC_FLAG_ENABLE_INTRA_REFRESH,
+                            0
+                        );
+                    }
+                    NvCodec::Av1 => {
+                        assert_eq!(
+                            cfg.encode_codec_config.av1.idr_period,
+                            NVENC_INFINITE_GOPLENGTH
+                        );
+                        assert_eq!(cfg.encode_codec_config.av1.max_num_ref_frames_in_dpb, 6);
+                        assert_eq!(cfg.encode_codec_config.av1.intra_refresh_period, 180);
+                        assert_eq!(cfg.encode_codec_config.av1.intra_refresh_cnt, 20);
+                        assert_ne!(
+                            cfg.encode_codec_config.av1.flags & AV1_FLAG_ENABLE_INTRA_REFRESH,
+                            0
+                        );
+                    }
+                }
+            }
+
+            apply_live_bitrate(&mut cfg, 60, 50_000_000);
+            assert_eq!(cfg.rc_params.average_bit_rate, 50_000_000);
+            assert_eq!(
+                cfg.rc_params.vbv_buffer_size,
+                single_frame_vbv_bits(50_000_000, 60)
+            );
+            assert_eq!(
+                cfg.rc_params.vbv_initial_delay,
+                cfg.rc_params.vbv_buffer_size
+            );
+        }
+    }
+
+    #[test]
+    fn rfi_tracker_enforces_dpb_window_idr_reset_and_invalidation_order() {
+        let mut tracker = RfiTracker::new(true, NVENC_RFI_MAX_REF_FRAMES);
+        assert!(tracker.is_enabled());
+        assert_eq!(tracker.dpb_depth(), 12);
+        assert_eq!(tracker.usable_dpb_window(), 11);
+
+        for seq in 0..=13u64 {
+            tracker.record_frame(seq, seq * 1_000, seq == 0);
+        }
+        assert_eq!(tracker.len(), 14);
+
+        // seq=4 -> 10 entries in window (4..=13 <= usable_window 11), allowed!
+        let mut invalidated_ts = Vec::new();
+        assert_eq!(
+            tracker.invalidate_after(4, |ts| {
+                invalidated_ts.push(ts);
+                true
+            }),
+            RfiOutcome::Invalidated { count: 9 }
+        );
+        assert_eq!(
+            invalidated_ts,
+            (5..=13).map(|s| s * 1_000).collect::<Vec<_>>()
+        );
+
+        // Subsequent invalidation after seq=2 would span 12 entries (> usable_window 11) -> IDR.
+        assert_eq!(
+            tracker.invalidate_after(2, |_| true),
+            RfiOutcome::FallbackKeyframe
+        );
+
+        // Already-invalidated frame cannot be used as last_good_seq.
+        assert_eq!(
+            tracker.invalidate_after(6, |_| true),
+            RfiOutcome::FallbackKeyframe
+        );
+
+        // Unemitted frame still consumes DPB window (now 4..=13 + unemitted = 11 entries)
+        // and gets invalidated when recovering from seq=4.
+        tracker.record_unemitted_frame(14_000, false);
+        let mut ts2 = Vec::new();
+        assert_eq!(
+            tracker.invalidate_after(4, |ts| {
+                ts2.push(ts);
+                true
+            }),
+            RfiOutcome::Invalidated { count: 1 }
+        );
+        assert_eq!(ts2, vec![14_000]);
+
+        // IDR clears prior history.
+        tracker.record_frame(16, 16_000, true);
+        assert_eq!(tracker.len(), 1);
+        assert_eq!(
+            tracker.invalidate_after(4, |_| true),
+            RfiOutcome::FallbackKeyframe
+        );
+
+        // AV1 6-frame DPB has usable_dpb_window = 5.
+        let mut av1 = RfiTracker::new(true, NVENC_RFI_AV1_MAX_REF_FRAMES);
+        assert_eq!(av1.usable_dpb_window(), 5);
+        for seq in 0..=5u64 {
+            av1.record_frame(seq, seq * 500, seq == 0);
+        }
+        assert_eq!(
+            av1.invalidate_after(1, |_| true),
+            RfiOutcome::Invalidated { count: 4 }
+        );
+        assert_eq!(
+            av1.invalidate_after(0, |_| true),
+            RfiOutcome::FallbackKeyframe
+        );
+    }
 }

@@ -8,7 +8,7 @@ use std::{
 use core_video::pixel_buffer::{
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
-use remoters_core::video::{Codec, Format, ReceivedFrame, obu};
+use remoters_core::video::{AccessUnit, Codec, Format, ReceivedFrame, obu};
 use screencapturekit::cv::CVPixelBuffer;
 
 use super::{
@@ -233,7 +233,10 @@ fn cm_block_buffer_custom_block_source_matches_coremedia_abi() {
     assert_eq!(size_of::<CMBlockBufferCustomBlockSource>(), 28);
     assert_eq!(align_of::<CMBlockBufferCustomBlockSource>(), 4);
     assert_eq!(offset_of!(CMBlockBufferCustomBlockSource, version), 0);
-    assert_eq!(offset_of!(CMBlockBufferCustomBlockSource, allocate_block), 4);
+    assert_eq!(
+        offset_of!(CMBlockBufferCustomBlockSource, allocate_block),
+        4
+    );
     assert_eq!(offset_of!(CMBlockBufferCustomBlockSource, free_block), 12);
     assert_eq!(offset_of!(CMBlockBufferCustomBlockSource, ref_con), 20);
 }
@@ -412,5 +415,92 @@ fn hardware_decoder_decodes_h264_and_hevc_over_120_frames_with_zero_copy_and_asy
                 .expect("submit_async before drop");
         }
         drop(async_decoder);
+    }
+}
+
+#[test]
+fn hardware_encoder_enforces_infinite_gop_forced_keyframes_and_live_bitrate_updates() {
+    let surface = CVPixelBuffer::create(320, 180, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange)
+        .expect("NV12 pixel buffer");
+
+    for codec in [Codec::H264, Codec::Hevc] {
+        let format = Format {
+            codec,
+            width: 320,
+            height: 180,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let mut encoder = HardwareEncoder::new(format, 15_000_000)
+            .expect("macOS VideoToolbox hardware encoder should initialize");
+
+        // Frame 0 is always an initial random-access IDR even without force flag.
+        let f0 = encoder
+            .encode(&surface, 0, false)
+            .expect("encode frame 0")
+            .expect("frame 0 output");
+        let u0 = AccessUnit::from_annex_b(codec, 0, f0.into()).expect("parse frame 0");
+        assert!(u0.is_random_access(), "{codec:?} frame 0 must be IDR");
+
+        // Infinite GOP: 90 consecutive frames without keyframe request must all be P-frames.
+        for idx in 1..=90u64 {
+            let bytes = encoder
+                .encode(&surface, idx * 1_500, false)
+                .expect("encode P-frame")
+                .expect("P-frame output");
+            let unit = AccessUnit::from_annex_b(codec, idx, bytes.into()).expect("parse P-frame");
+            assert!(
+                !unit.is_random_access(),
+                "{codec:?} frame {idx} emitted unrequested IDR under infinite GOP"
+            );
+        }
+
+        // Live bitrate updates (idempotent, step up, step down) must not cause DataRateLimits
+        // warnings or unrequested IDR keyframe storms.
+        encoder.set_bitrate(15_000_000).expect("idempotent bitrate");
+        for (step, bps) in [(91u64, 30_000_000u32), (92u64, 8_000_000u32)] {
+            encoder
+                .set_bitrate(bps)
+                .expect("live bitrate update should succeed");
+            assert!(
+                !encoder.data_rate_limits_warned(),
+                "{codec:?} DataRateLimits should remain valid at {bps} bps"
+            );
+            let bytes = encoder
+                .encode(&surface, step * 1_500, false)
+                .expect("encode after bitrate update")
+                .expect("post-bitrate frame output");
+            let unit = AccessUnit::from_annex_b(codec, step, bytes.into())
+                .expect("parse post-bitrate frame");
+            assert!(
+                !unit.is_random_access(),
+                "{codec:?} live bitrate update to {bps} bps must not force IDR"
+            );
+        }
+
+        // Explicit keyframe request emits IDR immediately, followed again by P-frames.
+        let forced = encoder
+            .encode(&surface, 93 * 1_500, true)
+            .expect("encode forced keyframe")
+            .expect("forced keyframe output");
+        let forced_unit =
+            AccessUnit::from_annex_b(codec, 93, forced.into()).expect("parse forced keyframe");
+        assert!(
+            forced_unit.is_random_access(),
+            "{codec:?} explicit keyframe request must emit random-access IDR"
+        );
+
+        let after_forced = encoder
+            .encode(&surface, 94 * 1_500, false)
+            .expect("encode frame after forced IDR")
+            .expect("post-IDR frame output");
+        let after_unit =
+            AccessUnit::from_annex_b(codec, 94, after_forced.into()).expect("parse post-IDR frame");
+        assert!(
+            !after_unit.is_random_access(),
+            "{codec:?} frame after forced IDR should return to P-frame"
+        );
+
+        drop(encoder);
     }
 }

@@ -3,7 +3,7 @@
 use std::{
     ffi::c_void,
     ptr::{null, null_mut},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
@@ -24,9 +24,9 @@ use screencapturekit::cv::CVPixelBuffer;
 
 use super::{
     ffi::{
-        CMBlockBufferCopyDataBytes, CMBlockBufferGetDataLength, CMFormatDescriptionGetMediaSubType,
-        CMSampleBufferGetDataBuffer, CMSampleBufferGetFormatDescription,
-        CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
+        CMBlockBufferCopyDataBytes, CMBlockBufferGetDataLength, CMBlockBufferGetDataPointer,
+        CMFormatDescriptionGetMediaSubType, CMSampleBufferGetDataBuffer,
+        CMSampleBufferGetFormatDescription, CMVideoFormatDescriptionGetH264ParameterSetAtIndex,
         CMVideoFormatDescriptionGetHEVCParameterSetAtIndex, Owned, Ref, Time,
         VTCompressionSessionCompleteFrames, VTCompressionSessionCreate,
         VTCompressionSessionEncodeFrame, VTCompressionSessionInvalidate,
@@ -55,6 +55,7 @@ pub struct HardwareEncoder {
     force_keyframe: CFDictionary<CFString, CFType>,
     frame_duration: Time,
     pts: PtsClamper,
+    bitrate_bps: AtomicU32,
     low_latency_rate_control: bool,
     data_rate_limits_warned: AtomicBool,
 }
@@ -137,16 +138,18 @@ impl HardwareEncoder {
         };
         let fps = format.frames_per_second.max(1);
         let fps_i32 = i32::from(fps);
+        let clamped_bitrate = bitrate_bps.max(1);
         let encoder = Self {
             session,
             output,
             force_keyframe,
             frame_duration: Time::new(1, fps_i32),
             pts: PtsClamper::new(fps),
+            bitrate_bps: AtomicU32::new(clamped_bitrate),
             low_latency_rate_control,
             data_rate_limits_warned: AtomicBool::new(false),
         };
-        let bitrate = i32::try_from(bitrate_bps.max(1))?;
+        let bitrate = i32::try_from(clamped_bitrate)?;
         // SAFETY: Every property key and value is valid and retained through the call.
         unsafe {
             encoder.property(kVTCompressionPropertyKey_RealTime, &CFBoolean::true_value())?;
@@ -162,20 +165,21 @@ impl HardwareEncoder {
                 kVTCompressionPropertyKey_AverageBitRate,
                 &CFNumber::from(bitrate),
             )?;
-            encoder.apply_data_rate_limits(bitrate_bps);
+            encoder.apply_data_rate_limits(clamped_bitrate);
             encoder.property(
                 kVTCompressionPropertyKey_ExpectedFrameRate,
                 &CFNumber::from(fps_i32),
             )?;
+            // Infinite GOP: keyframes are only emitted on frame 0 or explicit request.
             let _ = encoder.property(
                 kVTCompressionPropertyKey_MaxKeyFrameInterval,
-                &CFNumber::from(fps_i32 * 300),
-            );
-            let _ = encoder.property(
-                kVTCompressionPropertyKey_MaxFrameDelayCount,
                 &CFNumber::from(0),
             );
-            // Best-effort low-latency hints; older macOS/encoders may not support them.
+            // Best-effort low-latency hints; older macOS/encoders may reject some keys.
+            let _ = encoder.property(
+                kVTCompressionPropertyKey_MaxFrameDelayCount,
+                &CFNumber::from(1),
+            );
             let _ = encoder.property(
                 kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
                 &CFBoolean::true_value(),
@@ -207,7 +211,16 @@ impl HardwareEncoder {
     }
 
     pub fn set_bitrate(&self, bitrate_bps: u32) -> Result<()> {
-        let bitrate = i32::try_from(bitrate_bps.max(1))?;
+        let clamped_bitrate = bitrate_bps.max(1);
+        let prev = self.bitrate_bps.load(Ordering::Acquire);
+        if clamped_bitrate == prev {
+            return Ok(());
+        }
+        let bitrate = i32::try_from(clamped_bitrate)?;
+        if clamped_bitrate > prev {
+            // Raise burst ceiling before average bitrate so DataRateLimits stays consistent.
+            self.apply_data_rate_limits(clamped_bitrate);
+        }
         // SAFETY: The session is live and CFNumber is retained across the call.
         unsafe {
             self.property(
@@ -215,7 +228,10 @@ impl HardwareEncoder {
                 &CFNumber::from(bitrate),
             )?;
         }
-        self.apply_data_rate_limits(bitrate_bps);
+        if clamped_bitrate < prev {
+            self.apply_data_rate_limits(clamped_bitrate);
+        }
+        self.bitrate_bps.store(clamped_bitrate, Ordering::Release);
         Ok(())
     }
 
@@ -224,8 +240,7 @@ impl HardwareEncoder {
         self.data_rate_limits_warned.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
-    pub(super) fn low_latency_rate_control(&self) -> bool {
+    pub fn low_latency_rate_control(&self) -> bool {
         self.low_latency_rate_control
     }
 
@@ -267,6 +282,9 @@ impl HardwareEncoder {
         };
         let clamped_pts = self.pts.next(timestamp);
         let presentation = Time::ticks(i64::try_from(clamped_pts)?);
+        if let Ok(mut pending) = self.output.lock() {
+            *pending = None;
+        }
         // SAFETY: The image is alive through the encoder submission. VideoToolbox
         // retains it for any pending work, and the callback state remains live.
         unsafe {
@@ -332,11 +350,30 @@ fn encoded_bytes(sample: Ref) -> Result<Vec<u8>> {
             size <= remoters_core::video::MAX_ACCESS_UNIT,
             "Encoded desktop frame is too large."
         );
-        let mut compressed = vec![0; size];
-        check(
-            CMBlockBufferCopyDataBytes(block, 0, size, compressed.as_mut_ptr()),
-            "Reading the encoded desktop frame",
-        )?;
+        // Prefer zero-copy pointer access when the CMBlockBuffer backing is contiguous,
+        // avoiding a full compressed-frame copy before Annex B framing.
+        let mut length_at_offset = 0usize;
+        let mut total_length = 0usize;
+        let mut data_ptr = null();
+        let ptr_status = CMBlockBufferGetDataPointer(
+            block,
+            0,
+            &mut length_at_offset,
+            &mut total_length,
+            &mut data_ptr,
+        );
+        let mut fallback = Vec::new();
+        let raw_bytes = if ptr_status == 0 && !data_ptr.is_null() && length_at_offset >= size {
+            std::slice::from_raw_parts(data_ptr, size)
+        } else {
+            fallback.resize(size, 0);
+            check(
+                CMBlockBufferCopyDataBytes(block, 0, size, fallback.as_mut_ptr()),
+                "Reading the encoded desktop frame",
+            )?;
+            fallback.as_slice()
+        };
+
         let subtype = CMFormatDescriptionGetMediaSubType(description);
         let is_hevc = match subtype {
             HVC1 => true,
@@ -371,10 +408,12 @@ fn encoded_bytes(sample: Ref) -> Result<Vec<u8>> {
             )?;
         }
         ensure!(length_field == 4, "Unsupported encoder NAL length field.");
-        let mut nals = Vec::new();
-        let mut bytes = compressed.as_slice();
-        while !bytes.is_empty() {
-            let (length, remaining) = bytes
+
+        let mut is_keyframe = false;
+        let mut nal_count = 0usize;
+        let mut scan = raw_bytes;
+        while !scan.is_empty() {
+            let (length, remaining) = scan
                 .split_at_checked(4)
                 .context("Truncated encoded NAL header.")?;
             let length = u32::from_be_bytes(length.try_into()?) as usize;
@@ -382,16 +421,18 @@ fn encoded_bytes(sample: Ref) -> Result<Vec<u8>> {
             let (nal, rest) = remaining
                 .split_at_checked(length)
                 .context("Truncated encoded NAL unit.")?;
-            nals.push(nal);
-            bytes = rest;
+            if is_hevc {
+                if matches!((nal[0] >> 1) & 0x3f, 19 | 20 | 21) {
+                    is_keyframe = true;
+                }
+            } else if nal[0] & 0x1f == 5 {
+                is_keyframe = true;
+            }
+            nal_count += 1;
+            scan = rest;
         }
-        let is_keyframe = if is_hevc {
-            nals.iter()
-                .any(|nal| matches!((nal[0] >> 1) & 0x3f, 19 | 20 | 21))
-        } else {
-            nals.iter().any(|nal| nal[0] & 0x1f == 5)
-        };
-        let mut annex_b = Vec::with_capacity(size + 128);
+
+        let mut annex_b = Vec::with_capacity(size + if is_keyframe { 128 } else { 0 });
         if is_keyframe {
             for index in 0..param_count {
                 let mut data = null();
@@ -421,9 +462,14 @@ fn encoded_bytes(sample: Ref) -> Result<Vec<u8>> {
                 annex_b.extend_from_slice(std::slice::from_raw_parts(data, length));
             }
         }
-        for nal in nals {
+        let mut cursor = raw_bytes;
+        for _ in 0..nal_count {
+            let (length_bytes, remaining) = cursor.split_at(4);
+            let length = u32::from_be_bytes(length_bytes.try_into()?) as usize;
+            let (nal, rest) = remaining.split_at(length);
             annex_b.extend_from_slice(&[0, 0, 0, 1]);
             annex_b.extend_from_slice(nal);
+            cursor = rest;
         }
         Ok(annex_b)
     }

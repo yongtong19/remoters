@@ -159,6 +159,13 @@ unsafe extern "C" {
     pub(super) fn CMSampleBufferGetFormatDescription(sample: Ref) -> Ref;
     pub(super) fn CMFormatDescriptionGetMediaSubType(description: Ref) -> u32;
     pub(super) fn CMBlockBufferGetDataLength(block: Ref) -> usize;
+    pub(super) fn CMBlockBufferGetDataPointer(
+        block: Ref,
+        offset: usize,
+        length_at_offset: *mut usize,
+        total_length: *mut usize,
+        data_pointer: *mut *const u8,
+    ) -> i32;
     pub(super) fn CMBlockBufferCopyDataBytes(
         block: Ref,
         offset: usize,

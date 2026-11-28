@@ -470,5 +470,28 @@ fn linux_direct_nvenc_encodes_live_frames_when_gpu_available() {
             parsed2.is_random_access(),
             "{codec:?} forced keyframe must be random-access"
         );
+
+        if enc.supports_rfi() {
+            let expected_window = if codec == Codec::Av1 { 5 } else { 11 };
+            assert!(
+                enc.rfi_usable_dpb_window() >= 1 && enc.rfi_usable_dpb_window() <= expected_window
+            );
+            let f3 = enc.encode_unit_frame(&frame, false, 3).expect("frame 3");
+            assert!(!f3.rfi_recovery);
+            let f4 = enc.encode_unit_frame(&frame, false, 4).expect("frame 4");
+            assert!(!f4.rfi_recovery);
+            assert_eq!(
+                enc.invalidate_frames_after(2),
+                super::nvenc_ffi::RfiOutcome::Invalidated { count: 2 }
+            );
+            let recovery = enc
+                .encode_unit_frame(&frame, false, 5)
+                .expect("RFI recovery frame");
+            let parsed_recovery = AccessUnit::from_annex_b(codec, 5, recovery.bytes.into())
+                .expect("RFI recovery unit should parse")
+                .with_rfi_recovery(recovery.rfi_recovery);
+            assert!(parsed_recovery.rfi_recovery);
+            assert!(!parsed_recovery.is_random_access());
+        }
     }
 }

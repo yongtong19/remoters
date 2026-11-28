@@ -2,6 +2,7 @@
 //! dispatcher (preferring direct NVENC with transparent FFmpeg fallback).
 
 use std::{
+    cell::RefCell,
     collections::VecDeque,
     io::{Read, Write},
     process::{Child, ChildStdin, Command, Stdio},
@@ -25,21 +26,90 @@ use super::{
     },
     ivf::IvfReader,
     nvenc,
+    nvenc_ffi::RfiOutcome,
 };
+
+const NO_RFI_REQUEST: u64 = u64::MAX;
+
+struct RfiSharedState {
+    last_good_seq: Arc<AtomicU64>,
+    supports_rfi: Arc<AtomicBool>,
+}
+
+thread_local! {
+    static WORKER_RFI_STATE: RefCell<Option<Arc<RfiSharedState>>> = const { RefCell::new(None) };
+}
+
+struct WorkerRfiGuard;
+
+impl WorkerRfiGuard {
+    fn install(state: Arc<RfiSharedState>) -> Self {
+        WORKER_RFI_STATE.with(|slot| {
+            *slot.borrow_mut() = Some(state);
+        });
+        Self
+    }
+}
+
+impl Drop for WorkerRfiGuard {
+    fn drop(&mut self) {
+        WORKER_RFI_STATE.with(|slot| {
+            *slot.borrow_mut() = None;
+        });
+    }
+}
+
+fn current_worker_rfi_state() -> Option<Arc<RfiSharedState>> {
+    WORKER_RFI_STATE.with(|slot| slot.borrow().clone())
+}
 
 #[derive(Clone)]
 pub struct KeyframeTrigger {
     request: Arc<AtomicBool>,
+    rfi_last_good_seq: Arc<AtomicU64>,
 }
 
 impl KeyframeTrigger {
     pub fn request(&self) {
         self.request.store(true, Ordering::Release);
     }
+
+    /// Requests NVENC Reference Frame Invalidation (RFI) after `last_good_seq`,
+    /// coalescing concurrent requests conservatively to the earliest sequence.
+    #[allow(dead_code)]
+    pub fn request_rfi(&self, last_good_seq: u64) {
+        if last_good_seq == NO_RFI_REQUEST {
+            self.request();
+            return;
+        }
+        self.rfi_last_good_seq
+            .fetch_min(last_good_seq, Ordering::AcqRel);
+    }
+}
+
+/// Thread-safe handle for requesting NVENC Reference Frame Invalidation (RFI)
+/// from transport recovery logic.
+#[derive(Clone)]
+pub struct RfiTrigger {
+    request: Arc<AtomicBool>,
+    rfi_last_good_seq: Arc<AtomicU64>,
+}
+
+impl RfiTrigger {
+    pub fn request_rfi(&self, last_good_seq: u64) {
+        if last_good_seq == NO_RFI_REQUEST {
+            self.request.store(true, Ordering::Release);
+            return;
+        }
+        self.rfi_last_good_seq
+            .fetch_min(last_good_seq, Ordering::AcqRel);
+    }
 }
 
 pub struct Encoder {
     request: Arc<AtomicBool>,
+    rfi_last_good_seq: Arc<AtomicU64>,
+    supports_rfi: Arc<AtomicBool>,
     bitrate_override: Arc<AtomicU32>,
     embed_cursor: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -65,6 +135,8 @@ impl Encoder {
         );
         let monitor_id = monitor.id()?;
         let request = Arc::new(AtomicBool::new(false));
+        let rfi_last_good_seq = Arc::new(AtomicU64::new(NO_RFI_REQUEST));
+        let supports_rfi = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let bitrate_override = Arc::new(AtomicU32::new(crate::codec::encode_bitrate_override(
             bitrate_mbps,
@@ -73,11 +145,16 @@ impl Encoder {
         let worker_request = request.clone();
         let worker_stop = stop.clone();
         let worker_bitrate = bitrate_override.clone();
+        let worker_rfi_state = Arc::new(RfiSharedState {
+            last_good_seq: rfi_last_good_seq.clone(),
+            supports_rfi: supports_rfi.clone(),
+        });
         let (output, units) = mpsc::channel(8);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("linux-screen-encoder".into())
             .spawn(move || {
+                let _rfi_guard = WorkerRfiGuard::install(worker_rfi_state);
                 let mut ready = Some(ready_tx);
                 if let Err(error) = capture_loop(
                     format,
@@ -101,6 +178,8 @@ impl Encoder {
             .map_err(|_| anyhow!("Linux encoder initialization stopped."))??;
         Ok(Self {
             request,
+            rfi_last_good_seq,
+            supports_rfi,
             bitrate_override,
             embed_cursor,
             stop,
@@ -119,6 +198,8 @@ impl Encoder {
             "The Linux desktop encoder requires H.264, HEVC, or AV1."
         );
         let request = Arc::new(AtomicBool::new(false));
+        let rfi_last_good_seq = Arc::new(AtomicU64::new(NO_RFI_REQUEST));
+        let supports_rfi = Arc::new(AtomicBool::new(false));
         let stop = Arc::new(AtomicBool::new(false));
         let bitrate_override = Arc::new(AtomicU32::new(crate::codec::encode_bitrate_override(
             bitrate_mbps,
@@ -128,11 +209,16 @@ impl Encoder {
         let worker_stop = stop.clone();
         let worker_bitrate = bitrate_override.clone();
         let worker_embed_cursor = embed_cursor.clone();
+        let worker_rfi_state = Arc::new(RfiSharedState {
+            last_good_seq: rfi_last_good_seq.clone(),
+            supports_rfi: supports_rfi.clone(),
+        });
         let (output, units) = mpsc::channel(8);
         let (ready_tx, ready_rx) = std_mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("linux-wayland-encoder".into())
             .spawn(move || {
+                let _rfi_guard = WorkerRfiGuard::install(worker_rfi_state);
                 let mut ready = Some(ready_tx);
                 if let Err(error) = wayland_capture_loop(
                     format,
@@ -157,6 +243,8 @@ impl Encoder {
             .map_err(|_| anyhow!("Linux Wayland encoder initialization stopped."))??;
         Ok(Self {
             request,
+            rfi_last_good_seq,
+            supports_rfi,
             bitrate_override,
             embed_cursor,
             stop,
@@ -168,7 +256,19 @@ impl Encoder {
     pub fn keyframe_trigger(&self) -> KeyframeTrigger {
         KeyframeTrigger {
             request: self.request.clone(),
+            rfi_last_good_seq: self.rfi_last_good_seq.clone(),
         }
+    }
+
+    pub fn rfi_trigger(&self) -> RfiTrigger {
+        RfiTrigger {
+            request: self.request.clone(),
+            rfi_last_good_seq: self.rfi_last_good_seq.clone(),
+        }
+    }
+
+    pub fn supports_rfi(&self) -> bool {
+        self.supports_rfi.load(Ordering::Acquire)
     }
 
     pub fn bitrate_control(&self) -> crate::codec::BitrateControl {
@@ -411,6 +511,8 @@ pub(super) enum ActiveEncoder {
         sequence_base: Arc<AtomicU64>,
         previous_time: Option<u64>,
         stats: crate::metrics::EncodeStats,
+        rfi_state: Option<Arc<RfiSharedState>>,
+        rfi_recovery_frames: u64,
     },
     Ffmpeg(EncoderProcess),
 }
@@ -423,6 +525,7 @@ impl ActiveEncoder {
         sequence_base: Arc<AtomicU64>,
         child_stop: Arc<AtomicBool>,
     ) -> Result<(Self, LinuxVideoBackend)> {
+        let rfi_state = current_worker_rfi_state();
         let mut backend = config.backend;
         let can_direct = backend == LinuxVideoBackend::NvencDirect
             && !config.hdr
@@ -438,6 +541,11 @@ impl ActiveEncoder {
                 config.input_pix_fmt,
             ) {
                 Ok(nvenc) => {
+                    if let Some(state) = &rfi_state {
+                        state
+                            .supports_rfi
+                            .store(nvenc.supports_rfi(), Ordering::Release);
+                    }
                     return Ok((
                         Self::Direct {
                             nvenc,
@@ -446,6 +554,8 @@ impl ActiveEncoder {
                             sequence_base,
                             previous_time: None,
                             stats: crate::metrics::EncodeStats::new(),
+                            rfi_state,
+                            rfi_recovery_frames: 0,
                         },
                         LinuxVideoBackend::NvencDirect,
                     ));
@@ -467,6 +577,10 @@ impl ActiveEncoder {
             } else {
                 LinuxVideoBackend::Software
             };
+        }
+
+        if let Some(state) = &rfi_state {
+            state.supports_rfi.store(false, Ordering::Release);
         }
 
         let mut ffmpeg_cfg = *config;
@@ -549,20 +663,51 @@ impl ActiveEncoder {
                 sequence_base,
                 previous_time,
                 stats,
+                rfi_state,
+                rfi_recovery_frames,
             } => {
-                let bytes = nvenc.encode_frame(pixels, force_keyframe)?;
-                if bytes.is_empty() {
+                let mut effective_force_keyframe = force_keyframe;
+                if let Some(state) = rfi_state {
+                    let raw_rfi = state.last_good_seq.swap(NO_RFI_REQUEST, Ordering::AcqRel);
+                    if raw_rfi != NO_RFI_REQUEST && !effective_force_keyframe {
+                        let dpb_window = nvenc.rfi_usable_dpb_window();
+                        match nvenc.invalidate_frames_after(raw_rfi) {
+                            RfiOutcome::Invalidated { count } => {
+                                eprintln!(
+                                    "[remoters:linux] nvenc rfi invalidated={count} frames after last_good_seq={raw_rfi} dpb_window={dpb_window}"
+                                );
+                            }
+                            RfiOutcome::FallbackKeyframe => {
+                                effective_force_keyframe = true;
+                                eprintln!(
+                                    "[remoters:linux] nvenc rfi fallback_idr for last_good_seq={raw_rfi} dpb_window={dpb_window}"
+                                );
+                            }
+                        }
+                    }
+                }
+                let seq = sequence_base.load(Ordering::Relaxed);
+                let encoded = nvenc.encode_unit_frame(pixels, effective_force_keyframe, seq)?;
+                if encoded.bytes.is_empty() {
                     return Ok(());
                 }
-                let seq = sequence_base.fetch_add(1, Ordering::Relaxed);
+                sequence_base.store(seq.wrapping_add(1), Ordering::Relaxed);
                 let elapsed_us = started_at.elapsed().as_micros();
                 let ticks = u64::try_from(elapsed_us * 90 / 1000).unwrap_or(u64::MAX);
                 let timestamp = previous_time.map_or(ticks, |last| ticks.max(last + 1));
                 *previous_time = Some(timestamp);
                 let encode_us = captured_at.elapsed().as_micros() as u64;
-                let unit = AccessUnit::from_annex_b(nvenc.codec(), seq, bytes.into())?
+                let unit = AccessUnit::from_annex_b(nvenc.codec(), seq, encoded.bytes.into())?
                     .with_rtp_timestamp(timestamp)
-                    .with_host_latency_us(encode_us.min(u64::from(u32::MAX)) as u32);
+                    .with_host_latency_us(encode_us.min(u64::from(u32::MAX)) as u32)
+                    .with_rfi_recovery(encoded.rfi_recovery);
+                if encoded.rfi_recovery {
+                    *rfi_recovery_frames = rfi_recovery_frames.saturating_add(1);
+                    eprintln!(
+                        "[remoters:linux] nvenc rfi_recovery_emitted seq={seq} total={}",
+                        *rfi_recovery_frames
+                    );
+                }
                 match output.try_send(Ok(unit)) {
                     Ok(()) => stats.record(encode_us, false),
                     Err(mpsc::error::TrySendError::Full(_)) => stats.record(encode_us, true),

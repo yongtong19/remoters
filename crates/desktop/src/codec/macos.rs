@@ -281,6 +281,7 @@ pub struct Encoder {
     bitrate_override: Arc<AtomicU32>,
     embed_cursor: Arc<AtomicBool>,
     pub units: mpsc::Receiver<Result<AccessUnit>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl Encoder {
@@ -314,7 +315,7 @@ impl Encoder {
         let capture_embed_cursor = embed_cursor.clone();
         let (output, units) = mpsc::channel(2);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("macos-screen-encoder".into())
             .spawn(move || {
                 let mut ready = Some(ready_tx);
@@ -344,6 +345,7 @@ impl Encoder {
             bitrate_override,
             embed_cursor,
             units,
+            worker: Some(worker),
         })
     }
 
@@ -366,6 +368,9 @@ impl Drop for Encoder {
     fn drop(&mut self) {
         self.units.close();
         self.feed.close();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -553,6 +558,15 @@ fn capture(
     let (filter, initial_filter_gen) = build_display_content_filter(display_id, true)?;
     let initial_bitrate = super::effective_bitrate(format, bitrate_mbps);
     let mut encoder = HardwareEncoder::new(format, initial_bitrate)?;
+    eprintln!(
+        "macOS VideoToolbox encoder active: codec={:?} {}x{}@{}fps bitrate={}Mbps low_latency_rc={}",
+        format.codec,
+        format.width,
+        format.height,
+        format.frames_per_second,
+        initial_bitrate / 1_000_000,
+        encoder.low_latency_rate_control(),
+    );
     let initial_shows_cursor = embed_cursor.load(Ordering::Acquire);
 
     let (stream, stream_has_audio) = if let Some(sender) = audio_tx {
@@ -632,7 +646,19 @@ fn send_frames(
     maybe_refresh_privacy_filter(stream, display_id, &mut applied_filter_gen, &mut recover);
     while !output.is_closed() {
         let wait = pacer.wait_duration(Instant::now(), started);
-        let (submitted_at, force) = match feed.wait_next(wait, retained.is_some()) {
+        let event = feed.wait_next(wait, retained.is_some());
+        maybe_refresh_privacy_filter(stream, display_id, &mut applied_filter_gen, &mut recover);
+        let target_shows_cursor = embed_cursor.load(Ordering::Acquire);
+        if target_shows_cursor != applied_shows_cursor {
+            let cfg = build_stream_config(format, stream_has_audio, target_shows_cursor);
+            if let Err(err) = stream.update_configuration(&cfg) {
+                eprintln!("macOS ScreenCaptureKit cursor mode update failed: {err}");
+            } else {
+                applied_shows_cursor = target_shows_cursor;
+                recover = true;
+            }
+        }
+        let (submitted_at, force) = match event {
             MailboxEvent::Closed => break,
             MailboxEvent::Frame {
                 frame,
@@ -644,22 +670,6 @@ fn send_frames(
             }
             MailboxEvent::KeyframeOnly => (Instant::now(), true),
             MailboxEvent::Timeout => {
-                maybe_refresh_privacy_filter(
-                    stream,
-                    display_id,
-                    &mut applied_filter_gen,
-                    &mut recover,
-                );
-                let target_shows_cursor = embed_cursor.load(Ordering::Acquire);
-                if target_shows_cursor != applied_shows_cursor {
-                    let cfg = build_stream_config(format, stream_has_audio, target_shows_cursor);
-                    if let Err(err) = stream.update_configuration(&cfg) {
-                        eprintln!("macOS ScreenCaptureKit cursor mode update failed: {err}");
-                    } else {
-                        applied_shows_cursor = target_shows_cursor;
-                        recover = true;
-                    }
-                }
                 let now = Instant::now();
                 if retained.is_some() {
                     if !pacer.should_emit_keepalive(now) {
@@ -677,17 +687,6 @@ fn send_frames(
                 }
             }
         };
-        maybe_refresh_privacy_filter(stream, display_id, &mut applied_filter_gen, &mut recover);
-        let target_shows_cursor = embed_cursor.load(Ordering::Acquire);
-        if target_shows_cursor != applied_shows_cursor {
-            let cfg = build_stream_config(format, stream_has_audio, target_shows_cursor);
-            if let Err(err) = stream.update_configuration(&cfg) {
-                eprintln!("macOS ScreenCaptureKit cursor mode update failed: {err}");
-            } else {
-                applied_shows_cursor = target_shows_cursor;
-                recover = true;
-            }
-        }
         if output.is_closed() {
             break;
         }
@@ -710,10 +709,10 @@ fn send_frames(
         let timestamp = previous_time.map_or(ticks, |last| ticks.max(last + 1));
         let encode_start = Instant::now();
         let encoded = encoder.encode(surface, timestamp, force || recover)?;
-        pacer.record_emission(Instant::now());
         let Some(bytes) = encoded else {
             continue;
         };
+        pacer.record_emission(Instant::now());
         let encode_us = encode_start.elapsed().as_micros() as u64;
         let host_latency_us = submitted_at
             .elapsed()

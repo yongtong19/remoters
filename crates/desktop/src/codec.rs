@@ -97,13 +97,13 @@ pub fn request_loss_recovery(encoder: &Encoder) {
 }
 
 /// Returns `true` when the active hardware encoder supports Reference Frame
-/// Invalidation (currently Windows NVENC with driver support).
+/// Invalidation (Windows and Linux NVENC with driver support).
 pub fn encoder_supports_rfi(encoder: &Encoder) -> bool {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         encoder.supports_rfi()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = encoder;
         false
@@ -114,7 +114,7 @@ pub fn encoder_supports_rfi(encoder: &Encoder) -> bool {
 /// that support it, returning `true` if dispatched to RFI or `false` if the caller
 /// should fall back to an IDR keyframe.
 pub fn request_rfi_recovery(encoder: &Encoder, last_good_seq: u64) -> bool {
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     {
         if encoder.supports_rfi() {
             encoder.rfi_trigger().request_rfi(last_good_seq);
@@ -122,7 +122,7 @@ pub fn request_rfi_recovery(encoder: &Encoder, last_good_seq: u64) -> bool {
         }
         false
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     {
         let _ = (encoder, last_good_seq);
         false
