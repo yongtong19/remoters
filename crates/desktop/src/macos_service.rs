@@ -1,8 +1,10 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use std::{fs, net::Ipv4Addr, path::Path};
-#[cfg(target_os = "macos")]
-use std::path::PathBuf;
+use std::{
+    fs,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -15,7 +17,150 @@ use crate::{
 };
 
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/remoters-daemon.sock";
+pub const SERVICE_SUPPORT_DIR: &str = "/Library/Application Support/remoters";
 pub const DEFAULT_SERVICE_CONFIG_PATH: &str = "/Library/Application Support/remoters/service.json";
+pub const DEFAULT_APPLICATIONS_APP_PATH: &str = "/Applications/Remote.rs.app";
+pub const DAEMON_LABEL: &str = "com.remoters.daemon";
+pub const AGENT_LABEL: &str = "com.remoters.agent";
+pub const DAEMON_PLIST_PATH: &str = "/Library/LaunchDaemons/com.remoters.daemon.plist";
+pub const AGENT_PLIST_PATH: &str = "/Library/LaunchAgents/com.remoters.agent.plist";
+pub const SERVICE_LOG_DIR: &str = "/Library/Logs/remoters";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum MacosServiceStatus {
+    NotInstalled,
+    Installed { running: bool },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServiceActionResult {
+    pub install: bool,
+    pub status: MacosServiceStatus,
+    pub outcome: std::result::Result<(), String>,
+    pub cancelled: bool,
+}
+
+pub fn resolve_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
+    let macos_dir = exe.parent()?;
+    if macos_dir.file_name().and_then(|n| n.to_str()) != Some("MacOS") {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name().and_then(|n| n.to_str()) != Some("Contents") {
+        return None;
+    }
+    let bundle_dir = contents_dir.parent()?;
+    if bundle_dir.extension().and_then(|e| e.to_str()) != Some("app") {
+        return None;
+    }
+    Some(bundle_dir.to_path_buf())
+}
+
+pub fn shell_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+pub fn applescript_string_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn render_launchd_plist(
+    label: &str,
+    program_args: &[&str],
+    session_types: &[&str],
+    stdout_path: &str,
+    stderr_path: &str,
+) -> String {
+    let mut xml = String::new();
+    xml.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    xml.push_str(
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n",
+    );
+    xml.push_str("<plist version=\"1.0\">\n<dict>\n");
+    xml.push_str("    <key>Label</key>\n");
+    xml.push_str(&format!("    <string>{}</string>\n", xml_escape(label)));
+    if !session_types.is_empty() {
+        xml.push_str("    <key>LimitLoadToSessionType</key>\n    <array>\n");
+        for st in session_types {
+            xml.push_str(&format!("        <string>{}</string>\n", xml_escape(st)));
+        }
+        xml.push_str("    </array>\n");
+    }
+    xml.push_str("    <key>ProgramArguments</key>\n    <array>\n");
+    for arg in program_args {
+        xml.push_str(&format!("        <string>{}</string>\n", xml_escape(arg)));
+    }
+    xml.push_str("    </array>\n");
+    xml.push_str("    <key>RunAtLoad</key>\n    <true/>\n");
+    xml.push_str("    <key>KeepAlive</key>\n    <true/>\n");
+    xml.push_str("    <key>StandardOutPath</key>\n");
+    xml.push_str(&format!("    <string>{}</string>\n", xml_escape(stdout_path)));
+    xml.push_str("    <key>StandardErrorPath</key>\n");
+    xml.push_str(&format!("    <string>{}</string>\n", xml_escape(stderr_path)));
+    xml.push_str("</dict>\n</plist>\n");
+    xml
+}
+
+pub fn render_daemon_plist(binary_path: &Path, socket_path: &Path, config_path: &Path) -> String {
+    let bin = binary_path.to_string_lossy();
+    let sock = socket_path.to_string_lossy();
+    let cfg = config_path.to_string_lossy();
+    render_launchd_plist(
+        DAEMON_LABEL,
+        &[
+            &bin,
+            "--macos-daemon",
+            "--service-socket",
+            &sock,
+            "--service-config",
+            &cfg,
+        ],
+        &[],
+        "/Library/Logs/remoters/daemon.out.log",
+        "/Library/Logs/remoters/daemon.err.log",
+    )
+}
+
+pub fn render_agent_plist(binary_path: &Path, socket_path: &Path, config_dir: &Path) -> String {
+    let bin = binary_path.to_string_lossy();
+    let sock = socket_path.to_string_lossy();
+    let dir = config_dir.to_string_lossy();
+    render_launchd_plist(
+        AGENT_LABEL,
+        &[
+            &bin,
+            "--macos-agent",
+            "--service-socket",
+            &sock,
+            "--config-dir",
+            &dir,
+        ],
+        &["Aqua", "LoginWindow"],
+        "/Library/Logs/remoters/agent.out.log",
+        "/Library/Logs/remoters/agent.err.log",
+    )
+}
 
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -651,13 +796,480 @@ pub(crate) fn run_macos_agent(startup: &crate::app::StartupOptions) -> Result<()
     )
 }
 
+#[cfg(target_os = "macos")]
+pub fn query_service_status() -> MacosServiceStatus {
+    if !Path::new(DAEMON_PLIST_PATH).exists() || !Path::new(AGENT_PLIST_PATH).exists() {
+        return MacosServiceStatus::NotInstalled;
+    }
+    let running = std::process::Command::new("/bin/launchctl")
+        .args(["print", &format!("system/{DAEMON_LABEL}")])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    MacosServiceStatus::Installed { running }
+}
+
+#[cfg(target_os = "macos")]
+fn run_command_checked(program: &str, args: &[&str]) -> Result<String> {
+    let output = std::process::Command::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("Failed to execute {program}"))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        anyhow::bail!(
+            "{} {} failed ({}): {}",
+            program,
+            args.join(" "),
+            output.status,
+            detail
+        );
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_bootout_wait(target: &str) {
+    let _ = std::process::Command::new("/bin/launchctl")
+        .args(["bootout", target])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    for _ in 0..10 {
+        let loaded = std::process::Command::new("/bin/launchctl")
+            .args(["print", target])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !loaded {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn write_file_atomic_mode(path: &Path, content: &[u8], owner: &str, mode: u32) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Could not create directory {}", parent.display()))?;
+    }
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, content)
+        .with_context(|| format!("Could not write temporary file {}", tmp.display()))?;
+    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))
+        .with_context(|| format!("Could not set permissions on {}", tmp.display()))?;
+    let tmp_str = tmp.to_string_lossy().into_owned();
+    run_command_checked("/usr/sbin/chown", &[owner, &tmp_str])?;
+    fs::rename(&tmp, path)
+        .with_context(|| format!("Could not move {} to {}", tmp.display(), path.display()))?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn resolve_target_user_info(explicit_user: Option<&str>) -> Result<(String, u32, PathBuf)> {
+    let username = match explicit_user.map(str::trim).filter(|u| !u.is_empty()) {
+        Some(user) => user.to_owned(),
+        None => {
+            let console_user = run_command_checked("/usr/bin/stat", &["-f", "%Su", "/dev/console"])
+                .unwrap_or_default();
+            if !console_user.is_empty()
+                && console_user != "root"
+                && console_user != "loginwindow"
+            {
+                console_user
+            } else if let Ok(sudo_user) = std::env::var("SUDO_USER")
+                && !sudo_user.trim().is_empty()
+                && sudo_user.trim() != "root"
+            {
+                sudo_user.trim().to_owned()
+            } else {
+                anyhow::bail!("Could not determine macOS user account; pass --user <username>");
+            }
+        }
+    };
+    let uid_raw = run_command_checked("/usr/bin/id", &["-u", &username])?;
+    let uid: u32 = uid_raw
+        .trim()
+        .parse()
+        .with_context(|| format!("Invalid uid {uid_raw:?} for user {username}"))?;
+    let user_record = format!("/Users/{username}");
+    let dscl_out =
+        run_command_checked("/usr/bin/dscl", &[".", "-read", &user_record, "NFSHomeDirectory"])?;
+    let home = dscl_out
+        .lines()
+        .find_map(|line| line.split_once(':').map(|(_, value)| value.trim()))
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .with_context(|| format!("Could not resolve home directory for user {username}"))?;
+    Ok((username, uid, home))
+}
+
+#[cfg(target_os = "macos")]
+fn install_app_bundle_to_applications(source_app: &Path) -> Result<()> {
+    let source_bin = source_app.join("Contents/MacOS/remoters");
+    if !source_bin.is_file() {
+        anyhow::bail!(
+            "Source app bundle {} is missing Contents/MacOS/remoters",
+            source_app.display()
+        );
+    }
+    let target_app = Path::new(DEFAULT_APPLICATIONS_APP_PATH);
+    let same_bundle = match (fs::canonicalize(source_app), fs::canonicalize(target_app)) {
+        (Ok(src), Ok(dst)) => src == dst,
+        _ => source_app == target_app,
+    };
+    if same_bundle {
+        return Ok(());
+    }
+
+    let staging = Path::new("/Applications/Remote.rs.app.staging");
+    if staging.exists() {
+        fs::remove_dir_all(staging)
+            .with_context(|| format!("Could not clean staging bundle {}", staging.display()))?;
+    }
+    let src_str = source_app.to_string_lossy().into_owned();
+    let staging_str = staging.to_string_lossy().into_owned();
+    if let Err(err) = run_command_checked("/usr/bin/ditto", &[&src_str, &staging_str]) {
+        let _ = fs::remove_dir_all(staging);
+        return Err(err);
+    }
+    if target_app.exists() {
+        fs::remove_dir_all(target_app)
+            .with_context(|| format!("Could not replace {}", target_app.display()))?;
+    }
+    fs::rename(staging, target_app).with_context(|| {
+        format!(
+            "Could not move {} to {}",
+            staging.display(),
+            target_app.display()
+        )
+    })?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn run_macos_install_service(startup: &crate::app::StartupOptions) -> Result<()> {
+    if unsafe { geteuid() } != 0 {
+        anyhow::bail!("--macos-install-service requires root privileges");
+    }
+
+    let source_app = startup
+        .source_app
+        .clone()
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|exe| resolve_app_bundle_from_exe(&exe))
+        })
+        .or_else(|| {
+            let default = PathBuf::from(DEFAULT_APPLICATIONS_APP_PATH);
+            default.exists().then_some(default)
+        })
+        .context("Could not locate Remote.rs.app bundle; pass --source-app <path>")?;
+
+    let (_, target_uid, target_home) =
+        resolve_target_user_info(startup.service_user.as_deref())?;
+
+    // Stop legacy user LaunchAgent and existing system service before swapping the app bundle.
+    launchctl_bootout_wait(&format!("gui/{target_uid}/com.remoters.host"));
+    let legacy_plist = target_home.join("Library/LaunchAgents/com.remoters.host.plist");
+    if legacy_plist.exists() {
+        let _ = fs::remove_file(&legacy_plist);
+    }
+    launchctl_bootout_wait(&format!("gui/{target_uid}/{AGENT_LABEL}"));
+    launchctl_bootout_wait(&format!("loginwindow/{AGENT_LABEL}"));
+    launchctl_bootout_wait("system/com.remoters.host");
+    launchctl_bootout_wait(&format!("system/{DAEMON_LABEL}"));
+
+    install_app_bundle_to_applications(&source_app)?;
+
+    let support_dir = Path::new(SERVICE_SUPPORT_DIR);
+    let log_dir = Path::new(SERVICE_LOG_DIR);
+    fs::create_dir_all(support_dir)?;
+    fs::create_dir_all(log_dir)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(support_dir, fs::Permissions::from_mode(0o750))?;
+        fs::set_permissions(log_dir, fs::Permissions::from_mode(0o755))?;
+    }
+    run_command_checked("/usr/sbin/chown", &["root:staff", SERVICE_SUPPORT_DIR])?;
+    run_command_checked("/usr/sbin/chown", &["root:wheel", SERVICE_LOG_DIR])?;
+
+    let target_config_path = Path::new(DEFAULT_SERVICE_CONFIG_PATH);
+    let mut cfg = match startup.service_config.as_deref() {
+        Some(path) if path != target_config_path && path.exists() => {
+            ServiceConfig::load_from(path)?
+        }
+        _ if target_config_path.exists() => ServiceConfig::load_from(target_config_path)?,
+        _ => ServiceConfig::default(),
+    };
+    if cfg.config_dir.as_deref().is_none_or(|d| d.trim().is_empty()) {
+        cfg.config_dir = Some(SERVICE_SUPPORT_DIR.to_owned());
+    }
+    let cfg_json = serde_json::to_vec_pretty(&cfg)?;
+    write_file_atomic_mode(target_config_path, &cfg_json, "root:staff", 0o640)?;
+
+    let target_account_json = support_dir.join("account.json");
+    let user_account_json = target_home.join("Library/Application Support/remoters/account.json");
+    if !target_account_json.exists() && user_account_json.is_file() {
+        let raw = fs::read(&user_account_json).with_context(|| {
+            format!(
+                "Could not migrate user account file {}",
+                user_account_json.display()
+            )
+        })?;
+        write_file_atomic_mode(&target_account_json, &raw, "root:staff", 0o640)?;
+    }
+
+    let socket_path = startup
+        .service_socket
+        .as_deref()
+        .unwrap_or_else(|| Path::new(DEFAULT_SOCKET_PATH));
+    let installed_bin = Path::new(DEFAULT_APPLICATIONS_APP_PATH).join("Contents/MacOS/remoters");
+    let daemon_plist = render_daemon_plist(&installed_bin, socket_path, target_config_path);
+    let agent_plist = render_agent_plist(&installed_bin, socket_path, support_dir);
+
+    write_file_atomic_mode(
+        Path::new(DAEMON_PLIST_PATH),
+        daemon_plist.as_bytes(),
+        "root:wheel",
+        0o644,
+    )?;
+    write_file_atomic_mode(
+        Path::new(AGENT_PLIST_PATH),
+        agent_plist.as_bytes(),
+        "root:wheel",
+        0o644,
+    )?;
+
+    run_command_checked("/bin/launchctl", &["bootstrap", "system", DAEMON_PLIST_PATH])?;
+    let _ = run_command_checked(
+        "/bin/launchctl",
+        &["kickstart", "-k", &format!("system/{DAEMON_LABEL}")],
+    );
+
+    let console = crate::platform::macos_power::query_console_session();
+    if !console.is_loginwindow && console.console_uid == Some(target_uid) {
+        let domain = format!("gui/{target_uid}");
+        run_command_checked("/bin/launchctl", &["bootstrap", &domain, AGENT_PLIST_PATH])?;
+        let _ = run_command_checked(
+            "/bin/launchctl",
+            &["kickstart", "-k", &format!("{domain}/{AGENT_LABEL}")],
+        );
+    } else if console.is_loginwindow {
+        run_command_checked(
+            "/bin/launchctl",
+            &["bootstrap", "loginwindow", AGENT_PLIST_PATH],
+        )?;
+        let _ = run_command_checked(
+            "/bin/launchctl",
+            &["kickstart", "-k", &format!("loginwindow/{AGENT_LABEL}")],
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn run_macos_uninstall_service(startup: &crate::app::StartupOptions) -> Result<()> {
+    if unsafe { geteuid() } != 0 {
+        anyhow::bail!("--macos-uninstall-service requires root privileges");
+    }
+
+    if let Ok((_, uid, _)) = resolve_target_user_info(startup.service_user.as_deref()) {
+        launchctl_bootout_wait(&format!("gui/{uid}/{AGENT_LABEL}"));
+    }
+    launchctl_bootout_wait(&format!("loginwindow/{AGENT_LABEL}"));
+    launchctl_bootout_wait(&format!("system/{DAEMON_LABEL}"));
+
+    for path in [
+        Path::new(DAEMON_PLIST_PATH),
+        Path::new(AGENT_PLIST_PATH),
+        Path::new(DEFAULT_SOCKET_PATH),
+    ] {
+        if let Err(err) = fs::remove_file(path)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(err).with_context(|| format!("Could not remove {}", path.display()));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn run_admin_shell_script(shell_cmd: &str) -> std::result::Result<(), (String, bool)> {
+    let script = format!(
+        "do shell script {} with administrator privileges",
+        applescript_string_literal(shell_cmd)
+    );
+    let output = std::process::Command::new("/usr/bin/osascript")
+        .args(["-e", &script])
+        .output()
+        .map_err(|err| (format!("Failed to launch macOS authorization prompt: {err}"), false))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let cancelled = stderr.contains("User canceled") || stderr.contains("(-128)");
+    let message = if cancelled {
+        "Authorization cancelled".to_owned()
+    } else if stderr.is_empty() {
+        format!("Authorization failed ({})", output.status)
+    } else {
+        stderr
+    };
+    Err((message, cancelled))
+}
+
+#[cfg(target_os = "macos")]
+fn current_macos_username() -> Option<String> {
+    if let Ok(user) = std::env::var("USER")
+        && !user.trim().is_empty()
+    {
+        return Some(user);
+    }
+    std::process::Command::new("/usr/bin/id")
+        .arg("-un")
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        .filter(|user| !user.is_empty())
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_service_with_admin_prompt(config: &ServiceConfig) -> ServiceActionResult {
+    let source_app = std::env::current_exe()
+        .ok()
+        .and_then(|exe| resolve_app_bundle_from_exe(&exe))
+        .or_else(|| {
+            let fallback = PathBuf::from(DEFAULT_APPLICATIONS_APP_PATH);
+            fallback.join("Contents/MacOS/remoters").is_file().then_some(fallback)
+        });
+    let Some(source_app) = source_app else {
+        return ServiceActionResult {
+            install: true,
+            status: query_service_status(),
+            outcome: Err(
+                "Launch Remote.rs from Remote.rs.app (or copy Remote.rs.app into /Applications first)."
+                    .to_owned(),
+            ),
+            cancelled: false,
+        };
+    };
+
+    let helper_bin = source_app.join("Contents/MacOS/remoters");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let temp_cfg = std::env::temp_dir().join(format!(
+        "remoters-service-{}-{nanos}.json",
+        std::process::id()
+    ));
+    let raw_json = match serde_json::to_vec_pretty(config) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            return ServiceActionResult {
+                install: true,
+                status: query_service_status(),
+                outcome: Err(format!("Could not serialize service config: {err}")),
+                cancelled: false,
+            };
+        }
+    };
+    if let Err(err) = fs::write(&temp_cfg, &raw_json) {
+        return ServiceActionResult {
+            install: true,
+            status: query_service_status(),
+            outcome: Err(format!("Could not stage temporary service config: {err}")),
+            cancelled: false,
+        };
+    }
+
+    let mut args = vec![
+        shell_single_quote(&helper_bin.to_string_lossy()),
+        "--macos-install-service".to_owned(),
+        "--source-app".to_owned(),
+        shell_single_quote(&source_app.to_string_lossy()),
+        "--service-config".to_owned(),
+        shell_single_quote(&temp_cfg.to_string_lossy()),
+    ];
+    if let Some(user) = current_macos_username() {
+        args.push("--user".to_owned());
+        args.push(shell_single_quote(&user));
+    }
+    let shell_cmd = args.join(" ");
+    let result = run_admin_shell_script(&shell_cmd);
+    let _ = fs::remove_file(&temp_cfg);
+
+    let (outcome, cancelled) = match result {
+        Ok(()) => (Ok(()), false),
+        Err((msg, cancelled)) => (Err(msg), cancelled),
+    };
+    ServiceActionResult {
+        install: true,
+        status: query_service_status(),
+        outcome,
+        cancelled,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn uninstall_service_with_admin_prompt() -> ServiceActionResult {
+    let installed_bin = Path::new(DEFAULT_APPLICATIONS_APP_PATH).join("Contents/MacOS/remoters");
+    let helper_bin = if installed_bin.is_file() {
+        Ok(installed_bin)
+    } else {
+        std::env::current_exe()
+    };
+    let Ok(helper_bin) = helper_bin else {
+        return ServiceActionResult {
+            install: false,
+            status: query_service_status(),
+            outcome: Err("Could not locate Remote.rs executable".to_owned()),
+            cancelled: false,
+        };
+    };
+
+    let mut args = vec![
+        shell_single_quote(&helper_bin.to_string_lossy()),
+        "--macos-uninstall-service".to_owned(),
+    ];
+    if let Some(user) = current_macos_username() {
+        args.push("--user".to_owned());
+        args.push(shell_single_quote(&user));
+    }
+    let shell_cmd = args.join(" ");
+    let (outcome, cancelled) = match run_admin_shell_script(&shell_cmd) {
+        Ok(()) => (Ok(()), false),
+        Err((msg, cancelled)) => (Err(msg), cancelled),
+    };
+    ServiceActionResult {
+        install: false,
+        status: query_service_status(),
+        outcome,
+        cancelled,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
     use super::AgentHello;
     use super::{
         AgentSessionKind, ConsoleSessionView, RegisteredAgentView, ServiceConfig,
-        parse_bind_spec, select_active_agent,
+        applescript_string_literal, parse_bind_spec, render_agent_plist, render_daemon_plist,
+        resolve_app_bundle_from_exe, select_active_agent, shell_single_quote,
     };
 
     #[test]
@@ -874,5 +1486,49 @@ mod tests {
         aqua.join().unwrap();
         daemon_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&PathBuf::from(&dir));
+    }
+
+    #[test]
+    fn resolve_bundle_and_quoting_and_plist_rendering_handle_spaces() {
+        use std::path::{Path, PathBuf};
+
+        assert_eq!(
+            resolve_app_bundle_from_exe(Path::new(
+                "/Users/alice/My Apps/Remote.rs.app/Contents/MacOS/remoters"
+            )),
+            Some(PathBuf::from("/Users/alice/My Apps/Remote.rs.app"))
+        );
+        assert_eq!(
+            resolve_app_bundle_from_exe(Path::new("/usr/local/bin/remoters")),
+            None
+        );
+
+        assert_eq!(
+            shell_single_quote("/tmp/a's file.json"),
+            "'/tmp/a'\\''s file.json'"
+        );
+        assert_eq!(
+            applescript_string_literal(r#"echo "hi" && 'x\y'"#),
+            r#""echo \"hi\" && 'x\\y'""#
+        );
+
+        let daemon_xml = render_daemon_plist(
+            Path::new("/Applications/Remote.rs.app/Contents/MacOS/remoters"),
+            Path::new("/var/run/remoters-daemon.sock"),
+            Path::new("/Library/Application Support/remoters/service.json"),
+        );
+        assert!(daemon_xml.contains("<string>com.remoters.daemon</string>"));
+        assert!(daemon_xml.contains("<string>--macos-daemon</string>"));
+        assert!(daemon_xml.contains("<string>/Library/Application Support/remoters/service.json</string>"));
+
+        let agent_xml = render_agent_plist(
+            Path::new("/Applications/Remote.rs.app/Contents/MacOS/remoters"),
+            Path::new("/var/run/remoters-daemon.sock"),
+            Path::new("/Library/Application Support/remoters"),
+        );
+        assert!(agent_xml.contains("<string>com.remoters.agent</string>"));
+        assert!(agent_xml.contains("<string>LoginWindow</string>"));
+        assert!(agent_xml.contains("<string>--macos-agent</string>"));
+        assert!(agent_xml.contains("<string>/Library/Application Support/remoters</string>"));
     }
 }

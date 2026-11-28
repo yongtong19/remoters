@@ -195,4 +195,16 @@ pub(super) const STRINGS: Strings = Strings {
     tray_stop_sharing: "공유 중지",
     tray_copy_invite: "주소 및 코드 복사",
     tray_quit: "Remote.rs 종료",
+
+    // macOS system service installer
+    macos_service_title: "시스템 백그라운드 서비스",
+    macos_service_hint: "Touch ID 또는 관리자 인증으로 설치되어 잠금 화면, 로그인 화면, 클램셸 모드에서도 공유를 유지합니다.",
+    macos_service_running: "실행 중",
+    macos_service_installed: "설치됨",
+    macos_service_install: "시스템 서비스 설치",
+    macos_service_update: "서비스 설정 업데이트",
+    macos_service_uninstall: "제거",
+    macos_service_working: "인증 중…",
+    macos_service_install_ok: "macOS 백그라운드 서비스가 설치되고 시작되었습니다.",
+    macos_service_uninstall_ok: "macOS 백그라운드 서비스가 제거되었습니다.",
 };

@@ -1,4 +1,6 @@
 use gpui::{ClipboardItem, Context, Div, FontWeight, div, prelude::*, px, rgb};
+#[cfg(target_os = "macos")]
+use gpui_component::Disableable;
 use gpui_component::{
     IconName, Sizable,
     button::{Button, ButtonVariants},
@@ -25,7 +27,7 @@ impl Desktop {
             .mx_auto()
             .flex()
             .flex_col()
-            .gap(px(18.))
+            .gap(px(14.))
             .child(
                 div()
                     .text_size(px(20.))
@@ -207,7 +209,117 @@ impl Desktop {
                             .on_click(cx.listener(|desktop, _, _, cx| desktop.share(cx))),
                     ),
             );
+        #[cfg(target_os = "macos")]
+        let form = form.child(self.macos_service_card(p, cx));
         div().w_full().flex().flex_col().child(form)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn macos_service_card(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+        let s = i18n::tr();
+        let busy = self.macos_service_busy;
+        let (status_badge, primary_label, uninstall_visible) = match self.macos_service_status {
+            crate::macos_service::MacosServiceStatus::NotInstalled => {
+                (None, s.macos_service_install, false)
+            }
+            crate::macos_service::MacosServiceStatus::Installed { running } => (
+                Some((
+                    running,
+                    if running {
+                        s.macos_service_running
+                    } else {
+                        s.macos_service_installed
+                    },
+                )),
+                s.macos_service_update,
+                true,
+            ),
+        };
+        div()
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(rgb(p.input_bg))
+            .border_1()
+            .border_color(rgb(p.border))
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(p.ink))
+                            .child(s.macos_service_title),
+                    )
+                    .when_some(status_badge, |row, (running, label)| {
+                        row.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(div().size(px(6.)).rounded_full().bg(rgb(if running {
+                                    p.online
+                                } else {
+                                    p.subtle
+                                })))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(if running {
+                                            p.online
+                                        } else {
+                                            p.muted
+                                        }))
+                                        .child(label),
+                                ),
+                        )
+                    }),
+            )
+            .child(muted(s.macos_service_hint, p))
+            .child(
+                div()
+                    .pt(px(2.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("macos-install-service")
+                            .small()
+                            .h(px(28.))
+                            .px(px(12.))
+                            .disabled(busy)
+                            .when(busy, |btn| btn.icon(IconName::LoaderCircle))
+                            .label(if busy {
+                                s.macos_service_working
+                            } else {
+                                primary_label
+                            })
+                            .on_click(cx.listener(|desktop, _, _, cx| {
+                                desktop.install_macos_service(cx);
+                            })),
+                    )
+                    .when(uninstall_visible, |row| {
+                        row.child(
+                            Button::new("macos-uninstall-service")
+                                .ghost()
+                                .small()
+                                .h(px(28.))
+                                .px(px(10.))
+                                .disabled(busy)
+                                .label(s.macos_service_uninstall)
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.uninstall_macos_service(cx);
+                                })),
+                        )
+                    }),
+            )
     }
 
     pub(super) fn invitation(&self, _narrow: bool, p: Palette, cx: &mut Context<Self>) -> Div {

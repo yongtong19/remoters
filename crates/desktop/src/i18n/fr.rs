@@ -195,4 +195,16 @@ pub(super) const STRINGS: Strings = Strings {
     tray_stop_sharing: "Arrêter le partage",
     tray_copy_invite: "Copier l’adresse et le code",
     tray_quit: "Quitter Remote.rs",
+
+    // macOS system service installer
+    macos_service_title: "Service d’arrière-plan",
+    macos_service_hint: "Fonctionne après verrouillage, à l’écran de connexion et capot fermé avec autorisation administrateur.",
+    macos_service_running: "Actif",
+    macos_service_installed: "Installé",
+    macos_service_install: "Installer le service",
+    macos_service_update: "Mettre à jour",
+    macos_service_uninstall: "Désinstaller",
+    macos_service_working: "Autorisation…",
+    macos_service_install_ok: "Le service d’arrière-plan macOS a été installé et démarré.",
+    macos_service_uninstall_ok: "Le service d’arrière-plan macOS a été désinstallé.",
 };

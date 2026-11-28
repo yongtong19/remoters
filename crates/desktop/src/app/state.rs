@@ -220,6 +220,13 @@ pub(crate) struct Desktop {
     pub(crate) allow_quit: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) vsync_frame_scheduled: bool,
     #[cfg(target_os = "macos")]
+    pub(crate) macos_service_status: crate::macos_service::MacosServiceStatus,
+    #[cfg(target_os = "macos")]
+    pub(crate) macos_service_busy: bool,
+    #[cfg(target_os = "macos")]
+    pub(crate) macos_service_rx:
+        Option<std::sync::mpsc::Receiver<crate::macos_service::ServiceActionResult>>,
+    #[cfg(target_os = "macos")]
     pub(crate) native_video_layer: Option<platform::macos_video_layer::MacosVideoLayer>,
     #[cfg(target_os = "windows")]
     pub(crate) native_video_layer: Option<platform::windows_video_layer::WindowsVideoLayer>,
@@ -518,6 +525,12 @@ impl Desktop {
             last_tray_snapshot: None,
             allow_quit,
             vsync_frame_scheduled: false,
+            #[cfg(target_os = "macos")]
+            macos_service_status: crate::macos_service::query_service_status(),
+            #[cfg(target_os = "macos")]
+            macos_service_busy: false,
+            #[cfg(target_os = "macos")]
+            macos_service_rx: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             native_video_layer,
             #[cfg(any(target_os = "macos", target_os = "windows"))]

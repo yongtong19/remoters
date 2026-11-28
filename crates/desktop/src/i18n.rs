@@ -302,6 +302,18 @@ pub struct Strings {
     pub tray_stop_sharing: &'static str,
     pub tray_copy_invite: &'static str,
     pub tray_quit: &'static str,
+
+    // macOS system service installer
+    pub macos_service_title: &'static str,
+    pub macos_service_hint: &'static str,
+    pub macos_service_running: &'static str,
+    pub macos_service_installed: &'static str,
+    pub macos_service_install: &'static str,
+    pub macos_service_update: &'static str,
+    pub macos_service_uninstall: &'static str,
+    pub macos_service_working: &'static str,
+    pub macos_service_install_ok: &'static str,
+    pub macos_service_uninstall_ok: &'static str,
 }
 
 pub fn locale() -> Locale {
@@ -881,6 +893,16 @@ mod tests {
             tray_stop_sharing,
             tray_copy_invite,
             tray_quit,
+            macos_service_title,
+            macos_service_hint,
+            macos_service_running,
+            macos_service_installed,
+            macos_service_install,
+            macos_service_update,
+            macos_service_uninstall,
+            macos_service_working,
+            macos_service_install_ok,
+            macos_service_uninstall_ok,
         } = *s;
 
         vec![
@@ -1063,6 +1085,16 @@ mod tests {
             tray_stop_sharing,
             tray_copy_invite,
             tray_quit,
+            macos_service_title,
+            macos_service_hint,
+            macos_service_running,
+            macos_service_installed,
+            macos_service_install,
+            macos_service_update,
+            macos_service_uninstall,
+            macos_service_working,
+            macos_service_install_ok,
+            macos_service_uninstall_ok,
         ]
     }
 
@@ -1234,6 +1266,8 @@ mod tests {
                 assert_ne!(table.switch_session, en.switch_session);
                 assert_ne!(table.tray_open, en.tray_open);
                 assert_ne!(table.tray_quit, en.tray_quit);
+                assert_ne!(table.macos_service_title, en.macos_service_title);
+                assert_ne!(table.macos_service_install, en.macos_service_install);
             }
         }
 

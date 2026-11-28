@@ -195,4 +195,16 @@ pub(super) const STRINGS: Strings = Strings {
     tray_stop_sharing: "Stop Sharing",
     tray_copy_invite: "Copy Address & Code",
     tray_quit: "Quit Remote.rs",
+
+    // macOS system service installer
+    macos_service_title: "Unattended Background Service",
+    macos_service_hint: "Runs across lock screen, login screen, and clamshell mode using Touch ID / admin authorization.",
+    macos_service_running: "Running",
+    macos_service_installed: "Installed",
+    macos_service_install: "Install System Service",
+    macos_service_update: "Update Service Config",
+    macos_service_uninstall: "Uninstall",
+    macos_service_working: "Authorizing…",
+    macos_service_install_ok: "macOS background service installed and started.",
+    macos_service_uninstall_ok: "macOS background service uninstalled.",
 };

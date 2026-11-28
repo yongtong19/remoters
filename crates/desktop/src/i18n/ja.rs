@@ -195,4 +195,16 @@ pub(super) const STRINGS: Strings = Strings {
     tray_stop_sharing: "共有を停止",
     tray_copy_invite: "アドレスとコードをコピー",
     tray_quit: "Remote.rs を終了",
+
+    // macOS system service installer
+    macos_service_title: "システム常駐サービス",
+    macos_service_hint: "Touch ID または管理者認証でインストールし、画面ロック中やログイン画面、クラムシェル時も共有を維持します。",
+    macos_service_running: "実行中",
+    macos_service_installed: "インストール済み",
+    macos_service_install: "サービスをインストール",
+    macos_service_update: "設定を更新",
+    macos_service_uninstall: "アンインストール",
+    macos_service_working: "認証待機中…",
+    macos_service_install_ok: "macOS バックグラウンドサービスをインストールして開始しました。",
+    macos_service_uninstall_ok: "macOS バックグラウンドサービスをアンインストールしました。",
 };

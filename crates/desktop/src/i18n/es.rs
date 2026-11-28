@@ -195,4 +195,16 @@ pub(super) const STRINGS: Strings = Strings {
     tray_stop_sharing: "Detener uso compartido",
     tray_copy_invite: "Copiar dirección y código",
     tray_quit: "Salir de Remote.rs",
+
+    // macOS system service installer
+    macos_service_title: "Servicio en segundo plano",
+    macos_service_hint: "Se ejecuta en pantalla bloqueada, inicio de sesión y tapa cerrada con autorización de administrador.",
+    macos_service_running: "En ejecución",
+    macos_service_installed: "Instalado",
+    macos_service_install: "Instalar servicio",
+    macos_service_update: "Actualizar configuración",
+    macos_service_uninstall: "Desinstalar",
+    macos_service_working: "Autorizando…",
+    macos_service_install_ok: "Servicio en segundo plano de macOS instalado e iniciado.",
+    macos_service_uninstall_ok: "Servicio en segundo plano de macOS desinstalado.",
 };

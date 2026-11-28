@@ -195,4 +195,16 @@ pub(super) const STRINGS: Strings = Strings {
     tray_stop_sharing: "停止共享",
     tray_copy_invite: "复制地址和配对码",
     tray_quit: "退出 Remote.rs",
+
+    // macOS system service installer
+    macos_service_title: "系统后台服务（无人值守）",
+    macos_service_hint: "通过触控 ID 或管理员授权安装，支持锁屏、登录界面及合盖无显示器下自动保持共享。",
+    macos_service_running: "运行中",
+    macos_service_installed: "已安装",
+    macos_service_install: "安装系统服务",
+    macos_service_update: "更新服务配置",
+    macos_service_uninstall: "卸载服务",
+    macos_service_working: "正在等待授权…",
+    macos_service_install_ok: "macOS 后台系统服务已安装并启动。",
+    macos_service_uninstall_ok: "已卸载 macOS 后台系统服务。",
 };

@@ -18,8 +18,12 @@ pub(crate) struct StartupOptions {
     pub(crate) config_dir: Option<std::path::PathBuf>,
     pub(crate) macos_daemon: bool,
     pub(crate) macos_agent: bool,
+    pub(crate) macos_install_service: bool,
+    pub(crate) macos_uninstall_service: bool,
     pub(crate) service_socket: Option<std::path::PathBuf>,
     pub(crate) service_config: Option<std::path::PathBuf>,
+    pub(crate) source_app: Option<std::path::PathBuf>,
+    pub(crate) service_user: Option<String>,
     pub(crate) bind_ip: Option<Ipv4Addr>,
     pub(crate) bind_port: Option<u16>,
     pub(crate) display: Option<DisplaySource>,
@@ -55,6 +59,8 @@ impl StartupOptions {
                 "--view-only" => options.view_only = true,
                 "--macos-daemon" => options.macos_daemon = true,
                 "--macos-agent" => options.macos_agent = true,
+                "--macos-install-service" => options.macos_install_service = true,
+                "--macos-uninstall-service" => options.macos_uninstall_service = true,
                 "--privacy-screen" => options.privacy_screen = true,
                 "--config-dir" => {
                     options.config_dir = args
@@ -97,6 +103,33 @@ impl StartupOptions {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(std::path::PathBuf::from);
+                }
+                "--source-app" => {
+                    options.source_app = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                _ if arg.starts_with("--source-app=") => {
+                    options.source_app = arg
+                        .strip_prefix("--source-app=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                "--user" => {
+                    options.service_user = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                }
+                _ if arg.starts_with("--user=") => {
+                    options.service_user = arg
+                        .strip_prefix("--user=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
                 }
                 "--bind" => {
                     if let Some(value) = args.next() {
@@ -253,15 +286,22 @@ mod tests {
             "--config-dir=/Library/Application Support/remoters",
             "--macos-daemon",
             "--macos-agent",
+            "--macos-install-service",
+            "--macos-uninstall-service",
             "--service-socket",
             "/tmp/remoters-daemon.sock",
             "--service-config=/tmp/service.json",
+            "--source-app",
+            "/tmp/Remote.rs.app",
+            "--user=alice",
         ]);
         assert!(service.headless);
         assert!(service.share);
         assert!(service.view_only);
         assert!(service.macos_daemon);
         assert!(service.macos_agent);
+        assert!(service.macos_install_service);
+        assert!(service.macos_uninstall_service);
         assert_eq!(
             service.config_dir,
             Some(std::path::PathBuf::from("/Library/Application Support/remoters"))
@@ -274,6 +314,11 @@ mod tests {
             service.service_config,
             Some(std::path::PathBuf::from("/tmp/service.json"))
         );
+        assert_eq!(
+            service.source_app,
+            Some(std::path::PathBuf::from("/tmp/Remote.rs.app"))
+        );
+        assert_eq!(service.service_user.as_deref(), Some("alice"));
     }
 }
 

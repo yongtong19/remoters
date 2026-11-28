@@ -65,6 +65,22 @@ fn main() {
         }
         return;
     }
+    #[cfg(target_os = "macos")]
+    if startup.macos_install_service {
+        if let Err(error) = macos_service::run_macos_install_service(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "macos")]
+    if startup.macos_uninstall_service {
+        if let Err(error) = macos_service::run_macos_uninstall_service(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if startup.headless {
         if let Err(error) = headless::run_headless_host(&startup) {
             eprintln!("{error:#}");

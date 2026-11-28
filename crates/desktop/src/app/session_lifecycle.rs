@@ -677,6 +677,87 @@ impl Desktop {
         cx.notify();
     }
 
+    #[cfg(target_os = "macos")]
+    fn spawn_macos_service_action(
+        &mut self,
+        cx: &mut Context<Self>,
+        action: impl FnOnce() -> crate::macos_service::ServiceActionResult + Send + 'static,
+    ) {
+        if self.macos_service_busy {
+            return;
+        }
+        self.macos_service_busy = true;
+        self.status = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.macos_service_rx = Some(rx);
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(action());
+            wake.notify_one();
+        });
+        cx.notify();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn install_macos_service(&mut self, cx: &mut Context<Self>) {
+        if self.macos_service_busy {
+            return;
+        }
+        let t = i18n::tr();
+        let Ok(port) = self.port.read(cx).value().trim().parse::<u16>() else {
+            self.status = Some((t.err_invalid_port.into(), true));
+            cx.notify();
+            return;
+        };
+        if port == 0 {
+            self.status = Some((t.err_invalid_port.into(), true));
+            cx.notify();
+            return;
+        }
+        let bind_ip = self
+            .local_ip
+            .read(cx)
+            .selected_value()
+            .map(|ip| ip.trim())
+            .filter(|ip| !ip.is_empty())
+            .unwrap_or("0.0.0.0");
+        let display = match self.display.read(cx).selected_value().copied() {
+            Some(DisplaySource::Primary) => "primary",
+            _ => "virtual",
+        };
+        let control_mode = match self.host_control_mode {
+            crate::sharing::HostControlMode::SingleController => "single",
+            crate::sharing::HostControlMode::Collaborative => "collaborative",
+        };
+        let account_server_input = self.account.server_url.read(cx).value().trim().to_owned();
+        let account_server = if account_server_input.is_empty() {
+            self.account.runtime.initial_server_url().to_owned()
+        } else {
+            account_server_input
+        };
+        let config = crate::macos_service::ServiceConfig {
+            bind: Some(format!("{bind_ip}:{port}")),
+            display: Some(display.to_owned()),
+            view_only: self.view_only,
+            control_mode: Some(control_mode.to_owned()),
+            privacy_screen: self.privacy_screen,
+            account_server: Some(account_server),
+            invite_file: None,
+            config_dir: Some(crate::macos_service::SERVICE_SUPPORT_DIR.to_owned()),
+        };
+        if self.sharing.is_some() {
+            self.stop_sharing(cx);
+        }
+        self.spawn_macos_service_action(cx, move || {
+            crate::macos_service::install_service_with_admin_prompt(&config)
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn uninstall_macos_service(&mut self, cx: &mut Context<Self>) {
+        self.spawn_macos_service_action(cx, crate::macos_service::uninstall_service_with_admin_prompt);
+    }
+
     pub(crate) fn share(&mut self, cx: &mut Context<Self>) {
         let view_only = self.view_only;
         let control_mode = self.host_control_mode;
@@ -1647,6 +1728,32 @@ impl Desktop {
         }
         if schedule_vsync {
             self.schedule_vsync_present(window, cx);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(result) = self
+            .macos_service_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.macos_service_busy = false;
+            self.macos_service_rx = None;
+            self.macos_service_status = result.status;
+            let s = i18n::tr();
+            match result.outcome {
+                Ok(()) => {
+                    let message = if result.install {
+                        s.macos_service_install_ok
+                    } else {
+                        s.macos_service_uninstall_ok
+                    };
+                    self.status = Some((message.into(), false));
+                }
+                Err(_) if result.cancelled => {}
+                Err(err) => {
+                    self.status = Some((err, true));
+                }
+            }
+            changed = true;
         }
         self.sync_tray();
         if changed {
