@@ -433,7 +433,7 @@ impl Desktop {
                 "nav-share",
                 t.nav_share,
                 IconName::WindowRestore,
-                self.sharing.is_some(),
+                self.is_sharing_active(),
             ),
         ];
 

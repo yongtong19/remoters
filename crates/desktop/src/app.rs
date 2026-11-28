@@ -10,5 +10,5 @@ pub(crate) use discovery::{host_platform, local_interface_addresses};
 pub(crate) use input::{REMOTE_SCREEN_KEY_CONTEXT, remote_screen_passthrough_bindings};
 pub(crate) use state::{
     ActiveTab, ControlDock, CustomCursorRender, Desktop, MenuDrag, Role, SessionTab,
-    SessionTabStatus, Viewer,
+    SessionTabStatus, Viewer, resolve_service_display_endpoint, resolve_service_peers,
 };

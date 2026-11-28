@@ -1,22 +1,29 @@
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+#[cfg(target_os = "macos")]
+use std::fs;
 use std::{
-    fs,
     net::Ipv4Addr,
     path::{Path, PathBuf},
 };
 
+#[cfg(target_os = "macos")]
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
-use crate::{
-    headless::{HeadlessConfig, RunningHeadlessHost},
-    platform::display::DisplaySource,
-    sharing::HostControlMode,
+use crate::headless::RunningHeadlessHost;
+use crate::host_service::{DEFAULT_MACOS_DAEMON_IPC_SOCKET, ServiceRequest, ServiceResponse};
+#[cfg(unix)]
+use crate::host_service::{HostServiceSnapshot, IpcEndpoint, PROTOCOL_VERSION, control_mode_str};
+pub use crate::host_service::ServiceConfig;
+#[cfg(target_os = "macos")]
+pub use crate::host_service::{
+    ServiceActionResult, ServicePlatformStatus as MacosServiceStatus,
 };
 
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/remoters-daemon.sock";
+pub const DEFAULT_IPC_SOCKET_PATH: &str = DEFAULT_MACOS_DAEMON_IPC_SOCKET;
 pub const SERVICE_SUPPORT_DIR: &str = "/Library/Application Support/remoters";
 pub const DEFAULT_SERVICE_CONFIG_PATH: &str = "/Library/Application Support/remoters/service.json";
 pub const DEFAULT_APPLICATIONS_APP_PATH: &str = "/Applications/Remote.rs.app";
@@ -25,20 +32,6 @@ pub const AGENT_LABEL: &str = "com.remoters.agent";
 pub const DAEMON_PLIST_PATH: &str = "/Library/LaunchDaemons/com.remoters.daemon.plist";
 pub const AGENT_PLIST_PATH: &str = "/Library/LaunchAgents/com.remoters.agent.plist";
 pub const SERVICE_LOG_DIR: &str = "/Library/Logs/remoters";
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum MacosServiceStatus {
-    NotInstalled,
-    Installed { running: bool },
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ServiceActionResult {
-    pub install: bool,
-    pub status: MacosServiceStatus,
-    pub outcome: std::result::Result<(), String>,
-    pub cancelled: bool,
-}
 
 pub fn resolve_app_bundle_from_exe(exe: &Path) -> Option<PathBuf> {
     let macos_dir = exe.parent()?;
@@ -166,77 +159,9 @@ pub fn render_agent_plist(binary_path: &Path, socket_path: &Path, config_dir: &P
     )
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ServiceConfig {
-    pub bind: Option<String>,
-    pub display: Option<String>,
-    pub view_only: bool,
-    pub control_mode: Option<String>,
-    pub privacy_screen: bool,
-    pub account_server: Option<String>,
-    pub invite_file: Option<String>,
-    pub config_dir: Option<String>,
-}
-
-impl ServiceConfig {
-    pub fn load_from(path: &Path) -> Result<Self> {
-        let raw = fs::read_to_string(path)
-            .with_context(|| format!("Could not read service config {}", path.display()))?;
-        serde_json::from_str(&raw)
-            .with_context(|| format!("Could not parse service config {}", path.display()))
-    }
-
-    pub fn load_or_default(path: &Path) -> Self {
-        match Self::load_from(path) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                eprintln!(
-                    "Using default macOS service config ({}): {err:#}",
-                    path.display()
-                );
-                Self::default()
-            }
-        }
-    }
-
-    #[cfg(target_os = "macos")]
-    pub(crate) fn to_headless_config(&self) -> HeadlessConfig {
-        let (bind_ip, bind_port) = parse_bind_spec(self.bind.as_deref());
-        let display = match self.display.as_deref().map(str::trim) {
-            Some("virtual") => Some(DisplaySource::Virtual),
-            Some("primary") => Some(DisplaySource::Primary),
-            _ => Some(DisplaySource::Virtual),
-        };
-        let control_mode = match self.control_mode.as_deref().map(str::trim) {
-            Some("single") | Some("single-controller") => HostControlMode::SingleController,
-            _ => HostControlMode::Collaborative,
-        };
-        HeadlessConfig {
-            bind_ip,
-            bind_port,
-            display,
-            view_only: self.view_only,
-            control_mode,
-            privacy_screen: self.privacy_screen,
-            invite_file: self.invite_file.as_deref().map(PathBuf::from),
-            account_server: self.account_server.clone(),
-        }
-    }
-}
-
 #[allow(dead_code)]
 fn parse_bind_spec(raw: Option<&str>) -> (Option<Ipv4Addr>, Option<u16>) {
-    let Some(value) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return (None, None);
-    };
-    if let Ok(addr) = value.parse::<std::net::SocketAddrV4>() {
-        return (Some(*addr.ip()), Some(addr.port()));
-    }
-    if let Ok(ip) = value.parse::<Ipv4Addr>() {
-        return (Some(ip), None);
-    }
-    (None, None)
+    ServiceConfig::parse_bind_spec(raw)
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -262,13 +187,23 @@ pub enum AgentToDaemon {
         address: Option<String>,
         error: Option<String>,
     },
+    CommandResult {
+        request_id: u64,
+        response: ServiceResponse,
+    },
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DaemonToAgent {
-    Start { config: ServiceConfig },
+    Start {
+        config: ServiceConfig,
+    },
     Stop,
+    HostCommand {
+        request_id: u64,
+        request: ServiceRequest,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -328,7 +263,7 @@ mod unix_runtime {
         },
         path::Path,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, Ordering},
             mpsc::{self, Sender},
         },
@@ -339,13 +274,16 @@ mod unix_runtime {
     use anyhow::{Context, Result};
 
     use super::{
-        AgentHello, AgentToDaemon, ConsoleSessionView, DaemonToAgent, RegisteredAgentView,
-        ServiceConfig, select_active_agent,
+        AgentHello, AgentToDaemon, ConsoleSessionView, DaemonToAgent, HostServiceSnapshot,
+        IpcEndpoint, PROTOCOL_VERSION, RegisteredAgentView, ServiceConfig, ServiceRequest,
+        ServiceResponse, control_mode_str, select_active_agent,
     };
+    use crate::host_service::{HostServiceServer, IpcServerOptions};
 
     const POLL_INTERVAL: Duration = Duration::from_millis(350);
     const STOP_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
     const START_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+    const IPC_PROXY_TIMEOUT: Duration = Duration::from_secs(4);
 
     enum CoordinatorEvent {
         Connected {
@@ -359,6 +297,10 @@ mod unix_runtime {
         Disconnected {
             id: u64,
         },
+        IpcRequest {
+            request: ServiceRequest,
+            reply: Sender<ServiceResponse>,
+        },
     }
 
     struct AgentSlot {
@@ -368,14 +310,31 @@ mod unix_runtime {
         last_start_sent: Option<Instant>,
     }
 
+    struct PendingIpc {
+        agent_id: u64,
+        reply: Sender<ServiceResponse>,
+        created_at: Instant,
+    }
+
     enum HandoverState {
         Idle,
         Active(u64),
         Stopping { target: u64, since: Instant },
     }
 
+    #[allow(dead_code)]
     pub fn run_daemon_loop(
         socket_path: &Path,
+        config_path: &Path,
+        poll_console: impl Fn() -> ConsoleSessionView,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        run_daemon_loop_with_ipc(socket_path, None, config_path, poll_console, stop)
+    }
+
+    pub fn run_daemon_loop_with_ipc(
+        socket_path: &Path,
+        ipc_socket_path: Option<&Path>,
         config_path: &Path,
         poll_console: impl Fn() -> ConsoleSessionView,
         stop: &AtomicBool,
@@ -419,13 +378,94 @@ mod unix_runtime {
                 }
             })?;
 
+        let latest_console_uid = Arc::new(Mutex::new(poll_console().console_uid));
+        let ipc_endpoint_label = ipc_socket_path
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let ipc_server = match ipc_socket_path {
+            Some(ipc_path) => {
+                let uid_ref = latest_console_uid.clone();
+                let ipc_tx = events_tx.clone();
+                let opts = IpcServerOptions {
+                    socket_mode: Some(0o666),
+                    allowed_uid_provider: Some(Arc::new(move || {
+                        *uid_ref
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    })),
+                    ..Default::default()
+                };
+                match HostServiceServer::start_with_options(
+                    IpcEndpoint::UnixSocket(ipc_path.to_path_buf()),
+                    opts,
+                    Arc::new(move |request: ServiceRequest| {
+                        let (reply_tx, reply_rx) = mpsc::channel();
+                        if ipc_tx
+                            .send(CoordinatorEvent::IpcRequest {
+                                request,
+                                reply: reply_tx,
+                            })
+                            .is_err()
+                        {
+                            return ServiceResponse::err("macOS daemon coordinator stopped", None);
+                        }
+                        match reply_rx.recv_timeout(IPC_PROXY_TIMEOUT) {
+                            Ok(resp) => resp,
+                            Err(_) => {
+                                ServiceResponse::err("Timed out waiting for active macOS agent", None)
+                            }
+                        }
+                    }),
+                ) {
+                    Ok(server) => Some(server),
+                    Err(err) => {
+                        eprintln!(
+                            "Could not bind macOS daemon IPC socket {}: {err:#}",
+                            ipc_path.display()
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
         let mut agents: HashMap<u64, AgentSlot> = HashMap::new();
         let mut handover = HandoverState::Idle;
+        let mut pending_ipc: HashMap<u64, PendingIpc> = HashMap::new();
+        let mut next_ipc_req_id = 1u64;
+        let mut sharing_paused = false;
+        let mut local_shutdown = false;
         let mut last_tick = Instant::now();
 
-        while !stop.load(Ordering::Acquire) {
+        while !stop.load(Ordering::Acquire) && !local_shutdown {
             while let Ok(ev) = events_rx.try_recv() {
-                handle_coordinator_event(ev, &mut agents, &mut handover);
+                handle_coordinator_event(
+                    ev,
+                    &mut agents,
+                    &mut handover,
+                    &mut pending_ipc,
+                    &mut next_ipc_req_id,
+                    &mut sharing_paused,
+                    &mut local_shutdown,
+                    config_path,
+                    &ipc_endpoint_label,
+                );
+            }
+
+            let expired_ids: Vec<u64> = pending_ipc
+                .iter()
+                .filter_map(|(&req_id, entry)| {
+                    (entry.created_at.elapsed() >= IPC_PROXY_TIMEOUT).then_some(req_id)
+                })
+                .collect();
+            for req_id in expired_ids {
+                if let Some(entry) = pending_ipc.remove(&req_id) {
+                    let _ = entry.reply.send(ServiceResponse::err(
+                        "Active macOS agent did not respond in time",
+                        Some(daemon_fallback_snapshot(config_path, &ipc_endpoint_label)),
+                    ));
+                }
             }
 
             if last_tick.elapsed() >= POLL_INTERVAL {
@@ -433,10 +473,22 @@ mod unix_runtime {
             }
 
             let console = poll_console();
-            reconcile_handover(&mut agents, &mut handover, console, config_path);
-            thread::sleep(Duration::from_millis(100));
+            *latest_console_uid
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = console.console_uid;
+            reconcile_handover(
+                &mut agents,
+                &mut handover,
+                console,
+                config_path,
+                sharing_paused,
+            );
+            thread::sleep(Duration::from_millis(50));
         }
 
+        if let Some(server) = ipc_server {
+            server.stop();
+        }
         for slot in agents.values() {
             let _ = slot.tx.send(DaemonToAgent::Stop);
         }
@@ -445,6 +497,37 @@ mod unix_runtime {
         let _ = accept_thread.join();
         let _ = fs::remove_file(socket_path);
         Ok(())
+    }
+
+    fn daemon_fallback_snapshot(config_path: &Path, ipc_endpoint: &str) -> HostServiceSnapshot {
+        let cfg = ServiceConfig::load_or_default(config_path);
+        HostServiceSnapshot {
+            protocol_version: PROTOCOL_VERSION,
+            running: true,
+            sharing: false,
+            pairing_code: None,
+            bind_addr: cfg.bind.clone(),
+            lan_addresses: crate::app::local_interface_addresses()
+                .into_iter()
+                .map(|iface| iface.ip.to_string())
+                .collect(),
+            display_target: cfg.display.clone(),
+            control_mode: control_mode_str(cfg.control_mode_enum()).to_owned(),
+            view_only: cfg.view_only,
+            privacy_screen: cfg.privacy_screen,
+            viewer_count: 0,
+            peer_addresses: Vec::new(),
+            peers: Vec::new(),
+            active_format: None,
+            account_logged_in: false,
+            account_user: None,
+            account_server: cfg.account_server.clone(),
+            account_error: None,
+            last_error: None,
+            service_pid: std::process::id(),
+            ipc_endpoint: ipc_endpoint.to_owned(),
+            config: cfg,
+        }
     }
 
     pub(super) fn configure_blocking_ipc_stream(
@@ -518,10 +601,17 @@ mod unix_runtime {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_coordinator_event(
         ev: CoordinatorEvent,
         agents: &mut HashMap<u64, AgentSlot>,
         handover: &mut HandoverState,
+        pending_ipc: &mut HashMap<u64, PendingIpc>,
+        next_ipc_req_id: &mut u64,
+        sharing_paused: &mut bool,
+        local_shutdown: &mut bool,
+        config_path: &Path,
+        ipc_endpoint_label: &str,
     ) {
         match ev {
             CoordinatorEvent::Connected { id, tx } => {
@@ -552,11 +642,36 @@ mod unix_runtime {
                                 *handover = HandoverState::Idle;
                             }
                         }
+                        AgentToDaemon::CommandResult {
+                            request_id,
+                            mut response,
+                        } => {
+                            if let Some(snap) = response.snapshot.as_mut()
+                                && snap.ipc_endpoint.is_empty()
+                            {
+                                snap.ipc_endpoint = ipc_endpoint_label.to_owned();
+                            }
+                            if let Some(pending) = pending_ipc.remove(&request_id) {
+                                let _ = pending.reply.send(response);
+                            }
+                        }
                     }
                 }
             }
             CoordinatorEvent::Disconnected { id } => {
                 agents.remove(&id);
+                let orphaned: Vec<u64> = pending_ipc
+                    .iter()
+                    .filter_map(|(&req_id, entry)| (entry.agent_id == id).then_some(req_id))
+                    .collect();
+                for req_id in orphaned {
+                    if let Some(entry) = pending_ipc.remove(&req_id) {
+                        let _ = entry.reply.send(ServiceResponse::err(
+                            "Active macOS agent disconnected",
+                            Some(daemon_fallback_snapshot(config_path, ipc_endpoint_label)),
+                        ));
+                    }
+                }
                 match *handover {
                     HandoverState::Active(cur) if cur == id => {
                         *handover = HandoverState::Idle;
@@ -567,6 +682,69 @@ mod unix_runtime {
                     _ => {}
                 }
             }
+            CoordinatorEvent::IpcRequest { request, reply } => {
+                match &request {
+                    ServiceRequest::Shutdown => {
+                        *local_shutdown = true;
+                        let _ = reply.send(ServiceResponse::ok_snapshot(
+                            daemon_fallback_snapshot(config_path, ipc_endpoint_label),
+                        ));
+                        return;
+                    }
+                    ServiceRequest::UpdateConfig { config, .. } => {
+                        let _ = config.save_to(config_path);
+                    }
+                    ServiceRequest::StartShare { config } => {
+                        *sharing_paused = false;
+                        if let Some(cfg) = config {
+                            let _ = cfg.save_to(config_path);
+                        }
+                    }
+                    ServiceRequest::StopShare => {
+                        *sharing_paused = true;
+                    }
+                    _ => {}
+                }
+
+                if let HandoverState::Active(agent_id) = *handover
+                    && let Some(slot) = agents.get(&agent_id)
+                {
+                    let request_id = *next_ipc_req_id;
+                    *next_ipc_req_id += 1;
+                    if slot
+                        .tx
+                        .send(DaemonToAgent::HostCommand {
+                            request_id,
+                            request: request.clone(),
+                        })
+                        .is_ok()
+                    {
+                        pending_ipc.insert(
+                            request_id,
+                            PendingIpc {
+                                agent_id,
+                                reply,
+                                created_at: Instant::now(),
+                            },
+                        );
+                        return;
+                    }
+                }
+
+                let fallback = daemon_fallback_snapshot(config_path, ipc_endpoint_label);
+                let resp = match request {
+                    ServiceRequest::GetSnapshot
+                    | ServiceRequest::StopShare
+                    | ServiceRequest::UpdateConfig { .. }
+                    | ServiceRequest::StartShare { .. }
+                    | ServiceRequest::ReloadAccount => ServiceResponse::ok_snapshot(fallback),
+                    _ => ServiceResponse::err(
+                        "No active macOS session agent is currently attached",
+                        Some(fallback),
+                    ),
+                };
+                let _ = reply.send(resp);
+            }
         }
     }
 
@@ -575,6 +753,7 @@ mod unix_runtime {
         handover: &mut HandoverState,
         console: ConsoleSessionView,
         config_path: &Path,
+        sharing_paused: bool,
     ) {
         let registered: Vec<RegisteredAgentView> = agents
             .iter()
@@ -609,7 +788,8 @@ mod unix_runtime {
                     } else {
                         *handover = HandoverState::Idle;
                     }
-                } else if let Some(slot) = agents.get_mut(&cur)
+                } else if !sharing_paused
+                    && let Some(slot) = agents.get_mut(&cur)
                     && !slot.active
                     && slot
                         .last_start_sent
@@ -624,6 +804,7 @@ mod unix_runtime {
         }
 
         if matches!(*handover, HandoverState::Idle)
+            && !sharing_paused
             && let Some(target_id) = desired
             && let Some(slot) = agents.get_mut(&target_id)
         {
@@ -635,12 +816,26 @@ mod unix_runtime {
         }
     }
 
+    #[allow(dead_code)]
     pub fn run_agent_loop<H>(
+        socket_path: &Path,
+        hello: AgentHello,
+        stop: &AtomicBool,
+        on_start: impl FnMut(&ServiceConfig) -> std::result::Result<(H, Option<String>), String>,
+        on_stop: impl FnMut(H),
+    ) -> Result<()> {
+        run_agent_loop_with_commands(socket_path, hello, stop, on_start, on_stop, |_, _| {
+            ServiceResponse::err("Agent command handler not configured", None)
+        })
+    }
+
+    pub fn run_agent_loop_with_commands<H>(
         socket_path: &Path,
         hello: AgentHello,
         stop: &AtomicBool,
         mut on_start: impl FnMut(&ServiceConfig) -> std::result::Result<(H, Option<String>), String>,
         mut on_stop: impl FnMut(H),
+        mut on_command: impl FnMut(Option<&mut H>, ServiceRequest) -> ServiceResponse,
     ) -> Result<()> {
         let mut active_host: Option<H> = None;
 
@@ -720,6 +915,19 @@ mod unix_runtime {
                                     },
                                 );
                             }
+                            DaemonToAgent::HostCommand {
+                                request_id,
+                                request,
+                            } => {
+                                let response = on_command(active_host.as_mut(), request);
+                                let _ = send_json_line(
+                                    &mut stream,
+                                    &AgentToDaemon::CommandResult {
+                                        request_id,
+                                        response,
+                                    },
+                                );
+                            }
                         }
                     }
                     Err(err)
@@ -765,13 +973,19 @@ pub(crate) fn run_macos_daemon(startup: &crate::app::StartupOptions) -> Result<(
         .service_socket
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SOCKET_PATH));
+    let ipc_socket_path = startup
+        .ipc_endpoint
+        .as_deref()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(DEFAULT_IPC_SOCKET_PATH));
     let config_path = startup
         .service_config
         .clone()
         .unwrap_or_else(|| PathBuf::from(DEFAULT_SERVICE_CONFIG_PATH));
     let stop = crate::headless::install_shutdown_signal_flag();
-    unix_runtime::run_daemon_loop(
+    unix_runtime::run_daemon_loop_with_ipc(
         &socket_path,
+        Some(&ipc_socket_path),
         &config_path,
         || {
             let state = crate::platform::macos_power::query_console_session();
@@ -801,20 +1015,23 @@ pub(crate) fn run_macos_agent(startup: &crate::app::StartupOptions) -> Result<()
         pid: std::process::id(),
     };
     let stop = crate::headless::install_shutdown_signal_flag();
-    unix_runtime::run_agent_loop(
+    unix_runtime::run_agent_loop_with_commands(
         &socket_path,
         hello,
         stop,
         |service_cfg| {
-            let headless_cfg = service_cfg.to_headless_config();
-            RunningHeadlessHost::start(&headless_cfg)
+            RunningHeadlessHost::start_managed(service_cfg.clone(), None, None, true)
                 .map(|host| {
-                    let addr = host.address().to_string();
-                    (host, Some(addr))
+                    let addr = host.address().map(|a| a.to_string());
+                    (host, addr)
                 })
                 .map_err(|err| format!("{err:#}"))
         },
         |host| host.stop(),
+        |active_host, request| match active_host {
+            Some(host) => host.handle_request(request),
+            None => ServiceResponse::err("macOS agent host is not active", None),
+        },
     )
 }
 
@@ -1150,6 +1367,7 @@ pub(crate) fn run_macos_uninstall_service(startup: &crate::app::StartupOptions) 
         Path::new(DAEMON_PLIST_PATH),
         Path::new(AGENT_PLIST_PATH),
         Path::new(DEFAULT_SOCKET_PATH),
+        Path::new(DEFAULT_IPC_SOCKET_PATH),
     ] {
         if let Err(err) = fs::remove_file(path)
             && err.kind() != std::io::ErrorKind::NotFound
@@ -1640,6 +1858,142 @@ mod tests {
             "accepted stream did not block as configured (elapsed={elapsed:?})"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_proxies_unified_host_service_ipc_to_active_agent() {
+        use std::{
+            sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+            thread,
+            time::Duration,
+        };
+
+        use crate::{
+            host_service::{
+                HostServiceClient, HostServiceSnapshot, IpcEndpoint, PROTOCOL_VERSION,
+                ServiceRequest, ServiceResponse,
+            },
+            sharing::HostControlMode,
+        };
+
+        let dir = format!(
+            "/tmp/remoters-daemon-ipc-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon_sock = std::path::PathBuf::from(&dir).join("daemon.sock");
+        let ipc_sock = std::path::PathBuf::from(&dir).join("host-ipc.sock");
+        let cfg_path = std::path::PathBuf::from(&dir).join("service.json");
+        std::fs::write(&cfg_path, r#"{"bind":"127.0.0.1:47821","display":"virtual"}"#).unwrap();
+
+        let uid = crate::host_service::current_effective_uid();
+        let stop = Arc::new(AtomicBool::new(false));
+        let daemon_stop = stop.clone();
+        let d_sock = daemon_sock.clone();
+        let d_ipc = ipc_sock.clone();
+        let d_cfg = cfg_path.clone();
+        let daemon_thread = thread::spawn(move || {
+            super::unix_runtime::run_daemon_loop_with_ipc(
+                &d_sock,
+                Some(&d_ipc),
+                &d_cfg,
+                || ConsoleSessionView {
+                    is_loginwindow: false,
+                    console_uid: Some(uid),
+                },
+                &daemon_stop,
+            )
+            .unwrap();
+        });
+
+        for _ in 0..40 {
+            if daemon_sock.exists() && ipc_sock.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+
+        let agent_stop = stop.clone();
+        let a_sock = daemon_sock.clone();
+        let mock_state = Arc::new(Mutex::new((true, "ABCD-1234".to_owned(), false, "collaborative".to_owned())));
+        let state_ref = mock_state.clone();
+        let agent_thread = thread::spawn(move || {
+            super::unix_runtime::run_agent_loop_with_commands(
+                &a_sock,
+                AgentHello {
+                    session_kind: AgentSessionKind::Aqua,
+                    uid,
+                    pid: std::process::id(),
+                },
+                &agent_stop,
+                |_| Ok(((), Some("127.0.0.1:47821".into()))),
+                |_| {},
+                move |_host, req| {
+                    let mut st = state_ref.lock().unwrap();
+                    match req {
+                        ServiceRequest::StopShare => st.0 = false,
+                        ServiceRequest::StartShare { .. } => st.0 = true,
+                        ServiceRequest::RotatePairingCode => st.1 = "ROTATED-9".to_owned(),
+                        ServiceRequest::SetPrivacyScreen { enabled } => st.2 = enabled,
+                        ServiceRequest::SetControlMode { mode } => st.3 = mode,
+                        _ => {}
+                    }
+                    ServiceResponse::ok_snapshot(HostServiceSnapshot {
+                        protocol_version: PROTOCOL_VERSION,
+                        running: true,
+                        sharing: st.0,
+                        pairing_code: Some(st.1.clone()),
+                        bind_addr: Some("127.0.0.1:47821".to_owned()),
+                        privacy_screen: st.2,
+                        control_mode: st.3.clone(),
+                        service_pid: std::process::id(),
+                        ..Default::default()
+                    })
+                },
+            )
+            .unwrap();
+        });
+
+        let client = HostServiceClient::with_timeouts(
+            IpcEndpoint::UnixSocket(ipc_sock.clone()),
+            Duration::from_millis(500),
+            Duration::from_millis(1500),
+        );
+        // Wait for the agent to attach and become active.
+        let mut initial = None;
+        for _ in 0..40 {
+            if let Some(snap) = client.try_get_snapshot()
+                && snap.sharing
+            {
+                initial = Some(snap);
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let initial = initial.expect("active agent snapshot via daemon IPC");
+        assert_eq!(initial.pairing_code.as_deref(), Some("ABCD-1234"));
+        assert_eq!(initial.ipc_endpoint, ipc_sock.to_string_lossy());
+
+        let rotated = client.rotate_pairing_code().unwrap();
+        assert_eq!(rotated.pairing_code.as_deref(), Some("ROTATED-9"));
+
+        let single = client.set_control_mode(HostControlMode::SingleController).unwrap();
+        assert_eq!(single.control_mode, "single");
+
+        let priv_on = client.set_privacy_screen(true).unwrap();
+        assert!(priv_on.privacy_screen);
+
+        let stopped = client.stop_share().unwrap();
+        assert!(!stopped.sharing);
+
+        stop.store(true, Ordering::Release);
+        agent_thread.join().unwrap();
+        daemon_thread.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

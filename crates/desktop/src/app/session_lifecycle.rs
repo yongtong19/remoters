@@ -25,21 +25,28 @@ use remoters_core::{
 use crate::{
     account::LocalSharingSnapshot,
     account_ui::{AccountSelection, parse_device_connect_target},
-    clipboard, codec, i18n, metrics,
+    clipboard, codec,
+    host_service::{
+        HostServiceClient, HostServiceSnapshot, IpcEndpoint, ServiceActionResult, ServiceConfig,
+        ServicePlatformStatus, control_mode_str,
+    },
+    i18n, metrics,
     platform::{
         self,
         display::{self, DisplaySource, ViewerResolution, VirtualResolution},
     },
-    sharing::{self, HostDisplayTarget, HostEvent},
+    sharing::{self, HostControlMode, HostDisplayTarget, HostEvent},
     viewer,
 };
 
 use super::{
     discovery::{host_platform, local_addresses, local_interface_addresses},
     state::{
-        ActiveTab, CustomCursorRender, Desktop, Role, SessionReconnectParams, SessionTab, Sharing,
-        Viewer, build_reconnect_stream_preference, effective_audio_muted,
-        find_live_session_by_target, next_active_tab_after_close, session_target_key,
+        ActiveTab, CustomCursorRender, Desktop, Role, ServiceCommandOutcome, ServiceIpcState,
+        ServicePollUpdate, SessionReconnectParams, SessionTab, Sharing, Viewer,
+        build_reconnect_stream_preference, effective_audio_muted, find_live_session_by_target,
+        next_active_tab_after_close, resolve_service_display_endpoint,
+        resolve_suppress_idle_heartbeat, resolve_tray_sharing_state, session_target_key,
         update_reconnect_params,
     },
 };
@@ -639,22 +646,12 @@ impl Desktop {
     }
 
     fn should_suppress_idle_heartbeat(&self) -> bool {
-        #[cfg(target_os = "macos")]
-        {
-            matches!(
-                self.macos_service_status,
-                crate::macos_service::MacosServiceStatus::Installed { running: true }
-            )
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            false
-        }
+        resolve_suppress_idle_heartbeat(self.is_ipc_managed(), self.service_status)
     }
 
     pub(crate) fn sync_account_sharing(&self) {
         let snapshot = match &self.sharing {
-            Some(sharing) => LocalSharingSnapshot {
+            Some(sharing) if !self.is_ipc_managed() => LocalSharingSnapshot {
                 sharing: true,
                 bind_address: Some(sharing.host.address),
                 pairing_code: Some(sharing.host.code.clone()),
@@ -662,7 +659,7 @@ impl Desktop {
                 display_label: sharing.display_summary.clone(),
                 suppress_heartbeat: false,
             },
-            None => LocalSharingSnapshot {
+            _ => LocalSharingSnapshot {
                 suppress_heartbeat: self.should_suppress_idle_heartbeat(),
                 ..Default::default()
             },
@@ -674,10 +671,10 @@ impl Desktop {
         let Some(tray) = self.tray.as_mut() else {
             return;
         };
-        let (sharing, peers) = match &self.sharing {
-            Some(sharing) => (true, sharing.peers.len()),
-            None => (false, 0),
-        };
+        let (sharing, peers) = resolve_tray_sharing_state(
+            self.sharing.as_ref().map(|s| s.peers.len()),
+            self.service_ipc.as_ref().map(|s| &s.snapshot),
+        );
         let snapshot = crate::tray::TraySnapshot::build(sharing, peers);
         if self.last_tray_snapshot.as_ref() != Some(&snapshot) {
             tray.update(&snapshot);
@@ -686,6 +683,16 @@ impl Desktop {
     }
 
     pub(crate) fn stop_sharing(&mut self, cx: &mut Context<Self>) {
+        if self.service_ipc.is_some() {
+            self.reveal = false;
+            self.last_clipboard_hash = None;
+            let stopped_msg = i18n::tr().sharing_stopped.to_owned();
+            self.spawn_service_ipc_command(cx, move |client| match client.stop_share() {
+                Ok(snapshot) => (Some(snapshot), Some((stopped_msg, false)), false),
+                Err(err) => (None, Some((format!("{err:#}"), true)), true),
+            });
+            return;
+        }
         self.sharing = None;
         self.reveal = false;
         self.last_clipboard_hash = None;
@@ -695,43 +702,75 @@ impl Desktop {
         cx.notify();
     }
 
-    #[cfg(target_os = "macos")]
-    fn spawn_macos_service_action(
-        &mut self,
-        cx: &mut Context<Self>,
-        action: impl FnOnce() -> crate::macos_service::ServiceActionResult + Send + 'static,
-    ) {
-        if self.macos_service_busy {
+    pub(crate) fn trigger_service_poll(&mut self) {
+        if self.service_poll_in_flight || self.service_busy {
             return;
         }
-        self.macos_service_busy = true;
-        self.status = None;
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.macos_service_rx = Some(rx);
+        self.service_poll_in_flight = true;
+        let existing_client = self.service_ipc.as_ref().map(|s| s.client.clone());
+        let preferred = self.preferred_ipc_endpoint.clone();
+        let (tx, rx) = channel();
+        self.service_poll_rx = Some(rx);
         let wake = self.wake.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(action());
-            wake.notify_one();
-        });
+        let _ = thread::Builder::new()
+            .name("service-ipc-poll".into())
+            .spawn(move || {
+                let platform_status = query_platform_service_status();
+                let connected = if let Some(client) = existing_client {
+                    if let Some(snapshot) = client.try_get_snapshot() {
+                        Some((client, snapshot))
+                    } else {
+                        probe_ipc_service(preferred.as_ref())
+                    }
+                } else {
+                    probe_ipc_service(preferred.as_ref())
+                };
+                let _ = tx.send(ServicePollUpdate {
+                    platform_status,
+                    connected,
+                });
+                wake.notify_one();
+            });
+    }
+
+    fn spawn_service_ipc_command(
+        &mut self,
+        cx: &mut Context<Self>,
+        op: impl FnOnce(HostServiceClient) -> (Option<HostServiceSnapshot>, Option<(String, bool)>, bool)
+        + Send
+        + 'static,
+    ) {
+        let Some(client) = self.service_ipc.as_ref().map(|s| s.client.clone()) else {
+            return;
+        };
+        self.service_cmd_busy = true;
+        let (tx, rx) = channel();
+        self.service_cmd_rxs.push(rx);
+        let wake = self.wake.clone();
+        let _ = thread::Builder::new()
+            .name("service-ipc-cmd".into())
+            .spawn(move || {
+                let (snapshot, notice, refresh_after) = op(client);
+                let _ = tx.send(ServiceCommandOutcome {
+                    snapshot,
+                    notice,
+                    refresh_after,
+                });
+                wake.notify_one();
+            });
         cx.notify();
     }
 
-    #[cfg(target_os = "macos")]
-    pub(crate) fn install_macos_service(&mut self, cx: &mut Context<Self>) {
-        if self.macos_service_busy {
-            return;
-        }
+    pub(crate) fn build_service_config(&self, cx: &Context<Self>) -> Result<ServiceConfig> {
         let t = i18n::tr();
-        let Ok(port) = self.port.read(cx).value().trim().parse::<u16>() else {
-            self.status = Some((t.err_invalid_port.into(), true));
-            cx.notify();
-            return;
-        };
-        if port == 0 {
-            self.status = Some((t.err_invalid_port.into(), true));
-            cx.notify();
-            return;
-        }
+        let port = self
+            .port
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| anyhow!("{}", t.err_invalid_port))?;
+        ensure!(port > 0, "{}", t.err_invalid_port);
         let bind_ip = self
             .local_ip
             .read(cx)
@@ -740,12 +779,8 @@ impl Desktop {
             .filter(|ip| !ip.is_empty())
             .unwrap_or("0.0.0.0");
         let display = match self.display.read(cx).selected_value().copied() {
-            Some(DisplaySource::Primary) => "primary",
+            Some(DisplaySource::Primary) | Some(DisplaySource::Existing(_)) => "primary",
             _ => "virtual",
-        };
-        let control_mode = match self.host_control_mode {
-            crate::sharing::HostControlMode::SingleController => "single",
-            crate::sharing::HostControlMode::Collaborative => "collaborative",
         };
         let account_server_input = self.account.server_url.read(cx).value().trim().to_owned();
         let account_server = if account_server_input.is_empty() {
@@ -753,27 +788,229 @@ impl Desktop {
         } else {
             account_server_input
         };
-        let config = crate::macos_service::ServiceConfig {
+        let config_dir = self
+            .service_ipc
+            .as_ref()
+            .and_then(|s| s.snapshot.config.config_dir.clone())
+            .or_else(default_service_config_dir);
+        let invite_file = self
+            .service_ipc
+            .as_ref()
+            .and_then(|s| s.snapshot.config.invite_file.clone());
+        Ok(ServiceConfig {
             bind: Some(format!("{bind_ip}:{port}")),
             display: Some(display.to_owned()),
             view_only: self.view_only,
-            control_mode: Some(control_mode.to_owned()),
+            control_mode: Some(control_mode_str(self.host_control_mode).to_owned()),
             privacy_screen: self.privacy_screen,
             account_server: Some(account_server),
-            invite_file: None,
-            config_dir: Some(crate::macos_service::SERVICE_SUPPORT_DIR.to_owned()),
+            invite_file,
+            config_dir,
+        })
+    }
+
+    fn spawn_service_action(
+        &mut self,
+        cx: &mut Context<Self>,
+        action: impl FnOnce() -> ServiceActionResult + Send + 'static,
+    ) {
+        if self.service_busy {
+            return;
+        }
+        self.service_busy = true;
+        self.status = None;
+        let (tx, rx) = channel();
+        self.service_action_rx = Some(rx);
+        let wake = self.wake.clone();
+        let _ = thread::Builder::new()
+            .name("service-platform-action".into())
+            .spawn(move || {
+                let _ = tx.send(action());
+                wake.notify_one();
+            });
+        cx.notify();
+    }
+
+    pub(crate) fn install_background_service(&mut self, cx: &mut Context<Self>) {
+        if self.service_busy {
+            return;
+        }
+        let config = match self.build_service_config(cx) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.status = Some((format!("{err:#}"), true));
+                cx.notify();
+                return;
+            }
         };
-        self.spawn_macos_service_action(cx, move || {
-            crate::macos_service::install_service_with_admin_prompt(&config)
+        self.spawn_service_action(cx, move || install_platform_service(&config));
+    }
+
+    pub(crate) fn uninstall_background_service(&mut self, cx: &mut Context<Self>) {
+        self.spawn_service_action(cx, uninstall_platform_service);
+    }
+
+    pub(crate) fn apply_service_settings(&mut self, cx: &mut Context<Self>) {
+        if self.service_ipc.is_none() || self.service_cmd_busy {
+            return;
+        }
+        let config = match self.build_service_config(cx) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.status = Some((format!("{err:#}"), true));
+                cx.notify();
+                return;
+            }
+        };
+        let restart_if_sharing = self.is_sharing_active();
+        let updated_msg = i18n::tr().service_settings_updated.to_owned();
+        self.spawn_service_ipc_command(cx, move |client| {
+            match client.update_config(config, restart_if_sharing) {
+                Ok(snapshot) => (Some(snapshot), Some((updated_msg, false)), false),
+                Err(err) => (None, Some((format!("{err:#}"), true)), true),
+            }
         });
     }
 
-    #[cfg(target_os = "macos")]
-    pub(crate) fn uninstall_macos_service(&mut self, cx: &mut Context<Self>) {
-        self.spawn_macos_service_action(cx, crate::macos_service::uninstall_service_with_admin_prompt);
+    pub(crate) fn rotate_service_pairing_code(&mut self, cx: &mut Context<Self>) {
+        if self.service_ipc.is_none() || self.service_cmd_busy {
+            return;
+        }
+        let rotated_msg = i18n::tr().pairing_code_rotated.to_owned();
+        self.spawn_service_ipc_command(cx, move |client| match client.rotate_pairing_code() {
+            Ok(snapshot) => (Some(snapshot), Some((rotated_msg, false)), false),
+            Err(err) => (None, Some((format!("{err:#}"), true)), true),
+        });
+    }
+
+    pub(crate) fn send_service_privacy_screen(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.spawn_service_ipc_command(cx, move |client| match client.set_privacy_screen(enabled) {
+            Ok(snapshot) => (Some(snapshot), None, false),
+            Err(err) => (None, Some((format!("{err:#}"), true)), true),
+        });
+    }
+
+    pub(crate) fn send_service_control_mode(
+        &mut self,
+        mode: HostControlMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.spawn_service_ipc_command(cx, move |client| match client.set_control_mode(mode) {
+            Ok(snapshot) => (Some(snapshot), None, false),
+            Err(err) => (None, Some((format!("{err:#}"), true)), true),
+        });
+    }
+
+    pub(crate) fn disconnect_service_peer(
+        &mut self,
+        address: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.service_ipc.is_none() || self.service_cmd_busy {
+            return;
+        }
+        let disconnected_msg = i18n::tr().peer_disconnected.to_owned();
+        self.spawn_service_ipc_command(cx, move |client| {
+            match client.disconnect_peer(address) {
+                Ok(snapshot) => (Some(snapshot), Some((disconnected_msg, false)), false),
+                Err(err) => (None, Some((format!("{err:#}"), true)), true),
+            }
+        });
+    }
+
+    pub(crate) fn reload_service_account(&mut self, cx: &mut Context<Self>) {
+        if self.service_ipc.is_none() {
+            return;
+        }
+        self.spawn_service_ipc_command(cx, move |client| match client.reload_account() {
+            Ok(snapshot) => (Some(snapshot), None, false),
+            Err(_) => (None, None, true),
+        });
+    }
+
+    pub(crate) fn apply_service_snapshot_to_form(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(snapshot) = self.service_ipc.as_ref().map(|s| s.snapshot.clone()) else {
+            return;
+        };
+        let config_changed = self.service_synced_config.as_ref() != Some(&snapshot.config);
+        if snapshot.sharing || config_changed {
+            self.privacy_screen = snapshot.privacy_screen;
+            self.host_control_mode = snapshot.control_mode_enum();
+            self.view_only = snapshot.view_only;
+        }
+        if !config_changed {
+            return;
+        }
+        self.service_synced_config = Some(snapshot.config.clone());
+        let (bind_ip, bind_port) = ServiceConfig::parse_bind_spec(snapshot.config.bind.as_deref());
+        if let Some(port) = bind_port
+            && port > 0
+        {
+            let port_text = port.to_string();
+            if self.port.read(cx).value().trim() != port_text {
+                self.port
+                    .update(cx, |input, cx| input.set_value(port_text, window, cx));
+            }
+        }
+        if let Some(ip) = bind_ip
+            && !ip.is_unspecified()
+        {
+            let ip_text: gpui::SharedString = ip.to_string().into();
+            self.local_ip.update(cx, |state, cx| {
+                let items = local_addresses();
+                if let Some(row) = items.iter().position(|candidate| *candidate == ip_text) {
+                    state.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
+                }
+            });
+        }
+        if let Some(display_pref) = snapshot.config.display.as_deref() {
+            let target_source = match display_pref.trim() {
+                "primary" => Some(DisplaySource::Primary),
+                "virtual" => Some(DisplaySource::Virtual),
+                _ => None,
+            };
+            if let Some(target_source) = target_source {
+                self.display.update(cx, |state, cx| {
+                    let choices = display::display_choices();
+                    if let Some(row) = choices
+                        .iter()
+                        .position(|choice| choice.source == target_source)
+                    {
+                        state.set_selected_index(Some(IndexPath::default().row(row)), window, cx);
+                    }
+                });
+            }
+        }
     }
 
     pub(crate) fn share(&mut self, cx: &mut Context<Self>) {
+        if self.service_ipc.is_none()
+            && self.service_status.is_running()
+            && let Some((client, snapshot)) = probe_ipc_service(self.preferred_ipc_endpoint.as_ref())
+        {
+            self.service_ipc = Some(ServiceIpcState { client, snapshot });
+            self.sync_account_sharing();
+        }
+        if self.service_ipc.is_some() {
+            let config = match self.build_service_config(cx) {
+                Ok(cfg) => cfg,
+                Err(err) => {
+                    self.status = Some((format!("{err:#}"), true));
+                    cx.notify();
+                    return;
+                }
+            };
+            self.status = None;
+            self.spawn_service_ipc_command(cx, move |client| match client.start_share(Some(config)) {
+                Ok(snapshot) => (Some(snapshot), None, false),
+                Err(err) => (None, Some((format!("{err:#}"), true)), true),
+            });
+            return;
+        }
         let view_only = self.view_only;
         let control_mode = self.host_control_mode;
         let privacy_screen = self.privacy_screen;
@@ -1458,20 +1695,31 @@ impl Desktop {
                     changed = true;
                 }
                 crate::tray::TrayCommand::ToggleSharing => {
-                    if self.sharing.is_some() {
+                    if self.is_sharing_active() {
                         self.stop_sharing(cx);
                     } else {
                         self.role = Role::Share;
                         self.active_tab = ActiveTab::Home;
                         self.share(cx);
-                        if self.sharing.is_none() {
+                        if !self.is_sharing_active() && !self.is_ipc_managed() {
                             crate::tray::show_main_window(window, cx);
                         }
                     }
                     changed = true;
                 }
                 crate::tray::TrayCommand::CopyInvite => {
-                    if let Some(sharing) = &self.sharing {
+                    if let Some(ipc) = &self.service_ipc
+                        && ipc.snapshot.sharing
+                    {
+                        let addr = resolve_service_display_endpoint(&ipc.snapshot);
+                        let code = ipc.snapshot.pairing_code.as_deref().unwrap_or("");
+                        if !addr.is_empty() || !code.is_empty() {
+                            let text = format!("{addr}  {code}");
+                            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                            self.status = Some((i18n::tr().address_copied.into(), false));
+                            changed = true;
+                        }
+                    } else if let Some(sharing) = &self.sharing {
                         let text = format!("{}  {}", sharing.host.address, sharing.host.code);
                         cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
                         self.status = Some((i18n::tr().address_copied.into(), false));
@@ -1705,6 +1953,13 @@ impl Desktop {
                 let (account_changed, account_notice) = self.account.poll(window, cx);
                 if account_changed {
                     changed = true;
+                    let signed_in_now = self.account.user.is_some();
+                    if signed_in_now != self.last_account_signed_in {
+                        self.last_account_signed_in = signed_in_now;
+                        if self.is_ipc_managed() {
+                            self.reload_service_account(cx);
+                        }
+                    }
                     if let Some(device) = self.account.selected_device().cloned() {
                         self.ensure_device_preview(
                             &device.device_id,
@@ -1744,26 +1999,105 @@ impl Desktop {
         if schedule_vsync {
             self.schedule_vsync_present(window, cx);
         }
-        #[cfg(target_os = "macos")]
-        if let Some(result) = self
-            .macos_service_rx
+        if let Some(update) = self
+            .service_poll_rx
             .as_ref()
             .and_then(|rx| rx.try_recv().ok())
         {
-            self.macos_service_busy = false;
-            self.macos_service_rx = None;
-            self.macos_service_status = result.status;
+            self.service_poll_in_flight = false;
+            self.service_poll_rx = None;
+            let mut sync_account = false;
+            if self.service_status != update.platform_status {
+                self.service_status = update.platform_status;
+                changed = true;
+                sync_account = true;
+            }
+            match update.connected {
+                Some((client, snapshot)) => {
+                    if self.sharing.is_some() {
+                        self.sharing = None;
+                        self.reveal = false;
+                        self.last_clipboard_hash = None;
+                        changed = true;
+                        sync_account = true;
+                    }
+                    let snapshot_changed = self
+                        .service_ipc
+                        .as_ref()
+                        .is_none_or(|prev| prev.snapshot != snapshot);
+                    let newly_connected = self.service_ipc.is_none();
+                    self.service_ipc = Some(ServiceIpcState { client, snapshot });
+                    if snapshot_changed {
+                        self.apply_service_snapshot_to_form(window, cx);
+                        changed = true;
+                    }
+                    if newly_connected {
+                        sync_account = true;
+                    }
+                }
+                None => {
+                    if self.service_ipc.is_some() {
+                        self.service_ipc = None;
+                        self.service_synced_config = None;
+                        changed = true;
+                        sync_account = true;
+                    }
+                }
+            }
+            if sync_account {
+                self.sync_account_sharing();
+            }
+        }
+        if !self.service_cmd_rxs.is_empty() {
+            let mut completed = Vec::new();
+            let mut still_pending = Vec::with_capacity(self.service_cmd_rxs.len());
+            for rx in self.service_cmd_rxs.drain(..) {
+                match rx.try_recv() {
+                    Ok(outcome) => completed.push(outcome),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => still_pending.push(rx),
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {}
+                }
+            }
+            self.service_cmd_rxs = still_pending;
+            self.service_cmd_busy = !self.service_cmd_rxs.is_empty();
+            for outcome in completed {
+                if let Some(snapshot) = outcome.snapshot {
+                    if let Some(ipc) = self.service_ipc.as_mut() {
+                        ipc.snapshot = snapshot;
+                    }
+                    self.apply_service_snapshot_to_form(window, cx);
+                }
+                if let Some(notice) = outcome.notice {
+                    self.status = Some(notice);
+                }
+                if outcome.refresh_after {
+                    self.trigger_service_poll();
+                }
+                changed = true;
+            }
+        }
+        if let Some(result) = self
+            .service_action_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok())
+        {
+            self.service_busy = false;
+            self.service_action_rx = None;
+            self.service_status = result.status;
             let s = i18n::tr();
             match result.outcome {
                 Ok(()) => {
-                    self.sync_account_sharing();
                     if result.install && self.sharing.is_some() {
-                        self.stop_sharing(cx);
+                        self.sharing = None;
+                        self.reveal = false;
+                        self.last_clipboard_hash = None;
                     }
+                    self.sync_account_sharing();
+                    self.trigger_service_poll();
                     let message = if result.install {
-                        s.macos_service_install_ok
+                        s.service_install_ok
                     } else {
-                        s.macos_service_uninstall_ok
+                        s.service_uninstall_ok
                     };
                     self.status = Some((message.into(), false));
                 }
@@ -1777,6 +2111,99 @@ impl Desktop {
         self.sync_tray();
         if changed {
             cx.notify();
+        }
+    }
+}
+
+pub(super) fn query_platform_service_status() -> ServicePlatformStatus {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_service::query_service_status()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_service::query_service_status()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_service::query_service_status()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        ServicePlatformStatus::NotInstalled
+    }
+}
+
+pub(super) fn probe_ipc_service(
+    preferred: Option<&IpcEndpoint>,
+) -> Option<(HostServiceClient, HostServiceSnapshot)> {
+    if let Some(endpoint) = preferred {
+        let client = HostServiceClient::new(endpoint.clone());
+        return client.try_get_snapshot().map(|snapshot| (client, snapshot));
+    }
+    HostServiceClient::connect_available()
+}
+
+fn default_service_config_dir() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    {
+        Some(crate::macos_service::SERVICE_SUPPORT_DIR.to_owned())
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Some(crate::windows_service::SERVICE_SUPPORT_DIR.to_owned())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+fn install_platform_service(config: &ServiceConfig) -> ServiceActionResult {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_service::install_service_with_admin_prompt(config)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_service::install_service_with_uac_prompt(config)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_service::install_service_with_prompt(config)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        let _ = config;
+        ServiceActionResult {
+            install: true,
+            status: ServicePlatformStatus::NotInstalled,
+            outcome: Err("Background system service is not supported on this platform.".to_owned()),
+            cancelled: false,
+        }
+    }
+}
+
+fn uninstall_platform_service() -> ServiceActionResult {
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_service::uninstall_service_with_admin_prompt()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        crate::windows_service::uninstall_service_with_uac_prompt()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_service::uninstall_service_with_prompt()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        ServiceActionResult {
+            install: false,
+            status: ServicePlatformStatus::NotInstalled,
+            outcome: Err("Background system service is not supported on this platform.".to_owned()),
+            cancelled: false,
         }
     }
 }
@@ -2036,5 +2463,136 @@ mod tests {
             gate.decide(t1 + HOUSEKEEPING_INTERVAL - Duration::from_millis(1), false),
             HousekeepingDecision::RunNow
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_ipc_service_and_gui_control_commands_roundtrip_over_unix_socket() {
+        use std::sync::{Arc, Mutex};
+
+        use super::probe_ipc_service;
+        use crate::{
+            host_service::{
+                HostServiceServer, HostServiceSnapshot, IpcEndpoint, PeerSessionInfo,
+                ServiceConfig, ServiceRequest, ServiceResponse,
+            },
+            sharing::HostControlMode,
+        };
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "remoters-gui-ipc-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let endpoint = IpcEndpoint::UnixSocket(sock_path.clone());
+
+        let state = Arc::new(Mutex::new(HostServiceSnapshot {
+            protocol_version: 1,
+            running: true,
+            sharing: true,
+            pairing_code: Some("CODE-1111".into()),
+            bind_addr: Some("192.168.1.42:47821".into()),
+            display_target: Some("Main display".into()),
+            control_mode: "collaborative".into(),
+            view_only: false,
+            privacy_screen: false,
+            viewer_count: 1,
+            peers: vec![PeerSessionInfo {
+                address: "192.168.1.99:50000".into(),
+                is_controller: true,
+            }],
+            ..Default::default()
+        }));
+        let handler_state = state.clone();
+        let server = HostServiceServer::start(
+            endpoint.clone(),
+            Arc::new(move |req: ServiceRequest| {
+                let mut guard = handler_state.lock().unwrap();
+                match req {
+                    ServiceRequest::GetSnapshot => ServiceResponse::ok_snapshot(guard.clone()),
+                    ServiceRequest::SetPrivacyScreen { enabled } => {
+                        guard.privacy_screen = enabled;
+                        ServiceResponse::ok_snapshot(guard.clone())
+                    }
+                    ServiceRequest::SetControlMode { mode } => {
+                        guard.control_mode = mode;
+                        ServiceResponse::ok_snapshot(guard.clone())
+                    }
+                    ServiceRequest::RotatePairingCode => {
+                        guard.pairing_code = Some("CODE-2222".into());
+                        ServiceResponse::ok_snapshot(guard.clone())
+                    }
+                    ServiceRequest::DisconnectPeer { address } => {
+                        if let Some(addr) = address {
+                            guard.peers.retain(|p| p.address != addr);
+                        } else {
+                            guard.peers.clear();
+                        }
+                        guard.viewer_count = guard.peers.len();
+                        ServiceResponse::ok_snapshot(guard.clone())
+                    }
+                    ServiceRequest::StopShare => {
+                        guard.sharing = false;
+                        guard.pairing_code = None;
+                        guard.peers.clear();
+                        guard.viewer_count = 0;
+                        ServiceResponse::ok_snapshot(guard.clone())
+                    }
+                    ServiceRequest::StartShare { config } => {
+                        if let Some(cfg) = config {
+                            guard.config = cfg;
+                        }
+                        guard.sharing = true;
+                        guard.pairing_code = Some("CODE-3333".into());
+                        ServiceResponse::ok_snapshot(guard.clone())
+                    }
+                    ServiceRequest::UpdateConfig { config, .. } => {
+                        guard.config = config;
+                        ServiceResponse::ok_snapshot(guard.clone())
+                    }
+                    _ => ServiceResponse::ok_snapshot(guard.clone()),
+                }
+            }),
+        )
+        .expect("start mock host service server");
+
+        let (client, snap) = probe_ipc_service(Some(&endpoint)).expect("connect to mock service");
+        assert!(snap.running);
+        assert!(snap.sharing);
+        assert_eq!(snap.pairing_code.as_deref(), Some("CODE-1111"));
+
+        let snap = client.set_privacy_screen(true).expect("set privacy");
+        assert!(snap.privacy_screen);
+
+        let snap = client
+            .set_control_mode(HostControlMode::SingleController)
+            .expect("set control mode");
+        assert_eq!(snap.control_mode_enum(), HostControlMode::SingleController);
+
+        let snap = client.rotate_pairing_code().expect("rotate code");
+        assert_eq!(snap.pairing_code.as_deref(), Some("CODE-2222"));
+
+        let snap = client
+            .disconnect_peer(Some("192.168.1.99:50000".into()))
+            .expect("disconnect peer");
+        assert_eq!(snap.viewer_count, 0);
+        assert!(snap.peers.is_empty());
+
+        let snap = client.stop_share().expect("stop share");
+        assert!(!snap.sharing);
+
+        let snap = client
+            .start_share(Some(ServiceConfig {
+                bind: Some("192.168.1.42:47821".into()),
+                display: Some("primary".into()),
+                privacy_screen: true,
+                ..Default::default()
+            }))
+            .expect("start share");
+        assert!(snap.sharing);
+        assert_eq!(snap.pairing_code.as_deref(), Some("CODE-3333"));
+
+        server.stop();
+        let _ = std::fs::remove_file(&sock_path);
     }
 }

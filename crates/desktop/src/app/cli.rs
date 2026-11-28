@@ -16,13 +16,37 @@ pub(crate) struct StartupOptions {
     pub(crate) headless: bool,
     pub(crate) view_only: bool,
     pub(crate) config_dir: Option<std::path::PathBuf>,
+    #[allow(dead_code)]
+    pub(crate) ipc_endpoint: Option<String>,
+    #[allow(dead_code)]
     pub(crate) macos_daemon: bool,
+    #[allow(dead_code)]
     pub(crate) macos_agent: bool,
+    #[allow(dead_code)]
     pub(crate) macos_install_service: bool,
+    #[allow(dead_code)]
     pub(crate) macos_uninstall_service: bool,
+    #[allow(dead_code)]
+    pub(crate) windows_service: bool,
+    #[allow(dead_code)]
+    pub(crate) windows_service_worker: bool,
+    #[allow(dead_code)]
+    pub(crate) windows_install_service: bool,
+    #[allow(dead_code)]
+    pub(crate) windows_uninstall_service: bool,
+    #[allow(dead_code)]
+    pub(crate) linux_service: bool,
+    #[allow(dead_code)]
+    pub(crate) linux_install_service: bool,
+    #[allow(dead_code)]
+    pub(crate) linux_uninstall_service: bool,
+    #[allow(dead_code)]
     pub(crate) service_socket: Option<std::path::PathBuf>,
+    #[allow(dead_code)]
     pub(crate) service_config: Option<std::path::PathBuf>,
+    #[allow(dead_code)]
     pub(crate) source_app: Option<std::path::PathBuf>,
+    #[allow(dead_code)]
     pub(crate) service_user: Option<String>,
     pub(crate) bind_ip: Option<Ipv4Addr>,
     pub(crate) bind_port: Option<u16>,
@@ -61,7 +85,27 @@ impl StartupOptions {
                 "--macos-agent" => options.macos_agent = true,
                 "--macos-install-service" => options.macos_install_service = true,
                 "--macos-uninstall-service" => options.macos_uninstall_service = true,
+                "--windows-service" => options.windows_service = true,
+                "--windows-service-worker" => options.windows_service_worker = true,
+                "--windows-install-service" => options.windows_install_service = true,
+                "--windows-uninstall-service" => options.windows_uninstall_service = true,
+                "--linux-service" => options.linux_service = true,
+                "--linux-install-service" => options.linux_install_service = true,
+                "--linux-uninstall-service" => options.linux_uninstall_service = true,
                 "--privacy-screen" => options.privacy_screen = true,
+                "--ipc-endpoint" => {
+                    options.ipc_endpoint = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                }
+                _ if arg.starts_with("--ipc-endpoint=") => {
+                    options.ipc_endpoint = arg
+                        .strip_prefix("--ipc-endpoint=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
                 "--config-dir" => {
                     options.config_dir = args
                         .next()
@@ -288,6 +332,14 @@ mod tests {
             "--macos-agent",
             "--macos-install-service",
             "--macos-uninstall-service",
+            "--windows-service",
+            "--windows-service-worker",
+            "--windows-install-service",
+            "--windows-uninstall-service",
+            "--linux-service",
+            "--linux-install-service",
+            "--linux-uninstall-service",
+            "--ipc-endpoint=/run/remoters/service.sock",
             "--service-socket",
             "/tmp/remoters-daemon.sock",
             "--service-config=/tmp/service.json",
@@ -302,6 +354,17 @@ mod tests {
         assert!(service.macos_agent);
         assert!(service.macos_install_service);
         assert!(service.macos_uninstall_service);
+        assert!(service.windows_service);
+        assert!(service.windows_service_worker);
+        assert!(service.windows_install_service);
+        assert!(service.windows_uninstall_service);
+        assert!(service.linux_service);
+        assert!(service.linux_install_service);
+        assert!(service.linux_uninstall_service);
+        assert_eq!(
+            service.ipc_endpoint.as_deref(),
+            Some("/run/remoters/service.sock")
+        );
         assert_eq!(
             service.config_dir,
             Some(std::path::PathBuf::from("/Library/Application Support/remoters"))

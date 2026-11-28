@@ -303,17 +303,26 @@ pub struct Strings {
     pub tray_copy_invite: &'static str,
     pub tray_quit: &'static str,
 
-    // macOS system service installer
-    pub macos_service_title: &'static str,
-    pub macos_service_hint: &'static str,
-    pub macos_service_running: &'static str,
-    pub macos_service_installed: &'static str,
-    pub macos_service_install: &'static str,
-    pub macos_service_update: &'static str,
-    pub macos_service_uninstall: &'static str,
-    pub macos_service_working: &'static str,
-    pub macos_service_install_ok: &'static str,
-    pub macos_service_uninstall_ok: &'static str,
+    // Cross-platform background system service & IPC managed sharing
+    pub service_title: &'static str,
+    pub service_hint_macos: &'static str,
+    pub service_hint_windows: &'static str,
+    pub service_hint_linux: &'static str,
+    pub service_running: &'static str,
+    pub service_installed: &'static str,
+    pub service_install: &'static str,
+    pub service_update: &'static str,
+    pub service_uninstall: &'static str,
+    pub service_working: &'static str,
+    pub service_install_ok: &'static str,
+    pub service_uninstall_ok: &'static str,
+    pub service_managed_badge: &'static str,
+    pub service_ready_hint: &'static str,
+    pub service_apply_settings: &'static str,
+    pub service_settings_updated: &'static str,
+    pub rotate_pairing_code: &'static str,
+    pub pairing_code_rotated: &'static str,
+    pub peer_disconnected: &'static str,
 }
 
 pub fn locale() -> Locale {
@@ -352,6 +361,17 @@ pub fn strings_for(loc: Locale) -> &'static Strings {
 
 pub fn tr() -> &'static Strings {
     strings_for(locale())
+}
+
+pub fn service_hint_for_platform() -> &'static str {
+    let s = tr();
+    if cfg!(target_os = "macos") {
+        s.service_hint_macos
+    } else if cfg!(target_os = "windows") {
+        s.service_hint_windows
+    } else {
+        s.service_hint_linux
+    }
 }
 
 pub fn frame_pacing_label(mode: FramePacingMode) -> &'static str {
@@ -893,16 +913,25 @@ mod tests {
             tray_stop_sharing,
             tray_copy_invite,
             tray_quit,
-            macos_service_title,
-            macos_service_hint,
-            macos_service_running,
-            macos_service_installed,
-            macos_service_install,
-            macos_service_update,
-            macos_service_uninstall,
-            macos_service_working,
-            macos_service_install_ok,
-            macos_service_uninstall_ok,
+            service_title,
+            service_hint_macos,
+            service_hint_windows,
+            service_hint_linux,
+            service_running,
+            service_installed,
+            service_install,
+            service_update,
+            service_uninstall,
+            service_working,
+            service_install_ok,
+            service_uninstall_ok,
+            service_managed_badge,
+            service_ready_hint,
+            service_apply_settings,
+            service_settings_updated,
+            rotate_pairing_code,
+            pairing_code_rotated,
+            peer_disconnected,
         } = *s;
 
         vec![
@@ -1085,16 +1114,25 @@ mod tests {
             tray_stop_sharing,
             tray_copy_invite,
             tray_quit,
-            macos_service_title,
-            macos_service_hint,
-            macos_service_running,
-            macos_service_installed,
-            macos_service_install,
-            macos_service_update,
-            macos_service_uninstall,
-            macos_service_working,
-            macos_service_install_ok,
-            macos_service_uninstall_ok,
+            service_title,
+            service_hint_macos,
+            service_hint_windows,
+            service_hint_linux,
+            service_running,
+            service_installed,
+            service_install,
+            service_update,
+            service_uninstall,
+            service_working,
+            service_install_ok,
+            service_uninstall_ok,
+            service_managed_badge,
+            service_ready_hint,
+            service_apply_settings,
+            service_settings_updated,
+            rotate_pairing_code,
+            pairing_code_rotated,
+            peer_disconnected,
         ]
     }
 
@@ -1266,8 +1304,13 @@ mod tests {
                 assert_ne!(table.switch_session, en.switch_session);
                 assert_ne!(table.tray_open, en.tray_open);
                 assert_ne!(table.tray_quit, en.tray_quit);
-                assert_ne!(table.macos_service_title, en.macos_service_title);
-                assert_ne!(table.macos_service_install, en.macos_service_install);
+                assert_ne!(table.service_title, en.service_title);
+                assert_ne!(table.service_hint_macos, en.service_hint_macos);
+                assert_ne!(table.service_hint_windows, en.service_hint_windows);
+                assert_ne!(table.service_hint_linux, en.service_hint_linux);
+                assert_ne!(table.service_install, en.service_install);
+                assert_ne!(table.service_managed_badge, en.service_managed_badge);
+                assert_ne!(table.rotate_pairing_code, en.rotate_pairing_code);
             }
         }
 

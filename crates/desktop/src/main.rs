@@ -13,7 +13,9 @@ mod codec;
 mod debug;
 mod gamepad;
 mod headless;
+mod host_service;
 mod i18n;
+mod linux_service;
 mod macos_service;
 mod metrics;
 mod platform;
@@ -24,6 +26,7 @@ mod tray;
 mod ui;
 mod viewer;
 mod webrtc_http;
+mod windows_service;
 
 pub(crate) use app::{
     ActiveTab, ControlDock, CustomCursorRender, Desktop, MenuDrag, Role, SessionTab,
@@ -76,6 +79,62 @@ fn main() {
     #[cfg(target_os = "macos")]
     if startup.macos_uninstall_service {
         if let Err(error) = macos_service::run_macos_uninstall_service(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if startup.windows_service {
+        if let Err(error) = windows_service::run_windows_service(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if startup.windows_service_worker {
+        if let Err(error) = windows_service::run_windows_service_worker(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if startup.windows_install_service {
+        if let Err(error) = windows_service::run_windows_install_service(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if startup.windows_uninstall_service {
+        if let Err(error) = windows_service::run_windows_uninstall_service(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if startup.linux_service {
+        if let Err(error) = linux_service::run_linux_service(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if startup.linux_install_service {
+        if let Err(error) = linux_service::run_linux_install_service(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if startup.linux_uninstall_service {
+        if let Err(error) = linux_service::run_linux_uninstall_service(&startup) {
             eprintln!("{error:#}");
             std::process::exit(1);
         }

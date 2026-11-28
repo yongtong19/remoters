@@ -59,7 +59,7 @@ impl Render for Desktop {
         let content = if self.account.is_active_workspace() {
             self.render_account_workspace(narrow, p, cx)
         } else {
-            match (self.role, self.sharing.is_some()) {
+            match (self.role, self.is_sharing_active()) {
                 (Role::Connect, _) => self.connect_panel(narrow, p, cx),
                 (Role::Share, true) => self.invitation(narrow, p, cx),
                 (Role::Share, false) => self.share_panel(narrow, p, cx),

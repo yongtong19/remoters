@@ -144,7 +144,7 @@ pub struct AccountRuntime {
 }
 
 impl AccountRuntime {
-    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    #[allow(dead_code)]
     pub fn start(cli_server_override: Option<String>, wake: Arc<Notify>) -> Self {
         Self::start_with_snapshot(cli_server_override, LocalSharingSnapshot::default(), wake)
     }

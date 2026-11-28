@@ -69,6 +69,25 @@ pub(crate) struct Sharing {
     pub(crate) _beacon: Option<DiscoveryBeacon>,
 }
 
+pub(crate) struct ServiceIpcState {
+    pub(crate) client: crate::host_service::HostServiceClient,
+    pub(crate) snapshot: crate::host_service::HostServiceSnapshot,
+}
+
+pub(crate) struct ServicePollUpdate {
+    pub(crate) platform_status: crate::host_service::ServicePlatformStatus,
+    pub(crate) connected: Option<(
+        crate::host_service::HostServiceClient,
+        crate::host_service::HostServiceSnapshot,
+    )>,
+}
+
+pub(crate) struct ServiceCommandOutcome {
+    pub(crate) snapshot: Option<crate::host_service::HostServiceSnapshot>,
+    pub(crate) notice: Option<(String, bool)>,
+    pub(crate) refresh_after: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SessionReconnectParams {
     pub(crate) address: SocketAddrV4,
@@ -219,13 +238,18 @@ pub(crate) struct Desktop {
     pub(crate) last_tray_snapshot: Option<crate::tray::TraySnapshot>,
     pub(crate) allow_quit: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) vsync_frame_scheduled: bool,
-    #[cfg(target_os = "macos")]
-    pub(crate) macos_service_status: crate::macos_service::MacosServiceStatus,
-    #[cfg(target_os = "macos")]
-    pub(crate) macos_service_busy: bool,
-    #[cfg(target_os = "macos")]
-    pub(crate) macos_service_rx:
-        Option<std::sync::mpsc::Receiver<crate::macos_service::ServiceActionResult>>,
+    pub(crate) service_status: crate::host_service::ServicePlatformStatus,
+    pub(crate) service_busy: bool,
+    pub(crate) service_action_rx:
+        Option<std::sync::mpsc::Receiver<crate::host_service::ServiceActionResult>>,
+    pub(crate) preferred_ipc_endpoint: Option<crate::host_service::IpcEndpoint>,
+    pub(crate) service_ipc: Option<ServiceIpcState>,
+    pub(crate) service_synced_config: Option<crate::host_service::ServiceConfig>,
+    pub(crate) service_poll_in_flight: bool,
+    pub(crate) service_poll_rx: Option<std::sync::mpsc::Receiver<ServicePollUpdate>>,
+    pub(crate) service_cmd_busy: bool,
+    pub(crate) service_cmd_rxs: Vec<std::sync::mpsc::Receiver<ServiceCommandOutcome>>,
+    pub(crate) last_account_signed_in: bool,
     #[cfg(target_os = "macos")]
     pub(crate) native_video_layer: Option<platform::macos_video_layer::MacosVideoLayer>,
     #[cfg(target_os = "windows")]
@@ -342,15 +366,16 @@ impl Desktop {
         let wake = Arc::new(Notify::new());
         let tray = crate::tray::TrayHandle::start(wake.clone());
         let allow_quit = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        #[cfg(target_os = "macos")]
-        let macos_service_status = crate::macos_service::query_service_status();
-        #[cfg(target_os = "macos")]
-        let suppress_idle_heartbeat = matches!(
-            macos_service_status,
-            crate::macos_service::MacosServiceStatus::Installed { running: true }
-        );
-        #[cfg(not(target_os = "macos"))]
-        let suppress_idle_heartbeat = false;
+        let preferred_ipc_endpoint = startup
+            .ipc_endpoint
+            .as_deref()
+            .and_then(|raw| crate::host_service::IpcEndpoint::parse(raw).ok());
+        let service_status = super::session_lifecycle::query_platform_service_status();
+        let service_ipc =
+            super::session_lifecycle::probe_ipc_service(preferred_ipc_endpoint.as_ref())
+                .map(|(client, snapshot)| ServiceIpcState { client, snapshot });
+        let suppress_idle_heartbeat =
+            resolve_suppress_idle_heartbeat(service_ipc.is_some(), service_status);
         let account = AccountState::new(
             window,
             startup.account_server.clone(),
@@ -358,6 +383,7 @@ impl Desktop {
             wake.clone(),
             cx,
         );
+        let last_account_signed_in = account.user.is_some();
         let ui_wake = wake.clone();
         cx.spawn_in(window, async move |handle, cx| {
             loop {
@@ -417,6 +443,16 @@ impl Desktop {
                         && desktop.sync_discovered()
                     {
                         changed = true;
+                    }
+                    let poll_stride = if desktop.active_tab == ActiveTab::Home
+                        && desktop.role == Role::Share
+                    {
+                        4
+                    } else {
+                        8
+                    };
+                    if ticks.is_multiple_of(poll_stride) {
+                        desktop.trigger_service_poll();
                     }
                     if changed {
                         cx.notify();
@@ -541,12 +577,17 @@ impl Desktop {
             last_tray_snapshot: None,
             allow_quit,
             vsync_frame_scheduled: false,
-            #[cfg(target_os = "macos")]
-            macos_service_status,
-            #[cfg(target_os = "macos")]
-            macos_service_busy: false,
-            #[cfg(target_os = "macos")]
-            macos_service_rx: None,
+            service_status,
+            service_busy: false,
+            service_action_rx: None,
+            preferred_ipc_endpoint,
+            service_ipc,
+            service_synced_config: None,
+            service_poll_in_flight: false,
+            service_poll_rx: None,
+            service_cmd_busy: false,
+            service_cmd_rxs: Vec::new(),
+            last_account_signed_in,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             native_video_layer,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -558,6 +599,9 @@ impl Desktop {
             #[cfg(target_os = "windows")]
             native_video_viewport_px: None,
         };
+        if desktop.service_ipc.is_some() {
+            desktop.apply_service_snapshot_to_form(window, cx);
+        }
         if let Some(pacing) = startup.pacing {
             desktop.frame_pacing = pacing;
         }
@@ -568,7 +612,9 @@ impl Desktop {
             desktop.fps_cap = Some(fps);
         }
         if startup.share {
-            desktop.share(cx);
+            if !desktop.is_sharing_active() {
+                desktop.share(cx);
+            }
             desktop.sync_account_sharing();
             if let Some(path) = &startup.invite_file {
                 let contents = if let Some(sharing) = &desktop.sharing {
@@ -576,6 +622,17 @@ impl Desktop {
                         "address={}\ncode={}\ndisplay={}\n",
                         sharing.host.address, sharing.host.code, sharing.display_summary
                     )
+                } else if let Some(ipc) = &desktop.service_ipc
+                    && ipc.snapshot.sharing
+                    && let Some(code) = ipc.snapshot.pairing_code.as_deref()
+                {
+                    let addr = resolve_service_display_endpoint(&ipc.snapshot);
+                    let display = ipc
+                        .snapshot
+                        .display_target
+                        .as_deref()
+                        .unwrap_or(i18n::tr().main_display);
+                    format!("address={addr}\ncode={code}\ndisplay={display}\n")
                 } else if let Some((message, true)) = &desktop.status {
                     format!("error={message}\n")
                 } else {
@@ -620,8 +677,23 @@ impl Desktop {
         desktop
     }
 
+    pub(crate) fn is_ipc_managed(&self) -> bool {
+        self.service_ipc.is_some()
+    }
+
+    pub(crate) fn is_sharing_active(&self) -> bool {
+        resolve_effective_sharing_active(
+            self.sharing.is_some(),
+            self.service_ipc.as_ref().map(|s| &s.snapshot),
+        )
+    }
+
     pub(crate) fn should_allow_window_close(&self) -> bool {
-        self.allow_quit.load(std::sync::atomic::Ordering::Acquire) || self.tray.is_none()
+        resolve_should_allow_window_close(
+            self.allow_quit.load(std::sync::atomic::Ordering::Acquire),
+            self.tray.is_some(),
+            self.is_ipc_managed(),
+        )
     }
 
     pub(crate) fn idle(&self) -> bool {
@@ -716,13 +788,35 @@ impl Desktop {
 
     pub(crate) fn set_privacy_screen(&mut self, enabled: bool, cx: &mut Context<Self>) {
         self.privacy_screen = enabled;
-        if let Some(sharing) = &self.sharing {
+        if self.service_ipc.is_some() {
+            self.send_service_privacy_screen(enabled, cx);
+        } else if let Some(sharing) = &self.sharing {
             sharing.host.set_privacy_screen(enabled);
         }
         cx.notify();
     }
 
+    pub(crate) fn set_host_control_mode(
+        &mut self,
+        mode: HostControlMode,
+        cx: &mut Context<Self>,
+    ) {
+        self.host_control_mode = mode;
+        if self.service_ipc.is_some() {
+            self.send_service_control_mode(mode, cx);
+        } else if let Some(sharing) = &self.sharing {
+            sharing.host.set_control_mode(mode);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn privacy_screen_status_label(&self) -> Option<&'static str> {
+        if let Some(ipc) = &self.service_ipc {
+            return privacy_screen_status_label(
+                ipc.snapshot.privacy_screen,
+                ipc.snapshot.viewer_count > 0,
+            );
+        }
         let connected = self
             .sharing
             .as_ref()
@@ -759,6 +853,80 @@ fn extract_win32_hwnd(window: &Window) -> anyhow::Result<isize> {
         RawWindowHandle::Win32(win32) => Ok(win32.hwnd.get()),
         other => anyhow::bail!("Expected Win32 window handle, got {other:?}"),
     }
+}
+
+pub(crate) fn resolve_should_allow_window_close(
+    allow_quit: bool,
+    has_tray: bool,
+    ipc_managed: bool,
+) -> bool {
+    allow_quit || !has_tray || ipc_managed
+}
+
+pub(crate) fn resolve_suppress_idle_heartbeat(
+    ipc_managed: bool,
+    platform_status: crate::host_service::ServicePlatformStatus,
+) -> bool {
+    ipc_managed || platform_status.is_running()
+}
+
+pub(crate) fn resolve_effective_sharing_active(
+    local_sharing: bool,
+    ipc_snapshot: Option<&crate::host_service::HostServiceSnapshot>,
+) -> bool {
+    match ipc_snapshot {
+        Some(snapshot) => snapshot.sharing,
+        None => local_sharing,
+    }
+}
+
+pub(crate) fn resolve_tray_sharing_state(
+    local_sharing_peers: Option<usize>,
+    ipc_snapshot: Option<&crate::host_service::HostServiceSnapshot>,
+) -> (bool, usize) {
+    if let Some(snapshot) = ipc_snapshot {
+        return (snapshot.sharing, snapshot.viewer_count);
+    }
+    match local_sharing_peers {
+        Some(peers) => (true, peers),
+        None => (false, 0),
+    }
+}
+
+pub(crate) fn resolve_service_display_endpoint(
+    snapshot: &crate::host_service::HostServiceSnapshot,
+) -> String {
+    if let Some(bind) = snapshot
+        .bind_addr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return bind.to_owned();
+    }
+    snapshot
+        .lan_addresses
+        .iter()
+        .map(|s| s.trim())
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+        .to_owned()
+}
+
+pub(crate) fn resolve_service_peers(
+    snapshot: &crate::host_service::HostServiceSnapshot,
+) -> Vec<crate::host_service::PeerSessionInfo> {
+    if !snapshot.peers.is_empty() {
+        return snapshot.peers.clone();
+    }
+    snapshot
+        .peer_addresses
+        .iter()
+        .map(|addr| crate::host_service::PeerSessionInfo {
+            address: addr.clone(),
+            is_controller: false,
+        })
+        .collect()
 }
 
 pub(crate) fn session_target_key(address: SocketAddrV4, pairing_code: &str) -> String {
@@ -1189,5 +1357,80 @@ mod tests {
         assert!(!should_restore_control_on_focus(true, true, true, true));
         // View-only viewer never restores control.
         assert!(!should_restore_control_on_focus(false, false, true, true));
+    }
+
+    #[test]
+    fn ipc_managed_mode_policies_prevent_duplicate_heartbeat_and_allow_clean_window_quit() {
+        use super::{
+            resolve_effective_sharing_active, resolve_service_display_endpoint,
+            resolve_service_peers, resolve_should_allow_window_close,
+            resolve_suppress_idle_heartbeat, resolve_tray_sharing_state,
+        };
+        use crate::host_service::{HostServiceSnapshot, PeerSessionInfo, ServicePlatformStatus};
+
+        // Portable mode with tray hides to tray on close unless allow_quit=true.
+        assert!(!resolve_should_allow_window_close(false, true, false));
+        assert!(resolve_should_allow_window_close(true, true, false));
+        assert!(resolve_should_allow_window_close(false, false, false));
+        // IPC Managed Mode allows clean GUI window quit without stopping the service.
+        assert!(resolve_should_allow_window_close(false, true, true));
+
+        // Heartbeat suppression: suppressed whenever IPC connected or OS service running.
+        assert!(!resolve_suppress_idle_heartbeat(
+            false,
+            ServicePlatformStatus::NotInstalled
+        ));
+        assert!(!resolve_suppress_idle_heartbeat(
+            false,
+            ServicePlatformStatus::Installed { running: false }
+        ));
+        assert!(resolve_suppress_idle_heartbeat(
+            false,
+            ServicePlatformStatus::Installed { running: true }
+        ));
+        assert!(resolve_suppress_idle_heartbeat(
+            true,
+            ServicePlatformStatus::NotInstalled
+        ));
+
+        // Effective sharing state and tray state mirror live service snapshot when connected.
+        let mut snap = HostServiceSnapshot {
+            running: true,
+            sharing: false,
+            viewer_count: 0,
+            bind_addr: Some("192.168.1.50:47821".into()),
+            lan_addresses: vec!["10.0.0.5:47821".into()],
+            ..Default::default()
+        };
+        assert!(!resolve_effective_sharing_active(true, Some(&snap)));
+        assert_eq!(resolve_tray_sharing_state(Some(3), Some(&snap)), (false, 0));
+        assert_eq!(resolve_service_display_endpoint(&snap), "192.168.1.50:47821");
+
+        snap.sharing = true;
+        snap.viewer_count = 2;
+        snap.bind_addr = None;
+        snap.peer_addresses = vec!["192.168.1.99:55123".into()];
+        assert!(resolve_effective_sharing_active(false, Some(&snap)));
+        assert_eq!(resolve_tray_sharing_state(None, Some(&snap)), (true, 2));
+        assert_eq!(resolve_service_display_endpoint(&snap), "10.0.0.5:47821");
+        assert_eq!(
+            resolve_service_peers(&snap),
+            vec![PeerSessionInfo {
+                address: "192.168.1.99:55123".into(),
+                is_controller: false,
+            }]
+        );
+
+        snap.peers = vec![PeerSessionInfo {
+            address: "192.168.1.99:55123".into(),
+            is_controller: true,
+        }];
+        assert_eq!(resolve_service_peers(&snap), snap.peers);
+
+        // Portable fallback without IPC preserves in-process sharing state.
+        assert!(resolve_effective_sharing_active(true, None));
+        assert!(!resolve_effective_sharing_active(false, None));
+        assert_eq!(resolve_tray_sharing_state(Some(1), None), (true, 1));
+        assert_eq!(resolve_tray_sharing_state(None, None), (false, 0));
     }
 }

@@ -1,15 +1,20 @@
 use gpui::{ClipboardItem, Context, Div, FontWeight, div, prelude::*, px, rgb};
-#[cfg(target_os = "macos")]
-use gpui_component::Disableable;
 use gpui_component::{
-    IconName, Sizable,
+    Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::Input,
     select::Select,
 };
 
-use crate::{Desktop, i18n, platform::display::DisplaySource, sharing::HostControlMode};
+use crate::{
+    Desktop,
+    app::{resolve_service_display_endpoint, resolve_service_peers},
+    host_service::ServicePlatformStatus,
+    i18n,
+    platform::display::DisplaySource,
+    sharing::HostControlMode,
+};
 
 use super::{
     theme::{Palette, refresh_icon},
@@ -19,21 +24,45 @@ use super::{
 impl Desktop {
     pub(super) fn share_panel(&self, narrow: bool, p: Palette, cx: &mut Context<Self>) -> Div {
         let s = i18n::tr();
+        let ipc_snapshot = self.service_ipc.as_ref().map(|ipc| &ipc.snapshot);
+        let ipc_managed = ipc_snapshot.is_some();
+        let cmd_busy = self.service_cmd_busy;
+        let service_error = ipc_snapshot
+            .and_then(|snap| snap.last_error.as_deref().or(snap.account_error.as_deref()))
+            .map(ToOwned::to_owned);
         let virtual_selected =
             self.display.read(cx).selected_value().copied() == Some(DisplaySource::Virtual);
         let form = div()
             .w_full()
-            .max_w(px(380.))
+            .max_w(px(420.))
             .mx_auto()
             .flex()
             .flex_col()
             .gap(px(14.))
             .child(
                 div()
-                    .text_size(px(20.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(p.ink))
-                    .child(s.title_share_this_device),
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(20.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(p.ink))
+                                    .child(s.title_share_this_device),
+                            )
+                            .when(ipc_managed, |row| {
+                                row.child(service_managed_pill(s.service_managed_badge, p))
+                            }),
+                    )
+                    .when(ipc_managed, |col| col.child(muted(s.service_ready_hint, p))),
             )
             .child(
                 div()
@@ -178,8 +207,7 @@ impl Desktop {
                             false,
                             p,
                             |desktop, next, _, cx| {
-                                desktop.host_control_mode = next;
-                                cx.notify();
+                                desktop.set_host_control_mode(next, cx);
                             },
                             cx,
                         ))
@@ -188,18 +216,24 @@ impl Desktop {
                 ))
             })
             .children(self.notice(p))
+            .when_some(
+                service_error.filter(|_| self.status.is_none()),
+                |form, err| form.child(service_error_banner(err, p)),
+            )
             .child(
                 div()
                     .pt(px(4.))
                     .flex()
                     .items_center()
                     .justify_start()
+                    .gap(px(8.))
                     .child(
                         Button::new("start-sharing")
                             .primary()
                             .small()
                             .h(px(30.))
                             .px(px(14.))
+                            .disabled(cmd_busy)
                             .child(
                                 div()
                                     .text_size(px(13.))
@@ -207,33 +241,50 @@ impl Desktop {
                                     .child(s.start_sharing),
                             )
                             .on_click(cx.listener(|desktop, _, _, cx| desktop.share(cx))),
-                    ),
-            );
-        #[cfg(target_os = "macos")]
-        let form = form.child(self.macos_service_card(p, cx));
+                    )
+                    .when(ipc_managed, |row| {
+                        row.child(
+                            Button::new("service-apply-settings")
+                                .ghost()
+                                .small()
+                                .h(px(30.))
+                                .px(px(10.))
+                                .disabled(cmd_busy)
+                                .label(s.service_apply_settings)
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.apply_service_settings(cx);
+                                })),
+                        )
+                    }),
+            )
+            .child(self.background_service_card(p, cx));
         div().w_full().flex().flex_col().child(form)
     }
 
-    #[cfg(target_os = "macos")]
-    fn macos_service_card(&self, p: Palette, cx: &mut Context<Self>) -> Div {
+    fn background_service_card(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let s = i18n::tr();
-        let busy = self.macos_service_busy;
-        let (status_badge, primary_label, uninstall_visible) = match self.macos_service_status {
-            crate::macos_service::MacosServiceStatus::NotInstalled => {
-                (None, s.macos_service_install, false)
+        let busy = self.service_busy;
+        let ipc_running = self.service_ipc.is_some();
+        let (status_badge, primary_label, uninstall_visible) = match self.service_status {
+            ServicePlatformStatus::NotInstalled if ipc_running => {
+                (Some((true, s.service_running)), s.service_install, false)
             }
-            crate::macos_service::MacosServiceStatus::Installed { running } => (
-                Some((
-                    running,
-                    if running {
-                        s.macos_service_running
-                    } else {
-                        s.macos_service_installed
-                    },
-                )),
-                s.macos_service_update,
-                true,
-            ),
+            ServicePlatformStatus::NotInstalled => (None, s.service_install, false),
+            ServicePlatformStatus::Installed { running } => {
+                let effective_running = running || ipc_running;
+                (
+                    Some((
+                        effective_running,
+                        if effective_running {
+                            s.service_running
+                        } else {
+                            s.service_installed
+                        },
+                    )),
+                    s.service_update,
+                    true,
+                )
+            }
         };
         div()
             .p(px(12.))
@@ -255,7 +306,7 @@ impl Desktop {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(p.ink))
-                            .child(s.macos_service_title),
+                            .child(s.service_title),
                     )
                     .when_some(status_badge, |row, (running, label)| {
                         row.child(
@@ -282,7 +333,7 @@ impl Desktop {
                         )
                     }),
             )
-            .child(muted(s.macos_service_hint, p))
+            .child(muted(i18n::service_hint_for_platform(), p))
             .child(
                 div()
                     .pt(px(2.))
@@ -290,32 +341,32 @@ impl Desktop {
                     .items_center()
                     .gap(px(8.))
                     .child(
-                        Button::new("macos-install-service")
+                        Button::new("background-install-service")
                             .small()
                             .h(px(28.))
                             .px(px(12.))
                             .disabled(busy)
                             .when(busy, |btn| btn.icon(IconName::LoaderCircle))
                             .label(if busy {
-                                s.macos_service_working
+                                s.service_working
                             } else {
                                 primary_label
                             })
                             .on_click(cx.listener(|desktop, _, _, cx| {
-                                desktop.install_macos_service(cx);
+                                desktop.install_background_service(cx);
                             })),
                     )
                     .when(uninstall_visible, |row| {
                         row.child(
-                            Button::new("macos-uninstall-service")
+                            Button::new("background-uninstall-service")
                                 .ghost()
                                 .small()
                                 .h(px(28.))
                                 .px(px(10.))
                                 .disabled(busy)
-                                .label(s.macos_service_uninstall)
+                                .label(s.service_uninstall)
                                 .on_click(cx.listener(|desktop, _, _, cx| {
-                                    desktop.uninstall_macos_service(cx);
+                                    desktop.uninstall_background_service(cx);
                                 })),
                         )
                     }),
@@ -324,20 +375,312 @@ impl Desktop {
 
     pub(super) fn invitation(&self, _narrow: bool, p: Palette, cx: &mut Context<Self>) -> Div {
         let s = i18n::tr();
+        let cmd_busy = self.service_cmd_busy;
+
+        if let Some(ipc) = self.service_ipc.as_ref().filter(|ipc| ipc.snapshot.sharing) {
+            let snap = &ipc.snapshot;
+            let address = resolve_service_display_endpoint(snap);
+            let raw_code = snap.pairing_code.as_deref().unwrap_or("");
+            let code = format_pairing_code(raw_code, self.reveal);
+            let peers = resolve_service_peers(snap);
+            let peer_count = snap.viewer_count.max(peers.len());
+            let connected = peer_count > 0;
+            let status_text = if connected {
+                i18n::fmt_connected_devices(peer_count)
+            } else {
+                s.waiting_for_guest.to_string()
+            };
+            let control_mode = snap.control_mode_enum();
+            let privacy_enabled = snap.privacy_screen;
+            let view_only = snap.view_only;
+            let service_error = snap
+                .last_error
+                .as_deref()
+                .or(snap.account_error.as_deref())
+                .map(ToOwned::to_owned);
+
+            let mut meta_parts = Vec::new();
+            if let Some(target) = snap
+                .display_target
+                .as_deref()
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+            {
+                meta_parts.push(target.to_owned());
+            }
+            if let Some((w, h, fps)) = snap.active_format {
+                meta_parts.push(format!("{w}×{h} @ {fps} Hz"));
+            }
+            if let Some(label) = self.privacy_screen_status_label() {
+                meta_parts.push(label.to_string());
+            }
+
+            let peer_rows: Vec<Div> = peers
+                .into_iter()
+                .enumerate()
+                .map(|(index, peer)| {
+                    let ip_label = peer
+                        .address
+                        .split(':')
+                        .next()
+                        .unwrap_or(&peer.address)
+                        .to_owned();
+                    let label = if peer.is_controller
+                        && control_mode == HostControlMode::SingleController
+                    {
+                        format!("{ip_label} ★")
+                    } else {
+                        ip_label
+                    };
+                    let peer_addr = peer.address;
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px(px(10.))
+                        .py(px(5.))
+                        .rounded(px(6.))
+                        .bg(rgb(p.input_bg))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_family("monospace")
+                                .text_color(rgb(p.ink))
+                                .child(label),
+                        )
+                        .child(
+                            Button::new(("disconnect-peer", index))
+                                .ghost()
+                                .xsmall()
+                                .disabled(cmd_busy)
+                                .label(s.disconnect)
+                                .on_click(cx.listener(move |desktop, _, _, cx| {
+                                    desktop.disconnect_service_peer(Some(peer_addr.clone()), cx);
+                                })),
+                        )
+                })
+                .collect();
+
+            let modes = [
+                (s.control_collaborative, HostControlMode::Collaborative),
+                (s.control_single, HostControlMode::SingleController),
+            ];
+
+            let form = div()
+                .w_full()
+                .max_w(px(460.))
+                .mx_auto()
+                .pb(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            div()
+                                                .text_size(px(20.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(p.ink))
+                                                .child(s.invitation),
+                                        )
+                                        .child(service_managed_pill(s.service_managed_badge, p)),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(div().size(px(6.)).rounded_full().bg(rgb(
+                                            if connected { p.online } else { p.subtle },
+                                        )))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(if connected {
+                                                    p.online
+                                                } else {
+                                                    p.muted
+                                                }))
+                                                .child(status_text),
+                                        ),
+                                ),
+                        )
+                        .when(!meta_parts.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(p.muted))
+                                    .child(meta_parts.join(" · ")),
+                            )
+                        })
+                        .when(!peer_rows.is_empty(), |col| {
+                            col.child(
+                                div()
+                                    .pt(px(4.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .children(peer_rows),
+                            )
+                        }),
+                )
+                .child(invite_field(
+                    s.host_address,
+                    address,
+                    p,
+                    Button::new("copy-address")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Copy)
+                        .label(s.copy)
+                        .on_click(cx.listener(|desktop, _, _, cx| desktop.copy_invite(false, cx))),
+                ))
+                .child(invite_field(
+                    s.pairing_code,
+                    code,
+                    p,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            Button::new("rotate-code")
+                                .ghost()
+                                .small()
+                                .disabled(cmd_busy)
+                                .icon(refresh_icon())
+                                .label(s.rotate_pairing_code)
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.rotate_service_pairing_code(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("reveal-code")
+                                .ghost()
+                                .small()
+                                .icon(if self.reveal {
+                                    IconName::EyeOff
+                                } else {
+                                    IconName::Eye
+                                })
+                                .label(if self.reveal { s.hide } else { s.show })
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.reveal = !desktop.reveal;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("copy-code")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Copy)
+                                .label(s.copy)
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.copy_invite(true, cx)
+                                })),
+                        ),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            Checkbox::new("active-privacy-screen")
+                                .checked(privacy_enabled)
+                                .label(s.privacy_screen)
+                                .on_click(cx.listener(|desktop, value, _, cx| {
+                                    desktop.set_privacy_screen(*value, cx);
+                                })),
+                        )
+                        .child(muted(s.privacy_screen_hint, p).ml(px(23.))),
+                )
+                .when(!view_only, |form| {
+                    form.child(field(
+                        s.multi_control_mode,
+                        segmented_control(
+                            "active-host-control-mode",
+                            &modes,
+                            control_mode,
+                            false,
+                            p,
+                            |desktop, next, _, cx| {
+                                desktop.set_host_control_mode(next, cx);
+                            },
+                            cx,
+                        ),
+                        p,
+                    ))
+                })
+                .children(self.notice(p))
+                .when_some(
+                    service_error.filter(|_| self.status.is_none()),
+                    |form, err| form.child(service_error_banner(err, p)),
+                )
+                .child(
+                    div()
+                        .pt(px(10.))
+                        .border_t_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(muted(
+                            if view_only {
+                                s.view_only_access
+                            } else if control_mode == HostControlMode::SingleController {
+                                s.single_controller_access
+                            } else {
+                                s.collaborative_control_access
+                            },
+                            p,
+                        ))
+                        .child(
+                            Button::new("stop-sharing")
+                                .danger()
+                                .small()
+                                .h(px(30.))
+                                .px(px(14.))
+                                .disabled(cmd_busy)
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(s.stop_sharing),
+                                )
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.stop_sharing(cx);
+                                })),
+                        ),
+                )
+                .child(self.background_service_card(p, cx));
+            return div().w_full().flex().flex_col().child(form);
+        }
+
         let sharing = self.sharing.as_ref().expect("active sharing panel");
         let address = sharing.host.address.to_string();
-        let code = if self.reveal {
-            sharing
-                .host
-                .code
-                .as_bytes()
-                .chunks(28)
-                .map(String::from_utf8_lossy)
-                .collect::<Vec<_>>()
-                .join("\n")
-        } else {
-            "•••• •••• •••• ••••".to_string()
-        };
+        let code = format_pairing_code(&sharing.host.code, self.reveal);
         let peer_count = sharing.peers.len();
         let connected = peer_count > 0;
         let status_text = if connected {
@@ -375,9 +718,10 @@ impl Desktop {
             .w_full()
             .max_w(px(460.))
             .mx_auto()
+            .pb(px(12.))
             .flex()
             .flex_col()
-            .gap(px(18.))
+            .gap(px(14.))
             .child(
                 div()
                     .flex()
@@ -533,25 +877,86 @@ impl Desktop {
                                 desktop.stop_sharing(cx);
                             })),
                     ),
-            );
-        #[cfg(target_os = "macos")]
-        let form = form.child(self.macos_service_card(p, cx));
+            )
+            .child(self.background_service_card(p, cx));
         div().w_full().flex().flex_col().child(form)
     }
 
     fn copy_invite(&mut self, pairing: bool, cx: &mut Context<Self>) {
-        if let Some(sharing) = &self.sharing {
-            let s = i18n::tr();
-            let (value, message) = if pairing {
-                (sharing.host.code.clone(), s.pairing_code_copied)
+        let s = i18n::tr();
+        let copy_pair = if let Some(ipc) = self.service_ipc.as_ref().filter(|i| i.snapshot.sharing)
+        {
+            if pairing {
+                ipc.snapshot
+                    .pairing_code
+                    .clone()
+                    .map(|c| (c, s.pairing_code_copied))
             } else {
-                (sharing.host.address.to_string(), s.address_copied)
-            };
+                let addr = resolve_service_display_endpoint(&ipc.snapshot);
+                (!addr.is_empty()).then_some((addr, s.address_copied))
+            }
+        } else {
+            self.sharing.as_ref().map(|sharing| {
+                if pairing {
+                    (sharing.host.code.clone(), s.pairing_code_copied)
+                } else {
+                    (sharing.host.address.to_string(), s.address_copied)
+                }
+            })
+        };
+        if let Some((value, message)) = copy_pair {
             cx.write_to_clipboard(ClipboardItem::new_string(value));
             self.status = Some((message.into(), false));
             cx.notify();
         }
     }
+}
+
+fn format_pairing_code(raw: &str, reveal: bool) -> String {
+    if reveal {
+        raw.as_bytes()
+            .chunks(28)
+            .map(String::from_utf8_lossy)
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        "•••• •••• •••• ••••".to_string()
+    }
+}
+
+fn service_managed_pill(label: &'static str, p: Palette) -> Div {
+    div()
+        .px(px(8.))
+        .py(px(3.))
+        .rounded(px(999.))
+        .bg(rgb(p.surface))
+        .border_1()
+        .border_color(rgb(p.border))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .child(div().size(px(6.)).rounded_full().bg(rgb(p.online)))
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(p.muted))
+                .child(label),
+        )
+}
+
+fn service_error_banner(message: String, p: Palette) -> Div {
+    div()
+        .w_full()
+        .rounded(px(8.))
+        .px_3()
+        .py_2()
+        .text_size(px(13.))
+        .bg(rgb(p.danger_light))
+        .border_1()
+        .border_color(rgb(p.danger_border()))
+        .text_color(rgb(p.danger))
+        .child(message)
 }
 
 fn invite_field(label: &str, value: String, p: Palette, controls: impl IntoElement) -> Div {
