@@ -419,6 +419,10 @@ impl Desktop {
     ) -> AnyElement {
         let native_video = self.is_native_video_visible();
         let surface = (!native_video).then(|| frame.surface.clone());
+        let static_overlay_image = viewer
+            .static_full_color_enabled
+            .then(|| viewer.static_overlay.active_image())
+            .flatten();
         let dimensions = (frame.width as f32, frame.height as f32);
         let capture_bounds = self.screen_bounds.clone();
         let show_fallback_custom_cursor = viewer.controlling
@@ -524,6 +528,15 @@ impl Desktop {
                                         }
                                     }
                                 }
+                            }
+                            if let Some(overlay_image) = static_overlay_image {
+                                let _ = window.paint_image(
+                                    Bounds::new(origin, fitted),
+                                    gpui::Corners::default(),
+                                    overlay_image,
+                                    0,
+                                    false,
+                                );
                             }
                             if let Some((image, width, height, hotspot_x, hotspot_y, pos)) =
                                 fallback_custom_cursor

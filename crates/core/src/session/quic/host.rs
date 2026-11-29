@@ -25,7 +25,7 @@ use tokio::{
 use super::{
     aux_stream::{
         AuxFileConfig, AuxSender, accept_aux_loop, audio_send_loop, cursor_send_loop,
-        recv_optional_aux,
+        recv_optional_aux, static_frame_send_loop,
     },
     aux_types::{
         AudioFrame, AudioSendQueue, ClipboardData, CursorUpdate, HOST_MIC_QUEUE_CAPACITY,
@@ -61,6 +61,7 @@ use crate::{
         fec,
         udp_video::{HostUdpVideoChannel, RAW_UDP_MAX_FEC_SHARD_SIZE, UdpVideoOffer},
     },
+    static_frame::StaticFrameBatch,
     video::{AccessUnit, Format},
 };
 
@@ -614,6 +615,7 @@ impl PendingHostSession {
         let (requests, feedback) = mpsc::channel(1);
         let (aux_tx, aux_rx) = mpsc::channel(64);
         let (cursor_tx, cursor_rx) = watch::channel(None);
+        let (static_frame_tx, static_frame_rx) = watch::channel(None);
         let audio_queue = AudioSendQueue::new();
         let mic_queue = (!effective_view_only).then(|| MicFrameQueue::new(HOST_MIC_QUEUE_CAPACITY));
         let worker = tokio::spawn(read_input(
@@ -645,6 +647,10 @@ impl PendingHostSession {
             mic_queue.clone(),
         ));
         let cursor_worker = tokio::spawn(cursor_send_loop(self.connection.clone(), cursor_rx));
+        let static_frame_worker = tokio::spawn(static_frame_send_loop(
+            self.connection.clone(),
+            static_frame_rx,
+        ));
         let audio_worker = tokio::spawn(audio_send_loop(
             self.connection.clone(),
             audio_queue.clone(),
@@ -660,6 +666,7 @@ impl PendingHostSession {
                 udp_video,
                 requests,
                 cursor: cursor_tx,
+                static_frame: static_frame_tx,
                 audio: audio_queue,
                 telemetry,
                 pacer: PacketPacer::new(initial_bitrate_bps, now),
@@ -673,6 +680,7 @@ impl PendingHostSession {
                 worker,
                 aux_worker,
                 cursor_worker,
+                static_frame_worker,
                 audio_worker,
                 input,
                 feedback,
@@ -823,6 +831,7 @@ pub struct HostVideoSender {
     pub(super) udp_video: Option<HostUdpVideoChannel>,
     requests: mpsc::Sender<()>,
     cursor: watch::Sender<Option<CursorUpdate>>,
+    static_frame: watch::Sender<Option<StaticFrameBatch>>,
     audio: Arc<AudioSendQueue>,
     telemetry: Arc<HostTransportTelemetry>,
     pacer: PacketPacer,
@@ -839,6 +848,7 @@ impl HostVideoSender {
             cursor: Some(self.cursor.clone()),
             audio: Some(self.audio.clone()),
             mic: None,
+            static_frame: Some(self.static_frame.clone()),
         }
     }
 
@@ -847,6 +857,13 @@ impl HostVideoSender {
         self.cursor
             .send(Some(update))
             .map_err(|_| anyhow::anyhow!("Host cursor channel closed."))
+    }
+
+    pub fn send_static_frame(&self, batch: StaticFrameBatch) -> Result<()> {
+        batch.validate()?;
+        self.static_frame
+            .send(Some(batch))
+            .map_err(|_| anyhow::anyhow!("Host static frame channel closed."))
     }
 
     pub fn send_audio(&self, frame: AudioFrame) -> Result<()> {
@@ -1281,6 +1298,7 @@ pub struct HostInputReceiver {
     worker: JoinHandle<Result<()>>,
     aux_worker: JoinHandle<Result<()>>,
     cursor_worker: JoinHandle<Result<()>>,
+    static_frame_worker: JoinHandle<Result<()>>,
     audio_worker: JoinHandle<Result<()>>,
     input: mpsc::Receiver<ControlInput>,
     feedback: mpsc::Receiver<()>,
@@ -1319,7 +1337,9 @@ impl HostInputReceiver {
                             SessionAuxiliary::MicState(enabled) => {
                                 return Ok(Some(HostInput::MicState(enabled)));
                             }
-                            SessionAuxiliary::Cursor(_) => continue,
+                            SessionAuxiliary::Cursor(_) | SessionAuxiliary::StaticFrame(_) => {
+                                continue;
+                            }
                         }
                     }
                     self.aux = None;
@@ -1342,6 +1362,7 @@ impl Drop for HostInputReceiver {
         self.worker.abort();
         self.aux_worker.abort();
         self.cursor_worker.abort();
+        self.static_frame_worker.abort();
         self.audio_worker.abort();
     }
 }
@@ -1362,6 +1383,10 @@ impl HostSession {
 
     pub fn send_cursor(&self, update: CursorUpdate) -> Result<()> {
         self.video.send_cursor(update)
+    }
+
+    pub fn send_static_frame(&self, batch: StaticFrameBatch) -> Result<()> {
+        self.video.send_static_frame(batch)
     }
 
     pub fn send_audio(&self, frame: AudioFrame) -> Result<()> {

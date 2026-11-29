@@ -416,6 +416,7 @@ impl ViewerSession {
             cursor: None,
             audio: None,
             mic: self.mic.clone(),
+            static_frame: None,
         }
     }
 

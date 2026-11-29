@@ -18,7 +18,7 @@ pub use quic::{
     MAX_CURSOR_DIMENSION, MAX_DROP_FILES_COUNT, MAX_FILE_TRANSFER_BYTES, MAX_MIC_SAMPLES,
     MIC_CHANNELS, MIC_FRAME_HEADER_BYTES, MIC_SAMPLE_RATE, MicFrame, MicFrameReceiver,
     MicJitterQueue, PendingHostSession, ReceivedFile, ReceivedFileBatch, RecoveryRequest,
-    SessionAuxiliary, SessionHost, StreamPreference, TransportPath, TransportStats, ViewerSession,
-    default_file_staging_dir, negotiate_codec, next_file_batch_id, sanitize_relative_path,
-    unique_destination,
+    SessionAuxiliary, SessionHost, StaticFrameBatch, StaticFramePatch, StreamPreference,
+    TransportPath, TransportStats, ViewerSession, default_file_staging_dir, negotiate_codec,
+    next_file_batch_id, sanitize_relative_path, unique_destination,
 };

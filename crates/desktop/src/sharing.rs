@@ -17,8 +17,8 @@ use remoters_core::{
     session::{
         AudioFrame, AuxSender, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, ClipboardData,
         CursorUpdate, FileTransferPurpose, HostInput, HostSession, HostVideoSender,
-        PendingHostSession, ReceivedFile, RecoveryRequest, SessionHost, StreamPreference,
-        TransportStats, default_file_staging_dir,
+        PendingHostSession, ReceivedFile, RecoveryRequest, SessionHost, StaticFrameBatch,
+        StreamPreference, TransportStats, default_file_staging_dir,
         webrtc::{
             IncomingWebRtcOffer, PendingWebRtcPeer, WebRtcAuxSender, WebRtcHostSession,
             WebRtcOfferError, WebRtcOfferFormat, WebRtcOfferRequest, WebRtcOfferResponse,
@@ -1131,6 +1131,12 @@ impl PeerAux {
         }
     }
 
+    fn send_static_frame(&self, batch: StaticFrameBatch) {
+        if let Self::Quic(aux) = self {
+            let _ = aux.send_static_frame(batch);
+        }
+    }
+
     fn send_audio(&self, frame: AudioFrame) {
         match self {
             Self::Quic(aux) => {
@@ -1568,6 +1574,7 @@ struct BroadcastMedia {
     desktop: NativeDesktop,
     virtual_gamepads: Option<crate::gamepad::VirtualGamepadHost>,
     cursor_watcher: CursorWatcher,
+    static_overlay: crate::static_overlay::HostStaticOverlayWatcher,
     _audio_capture: HostAudioCapture,
 }
 
@@ -2110,6 +2117,9 @@ impl ActiveBroadcast {
             },
         );
         self.sync_aux_peers();
+        if let Some(media) = self.media.as_ref() {
+            media.static_overlay.on_peer_joined();
+        }
         self.send_host_displays_to_peer(peer_id);
         crate::debug::record_event(
             "peer_join",
@@ -2272,8 +2282,10 @@ impl ActiveBroadcast {
                     desktop: old_desktop,
                     virtual_gamepads,
                     cursor_watcher,
+                    static_overlay,
                     _audio_capture: old_audio_capture,
                 } = old_media;
+                static_overlay.update_target(Some(monitor_id), next_format);
                 drop(old_encoder);
                 drop(old_desktop);
 
@@ -2300,6 +2312,7 @@ impl ActiveBroadcast {
                     desktop: new_desktop,
                     virtual_gamepads,
                     cursor_watcher,
+                    static_overlay,
                     _audio_capture: audio_capture,
                 });
 
@@ -2421,6 +2434,9 @@ impl ActiveBroadcast {
 
         let bytes = unit.bytes().len();
         let is_keyframe = unit.is_random_access();
+        if let Some(media) = self.media.as_ref() {
+            media.static_overlay.note_video_frame(bytes, is_keyframe);
+        }
         let total_peers = self.peer_order.len();
         let mut sent_count = 0usize;
         let mut dropped_count = 0usize;
@@ -2908,6 +2924,28 @@ fn finalize_broadcast(
     let virtual_gamepads = (!view_only).then(crate::gamepad::VirtualGamepadHost::new);
     let aux_peers = Arc::new(StdMutex::new(Vec::new()));
     let cursor_watcher = CursorWatcher::start(aux_peers.clone())?;
+    let static_has_peers_ref = aux_peers.clone();
+    let static_send_peers_ref = aux_peers.clone();
+    let static_overlay = crate::static_overlay::HostStaticOverlayWatcher::start(
+        captured_display_id,
+        format,
+        Arc::new(move || {
+            static_has_peers_ref
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .iter()
+                .any(|aux| matches!(aux, PeerAux::Quic(_)))
+        }),
+        Arc::new(move |batch| {
+            let senders = static_send_peers_ref
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            for aux in senders {
+                aux.send_static_frame(batch.clone());
+            }
+        }),
+    );
     let audio_peers = aux_peers.clone();
     let audio_sink: AudioSink = Arc::new(move |frame| {
         let senders = audio_peers
@@ -2954,6 +2992,7 @@ fn finalize_broadcast(
             desktop,
             virtual_gamepads,
             cursor_watcher,
+            static_overlay,
             _audio_capture: audio_capture,
         }),
         virtual_display,

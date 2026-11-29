@@ -10,7 +10,7 @@ use tokio::time::timeout;
 #[cfg(unix)]
 use super::aux_types::create_safe_destination;
 use super::{
-    aux_stream::{AUX_AUDIO, AUX_FILE_BATCH, AUX_MIC_AUDIO, AUX_MIC_STATE},
+    aux_stream::{AUX_AUDIO, AUX_FILE_BATCH, AUX_MIC_AUDIO, AUX_MIC_STATE, AUX_STATIC_FRAME},
     aux_types::{AudioSendQueue, FileBatchTracker, MicFrameQueue},
     protocol::{
         BITRATE_REQUEST, FecFeedbackReport, decode_bitrate_mbps, decode_fec_feedback,
@@ -2674,4 +2674,107 @@ async fn view_only_and_raw_aux_file_batch_security_checks() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     })
     .await?
+}
+
+#[tokio::test]
+async fn quic_aux_static_frame_round_trips_and_rejects_viewer_to_host() -> Result<()> {
+    assert_eq!(AUX_STATIC_FRAME, 10);
+    let format = Format {
+        codec: Codec::H264,
+        width: 1920,
+        height: 1080,
+        frames_per_second: 60,
+        hdr: false,
+    };
+    let host = SessionHost::bind_dynamic("127.0.0.1:0".parse()?, false)?;
+    let address = host.address()?;
+    let ticket = Pairing::parse(&host.pairing_code())?;
+    let (host_session, mut viewer) = tokio::try_join!(
+        async {
+            let pending = host.accept_pending().await?;
+            pending.start(format).await
+        },
+        ViewerSession::connect(address, ticket)
+    )?;
+
+    // Build a 128x64 RGB pattern and transmit as a generation-1 full patch over AUX_STATIC_FRAME=10.
+    let mut rgb = Vec::with_capacity(128 * 64 * 3);
+    for y in 0..64u8 {
+        for x in 0..128u8 {
+            rgb.extend_from_slice(&[x.wrapping_mul(2), y.wrapping_mul(4), x ^ y]);
+        }
+    }
+    let qoi_rgb = crate::static_frame::encode_qoi_rgb(&rgb, 128, 64)?;
+    let batch1 = StaticFrameBatch {
+        generation: 1,
+        frame_width: 128,
+        frame_height: 64,
+        patches: vec![StaticFramePatch {
+            frame_width: 128,
+            frame_height: 64,
+            x: 0,
+            y: 0,
+            width: 128,
+            height: 64,
+            qoi_rgb,
+        }],
+    };
+    host_session.send_static_frame(batch1.clone())?;
+
+    let received1 = match timeout(Duration::from_secs(3), viewer.recv_aux()).await? {
+        Some(SessionAuxiliary::StaticFrame(batch)) => batch,
+        other => anyhow::bail!("Expected SessionAuxiliary::StaticFrame, got {other:?}"),
+    };
+    assert_eq!(received1, batch1);
+    let decoded1 = crate::static_frame::decode_qoi_rgb(&received1.patches[0].qoi_rgb)?;
+    assert_eq!(decoded1.pixels, rgb);
+
+    // Send a second dirty-rect patch batch (generation 2) over the same persistent AUX_STATIC_FRAME stream.
+    let dirty_rgb = vec![0x11, 0xEE, 0x77].repeat(32 * 16);
+    let dirty_qoi = crate::static_frame::encode_qoi_rgb(&dirty_rgb, 32, 16)?;
+    let batch2 = StaticFrameBatch {
+        generation: 2,
+        frame_width: 128,
+        frame_height: 64,
+        patches: vec![StaticFramePatch {
+            frame_width: 128,
+            frame_height: 64,
+            x: 64,
+            y: 32,
+            width: 32,
+            height: 16,
+            qoi_rgb: dirty_qoi,
+        }],
+    };
+    host_session
+        .aux_sender()
+        .send_static_frame(batch2.clone())?;
+    let received2 = match timeout(Duration::from_secs(3), viewer.recv_aux()).await? {
+        Some(SessionAuxiliary::StaticFrame(batch)) => batch,
+        other => anyhow::bail!("Expected second SessionAuxiliary::StaticFrame, got {other:?}"),
+    };
+    assert_eq!(received2, batch2);
+
+    // Viewer must not be allowed to inject AUX_STATIC_FRAME back to the host.
+    assert!(
+        viewer
+            .aux_sender()
+            .send_static_frame(batch2.clone())
+            .is_err()
+    );
+    let (mut send, mut recv) = viewer.connection.open_bi().await?;
+    let wire = batch2.encode()?;
+    send.write_all(&[AUX_STATIC_FRAME]).await?;
+    send.write_all(&(wire.len() as u32).to_be_bytes()).await?;
+    send.write_all(&wire).await?;
+    send.finish()?;
+    let mut ack = [0u8; 1];
+    timeout(Duration::from_secs(2), recv.read_exact(&mut ack)).await??;
+    assert_eq!(
+        ack[0], 1,
+        "host must reject incoming AUX_STATIC_FRAME from viewer"
+    );
+
+    viewer.disconnect().await;
+    Ok(())
 }

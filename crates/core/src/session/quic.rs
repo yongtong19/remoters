@@ -14,6 +14,7 @@ mod viewer;
 mod tests;
 
 pub use crate::network::nat_relay::{IrohConnectConfig, IrohHostConfig, TransportPath};
+pub use crate::static_frame::{StaticFrameBatch, StaticFramePatch};
 pub use aux_stream::AuxSender;
 pub use aux_types::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioFrame, ClipboardData, ClipboardImageFormat,

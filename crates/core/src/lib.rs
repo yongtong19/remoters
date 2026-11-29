@@ -2,6 +2,7 @@ pub mod account;
 pub mod network;
 pub mod protocol;
 pub mod session;
+pub mod static_frame;
 pub mod update;
 pub mod video;
 mod webrtc;

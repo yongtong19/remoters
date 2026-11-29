@@ -26,7 +26,10 @@ use super::{
     transport::{normal_close, normal_read_close},
 };
 
-use crate::protocol::{Control, HostDisplayDescriptor, MAX_CONTROL_JSON_BYTES};
+use crate::{
+    protocol::{Control, HostDisplayDescriptor, MAX_CONTROL_JSON_BYTES},
+    static_frame::{MAX_STATIC_FRAME_BYTES, StaticFrameBatch},
+};
 
 const AUX_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const AUX_CLIPBOARD: u8 = 1;
@@ -38,6 +41,7 @@ const AUX_CONTROL: u8 = 6;
 pub(super) const AUX_MIC_AUDIO: u8 = 7;
 pub(super) const AUX_MIC_STATE: u8 = 8;
 pub(super) const AUX_FILE_BATCH: u8 = 9;
+pub(super) const AUX_STATIC_FRAME: u8 = 10;
 const FILE_PURPOSE_DROP_NO_POINT: u8 = 0;
 const FILE_PURPOSE_DROP_POINT: u8 = 1;
 const FILE_PURPOSE_CLIPBOARD: u8 = 2;
@@ -71,6 +75,7 @@ pub struct AuxSender {
     pub(super) cursor: Option<watch::Sender<Option<CursorUpdate>>>,
     pub(super) audio: Option<Arc<AudioSendQueue>>,
     pub(super) mic: Option<Arc<MicFrameQueue>>,
+    pub(super) static_frame: Option<watch::Sender<Option<StaticFrameBatch>>>,
 }
 
 impl AuxSender {
@@ -83,6 +88,17 @@ impl AuxSender {
         cursor
             .send(Some(update))
             .map_err(|_| anyhow::anyhow!("Host cursor channel closed."))
+    }
+
+    pub fn send_static_frame(&self, batch: StaticFrameBatch) -> Result<()> {
+        batch.validate()?;
+        let static_frame = self
+            .static_frame
+            .as_ref()
+            .context("Static frame overlays can only be sent from the host.")?;
+        static_frame
+            .send(Some(batch))
+            .map_err(|_| anyhow::anyhow!("Host static frame channel closed."))
     }
 
     pub fn send_audio(&self, frame: AudioFrame) -> Result<()> {
@@ -469,6 +485,69 @@ pub(super) async fn cursor_send_loop(
     Ok(())
 }
 
+pub(super) async fn static_frame_send_loop(
+    connection: QuicConnection,
+    mut static_rx: watch::Receiver<Option<StaticFrameBatch>>,
+) -> Result<()> {
+    let mut stream: Option<(QuicSendStream, QuicRecvStream)> = None;
+    loop {
+        if static_rx.changed().await.is_err() {
+            break;
+        }
+        let Some(batch) = static_rx.borrow_and_update().clone() else {
+            continue;
+        };
+        let encoded = match batch.encode() {
+            Ok(bytes) => bytes,
+            Err(_) => continue,
+        };
+        let len_bytes = match u32::try_from(encoded.len()) {
+            Ok(len) => len.to_be_bytes(),
+            Err(_) => continue,
+        };
+        let send = match stream.as_mut() {
+            Some((send, _)) => send,
+            None => {
+                let Ok((mut send, recv)) = connection.open_bi().await else {
+                    return Ok(());
+                };
+                let _ = send.set_priority(-1);
+                if send.write_all(&[AUX_STATIC_FRAME]).await.is_err() {
+                    return Ok(());
+                }
+                &mut stream.insert((send, recv)).0
+            }
+        };
+        if send.write_all(&len_bytes).await.is_err() || send.write_all(&encoded).await.is_err() {
+            return Ok(());
+        }
+    }
+    if let Some((mut send, _)) = stream {
+        let _ = send.finish();
+    }
+    Ok(())
+}
+
+async fn read_static_frame_batch(recv: &mut QuicRecvStream) -> Result<Option<StaticFrameBatch>> {
+    let mut len_bytes = [0u8; 4];
+    match recv.read_exact(&mut len_bytes).await {
+        Ok(()) => {}
+        Err(QuicReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(QuicReadExactError::ReadError(error)) if normal_read_close(&error) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let len = usize::try_from(u32::from_be_bytes(len_bytes))?;
+    ensure!(
+        (1..=MAX_STATIC_FRAME_BYTES).contains(&len),
+        "Incoming static frame batch length ({len}) out of range."
+    );
+    let mut payload = vec![0u8; len];
+    recv.read_exact(&mut payload).await?;
+    StaticFrameBatch::decode(&payload).map(Some)
+}
+
 async fn read_cursor_update(recv: &mut QuicRecvStream) -> Result<Option<CursorUpdate>> {
     let mut header = [0u8; 2];
     match recv.read_exact(&mut header).await {
@@ -751,6 +830,20 @@ async fn handle_aux_stream(
         }
         while let Some(update) = read_cursor_update(&mut recv).await? {
             tx.send(SessionAuxiliary::Cursor(update))
+                .await
+                .context("Auxiliary receiver closed.")?;
+        }
+        let _ = send.finish();
+        return Ok(());
+    }
+    if kind[0] == AUX_STATIC_FRAME {
+        if !allow_cursor {
+            let _ = send.write_all(&[1u8]).await;
+            let _ = send.finish();
+            bail!("Incoming static frames are viewer-only.");
+        }
+        while let Some(batch) = read_static_frame_batch(&mut recv).await? {
+            tx.send(SessionAuxiliary::StaticFrame(batch))
                 .await
                 .context("Auxiliary receiver closed.")?;
         }

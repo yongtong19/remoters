@@ -22,6 +22,7 @@ mod platform;
 mod preview;
 mod privacy;
 mod sharing;
+mod static_overlay;
 mod tray;
 mod ui;
 mod viewer;

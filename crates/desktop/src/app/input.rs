@@ -33,6 +33,11 @@ impl Desktop {
             }
             _ => {
                 self.last_sent_move = None;
+                if let Some(tab) = self.active_session_mut()
+                    && tab.closed_notice.is_none()
+                {
+                    tab.viewer.static_overlay.note_local_input(Instant::now());
+                }
             }
         }
         let delivery_failed = self

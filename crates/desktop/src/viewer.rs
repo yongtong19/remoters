@@ -21,7 +21,7 @@ use remoters_core::{
     },
     session::{
         AuxSender, ClipboardData, CursorUpdate, DisplayPreference, FileTransferPurpose,
-        SessionAuxiliary, StreamPreference, ViewerSession,
+        SessionAuxiliary, StaticFrameBatch, StreamPreference, ViewerSession,
     },
     video::{Codec, ReceivedFrame, nal_units, obu},
 };
@@ -118,6 +118,7 @@ impl TransferProgress {
 pub enum Event {
     Ready(bool),
     Cursor(CursorUpdate),
+    StaticFrame(StaticFrameBatch),
     Clipboard(ClipboardData),
     ClipboardFiles(Vec<PathBuf>),
     HostDisplays {
@@ -883,6 +884,7 @@ pub struct Connection {
     audio_muted: Arc<AtomicBool>,
     frame_pacing: Arc<AtomicU8>,
     connected_gamepads: Arc<AtomicU8>,
+    last_presented_encoded_bytes: AtomicUsize,
     next_transfer_id: AtomicU64,
     active_transfer_cancel: Mutex<Option<ActiveTransferCancel>>,
     _stop: oneshot::Sender<()>,
@@ -1172,6 +1174,7 @@ impl Connection {
             audio_muted,
             frame_pacing,
             connected_gamepads,
+            last_presented_encoded_bytes: AtomicUsize::new(0),
             next_transfer_id: AtomicU64::new(1),
             active_transfer_cancel: Mutex::new(None),
             _stop: stop,
@@ -1194,6 +1197,7 @@ impl Connection {
             audio_muted: Arc::new(AtomicBool::new(false)),
             frame_pacing: Arc::new(AtomicU8::new(FramePacingMode::default().as_u8())),
             connected_gamepads: Arc::new(AtomicU8::new(0)),
+            last_presented_encoded_bytes: AtomicUsize::new(0),
             next_transfer_id: AtomicU64::new(1),
             active_transfer_cancel: Mutex::new(None),
             _stop: stop,
@@ -1260,7 +1264,13 @@ impl Connection {
         self.telemetry
             .record_present_interval(now, self.target_fps.load(Ordering::Relaxed));
         self.telemetry.record_present();
+        self.last_presented_encoded_bytes
+            .store(presented.encoded_bytes, Ordering::Relaxed);
         (Some(presented.frame), keep_armed)
+    }
+
+    pub fn last_presented_encoded_bytes(&self) -> usize {
+        self.last_presented_encoded_bytes.load(Ordering::Relaxed)
     }
 
     pub fn telemetry(&self) -> SessionTelemetry {
@@ -1844,6 +1854,10 @@ async fn run(
                             let _ = events.send(Event::Cursor(update));
                             wake.notify_one();
                         }
+                    }
+                    Some(SessionAuxiliary::StaticFrame(batch)) => {
+                        let _ = events.send(Event::StaticFrame(batch));
+                        wake.notify_one();
                     }
                     Some(SessionAuxiliary::Control(Control::HostDisplays {
                         displays,

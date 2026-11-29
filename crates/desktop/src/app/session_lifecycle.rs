@@ -151,6 +151,8 @@ impl Desktop {
             frame: None,
             synthetic_backdrop: false,
             frame_seq: 0,
+            static_full_color_enabled: true,
+            static_overlay: crate::static_overlay::StaticOverlayState::new(),
             remote_cursor: CursorShape::Arrow,
             remote_cursor_image: None,
             host_cursor_mode: false,
@@ -366,6 +368,7 @@ impl Desktop {
         let menu_dock = self.sessions[index].viewer.menu_dock;
         let paused_by_user = self.sessions[index].viewer.paused_by_user;
         let host_cursor_mode = self.sessions[index].viewer.host_cursor_mode;
+        let static_full_color_enabled = self.sessions[index].viewer.static_full_color_enabled;
         let control_bar_hidden = self.sessions[index].viewer.control_bar_hidden;
         let pill_active_at = self.sessions[index].viewer.pill_active_at;
         let remote_privacy_screen = self.sessions[index].viewer.remote_privacy_screen;
@@ -389,6 +392,9 @@ impl Desktop {
         if let Some(old_cursor) = old_viewer.remote_cursor_image.take() {
             release_custom_cursor(old_cursor, window, cx);
         }
+        if let Some(old_overlay) = old_viewer.static_overlay.clear_active() {
+            let _ = window.drop_image(old_overlay);
+        }
         drop(old_viewer);
         thread::sleep(RECONNECT_SETTLE_DELAY);
 
@@ -404,6 +410,7 @@ impl Desktop {
                 viewer.auto_control_armed = auto_control;
                 viewer.paused_by_user = paused_by_user;
                 viewer.host_cursor_mode = host_cursor_mode;
+                viewer.static_full_color_enabled = static_full_color_enabled;
                 viewer.remote_privacy_screen = remote_privacy_screen;
                 viewer.stats_section_open = stats_section_open;
                 viewer.stats_hud_open = stats_hud_open;
@@ -747,6 +754,7 @@ impl Desktop {
         let menu_dock = self.sessions[index].viewer.menu_dock;
         let paused_by_user = self.sessions[index].viewer.paused_by_user;
         let host_cursor_mode = self.sessions[index].viewer.host_cursor_mode;
+        let static_full_color_enabled = self.sessions[index].viewer.static_full_color_enabled;
         let remote_privacy_screen = self.sessions[index].viewer.remote_privacy_screen;
         let control_bar_hidden = self.sessions[index].viewer.control_bar_hidden;
         let pill_active_at = self.sessions[index].viewer.pill_active_at;
@@ -765,6 +773,7 @@ impl Desktop {
                 viewer.auto_control_armed = auto_control;
                 viewer.paused_by_user = paused_by_user;
                 viewer.host_cursor_mode = host_cursor_mode;
+                viewer.static_full_color_enabled = static_full_color_enabled;
                 viewer.remote_privacy_screen = remote_privacy_screen;
                 viewer.stats_section_open = stats_section_open;
                 viewer.stats_hud_open = stats_hud_open;
@@ -776,6 +785,10 @@ impl Desktop {
                 viewer.pill_active_at = pill_active_at;
                 if let Some(old_cursor) = self.sessions[index].viewer.remote_cursor_image.take() {
                     release_custom_cursor(old_cursor, window, cx);
+                }
+                if let Some(old_overlay) = self.sessions[index].viewer.static_overlay.clear_active()
+                {
+                    let _ = window.drop_image(old_overlay);
                 }
                 self.sessions[index].viewer = viewer;
                 state.dialing = true;
@@ -818,6 +831,36 @@ impl Desktop {
             wake.notify_one();
         })
         .detach();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn set_static_full_color_enabled(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut refocus = false;
+        let mut dropped = None;
+        if let Some(viewer) = self.active_viewer_mut() {
+            if viewer.static_full_color_enabled == enabled {
+                return;
+            }
+            viewer.static_full_color_enabled = enabled;
+            if !enabled {
+                dropped = viewer.static_overlay.clear_active();
+            }
+            viewer.pill_active_at = Instant::now();
+            viewer.pill_dimmed = false;
+            refocus = viewer.controlling;
+        }
+        if let Some(old_overlay) = dropped {
+            let _ = window.drop_image(old_overlay);
+        }
+        if refocus {
+            window.focus(&self.remote_focus);
+        }
+        cx.notify();
     }
 
     pub(crate) fn toggle_active_mic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -993,9 +1036,12 @@ impl Desktop {
         }
         let ids: Vec<u64> = self.sessions.iter().map(|tab| tab.id).collect();
         let next_tab = next_active_tab_after_close(&ids, index, self.active_tab);
-        let removed = self.sessions.remove(index);
-        if let Some(old_cursor) = removed.viewer.remote_cursor_image {
+        let mut removed = self.sessions.remove(index);
+        if let Some(old_cursor) = removed.viewer.remote_cursor_image.take() {
             release_custom_cursor(old_cursor, window, cx);
+        }
+        if let Some(old_overlay) = removed.viewer.static_overlay.clear_active() {
+            let _ = window.drop_image(old_overlay);
         }
         self.active_tab = next_tab;
         if closing_active {
@@ -2201,14 +2247,32 @@ impl Desktop {
                         focus_remote = true;
                     }
                 }
+                let frame_w = frame.width;
+                let frame_h = frame.height;
                 tab.viewer.frame = Some(frame);
                 tab.viewer.frame_seq = tab.viewer.frame_seq.wrapping_add(1).max(1);
+                let encoded_bytes = tab.viewer.connection.last_presented_encoded_bytes();
+                let overlay_cleared = tab
+                    .viewer
+                    .static_overlay
+                    .on_video_frame(
+                        tab.viewer.frame_seq,
+                        frame_w,
+                        frame_h,
+                        encoded_bytes,
+                        Instant::now(),
+                    )
+                    .map(|old_overlay| {
+                        let _ = window.drop_image(old_overlay);
+                    })
+                    .is_some();
                 if is_active {
                     #[cfg(any(target_os = "macos", target_os = "windows"))]
                     if native_layer_attached {
                         active_native_present = true;
                         if first_frame
                             || resolution_changed
+                            || overlay_cleared
                             || !self.native_video_backdrop_transparent
                         {
                             active_native_needs_ui_notify = true;
@@ -2218,7 +2282,7 @@ impl Desktop {
                     }
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
                     {
-                        let _ = resolution_changed;
+                        let _ = (resolution_changed, overlay_cleared);
                         changed = true;
                     }
                 } else if first_frame {
@@ -2414,6 +2478,21 @@ impl Desktop {
                             changed = true;
                         }
                     }
+                    viewer::Event::StaticFrame(batch) => {
+                        if tab.viewer.static_full_color_enabled
+                            && let Ok((applied, old_overlay)) = tab
+                                .viewer
+                                .static_overlay
+                                .apply_batch(&batch, tab.viewer.frame_seq)
+                        {
+                            if let Some(old_overlay) = old_overlay {
+                                let _ = window.drop_image(old_overlay);
+                            }
+                            if applied && is_active {
+                                changed = true;
+                            }
+                        }
+                    }
                     viewer::Event::Clipboard(data) => {
                         if is_active {
                             viewer_clipboard = Some(IncomingClipboard::Data(data));
@@ -2518,6 +2597,9 @@ impl Desktop {
                 tab.viewer.menu_drag = None;
                 tab.viewer.transfer_progress = None;
                 tab.viewer.large_clipboard_prompt = None;
+                if let Some(old_overlay) = tab.viewer.static_overlay.clear_active() {
+                    let _ = window.drop_image(old_overlay);
+                }
                 let err_msg = match &result {
                     Ok(()) => None,
                     Err(err) => Some(format!("{err:#}")),

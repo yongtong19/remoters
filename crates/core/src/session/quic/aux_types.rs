@@ -678,7 +678,7 @@ impl Drop for AudioQueueGuard {
     }
 }
 
-use crate::protocol::Control;
+use crate::{protocol::Control, static_frame::StaticFrameBatch};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MicFrame {
@@ -946,6 +946,7 @@ pub enum SessionAuxiliary {
     HostCursorEmbedded(bool),
     Control(Control),
     MicState(bool),
+    StaticFrame(StaticFrameBatch),
 }
 
 pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
