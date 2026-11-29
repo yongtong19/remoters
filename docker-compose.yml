@@ -1,9 +1,12 @@
 services:
   remoters-server:
-    build:
-      context: .
-      dockerfile: Dockerfile
-    image: remoters-server:latest
+    # Pre-built multi-arch image (linux/amd64 + linux/arm64) published to GHCR on every v* tag release.
+    # Pin a specific version with e.g. REMOTERS_SERVER_IMAGE=ghcr.io/yongtong19/remoters-server:v0.2.0
+    image: ${REMOTERS_SERVER_IMAGE:-ghcr.io/yongtong19/remoters-server:latest}
+    # To build locally from source instead of pulling from GHCR, uncomment `build` and run `docker compose up -d --build`:
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile
     container_name: remoters-server
     restart: unless-stopped
     ports:

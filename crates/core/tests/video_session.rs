@@ -1,7 +1,6 @@
 use std::{io::Read, time::Duration};
 
-use anyhow::Result;
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use anyhow::{Result, bail, ensure};
 use bytes::Bytes;
 use remoters_core::{
     network::Pairing,
@@ -118,21 +117,58 @@ fn video_stream_requires_both_certificate_pin_and_secret() -> Result<()> {
         .block_on(async {
             let host = SessionHost::bind("127.0.0.1:0".parse()?, FORMAT, true)?;
             let address = host.address()?;
-            let code = URL_SAFE_NO_PAD.decode(host.pairing_code())?;
+            let code = decode_base62_56(&host.pairing_code())?;
             let server = tokio::spawn(async move {
                 for _ in 0..2 {
                     assert!(host.accept().await.is_err());
                 }
             });
             for byte in [0, 32] {
-                let mut invalid = code.clone();
+                let mut invalid = code;
                 invalid[byte] ^= 1;
-                let pairing = Pairing::parse(&URL_SAFE_NO_PAD.encode(invalid))?;
+                let pairing = Pairing::parse(&encode_base62_56(&invalid))?;
                 assert!(ViewerSession::connect(address, pairing).await.is_err());
             }
             tokio::time::timeout(Duration::from_secs(8), server).await??;
             Ok(())
         })
+}
+
+fn decode_base62_56(input: &str) -> Result<[u8; 56]> {
+    ensure!(input.len() == 76, "expected 76-char Base62 pairing code");
+    let mut out = [0u8; 56];
+    for &ch in input.as_bytes() {
+        let digit = match ch {
+            b'0'..=b'9' => ch - b'0',
+            b'A'..=b'Z' => ch - b'A' + 10,
+            b'a'..=b'z' => ch - b'a' + 36,
+            _ => bail!("non-Base62 character in pairing code"),
+        };
+        let mut carry = u32::from(digit);
+        for byte in out.iter_mut().rev() {
+            let acc = u32::from(*byte) * 62 + carry;
+            *byte = (acc & 0xff) as u8;
+            carry = acc >> 8;
+        }
+        ensure!(carry == 0, "Base62 pairing code overflowed 56 bytes");
+    }
+    Ok(out)
+}
+
+fn encode_base62_56(bytes: &[u8; 56]) -> String {
+    const ALPHABET: &[u8; 62] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+    let mut work = *bytes;
+    let mut encoded = [b'0'; 76];
+    for slot in encoded.iter_mut().rev() {
+        let mut rem: u16 = 0;
+        for byte in &mut work {
+            let acc = (rem << 8) | u16::from(*byte);
+            *byte = (acc / 62) as u8;
+            rem = acc % 62;
+        }
+        *slot = ALPHABET[usize::from(rem)];
+    }
+    String::from_utf8(encoded.to_vec()).expect("ALPHABET is ASCII")
 }
 
 #[test]

@@ -120,3 +120,36 @@ bash scripts/package-android-apk.sh --abi-arm64-only --install
 ```
 
 For a signed release APK (`dist/Remote.rs-<ver>-android.apk`), provide keystore environment variables (`REMOTERS_ANDROID_KEYSTORE`, `REMOTERS_ANDROID_KEY_ALIAS`, `REMOTERS_ANDROID_KEYSTORE_PASS`, and optionally `REMOTERS_ANDROID_KEY_PASS`) and pass `--release`.
+
+---
+
+## Release Tagging & macOS DMG Upload
+
+Pushing a version tag (`v*`) triggers `.github/workflows/release.yml`, which automatically builds and publishes:
+
+- Windows installers (`Remote.rs-Setup-<ver>-x64.exe`, `Remote.rs-<ver>-windows-x64-installer.zip`)
+- Ubuntu/Debian desktop package (`remoters_<ver>_amd64.deb`)
+- Linux server binary tarball (`remoters-server-<tag>-linux-amd64.tar.gz`)
+- Multi-arch server Docker image (`ghcr.io/yongtong19/remoters-server:<tag>`, `<major>.<minor>`, and `latest` for non-prerelease tags)
+- Android APK (signed release if `REMOTERS_ANDROID_KEYSTORE_BASE64` is configured, otherwise debug)
+- Consolidated `SHA256SUMS.txt` on the GitHub Release
+
+```sh
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+### Uploading the macOS `.dmg` from a local Mac
+
+macOS CI runners are kept strictly manual-only (never triggered automatically on pushes or tags). For each release tag, build the signed `.dmg` on a local Mac and attach it to the GitHub Release:
+
+```sh
+git checkout v0.2.0
+bash scripts/package-macos-dmg.sh
+gh release upload v0.2.0 \
+  dist/Remote.rs-*-macos-*.dmg \
+  dist/Remote.rs-*-macos-*.dmg.sha256 \
+  --clobber
+```
+
+If a cloud macOS runner build is explicitly needed, trigger **Actions → Release → Run workflow** (`workflow_dispatch`) with `tag: v0.2.0` and `include_macos: true`.

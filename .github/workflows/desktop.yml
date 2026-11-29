@@ -11,7 +11,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Select Rust
-        run: rustup default stable
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+      - name: Ensure CMake is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command cmake -ErrorAction SilentlyContinue)) {
+            choco install cmake --installargs 'ADD_CMAKE_TO_PATH=System' -y --no-progress
+          }
+          cmake --version
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run tests
@@ -37,7 +46,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Select Rust
-        run: rustup default stable
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
       - name: Install Ubuntu dependencies
         run: bash packaging/linux/ubuntu-build.sh --install-deps --check-only
       - name: Check formatting
@@ -63,7 +74,9 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Select Rust
-        run: rustup default stable
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run tests

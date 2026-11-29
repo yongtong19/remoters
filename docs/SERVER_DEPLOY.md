@@ -64,9 +64,44 @@
 
 ## 公网部署方式一：Docker Compose（推荐）
 
-仓库根目录已提供多阶段构建 `Dockerfile` 与生产就绪的 `docker-compose.yml`。
+每次发布 `v*` Git Tag 时，GitHub Actions 会自动构建并推送多架构（`linux/amd64` + `linux/arm64`）预构建镜像至 GitHub Container Registry（GHCR）：
+
+- `ghcr.io/yongtong19/remoters-server:latest`（最新正式版）
+- `ghcr.io/yongtong19/remoters-server:<tag>`（例如 `v0.2.0`，适合生产环境锁定版本）
+- `ghcr.io/yongtong19/remoters-server:<major>.<minor>`（例如 `0.2`，自动跟踪同次版本补丁）
+
+**VPS 上无需安装 Rust 工具链，也无需本地编译，直接拉取 GHCR 镜像即可启动。**
+
+### 0. 快速方式：仅用 GHCR 预构建镜像（无需克隆代码仓库）
+
+只需在服务器上准备目录与 `docker-compose.yml`（从仓库直接下载即可）：
+
+```sh
+mkdir -p ~/remoters-server/data && cd ~/remoters-server
+chmod 777 data
+# 如偏好最小权限，也可按容器内 remoters 用户 UID/GID 授权（默认 999:999）
+
+curl -fsSLO https://raw.githubusercontent.com/yongtong19/remoters/main/docker-compose.yml
+docker compose pull
+docker compose up -d
+```
+
+如需单命令直接启动测试（以 `open` 模式注册首位管理员后再改为 `invite`）：
+
+```sh
+docker run -d --name remoters-server --restart unless-stopped \
+  -p 127.0.0.1:8787:8787 \
+  -p 127.0.0.1:47822:47822 \
+  -v "$PWD/data:/data" \
+  -e REMOTERS_REGISTRATION_MODE=invite \
+  -e REMOTERS_RELAY_BIND=0.0.0.0:47822 \
+  -e REMOTERS_IROH_RELAY_URL=https://relay.example.com \
+  ghcr.io/yongtong19/remoters-server:latest
+```
 
 ### 1. 准备目录与配置
+
+若你希望通过仓库管理配置或自行构建镜像：
 
 ```sh
 git clone https://github.com/yongtong19/remoters.git
@@ -75,9 +110,11 @@ cd remoters
 # 创建持久化数据目录，确保容器内非 root 用户 `remoters` 可写入 SQLite 数据库
 mkdir -p data
 chmod 777 data
-# 如偏好最小权限，也可在首次构建镜像后按容器内 `remoters` 的 UID/GID 授权：
+# 如偏好最小权限，也可在首次拉取镜像后按容器内 `remoters` 的 UID/GID 授权：
 # sudo chown -R 999:999 data
 ```
+
+`docker-compose.yml` 默认拉取 `ghcr.io/yongtong19/remoters-server:latest`（可通过环境变量 `REMOTERS_SERVER_IMAGE=ghcr.io/yongtong19/remoters-server:v0.2.0` 锁定版本）。如需从本地源码自行编译镜像，取消注释 `docker-compose.yml` 中的 `build:` 配置后执行 `docker compose up -d --build`。
 
 检查并按需修改 `docker-compose.yml` 中的环境变量：
 
@@ -95,7 +132,7 @@ chmod 777 data
 > **重要机制**：`remoters-server` 会将数据库中**第一个注册的账号**自动设为 `admin`（后续账号为 `member`）。由于 `invite` 模式要求已有管理员生成的邀请码、`closed` 模式禁止所有注册，**空白数据库首次部署必须临时以 `open` 模式启动一次以创建首位管理员**。
 
 ```sh
-# 1）临时以 open 模式构建并启动
+# 1）临时以 open 模式拉取镜像并启动
 REMOTERS_REGISTRATION_MODE=open docker compose run --rm -d --service-ports --name remoters-bootstrap \
   -e REMOTERS_REGISTRATION_MODE=open remoters-server
 ```
@@ -103,7 +140,8 @@ REMOTERS_REGISTRATION_MODE=open docker compose run --rm -d --service-ports --nam
 或者更直观的方式——临时将 `docker-compose.yml` 中的 `REMOTERS_REGISTRATION_MODE` 改为 `"open"`，然后执行：
 
 ```sh
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
 
 接着通过浏览器打开 `https://remote.example.com`（或本机 `http://127.0.0.1:8787`）注册第一个管理员账号，或直接使用 `curl` 注册：
@@ -145,10 +183,12 @@ curl -fsS -X POST https://remote.example.com/api/v1/admin/invites \
 # 查看实时日志
 docker compose logs -f remoters-server
 
-# 拉取最新代码并重建升级（数据保留在 ./data）
-git pull
-docker compose up -d --build
+# 从 GHCR 拉取最新镜像并滚动升级（数据保留在 ./data，无需本地编译）
+docker compose pull
+docker compose up -d
 ```
+
+> 如在 `docker-compose.yml` 中启用了本地 `build:`，升级命令为 `git pull && docker compose up -d --build`。
 
 ---
 
@@ -156,7 +196,20 @@ docker compose up -d --build
 
 适合希望直接运行原生二进制文件、无需 Docker 的 Ubuntu / Debian / Rocky Linux 服务器。
 
-### 1. 编译二进制文件
+### 1. 获取二进制文件
+
+**方式 A（推荐）：从 GitHub Releases 下载预构建二进制（无需安装 Rust）**
+
+```sh
+TAG=v0.2.0
+curl -fsSLO "https://github.com/yongtong19/remoters/releases/download/${TAG}/remoters-server-${TAG}-linux-amd64.tar.gz"
+curl -fsSLO "https://github.com/yongtong19/remoters/releases/download/${TAG}/remoters-server-${TAG}-linux-amd64.tar.gz.sha256"
+sha256sum -c "remoters-server-${TAG}-linux-amd64.tar.gz.sha256"
+tar -xzf "remoters-server-${TAG}-linux-amd64.tar.gz"
+sudo install -m 0755 remoters-server /usr/local/bin/remoters-server
+```
+
+**方式 B：本地编译**
 
 需要 Rust `1.100+`（仓库已内置预构建的 `web/dist/`；如修改过 `web/` 前端源码，请先执行 `cd web && npm ci && npm run build`）：
 
