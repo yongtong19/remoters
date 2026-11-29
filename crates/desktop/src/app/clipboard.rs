@@ -2,7 +2,10 @@ use std::time::Instant;
 
 use gpui::{App, Context};
 
-use crate::{clipboard, i18n};
+use crate::{
+    clipboard::{self, LocalClipboard},
+    i18n,
+};
 
 use super::state::Desktop;
 
@@ -19,7 +22,7 @@ impl Desktop {
         if !can_send_viewer && !can_send_host {
             return;
         }
-        let Some((hash, data)) = clipboard::read_clipboard(cx) else {
+        let Some((hash, local)) = clipboard::read_local_clipboard(cx) else {
             self.last_clipboard_hash = None;
             return;
         };
@@ -27,20 +30,46 @@ impl Desktop {
             return;
         }
         self.last_clipboard_hash = Some(hash);
-        if let Some(tab) = self.active_session()
-            && tab.closed_notice.is_none()
-            && tab.viewer.can_control
-        {
-            tab.viewer.connection.send_clipboard(data);
-        } else if let Some(sharing) = &self.sharing
-            && !sharing.peers.is_empty()
-            && !self.view_only
-        {
-            sharing.host.send_clipboard(data);
+        match local {
+            LocalClipboard::Data(data) => {
+                if let Some(tab) = self.active_session()
+                    && tab.closed_notice.is_none()
+                    && tab.viewer.can_control
+                {
+                    tab.viewer.connection.send_clipboard(data);
+                } else if let Some(sharing) = &self.sharing
+                    && !sharing.peers.is_empty()
+                    && !self.view_only
+                {
+                    sharing.host.send_clipboard(data);
+                }
+            }
+            LocalClipboard::Files { entries, .. } => {
+                if let Some(tab) = self.active_session()
+                    && tab.closed_notice.is_none()
+                    && tab.viewer.can_control
+                {
+                    tab.viewer.connection.send_clipboard_files(entries);
+                } else if let Some(sharing) = &self.sharing
+                    && !sharing.peers.is_empty()
+                    && !self.view_only
+                {
+                    sharing.host.send_clipboard_files(entries);
+                }
+            }
+            LocalClipboard::SkippedFiles => {
+                // Files exceed auto-sync size/count limits: keep hash recorded so we neither
+                // re-scan them on every poll tick nor downgrade them to filename text.
+            }
         }
     }
 
-    pub(crate) fn drop_files(&mut self, paths: &gpui::ExternalPaths, cx: &mut Context<Self>) {
+    pub(crate) fn drop_files(
+        &mut self,
+        paths: &gpui::ExternalPaths,
+        drop_point: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
         let Some(tab) = self.active_session_mut() else {
             return;
         };
@@ -62,7 +91,7 @@ impl Desktop {
                 let count = entries.len();
                 tab.viewer.transfer_notice =
                     Some((i18n::fmt_sending_files(count), false, true, Instant::now()));
-                tab.viewer.connection.send_files(entries);
+                tab.viewer.connection.send_files(entries, drop_point);
             }
             Err(error) => {
                 tab.viewer.transfer_notice =

@@ -10,6 +10,7 @@ use enigo::Coordinate;
 use enigo::Keyboard;
 use enigo::{Axis, Direction, Enigo, Mouse, Settings};
 pub mod display;
+pub mod file_drop;
 pub mod linux;
 #[cfg(any(target_os = "linux", test))]
 mod wayland_ei;
@@ -256,6 +257,10 @@ impl NativeDesktop {
             return true;
         }
         self.input.is_some()
+    }
+
+    pub fn active_monitor_bounds(&mut self) -> Result<(i32, i32, u32, u32)> {
+        self.monitor_bounds()
     }
 
     fn monitor_bounds(&mut self) -> Result<(i32, i32, u32, u32)> {

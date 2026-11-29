@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
@@ -15,8 +16,9 @@ use remoters_core::{
     network::nat_relay::IrohHostConfig,
     session::{
         AudioFrame, AuxSender, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, ClipboardData,
-        CursorUpdate, HostInput, HostSession, HostVideoSender, PendingHostSession, ReceivedFile,
-        RecoveryRequest, SessionHost, StreamPreference, TransportStats,
+        CursorUpdate, FileTransferPurpose, HostInput, HostSession, HostVideoSender,
+        PendingHostSession, ReceivedFile, RecoveryRequest, SessionHost, StreamPreference,
+        TransportStats, default_file_staging_dir,
         webrtc::{
             IncomingWebRtcOffer, PendingWebRtcPeer, WebRtcAuxSender, WebRtcHostSession,
             WebRtcOfferError, WebRtcOfferFormat, WebRtcOfferRequest, WebRtcOfferResponse,
@@ -105,7 +107,9 @@ pub enum HostEvent {
     },
     IrohReady(HostIrohInfo),
     Clipboard(ClipboardData),
+    ClipboardFiles(Vec<PathBuf>),
     FileReceived(ReceivedFile),
+    FileDropDelivered(crate::platform::file_drop::DropDeliveryOutcome),
     Finished(Result<()>),
     Stopped,
 }
@@ -167,6 +171,7 @@ pub struct Host {
     pub address: SocketAddrV4,
     pub code: String,
     clipboard: mpsc::Sender<ClipboardData>,
+    clipboard_files: mpsc::Sender<Vec<(String, PathBuf)>>,
     view_only: Arc<AtomicBool>,
     control_mode: Arc<AtomicU8>,
     privacy_screen: Arc<AtomicBool>,
@@ -220,6 +225,10 @@ fn extract_host_iroh_info(host: &SessionHost) -> Option<HostIrohInfo> {
 impl Host {
     pub fn send_clipboard(&self, data: ClipboardData) {
         let _ = self.clipboard.try_send(data);
+    }
+
+    pub fn send_clipboard_files(&self, files: Vec<(String, PathBuf)>) {
+        let _ = self.clipboard_files.try_send(files);
     }
 
     #[allow(dead_code)]
@@ -315,7 +324,12 @@ impl Host {
             let _entered = runtime.enter();
             crate::webrtc_http::start_signaling_server(address, code.clone(), preview_display_id)
         };
+        crate::clipboard::cleanup_stale_staging();
         let (clipboard, mut outgoing_clipboard) = mpsc::channel::<ClipboardData>(16);
+        let (clipboard_files, mut outgoing_clipboard_files) =
+            mpsc::channel::<Vec<(String, PathBuf)>>(8);
+        let (drop_outcome_tx, mut drop_outcome_rx) =
+            mpsc::channel::<crate::platform::file_drop::DropDeliveryOutcome>(16);
         let view_only_state = Arc::new(AtomicBool::new(view_only));
         let worker_view_only = view_only_state.clone();
         let control_mode_state = Arc::new(AtomicU8::new(control_mode.as_u8()));
@@ -524,7 +538,10 @@ impl Host {
                                                 let addr = pending.peer_address();
                                                 let receive_dir = (!peer_view_only)
                                                     .then(crate::clipboard::remote_receive_dir);
+                                                let staging_dir = (!peer_view_only)
+                                                    .then(default_file_staging_dir);
                                                 match pending
+                                                    .with_file_staging_dir(staging_dir)
                                                     .start_with_rfi_options(
                                                         format,
                                                         Some(peer_view_only),
@@ -643,6 +660,49 @@ impl Host {
                                                         event(HostEvent::FileReceived(file));
                                                     }
                                                 }
+                                                HostInput::FileBatchReceived(batch) => {
+                                                    if allow_control {
+                                                        match batch.purpose {
+                                                            FileTransferPurpose::Clipboard => {
+                                                                let top_paths = batch.top_level_paths();
+                                                                if !top_paths.is_empty() {
+                                                                    event(HostEvent::ClipboardFiles(
+                                                                        top_paths,
+                                                                    ));
+                                                                }
+                                                            }
+                                                            FileTransferPurpose::Drop { point } => {
+                                                                let monitor_bounds = broadcast
+                                                                    .media_mut()
+                                                                    .desktop
+                                                                    .active_monitor_bounds()
+                                                                    .ok();
+                                                                let top_paths = batch.top_level_paths();
+                                                                let staging_dir =
+                                                                    batch.staging_dir.clone();
+                                                                let tx = drop_outcome_tx.clone();
+                                                                tokio::task::spawn_blocking(move || {
+                                                                    crate::clipboard::cleanup_stale_staging();
+                                                                    match crate::platform::file_drop::deliver_drop_batch(
+                                                                        &top_paths,
+                                                                        &staging_dir,
+                                                                        point,
+                                                                        monitor_bounds,
+                                                                    ) {
+                                                                        Ok(outcome) => {
+                                                                            let _ = tx.blocking_send(outcome);
+                                                                        }
+                                                                        Err(err) => {
+                                                                            eprintln!(
+                                                                                "Failed to deliver dropped files: {err:#}"
+                                                                            );
+                                                                        }
+                                                                    }
+                                                                });
+                                                            }
+                                                        }
+                                                    }
+                                                }
                                                 HostInput::HostCursorEmbedded(embedded) => {
                                                     if allow_control {
                                                         broadcast
@@ -721,6 +781,12 @@ impl Host {
                                 Some(data) = outgoing_clipboard.recv(), if !worker_view_only.load(Ordering::Acquire) => {
                                     broadcast.send_clipboard(data);
                                 }
+                                Some(files) = outgoing_clipboard_files.recv(), if !worker_view_only.load(Ordering::Acquire) => {
+                                    broadcast.send_clipboard_files(files);
+                                }
+                                Some(outcome) = drop_outcome_rx.recv() => {
+                                    event(HostEvent::FileDropDelivered(outcome));
+                                }
                                 _ = broadcast.abr_tick.tick() => {
                                     broadcast.poll_abr_and_recovery(Instant::now());
                                 }
@@ -786,6 +852,7 @@ impl Host {
                             },
                         };
                         while outgoing_clipboard.try_recv().is_ok() {}
+                        while outgoing_clipboard_files.try_recv().is_ok() {}
                         #[cfg(target_os = "linux")]
                         if crate::platform::wayland_portal::is_wayland_session()
                             && !matches!(target, HostDisplayTarget::Virtual(_))
@@ -906,6 +973,7 @@ impl Host {
             address,
             code,
             clipboard,
+            clipboard_files,
             view_only: view_only_state,
             control_mode: control_mode_state,
             privacy_screen: privacy_screen_state,
@@ -1043,6 +1111,14 @@ impl PeerAux {
                     aux.send_clipboard_text(text.clone());
                 }
             }
+        }
+    }
+
+    async fn send_clipboard_files(&self, files: &[(String, PathBuf)]) {
+        if let Self::Quic(aux) = self {
+            let _ = aux
+                .send_file_batch(FileTransferPurpose::Clipboard, files, |_, _, _, _| {})
+                .await;
         }
     }
 
@@ -2352,6 +2428,22 @@ impl ActiveBroadcast {
         }
     }
 
+    fn send_clipboard_files(&self, files: Vec<(String, PathBuf)>) {
+        if files.is_empty() {
+            return;
+        }
+        let shared = Arc::new(files);
+        for peer_id in &self.peer_order {
+            if let Some(peer) = self.peers.get(peer_id) {
+                let aux = peer.aux.clone();
+                let payload = Arc::clone(&shared);
+                tokio::spawn(async move {
+                    aux.send_clipboard_files(&payload).await;
+                });
+            }
+        }
+    }
+
     fn apply_remote_input(&mut self, input: Input) -> Result<()> {
         let media = self.media_mut();
         match input {
@@ -2889,9 +2981,11 @@ async fn start_first_broadcast(
     let (can_control, becomes_controller) = resolve_new_peer_access(view_only, control_mode, false);
     let peer_view_only = !can_control;
     let receive_dir = (!peer_view_only).then(crate::clipboard::remote_receive_dir);
+    let staging_dir = (!peer_view_only).then(default_file_staging_dir);
     let addr = pending.peer_address();
     let supports_rfi = codec::encoder_supports_rfi(&prepared.encoder);
     let session = pending
+        .with_file_staging_dir(staging_dir)
         .start_with_rfi_options(
             prepared.format,
             Some(peer_view_only),

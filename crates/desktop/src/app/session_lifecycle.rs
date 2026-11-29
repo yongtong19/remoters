@@ -1942,7 +1942,11 @@ impl Desktop {
     pub(crate) fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut changed = false;
         let mut schedule_vsync = false;
-        let mut viewer_clipboard = None;
+        enum IncomingClipboard {
+            Data(remoters_core::session::ClipboardData),
+            Files(Vec<std::path::PathBuf>),
+        }
+        let mut viewer_clipboard: Option<IncomingClipboard> = None;
         let mut viewer_became_ready = false;
         let mut clear_code_input = false;
         let mut focus_remote = false;
@@ -2061,7 +2065,13 @@ impl Desktop {
                     }
                     viewer::Event::Clipboard(data) => {
                         if is_active {
-                            viewer_clipboard = Some(data);
+                            viewer_clipboard = Some(IncomingClipboard::Data(data));
+                            changed = true;
+                        }
+                    }
+                    viewer::Event::ClipboardFiles(paths) => {
+                        if is_active {
+                            viewer_clipboard = Some(IncomingClipboard::Files(paths));
                             changed = true;
                         }
                     }
@@ -2186,12 +2196,21 @@ impl Desktop {
         if focus_remote {
             window.focus(&self.remote_focus);
         }
-        if let Some(data) = viewer_clipboard {
-            self.last_clipboard_hash = Some(clipboard::write_clipboard(cx, data));
+        if let Some(incoming) = viewer_clipboard {
+            match incoming {
+                IncomingClipboard::Data(data) => {
+                    self.last_clipboard_hash = Some(clipboard::write_clipboard(cx, data));
+                }
+                IncomingClipboard::Files(paths) => {
+                    if let Some(hash) = clipboard::write_clipboard_files(&paths) {
+                        self.last_clipboard_hash = Some(hash);
+                    }
+                }
+            }
             changed = true;
         }
 
-        let mut host_clipboard = None;
+        let mut host_clipboard: Option<IncomingClipboard> = None;
         let mut seed_host_clipboard = false;
         let mut sync_host_iroh = false;
         if let Some(sharing) = self.sharing.as_mut() {
@@ -2220,9 +2239,42 @@ impl Desktop {
                     HostEvent::IrohReady(_) => {
                         sync_host_iroh = true;
                     }
-                    HostEvent::Clipboard(data) => host_clipboard = Some(data),
+                    HostEvent::Clipboard(data) => {
+                        host_clipboard = Some(IncomingClipboard::Data(data));
+                    }
+                    HostEvent::ClipboardFiles(paths) => {
+                        let count = paths.len();
+                        host_clipboard = Some(IncomingClipboard::Files(paths));
+                        self.status = Some((i18n::fmt_synced_clipboard_files(count), false));
+                    }
                     HostEvent::FileReceived(file) => {
                         self.status = Some((i18n::fmt_saved_file(&file.relative_path), false));
+                    }
+                    HostEvent::FileDropDelivered(outcome) => {
+                        let message = match &outcome {
+                            crate::platform::file_drop::DropDeliveryOutcome::DeliveredToDesktop {
+                                count,
+                                ..
+                            } => i18n::fmt_delivered_files_to_desktop(*count),
+                            crate::platform::file_drop::DropDeliveryOutcome::DeliveredToFolder {
+                                count,
+                                directory,
+                            } => {
+                                let name = directory
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().into_owned())
+                                    .unwrap_or_else(|| directory.display().to_string());
+                                i18n::fmt_delivered_files_to_folder(*count, &name)
+                            }
+                            crate::platform::file_drop::DropDeliveryOutcome::DeliveredToWindow {
+                                count,
+                            } => i18n::fmt_delivered_files_to_window(*count),
+                            crate::platform::file_drop::DropDeliveryOutcome::SavedToDownloads {
+                                count,
+                                ..
+                            } => i18n::fmt_saved_files_to_downloads(*count),
+                        };
+                        self.status = Some((message, false));
                     }
                     HostEvent::Finished(result) => match result {
                         Ok(()) => {
@@ -2251,11 +2303,20 @@ impl Desktop {
         if sync_host_iroh {
             self.sync_account_sharing();
         }
-        if let Some(data) = host_clipboard {
-            self.last_clipboard_hash = Some(clipboard::write_clipboard(cx, data));
+        if let Some(incoming) = host_clipboard {
+            match incoming {
+                IncomingClipboard::Data(data) => {
+                    self.last_clipboard_hash = Some(clipboard::write_clipboard(cx, data));
+                }
+                IncomingClipboard::Files(paths) => {
+                    if let Some(hash) = clipboard::write_clipboard_files(&paths) {
+                        self.last_clipboard_hash = Some(hash);
+                    }
+                }
+            }
             changed = true;
         } else if seed_host_clipboard {
-            self.last_clipboard_hash = clipboard::read_clipboard(cx).map(|(hash, _)| hash);
+            self.last_clipboard_hash = clipboard::read_local_clipboard(cx).map(|(hash, _)| hash);
         }
 
         // Decouple chrome/account/discovery/clipboard housekeeping from 60-120 fps video

@@ -8,6 +8,8 @@ fn main() {
             println!("cargo:rerun-if-changed=native/macos_privacy.m");
             println!("cargo:rerun-if-changed=native/macos_power.m");
             println!("cargo:rerun-if-changed=native/macos_tray.m");
+            println!("cargo:rerun-if-changed=native/macos_clipboard.m");
+            println!("cargo:rerun-if-changed=native/macos_drop.m");
             cc::Build::new()
                 .flag("-fobjc-arc")
                 .file("native/macos_display.m")
@@ -17,9 +19,12 @@ fn main() {
                 .file("native/macos_privacy.m")
                 .file("native/macos_power.m")
                 .file("native/macos_tray.m")
+                .file("native/macos_clipboard.m")
+                .file("native/macos_drop.m")
                 .compile("remoters_macos_display");
             println!("cargo:rustc-link-lib=framework=Foundation");
             println!("cargo:rustc-link-lib=framework=CoreGraphics");
+            println!("cargo:rustc-link-lib=framework=ApplicationServices");
             println!("cargo:rustc-link-lib=framework=AppKit");
             println!("cargo:rustc-link-lib=framework=AudioToolbox");
             println!("cargo:rustc-link-lib=framework=CoreAudio");
@@ -36,6 +41,7 @@ fn main() {
             println!("cargo:rerun-if-changed=native/windows_audio.cpp");
             println!("cargo:rerun-if-changed=native/windows_gamepad.cpp");
             println!("cargo:rerun-if-changed=native/windows_tray.cpp");
+            println!("cargo:rerun-if-changed=native/windows_file_transfer.cpp");
             cc::Build::new()
                 .cpp(true)
                 .std("c++17")
@@ -44,8 +50,11 @@ fn main() {
                 .file("native/windows_audio.cpp")
                 .file("native/windows_gamepad.cpp")
                 .file("native/windows_tray.cpp")
+                .file("native/windows_file_transfer.cpp")
                 .compile("remoters_windows_display");
-            for library in ["ole32", "user32", "gdi32", "setupapi", "shell32"] {
+            for library in [
+                "ole32", "oleaut32", "uuid", "user32", "gdi32", "setupapi", "shell32",
+            ] {
                 println!("cargo:rustc-link-lib={library}");
             }
             embed_windows_icon();

@@ -1755,7 +1755,12 @@ fn spawn_event_drain_thread(
                             .unwrap_or_else(|poisoned| poisoned.into_inner());
                         guard.last_error = None;
                     }
-                    HostEvent::Clipboard(_) | HostEvent::FileReceived(_) => {}
+                    HostEvent::ClipboardFiles(paths) => {
+                        let _ = crate::clipboard::write_clipboard_files(&paths);
+                    }
+                    HostEvent::Clipboard(_)
+                    | HostEvent::FileReceived(_)
+                    | HostEvent::FileDropDelivered(_) => {}
                 }
             }
         })

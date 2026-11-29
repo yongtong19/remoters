@@ -20,8 +20,8 @@ use remoters_core::{
         nat_relay::{IrohConnectConfig, format_error_chain_dedup},
     },
     session::{
-        ClipboardData, CursorUpdate, DisplayPreference, SessionAuxiliary, StreamPreference,
-        ViewerSession,
+        ClipboardData, CursorUpdate, DisplayPreference, FileTransferPurpose, SessionAuxiliary,
+        StreamPreference, ViewerSession,
     },
     video::{Codec, ReceivedFrame, nal_units, obu},
 };
@@ -97,6 +97,7 @@ pub enum Event {
     Ready(bool),
     Cursor(CursorUpdate),
     Clipboard(ClipboardData),
+    ClipboardFiles(Vec<PathBuf>),
     HostDisplays {
         displays: Vec<HostDisplayDescriptor>,
         active_id: String,
@@ -121,7 +122,11 @@ enum Command {
     SwitchDisplay(String),
     SetMicEnabled(bool),
     Clipboard(ClipboardData),
-    SendFiles(Vec<(String, PathBuf)>),
+    SendClipboardFiles(Vec<(String, PathBuf)>),
+    SendFiles {
+        files: Vec<(String, PathBuf)>,
+        drop_point: Option<(f32, f32)>,
+    },
 }
 
 struct CommandQueueInner {
@@ -1204,8 +1209,12 @@ impl Connection {
         let _ = self.sink.send(Command::Clipboard(data));
     }
 
-    pub fn send_files(&self, files: Vec<(String, PathBuf)>) {
-        let _ = self.sink.send(Command::SendFiles(files));
+    pub fn send_clipboard_files(&self, files: Vec<(String, PathBuf)>) {
+        let _ = self.sink.send(Command::SendClipboardFiles(files));
+    }
+
+    pub fn send_files(&self, files: Vec<(String, PathBuf)>, drop_point: Option<(f32, f32)>) {
+        let _ = self.sink.send(Command::SendFiles { files, drop_point });
     }
 
     #[allow(dead_code)]
@@ -1638,21 +1647,36 @@ async fn run(
                             let _ = aux.send_clipboard(&data).await;
                         });
                     }
-                    Some(Command::SendFiles(files)) => {
+                    Some(Command::SendClipboardFiles(files)) => {
+                        let aux = aux_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = aux
+                                .send_file_batch(
+                                    FileTransferPurpose::Clipboard,
+                                    &files,
+                                    |_, _, _, _| {},
+                                )
+                                .await;
+                        });
+                    }
+                    Some(Command::SendFiles { files, drop_point }) => {
                         let aux = aux_tx.clone();
                         let events = events.clone();
                         let wake = wake.clone();
                         tokio::spawn(async move {
                             let total_files = files.len();
-                            let outcome: Result<()> = async {
-                                for (index, (rel, src)) in files.into_iter().enumerate() {
-                                    let label = rel
-                                        .rsplit('/')
-                                        .next()
-                                        .unwrap_or(&rel)
-                                        .to_string();
-                                    let mut last_update = Instant::now() - Duration::from_secs(1);
-                                    aux.send_file(&rel, &src, |sent, total| {
+                            let labels: Vec<String> = files
+                                .iter()
+                                .map(|(rel, _)| {
+                                    rel.rsplit('/').next().unwrap_or(rel).to_string()
+                                })
+                                .collect();
+                            let mut last_update = Instant::now() - Duration::from_secs(1);
+                            let outcome = aux
+                                .send_file_batch(
+                                    FileTransferPurpose::Drop { point: drop_point },
+                                    &files,
+                                    |file_index, total_count, sent, total| {
                                         if sent == total
                                             || last_update.elapsed() >= Duration::from_millis(120)
                                         {
@@ -1662,35 +1686,39 @@ async fn run(
                                             } else {
                                                 ((sent * 100) / total).min(100)
                                             };
+                                            let label = labels
+                                                .get(file_index)
+                                                .map(String::as_str)
+                                                .unwrap_or("file");
                                             let _ = events.send(Event::Transfer {
-                                                message: format!(
-                                                    "Sending {label} ({}/{}, {pct}%)…",
-                                                    index + 1,
-                                                    total_files
+                                                message: crate::i18n::fmt_sending_file_progress(
+                                                    label,
+                                                    file_index + 1,
+                                                    total_count,
+                                                    pct,
                                                 ),
                                                 error: false,
                                                 active: true,
                                             });
                                             wake.notify_one();
                                         }
-                                    })
-                                    .await?;
-                                }
-                                Ok(())
-                            }
-                            .await;
+                                    },
+                                )
+                                .await;
                             let notice = match outcome {
-                                Ok(()) => Event::Transfer {
-                                    message: if total_files == 1 {
-                                        "Sent 1 file to remote Downloads.".into()
+                                Ok(_) => Event::Transfer {
+                                    message: if drop_point.is_some() {
+                                        crate::i18n::fmt_delivered_files_to_window(total_files)
                                     } else {
-                                        format!("Sent {total_files} files to remote Downloads.")
+                                        crate::i18n::fmt_saved_files_to_downloads(total_files)
                                     },
                                     error: false,
                                     active: false,
                                 },
                                 Err(error) => Event::Transfer {
-                                    message: format!("Transfer failed: {error:#}"),
+                                    message: crate::i18n::fmt_transfer_failed(&format!(
+                                        "{error:#}"
+                                    )),
                                     error: true,
                                     active: false,
                                 },
@@ -1707,6 +1735,21 @@ async fn run(
                     Some(SessionAuxiliary::Clipboard(data)) => {
                         let _ = events.send(Event::Clipboard(data));
                         wake.notify_one();
+                    }
+                    Some(SessionAuxiliary::FileBatchReceived(batch)) => {
+                        if matches!(batch.purpose, FileTransferPurpose::Clipboard) {
+                            let top_paths = batch.top_level_paths();
+                            let count = batch.files.len().max(top_paths.len());
+                            if !top_paths.is_empty() {
+                                let _ = events.send(Event::ClipboardFiles(top_paths));
+                                let _ = events.send(Event::Transfer {
+                                    message: crate::i18n::fmt_synced_clipboard_files(count),
+                                    error: false,
+                                    active: false,
+                                });
+                                wake.notify_one();
+                            }
+                        }
                     }
                     Some(SessionAuxiliary::Cursor(update)) => {
                         if last_cursor.as_ref() != Some(&update) {

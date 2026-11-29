@@ -418,6 +418,7 @@ impl Desktop {
         startup: &StartupOptions,
         cx: &mut Context<Self>,
     ) -> Self {
+        crate::clipboard::cleanup_stale_staging();
         let address = cx.new(|cx| InputState::new(window, cx).placeholder("192.168.1.20:47821"));
         let code = cx.new(|cx| {
             InputState::new(window, cx)

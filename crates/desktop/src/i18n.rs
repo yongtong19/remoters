@@ -605,6 +605,180 @@ pub fn fmt_saved_file(relative_path: &str) -> String {
 }
 
 #[allow(dead_code)]
+pub fn fmt_sending_file_progress(label: &str, index: usize, total: usize, pct: u64) -> String {
+    match locale() {
+        Locale::En => format!("Sending {label} ({index}/{total}, {pct}%)…"),
+        Locale::ZhCn => format!("正在发送 {label} ({index}/{total}, {pct}%)…"),
+        Locale::Es => format!("Enviando {label} ({index}/{total}, {pct}%)…"),
+        Locale::Fr => format!("Envoi de {label} ({index}/{total}, {pct} %)…"),
+        Locale::Ja => format!("{label} を送信中 ({index}/{total}, {pct}%)…"),
+        Locale::Ko => format!("{label} 전송 중 ({index}/{total}, {pct}%)…"),
+    }
+}
+
+#[allow(dead_code)]
+pub fn fmt_delivered_files_to_window(count: usize) -> String {
+    match locale() {
+        Locale::En => {
+            if count == 1 {
+                "Delivered 1 file to target window.".to_string()
+            } else {
+                format!("Delivered {count} files to target window.")
+            }
+        }
+        Locale::ZhCn => format!("已将 {count} 个文件投递至目标窗口。"),
+        Locale::Es => {
+            if count == 1 {
+                "1 archivo entregado a la ventana de destino.".to_string()
+            } else {
+                format!("{count} archivos entregados a la ventana de destino.")
+            }
+        }
+        Locale::Fr => {
+            if count == 1 {
+                "1 fichier déposé dans la fenêtre cible.".to_string()
+            } else {
+                format!("{count} fichiers déposés dans la fenêtre cible.")
+            }
+        }
+        Locale::Ja => format!("{count} 件のファイルを対象ウィンドウにドロップしました。"),
+        Locale::Ko => format!("파일 {count}개를 대상 창에 전달했습니다."),
+    }
+}
+
+#[allow(dead_code)]
+pub fn fmt_delivered_files_to_desktop(count: usize) -> String {
+    match locale() {
+        Locale::En => {
+            if count == 1 {
+                "Delivered 1 file to Desktop.".to_string()
+            } else {
+                format!("Delivered {count} files to Desktop.")
+            }
+        }
+        Locale::ZhCn => format!("已将 {count} 个文件投递至桌面。"),
+        Locale::Es => {
+            if count == 1 {
+                "1 archivo entregado al Escritorio.".to_string()
+            } else {
+                format!("{count} archivos entregados al Escritorio.")
+            }
+        }
+        Locale::Fr => {
+            if count == 1 {
+                "1 fichier déposé sur le Bureau.".to_string()
+            } else {
+                format!("{count} fichiers déposés sur le Bureau.")
+            }
+        }
+        Locale::Ja => format!("{count} 件のファイルをデスクトップに保存しました。"),
+        Locale::Ko => format!("파일 {count}개를 바탕화면에 저장했습니다."),
+    }
+}
+
+#[allow(dead_code)]
+pub fn fmt_delivered_files_to_folder(count: usize, folder_name: &str) -> String {
+    match locale() {
+        Locale::En => {
+            if count == 1 {
+                format!("Delivered 1 file to {folder_name}.")
+            } else {
+                format!("Delivered {count} files to {folder_name}.")
+            }
+        }
+        Locale::ZhCn => format!("已将 {count} 个文件投递至 {folder_name}。"),
+        Locale::Es => {
+            if count == 1 {
+                format!("1 archivo entregado en {folder_name}.")
+            } else {
+                format!("{count} archivos entregados en {folder_name}.")
+            }
+        }
+        Locale::Fr => {
+            if count == 1 {
+                format!("1 fichier déposé dans {folder_name}.")
+            } else {
+                format!("{count} fichiers déposés dans {folder_name}.")
+            }
+        }
+        Locale::Ja => format!("{count} 件のファイルを {folder_name} に保存しました。"),
+        Locale::Ko => format!("파일 {count}개를 {folder_name}에 저장했습니다."),
+    }
+}
+
+#[allow(dead_code)]
+pub fn fmt_saved_files_to_downloads(count: usize) -> String {
+    match locale() {
+        Locale::En => {
+            if count == 1 {
+                "Saved 1 file to Downloads.".to_string()
+            } else {
+                format!("Saved {count} files to Downloads.")
+            }
+        }
+        Locale::ZhCn => format!("已保存 {count} 个文件至下载目录。"),
+        Locale::Es => {
+            if count == 1 {
+                "1 archivo guardado en Descargas.".to_string()
+            } else {
+                format!("{count} archivos guardados en Descargas.")
+            }
+        }
+        Locale::Fr => {
+            if count == 1 {
+                "1 fichier enregistré dans Téléchargements.".to_string()
+            } else {
+                format!("{count} fichiers enregistrés dans Téléchargements.")
+            }
+        }
+        Locale::Ja => format!("{count} 件のファイルをダウンロードに保存しました。"),
+        Locale::Ko => format!("파일 {count}개를 다운로드 폴더에 저장했습니다."),
+    }
+}
+
+#[allow(dead_code)]
+pub fn fmt_transfer_failed(err: &str) -> String {
+    match locale() {
+        Locale::En => format!("Transfer failed: {err}"),
+        Locale::ZhCn => format!("传输失败：{err}"),
+        Locale::Es => format!("Error de transferencia: {err}"),
+        Locale::Fr => format!("Échec du transfert : {err}"),
+        Locale::Ja => format!("転送に失敗しました: {err}"),
+        Locale::Ko => format!("전송 실패: {err}"),
+    }
+}
+
+#[allow(dead_code)]
+pub fn fmt_synced_clipboard_files(count: usize) -> String {
+    match locale() {
+        Locale::En => {
+            if count == 1 {
+                "Synced 1 file to clipboard.".to_string()
+            } else {
+                format!("Synced {count} files to clipboard.")
+            }
+        }
+        Locale::ZhCn => format!("已同步 {count} 个文件到剪贴板。"),
+        Locale::Es => {
+            if count == 1 {
+                "1 archivo sincronizado en el portapapeles.".to_string()
+            } else {
+                format!("{count} archivos sincronizados en el portapapeles.")
+            }
+        }
+        Locale::Fr => {
+            if count == 1 {
+                "1 fichier synchronisé dans le presse-papiers.".to_string()
+            } else {
+                format!("{count} fichiers synchronisés dans le presse-papiers.")
+            }
+        }
+        Locale::Ja => format!("{count} 件のファイルをクリップボードに同期しました。"),
+        Locale::Ko => format!("파일 {count}개를 클립보드에 동기화했습니다."),
+    }
+}
+
+#[allow(dead_code)]
 pub fn fmt_session_ended(err: &str) -> String {
     match locale() {
         Locale::En => format!("Session ended. {err}"),
@@ -1547,6 +1721,17 @@ mod tests {
                 assert_eq!(fmt_saved_file("report.pdf"), expected_saved);
                 assert_eq!(fmt_session_ended("timeout"), expected_ended);
                 assert_eq!(fmt_invalid_device_address("bad"), expected_invalid_addr);
+                assert!(!super::fmt_sending_file_progress("doc.pdf", 1, 2, 50).is_empty());
+                assert!(!super::fmt_delivered_files_to_window(1).is_empty());
+                assert!(!super::fmt_delivered_files_to_window(3).is_empty());
+                assert!(!super::fmt_delivered_files_to_desktop(1).is_empty());
+                assert!(!super::fmt_delivered_files_to_desktop(2).is_empty());
+                assert!(!super::fmt_delivered_files_to_folder(1, "Docs").is_empty());
+                assert!(!super::fmt_saved_files_to_downloads(1).is_empty());
+                assert!(!super::fmt_saved_files_to_downloads(4).is_empty());
+                assert!(!super::fmt_transfer_failed("io").is_empty());
+                assert!(!super::fmt_synced_clipboard_files(1).is_empty());
+                assert!(!super::fmt_synced_clipboard_files(2).is_empty());
             });
         }
     }

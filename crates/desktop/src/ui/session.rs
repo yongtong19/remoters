@@ -71,9 +71,12 @@ impl Desktop {
             .drag_over::<gpui::ExternalPaths>(|style, _, _, _| {
                 style.border_2().border_color(rgb(SESSION_ACCENT))
             })
-            .on_drop(cx.listener(|desktop, paths: &gpui::ExternalPaths, _, cx| {
-                desktop.drop_files(paths, cx)
-            }))
+            .on_drop(
+                cx.listener(|desktop, paths: &gpui::ExternalPaths, window, cx| {
+                    let drop_point = desktop.normalized_coordinates(window.mouse_position(), false);
+                    desktop.drop_files(paths, drop_point, cx)
+                }),
+            )
             .on_mouse_move(
                 cx.listener(move |desktop, event: &gpui::MouseMoveEvent, _, cx| {
                     if let Some(viewer) = desktop.active_viewer_mut()

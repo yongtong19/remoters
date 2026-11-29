@@ -190,24 +190,21 @@ impl Desktop {
         cx.stop_propagation();
     }
 
-    pub(crate) fn coordinates(&self, pos: gpui::Point<Pixels>, clamp: bool) -> Option<Point> {
+    pub(crate) fn normalized_coordinates(
+        &self,
+        pos: gpui::Point<Pixels>,
+        clamp: bool,
+    ) -> Option<(f32, f32)> {
         let area = self.screen_bounds.get()?;
         let frame = self.active_viewer()?.frame.as_ref()?;
-        let factor = (f32::from(area.size.width) / frame.width as f32)
-            .min(f32::from(area.size.height) / frame.height as f32);
-        if factor <= 0.0 {
-            return None;
-        }
-        let w = frame.width as f32 * factor;
-        let h = frame.height as f32 * factor;
-        let x = (f32::from(pos.x - area.origin.x) - (f32::from(area.size.width) - w) / 2.0) / w;
-        let y = (f32::from(pos.y - area.origin.y) - (f32::from(area.size.height) - h) / 2.0) / h;
-        if !clamp && (!(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y)) {
-            return None;
-        }
+        normalized_video_point(area, frame.width, frame.height, pos, clamp)
+    }
+
+    pub(crate) fn coordinates(&self, pos: gpui::Point<Pixels>, clamp: bool) -> Option<Point> {
+        let (x, y) = self.normalized_coordinates(pos, clamp)?;
         Some(Point {
-            x: (x.clamp(0.0, 1.0) * 65535.0).round() as u16,
-            y: (y.clamp(0.0, 1.0) * 65535.0).round() as u16,
+            x: (x * 65535.0).round() as u16,
+            y: (y * 65535.0).round() as u16,
         })
     }
 
@@ -278,6 +275,31 @@ impl Desktop {
             cx,
         );
     }
+}
+
+fn normalized_video_point(
+    area: gpui::Bounds<Pixels>,
+    frame_width: u32,
+    frame_height: u32,
+    pos: gpui::Point<Pixels>,
+    clamp: bool,
+) -> Option<(f32, f32)> {
+    if frame_width == 0 || frame_height == 0 {
+        return None;
+    }
+    let factor = (f32::from(area.size.width) / frame_width as f32)
+        .min(f32::from(area.size.height) / frame_height as f32);
+    if factor <= 0.0 {
+        return None;
+    }
+    let w = frame_width as f32 * factor;
+    let h = frame_height as f32 * factor;
+    let x = (f32::from(pos.x - area.origin.x) - (f32::from(area.size.width) - w) / 2.0) / w;
+    let y = (f32::from(pos.y - area.origin.y) - (f32::from(area.size.height) - h) / 2.0) / h;
+    if !clamp && (!(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y)) {
+        return None;
+    }
+    Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
 }
 
 fn should_preserve_ctrl_left_click(controlling: bool, menu_dragging: bool) -> bool {
@@ -883,5 +905,45 @@ mod tests {
             );
         }
         assert_eq!(wire_key_info("tab").unwrap().code, 0x09);
+    }
+
+    #[test]
+    fn normalized_video_point_accounts_for_letterboxing_and_pillarboxing() {
+        use gpui::{Bounds, point, px, size};
+
+        // 16:9 frame (1920x1080) inside a taller 1000x800 viewport -> letterboxed vertically.
+        // Fitted video is 1000x562.5 at y offset (800 - 562.5)/2 = 118.75..681.25.
+        let area = Bounds::new(point(px(20.0), px(40.0)), size(px(1000.0), px(800.0)));
+        // Exact center of viewport maps to (0.5, 0.5).
+        let center =
+            super::normalized_video_point(area, 1920, 1080, point(px(520.0), px(440.0)), false)
+                .unwrap();
+        assert!((center.0 - 0.5).abs() < 0.001);
+        assert!((center.1 - 0.5).abs() < 0.001);
+
+        // Drop in top black letterbox bar returns None when clamp=false.
+        assert!(
+            super::normalized_video_point(area, 1920, 1080, point(px(520.0), px(60.0)), false)
+                .is_none()
+        );
+        // Same point clamps to y=0.0 when clamp=true.
+        let clamped =
+            super::normalized_video_point(area, 1920, 1080, point(px(520.0), px(60.0)), true)
+                .unwrap();
+        assert!((clamped.0 - 0.5).abs() < 0.001);
+        assert_eq!(clamped.1, 0.0);
+
+        // 4:3 frame (1600x1200) inside wide 1000x600 viewport -> pillarboxed horizontally.
+        // Fitted video is 800x600 at x offset 100..900.
+        let wide = Bounds::new(point(px(0.0), px(0.0)), size(px(1000.0), px(600.0)));
+        assert!(
+            super::normalized_video_point(wide, 1600, 1200, point(px(50.0), px(300.0)), false)
+                .is_none()
+        );
+        let top_left =
+            super::normalized_video_point(wide, 1600, 1200, point(px(100.0), px(0.0)), false)
+                .unwrap();
+        assert!((top_left.0 - 0.0).abs() < 0.001);
+        assert!((top_left.1 - 0.0).abs() < 0.001);
     }
 }
