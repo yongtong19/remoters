@@ -1093,7 +1093,10 @@ mod tests {
         };
         let cfg = build_iroh_connect_config(&self_hosted).unwrap();
         assert_eq!(cfg.endpoint_id, "endpoint-xyz");
-        assert_eq!(cfg.relay_url.as_deref(), Some("https://relay.example.invalid"));
+        assert_eq!(
+            cfg.relay_url.as_deref(),
+            Some("https://relay.example.invalid")
+        );
         assert!(!cfg.use_n0_defaults);
         assert_eq!(cfg.direct_addrs.len(), 2);
 

@@ -227,9 +227,7 @@ pub(crate) fn parse_device_command(
     command_type: &str,
     payload_json: Option<&str>,
 ) -> Result<ServerToHostCommand> {
-    let trimmed_payload = payload_json
-        .map(str::trim)
-        .filter(|raw| !raw.is_empty());
+    let trimmed_payload = payload_json.map(str::trim).filter(|raw| !raw.is_empty());
     match command_type.trim() {
         "start_share" => {
             let payload = match trimmed_payload {
@@ -246,8 +244,8 @@ pub(crate) fn parse_device_command(
         "set_privacy_screen" => {
             let raw = trimmed_payload
                 .ok_or_else(|| anyhow!("Missing payload JSON for set_privacy_screen."))?;
-            let payload: SetPrivacyScreenPayload = serde_json::from_str(raw)
-                .context("Invalid set_privacy_screen payload JSON.")?;
+            let payload: SetPrivacyScreenPayload =
+                serde_json::from_str(raw).context("Invalid set_privacy_screen payload JSON.")?;
             Ok(ServerToHostCommand::SetPrivacyScreen {
                 enabled: payload.enabled,
             })
@@ -255,8 +253,8 @@ pub(crate) fn parse_device_command(
         "set_control_mode" => {
             let raw = trimmed_payload
                 .ok_or_else(|| anyhow!("Missing payload JSON for set_control_mode."))?;
-            let payload: SetControlModePayload = serde_json::from_str(raw)
-                .context("Invalid set_control_mode payload JSON.")?;
+            let payload: SetControlModePayload =
+                serde_json::from_str(raw).context("Invalid set_control_mode payload JSON.")?;
             Ok(ServerToHostCommand::SetControlMode {
                 view_only: payload.view_only,
             })
@@ -395,9 +393,7 @@ pub(crate) fn totp_setup_success_json(setup: TotpSetupResponse) -> String {
     .unwrap_or_else(|error| error_json(error))
 }
 
-pub(crate) fn registration_invites_success_json(
-    invites: Vec<RegistrationInviteRecord>,
-) -> String {
+pub(crate) fn registration_invites_success_json(invites: Vec<RegistrationInviteRecord>) -> String {
     serde_json::to_string(&RegistrationInvitesOkResponse { ok: true, invites })
         .unwrap_or_else(|error| error_json(error))
 }
@@ -685,7 +681,8 @@ mod tests {
         assert_eq!(err["error"], "bad password");
         assert!(err.get("totp_required").is_none());
 
-        let totp_err: anyhow::Error = AccountError::TotpRequired("2FA code required.".into()).into();
+        let totp_err: anyhow::Error =
+            AccountError::TotpRequired("2FA code required.".into()).into();
         let totp_err_val: Value = serde_json::from_str(&account_error_json(&totp_err)).unwrap();
         assert_eq!(totp_err_val["ok"], false);
         assert_eq!(totp_err_val["totp_required"], true);
@@ -787,8 +784,14 @@ mod tests {
         assert_eq!(dev_val["devices"][0]["require_approval"], true);
         assert_eq!(dev_val["devices"][0]["control_connected"], true);
         assert_eq!(dev_val["devices"][0]["relay_available"], true);
-        assert_eq!(dev_val["devices"][0]["iroh_endpoint_id"], "iroh-endpoint-abc123");
-        assert_eq!(dev_val["devices"][0]["iroh_relay_url"], "https://relay.example.invalid");
+        assert_eq!(
+            dev_val["devices"][0]["iroh_endpoint_id"],
+            "iroh-endpoint-abc123"
+        );
+        assert_eq!(
+            dev_val["devices"][0]["iroh_relay_url"],
+            "https://relay.example.invalid"
+        );
         assert!(dev_val["devices"][0].get("shared_permission").is_none());
 
         assert_eq!(dev_val["devices"][1]["access_role"], "shared");
@@ -821,21 +824,25 @@ mod tests {
         .unwrap();
         assert_eq!(totp["ok"], true);
         assert_eq!(totp["secret"], "JBSWY3DPEHPK3PXP");
-        assert_eq!(totp["qr_code_data_url"], "data:image/png;base64,iVBORw0KGgo=");
+        assert_eq!(
+            totp["qr_code_data_url"],
+            "data:image/png;base64,iVBORw0KGgo="
+        );
 
-        let cmd_ok: Value = serde_json::from_str(&device_command_success_json(DeviceCommandResponse {
-            ok: true,
-            message: Some("Rotated pairing code".into()),
-            snapshot: Some(HostControlSnapshot {
-                device_id: "dev1".into(),
-                sharing: true,
-                view_only: false,
-                privacy_screen: true,
-                pairing_code: Some("1234-5678".into()),
-                ..Default::default()
-            }),
-        }))
-        .unwrap();
+        let cmd_ok: Value =
+            serde_json::from_str(&device_command_success_json(DeviceCommandResponse {
+                ok: true,
+                message: Some("Rotated pairing code".into()),
+                snapshot: Some(HostControlSnapshot {
+                    device_id: "dev1".into(),
+                    sharing: true,
+                    view_only: false,
+                    privacy_screen: true,
+                    pairing_code: Some("1234-5678".into()),
+                    ..Default::default()
+                }),
+            }))
+            .unwrap();
         assert_eq!(cmd_ok["ok"], true);
         assert_eq!(cmd_ok["snapshot"]["privacy_screen"], true);
 

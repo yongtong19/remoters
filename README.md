@@ -119,4 +119,4 @@ cd android && ./gradlew assembleDebug
 
 ### CI
 
-提交和拉取请求会自动构建 [Windows x64 安装包与 Ubuntu `.deb`](https://github.com/yongtong19/remoters/actions/workflows/desktop.yml)。日常在本机验证 Mac；需要 Apple Silicon `.dmg` / `.app` 构建产物时，可手动触发 [Desktop packages](https://github.com/yongtong19/remoters/actions/workflows/desktop.yml) 或 [macOS 工作流](https://github.com/yongtong19/remoters/actions/workflows/macos.yml)。
+拉取请求或手动触发时会自动构建 [Windows x64 安装包与 Ubuntu `.deb`](https://github.com/yongtong19/remoters/actions/workflows/desktop.yml)；推送 `v*` tag 时会自动运行 [Release 工作流](https://github.com/yongtong19/remoters/actions/workflows/release.yml) 发布全平台产物与 Docker 镜像。日常在本机验证 Mac；需要 Apple Silicon `.dmg` / `.app` 构建产物时，可手动触发 [Desktop packages](https://github.com/yongtong19/remoters/actions/workflows/desktop.yml) 或 [macOS 工作流](https://github.com/yongtong19/remoters/actions/workflows/macos.yml)。

@@ -21,7 +21,13 @@ impl Desktop {
                 .items_center()
                 .gap(px(8.))
                 .py(px(2.))
-                .child(div().size(px(6.)).rounded_full().flex_none().bg(rgb(accent)))
+                .child(
+                    div()
+                        .size(px(6.))
+                        .rounded_full()
+                        .flex_none()
+                        .bg(rgb(accent)),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -316,7 +322,10 @@ pub(crate) fn screen_preview_card(
     let on_hero_refresh = on_refresh_preview.clone();
 
     let hero = div()
-        .id(SharedString::from(format!("{}-preview-hero", props.id_prefix)))
+        .id(SharedString::from(format!(
+            "{}-preview-hero",
+            props.id_prefix
+        )))
         .w_full()
         .h(px(props.height))
         .relative()
@@ -338,8 +347,7 @@ pub(crate) fn screen_preview_card(
                             let scale = (f32::from(bounds.size.width) / img_dims.0)
                                 .max(f32::from(bounds.size.height) / img_dims.1);
                             if scale > 0.0 {
-                                let fitted =
-                                    size(px(img_dims.0 * scale), px(img_dims.1 * scale));
+                                let fitted = size(px(img_dims.0 * scale), px(img_dims.1 * scale));
                                 let origin = bounds.origin
                                     + point(
                                         (bounds.size.width - fitted.width) / 2.0,
@@ -456,11 +464,7 @@ pub(crate) fn screen_preview_card(
                         cx.stop_propagation();
                         on_hero_refresh(desktop, window, cx);
                     }))
-                    .child(
-                        refresh_icon()
-                            .size(px(13.))
-                            .text_color(rgb(0xFFFFFF)),
-                    ),
+                    .child(refresh_icon().size(px(13.)).text_color(rgb(0xFFFFFF))),
             )
         });
 

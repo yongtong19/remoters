@@ -2,9 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::host_service::{
-    DEFAULT_LINUX_SYSTEM_IPC_SOCKET, ServiceConfig, ServicePlatformStatus,
-};
+use crate::host_service::{DEFAULT_LINUX_SYSTEM_IPC_SOCKET, ServiceConfig, ServicePlatformStatus};
 
 pub const SERVICE_UNIT_NAME: &str = "remoters.service";
 pub const SYSTEM_UNIT_PATH: &str = "/etc/systemd/system/remoters.service";
@@ -76,10 +74,9 @@ pub fn shell_single_quote(raw: &str) -> String {
 pub fn systemd_escape_arg(arg: &str) -> String {
     let specifier_escaped = arg.replace('%', "%%");
     let needs_quotes = specifier_escaped.is_empty()
-        || specifier_escaped.chars().any(|ch| {
-            ch.is_whitespace()
-                || matches!(ch, '"' | '\'' | '\\' | ';' | '$' | '#')
-        });
+        || specifier_escaped
+            .chars()
+            .any(|ch| ch.is_whitespace() || matches!(ch, '"' | '\'' | '\\' | ';' | '$' | '#'));
     if !needs_quotes {
         return specifier_escaped;
     }
@@ -459,7 +456,9 @@ mod linux_runtime {
         {
             return Some(user.trim().to_owned());
         }
-        run_command_checked("id", &["-un"]).ok().filter(|u| !u.is_empty())
+        run_command_checked("id", &["-un"])
+            .ok()
+            .filter(|u| !u.is_empty())
     }
 
     fn current_home_dir() -> Option<PathBuf> {
@@ -637,7 +636,11 @@ mod linux_runtime {
         bail!("Could not locate remoters executable")
     }
 
-    fn migrate_user_account_file(user_home: Option<&Path>, target_config_dir: &Path, owner: Option<&str>) {
+    fn migrate_user_account_file(
+        user_home: Option<&Path>,
+        target_config_dir: &Path,
+        owner: Option<&str>,
+    ) {
         let target_account = target_config_dir.join("account.json");
         if target_account.exists() {
             return;
@@ -688,7 +691,10 @@ mod linux_runtime {
         write_file_atomic_mode(&unit_path, unit_text.as_bytes(), 0o644)?;
 
         run_command_checked("systemctl", &["--user", "daemon-reload"])?;
-        run_command_checked("systemctl", &["--user", "enable", "--now", SERVICE_UNIT_NAME])?;
+        run_command_checked(
+            "systemctl",
+            &["--user", "enable", "--now", SERVICE_UNIT_NAME],
+        )?;
         let _ = run_command_checked("systemctl", &["--user", "restart", SERVICE_UNIT_NAME]);
 
         if let Some(username) = current_username() {
@@ -795,10 +801,12 @@ mod linux_runtime {
 
     #[allow(dead_code)]
     fn run_with_pkexec(args: &[String]) -> std::result::Result<(), (String, bool)> {
-        let output = Command::new("pkexec")
-            .args(args)
-            .output()
-            .map_err(|err| (format!("Failed to launch pkexec authorization prompt: {err}"), false))?;
+        let output = Command::new("pkexec").args(args).output().map_err(|err| {
+            (
+                format!("Failed to launch pkexec authorization prompt: {err}"),
+                false,
+            )
+        })?;
         if output.status.success() {
             return Ok(());
         }
@@ -827,12 +835,15 @@ mod linux_runtime {
             LinuxServiceScope::User
         };
 
-        let config_path = startup.service_config.clone().unwrap_or_else(|| match scope {
-            LinuxServiceScope::System => PathBuf::from(DEFAULT_SYSTEM_SERVICE_CONFIG_PATH),
-            LinuxServiceScope::User => current_home_dir()
-                .map(|home| user_service_config_path_for_home(&home))
-                .unwrap_or_else(|| PathBuf::from(DEFAULT_SYSTEM_SERVICE_CONFIG_PATH)),
-        });
+        let config_path = startup
+            .service_config
+            .clone()
+            .unwrap_or_else(|| match scope {
+                LinuxServiceScope::System => PathBuf::from(DEFAULT_SYSTEM_SERVICE_CONFIG_PATH),
+                LinuxServiceScope::User => current_home_dir()
+                    .map(|home| user_service_config_path_for_home(&home))
+                    .unwrap_or_else(|| PathBuf::from(DEFAULT_SYSTEM_SERVICE_CONFIG_PATH)),
+            });
 
         let service_cfg = ServiceConfig::load_or_default(&config_path);
         if let Some(config_dir) = service_cfg
@@ -1010,7 +1021,8 @@ mod linux_runtime {
 #[allow(unused_imports)]
 pub use linux_runtime::{
     detect_preferred_scope, install_service_with_prompt, install_user_service,
-    is_user_systemd_active, query_linger_enabled, query_service_status, uninstall_service_with_prompt,
+    is_user_systemd_active, query_linger_enabled, query_service_status,
+    uninstall_service_with_prompt,
 };
 
 #[cfg(target_os = "linux")]
@@ -1023,12 +1035,12 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     use super::{
-        DEFAULT_SYSTEM_SERVICE_CONFIG_PATH, LinuxServiceScope, LinuxSessionEnv,
-        SYSTEM_CONFIG_DIR, combine_scope_statuses, is_pkexec_cancelled,
-        normalize_linux_service_config, parse_loginctl_linger, parse_systemctl_show,
-        render_exec_start, render_systemd_unit, resolve_ipc_endpoint_for_scope,
-        select_install_scope, shell_single_quote, systemd_escape_arg, systemd_escape_env,
-        user_ipc_socket_path, user_service_config_path_for_home, user_unit_path_for_home,
+        DEFAULT_SYSTEM_SERVICE_CONFIG_PATH, LinuxServiceScope, LinuxSessionEnv, SYSTEM_CONFIG_DIR,
+        combine_scope_statuses, is_pkexec_cancelled, normalize_linux_service_config,
+        parse_loginctl_linger, parse_systemctl_show, render_exec_start, render_systemd_unit,
+        resolve_ipc_endpoint_for_scope, select_install_scope, shell_single_quote,
+        systemd_escape_arg, systemd_escape_env, user_ipc_socket_path,
+        user_service_config_path_for_home, user_unit_path_for_home,
     };
     use crate::host_service::{
         DEFAULT_LINUX_SYSTEM_IPC_SOCKET, ServiceConfig, ServicePlatformStatus,
@@ -1046,10 +1058,7 @@ mod tests {
             "\"/tmp/100%%safe/a\\\"b\\\\c\""
         );
         assert_eq!(systemd_escape_arg(""), "\"\"");
-        assert_eq!(
-            systemd_escape_env("DISPLAY", ":0"),
-            "DISPLAY=:0"
-        );
+        assert_eq!(systemd_escape_env("DISPLAY", ":0"), "DISPLAY=:0");
         assert_eq!(
             systemd_escape_env("DBUS_SESSION_BUS_ADDRESS", "unix:path=/run/user/1000/bus"),
             "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"
@@ -1066,17 +1075,20 @@ mod tests {
 
     #[test]
     fn systemctl_show_and_loginctl_parsing_and_scope_combining() {
-        let active_out = "LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\n";
+        let active_out =
+            "LoadState=loaded\nActiveState=active\nSubState=running\nUnitFileState=enabled\n";
         let active = parse_systemctl_show(active_out);
         assert!(active.is_installed());
         assert!(active.is_running());
 
-        let stopped_out = "LoadState=loaded\nActiveState=inactive\nSubState=dead\nUnitFileState=enabled\n";
+        let stopped_out =
+            "LoadState=loaded\nActiveState=inactive\nSubState=dead\nUnitFileState=enabled\n";
         let stopped = parse_systemctl_show(stopped_out);
         assert!(stopped.is_installed());
         assert!(!stopped.is_running());
 
-        let missing_out = "LoadState=not-found\nActiveState=inactive\nSubState=dead\nUnitFileState=\n";
+        let missing_out =
+            "LoadState=not-found\nActiveState=inactive\nSubState=dead\nUnitFileState=\n";
         let missing = parse_systemctl_show(missing_out);
         assert!(!missing.is_installed());
         assert!(!missing.is_running());
@@ -1105,10 +1117,16 @@ mod tests {
 
         assert_eq!(select_install_scope(true, true), LinuxServiceScope::System);
         assert_eq!(select_install_scope(false, true), LinuxServiceScope::User);
-        assert_eq!(select_install_scope(false, false), LinuxServiceScope::System);
+        assert_eq!(
+            select_install_scope(false, false),
+            LinuxServiceScope::System
+        );
 
         assert!(is_pkexec_cancelled(Some(126), ""));
-        assert!(is_pkexec_cancelled(Some(127), "Error executing command: Request dismissed"));
+        assert!(is_pkexec_cancelled(
+            Some(127),
+            "Error executing command: Request dismissed"
+        ));
         assert!(!is_pkexec_cancelled(Some(1), "permission denied"));
     }
 
@@ -1194,11 +1212,21 @@ mod tests {
             PathBuf::from("/tmp/remoters-service-1000.sock")
         );
         assert_eq!(
-            resolve_ipc_endpoint_for_scope(None, LinuxServiceScope::System, Some("/run/user/1000"), 1000),
+            resolve_ipc_endpoint_for_scope(
+                None,
+                LinuxServiceScope::System,
+                Some("/run/user/1000"),
+                1000
+            ),
             DEFAULT_LINUX_SYSTEM_IPC_SOCKET
         );
         assert_eq!(
-            resolve_ipc_endpoint_for_scope(None, LinuxServiceScope::User, Some("/run/user/1000"), 1000),
+            resolve_ipc_endpoint_for_scope(
+                None,
+                LinuxServiceScope::User,
+                Some("/run/user/1000"),
+                1000
+            ),
             "/run/user/1000/remoters-service.sock"
         );
         assert_eq!(
@@ -1211,7 +1239,8 @@ mod tests {
             "/tmp/custom.sock"
         );
 
-        let cfg = normalize_linux_service_config(ServiceConfig::default(), Path::new(SYSTEM_CONFIG_DIR));
+        let cfg =
+            normalize_linux_service_config(ServiceConfig::default(), Path::new(SYSTEM_CONFIG_DIR));
         assert_eq!(cfg.config_dir.as_deref(), Some(SYSTEM_CONFIG_DIR));
         assert_eq!(cfg.invite_file.as_deref(), Some("/etc/remoters/invite.txt"));
 

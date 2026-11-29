@@ -13,14 +13,12 @@ use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "macos")]
 use crate::headless::RunningHeadlessHost;
+pub use crate::host_service::ServiceConfig;
 use crate::host_service::{DEFAULT_MACOS_DAEMON_IPC_SOCKET, ServiceRequest, ServiceResponse};
 #[cfg(unix)]
 use crate::host_service::{HostServiceSnapshot, IpcEndpoint, PROTOCOL_VERSION, control_mode_str};
-pub use crate::host_service::ServiceConfig;
 #[cfg(target_os = "macos")]
-pub use crate::host_service::{
-    ServiceActionResult, ServicePlatformStatus as MacosServiceStatus,
-};
+pub use crate::host_service::{ServiceActionResult, ServicePlatformStatus as MacosServiceStatus};
 
 pub const DEFAULT_SOCKET_PATH: &str = "/var/run/remoters-daemon.sock";
 pub const DEFAULT_IPC_SOCKET_PATH: &str = DEFAULT_MACOS_DAEMON_IPC_SOCKET;
@@ -112,9 +110,15 @@ fn render_launchd_plist(
     xml.push_str("    <key>RunAtLoad</key>\n    <true/>\n");
     xml.push_str("    <key>KeepAlive</key>\n    <true/>\n");
     xml.push_str("    <key>StandardOutPath</key>\n");
-    xml.push_str(&format!("    <string>{}</string>\n", xml_escape(stdout_path)));
+    xml.push_str(&format!(
+        "    <string>{}</string>\n",
+        xml_escape(stdout_path)
+    ));
     xml.push_str("    <key>StandardErrorPath</key>\n");
-    xml.push_str(&format!("    <string>{}</string>\n", xml_escape(stderr_path)));
+    xml.push_str(&format!(
+        "    <string>{}</string>\n",
+        xml_escape(stderr_path)
+    ));
     xml.push_str("</dict>\n</plist>\n");
     xml
 }
@@ -352,31 +356,32 @@ mod unix_runtime {
         let accept_stop = Arc::new(AtomicBool::new(false));
         let accept_stop_thread = accept_stop.clone();
         let accept_tx = events_tx.clone();
-        let accept_thread = thread::Builder::new()
-            .name("daemon-accept".into())
-            .spawn(move || {
-                let mut next_id = 1u64;
-                while !accept_stop_thread.load(Ordering::Acquire) {
-                    match listener.accept() {
-                        Ok((stream, _)) => {
-                            let id = next_id;
-                            next_id += 1;
-                            spawn_daemon_connection(
-                                id,
-                                stream,
-                                accept_tx.clone(),
-                                accept_stop_thread.clone(),
-                            );
-                        }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(100));
-                        }
-                        Err(_) => {
-                            thread::sleep(Duration::from_millis(100));
+        let accept_thread =
+            thread::Builder::new()
+                .name("daemon-accept".into())
+                .spawn(move || {
+                    let mut next_id = 1u64;
+                    while !accept_stop_thread.load(Ordering::Acquire) {
+                        match listener.accept() {
+                            Ok((stream, _)) => {
+                                let id = next_id;
+                                next_id += 1;
+                                spawn_daemon_connection(
+                                    id,
+                                    stream,
+                                    accept_tx.clone(),
+                                    accept_stop_thread.clone(),
+                                );
+                            }
+                            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                thread::sleep(Duration::from_millis(100));
+                            }
+                            Err(_) => {
+                                thread::sleep(Duration::from_millis(100));
+                            }
                         }
                     }
-                }
-            })?;
+                })?;
 
         let latest_console_uid = Arc::new(Mutex::new(poll_console().console_uid));
         let ipc_endpoint_label = ipc_socket_path
@@ -411,9 +416,10 @@ mod unix_runtime {
                         }
                         match reply_rx.recv_timeout(IPC_PROXY_TIMEOUT) {
                             Ok(resp) => resp,
-                            Err(_) => {
-                                ServiceResponse::err("Timed out waiting for active macOS agent", None)
-                            }
+                            Err(_) => ServiceResponse::err(
+                                "Timed out waiting for active macOS agent",
+                                None,
+                            ),
                         }
                     }),
                 ) {
@@ -687,9 +693,10 @@ mod unix_runtime {
                 match &request {
                     ServiceRequest::Shutdown => {
                         *local_shutdown = true;
-                        let _ = reply.send(ServiceResponse::ok_snapshot(
-                            daemon_fallback_snapshot(config_path, ipc_endpoint_label),
-                        ));
+                        let _ = reply.send(ServiceResponse::ok_snapshot(daemon_fallback_snapshot(
+                            config_path,
+                            ipc_endpoint_label,
+                        )));
                         return;
                     }
                     ServiceRequest::UpdateConfig { config, .. } => {
@@ -955,7 +962,10 @@ mod unix_runtime {
         Ok(())
     }
 
-    fn send_json_line<T: serde::Serialize>(stream: &mut UnixStream, msg: &T) -> std::io::Result<()> {
+    fn send_json_line<T: serde::Serialize>(
+        stream: &mut UnixStream,
+        msg: &T,
+    ) -> std::io::Result<()> {
         let mut raw = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
         raw.push(b'\n');
         stream.write_all(&raw)?;
@@ -1054,10 +1064,8 @@ pub fn query_service_status() -> MacosServiceStatus {
         return MacosServiceStatus::NotInstalled;
     }
     let daemon_running = launchctl_service_is_running(&format!("system/{DAEMON_LABEL}"));
-    let agent_running = launchctl_service_is_running(&format!(
-        "gui/{}/{AGENT_LABEL}",
-        unsafe { geteuid() }
-    ));
+    let agent_running =
+        launchctl_service_is_running(&format!("gui/{}/{AGENT_LABEL}", unsafe { geteuid() }));
     MacosServiceStatus::Installed {
         running: daemon_running && agent_running,
     }
@@ -1146,10 +1154,7 @@ fn resolve_target_user_info(explicit_user: Option<&str>) -> Result<(String, u32,
         None => {
             let console_user = run_command_checked("/usr/bin/stat", &["-f", "%Su", "/dev/console"])
                 .unwrap_or_default();
-            if !console_user.is_empty()
-                && console_user != "root"
-                && console_user != "loginwindow"
-            {
+            if !console_user.is_empty() && console_user != "root" && console_user != "loginwindow" {
                 console_user
             } else if let Ok(sudo_user) = std::env::var("SUDO_USER")
                 && !sudo_user.trim().is_empty()
@@ -1167,8 +1172,10 @@ fn resolve_target_user_info(explicit_user: Option<&str>) -> Result<(String, u32,
         .parse()
         .with_context(|| format!("Invalid uid {uid_raw:?} for user {username}"))?;
     let user_record = format!("/Users/{username}");
-    let dscl_out =
-        run_command_checked("/usr/bin/dscl", &[".", "-read", &user_record, "NFSHomeDirectory"])?;
+    let dscl_out = run_command_checked(
+        "/usr/bin/dscl",
+        &[".", "-read", &user_record, "NFSHomeDirectory"],
+    )?;
     let home = dscl_out
         .lines()
         .find_map(|line| line.split_once(':').map(|(_, value)| value.trim()))
@@ -1241,8 +1248,7 @@ pub(crate) fn run_macos_install_service(startup: &crate::app::StartupOptions) ->
         })
         .context("Could not locate Remote.rs.app bundle; pass --source-app <path>")?;
 
-    let (_, target_uid, target_home) =
-        resolve_target_user_info(startup.service_user.as_deref())?;
+    let (_, target_uid, target_home) = resolve_target_user_info(startup.service_user.as_deref())?;
 
     // Stop legacy user LaunchAgent and existing system service before swapping the app bundle.
     launchctl_bootout_wait(&format!("gui/{target_uid}/com.remoters.host"));
@@ -1280,7 +1286,11 @@ pub(crate) fn run_macos_install_service(startup: &crate::app::StartupOptions) ->
         _ if target_config_path.exists() => ServiceConfig::load_from(target_config_path)?,
         _ => ServiceConfig::default(),
     };
-    if cfg.config_dir.as_deref().is_none_or(|d| d.trim().is_empty()) {
+    if cfg
+        .config_dir
+        .as_deref()
+        .is_none_or(|d| d.trim().is_empty())
+    {
         cfg.config_dir = Some(SERVICE_SUPPORT_DIR.to_owned());
     }
     let cfg_json = serde_json::to_vec_pretty(&cfg)?;
@@ -1324,7 +1334,10 @@ pub(crate) fn run_macos_install_service(startup: &crate::app::StartupOptions) ->
         0o644,
     )?;
 
-    run_command_checked("/bin/launchctl", &["bootstrap", "system", DAEMON_PLIST_PATH])?;
+    run_command_checked(
+        "/bin/launchctl",
+        &["bootstrap", "system", DAEMON_PLIST_PATH],
+    )?;
     let _ = run_command_checked(
         "/bin/launchctl",
         &["kickstart", "-k", &format!("system/{DAEMON_LABEL}")],
@@ -1389,7 +1402,12 @@ fn run_admin_shell_script(shell_cmd: &str) -> std::result::Result<(), (String, b
     let output = std::process::Command::new("/usr/bin/osascript")
         .args(["-e", &script])
         .output()
-        .map_err(|err| (format!("Failed to launch macOS authorization prompt: {err}"), false))?;
+        .map_err(|err| {
+            (
+                format!("Failed to launch macOS authorization prompt: {err}"),
+                false,
+            )
+        })?;
     if output.status.success() {
         return Ok(());
     }
@@ -1428,7 +1446,10 @@ pub fn install_service_with_admin_prompt(config: &ServiceConfig) -> ServiceActio
         .and_then(|exe| resolve_app_bundle_from_exe(&exe))
         .or_else(|| {
             let fallback = PathBuf::from(DEFAULT_APPLICATIONS_APP_PATH);
-            fallback.join("Contents/MacOS/remoters").is_file().then_some(fallback)
+            fallback
+                .join("Contents/MacOS/remoters")
+                .is_file()
+                .then_some(fallback)
         });
     let Some(source_app) = source_app else {
         return ServiceActionResult {
@@ -1633,10 +1654,7 @@ mod tests {
         let cfg: ServiceConfig = serde_json::from_str(json).unwrap();
         assert_eq!(
             parse_bind_spec(cfg.bind.as_deref()),
-            (
-                Some(std::net::Ipv4Addr::new(100, 64, 0, 11)),
-                Some(47821)
-            )
+            (Some(std::net::Ipv4Addr::new(100, 64, 0, 11)), Some(47821))
         );
         assert!(cfg.view_only);
         assert!(cfg.privacy_screen);
@@ -1794,7 +1812,10 @@ mod tests {
         );
         assert!(daemon_xml.contains("<string>com.remoters.daemon</string>"));
         assert!(daemon_xml.contains("<string>--macos-daemon</string>"));
-        assert!(daemon_xml.contains("<string>/Library/Application Support/remoters/service.json</string>"));
+        assert!(
+            daemon_xml
+                .contains("<string>/Library/Application Support/remoters/service.json</string>")
+        );
 
         let agent_xml = render_agent_plist(
             Path::new("/Applications/Remote.rs.app/Contents/MacOS/remoters"),
@@ -1866,7 +1887,10 @@ mod tests {
     #[test]
     fn daemon_proxies_unified_host_service_ipc_to_active_agent() {
         use std::{
-            sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+            sync::{
+                Arc, Mutex,
+                atomic::{AtomicBool, Ordering},
+            },
             thread,
             time::Duration,
         };
@@ -1890,7 +1914,11 @@ mod tests {
         let daemon_sock = std::path::PathBuf::from(&dir).join("daemon.sock");
         let ipc_sock = std::path::PathBuf::from(&dir).join("host-ipc.sock");
         let cfg_path = std::path::PathBuf::from(&dir).join("service.json");
-        std::fs::write(&cfg_path, r#"{"bind":"127.0.0.1:47821","display":"virtual"}"#).unwrap();
+        std::fs::write(
+            &cfg_path,
+            r#"{"bind":"127.0.0.1:47821","display":"virtual"}"#,
+        )
+        .unwrap();
 
         let uid = crate::host_service::current_effective_uid();
         let stop = Arc::new(AtomicBool::new(false));
@@ -1921,7 +1949,12 @@ mod tests {
 
         let agent_stop = stop.clone();
         let a_sock = daemon_sock.clone();
-        let mock_state = Arc::new(Mutex::new((true, "ABCD-1234".to_owned(), false, "collaborative".to_owned())));
+        let mock_state = Arc::new(Mutex::new((
+            true,
+            "ABCD-1234".to_owned(),
+            false,
+            "collaborative".to_owned(),
+        )));
         let state_ref = mock_state.clone();
         let agent_thread = thread::spawn(move || {
             super::unix_runtime::run_agent_loop_with_commands(
@@ -1983,7 +2016,9 @@ mod tests {
         let rotated = client.rotate_pairing_code().unwrap();
         assert_eq!(rotated.pairing_code.as_deref(), Some("ROTATED-9"));
 
-        let single = client.set_control_mode(HostControlMode::SingleController).unwrap();
+        let single = client
+            .set_control_mode(HostControlMode::SingleController)
+            .unwrap();
         assert_eq!(single.control_mode, "single");
 
         let priv_on = client.set_privacy_screen(true).unwrap();

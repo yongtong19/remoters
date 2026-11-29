@@ -93,15 +93,14 @@ impl Peer {
             cand_ips.push(Ipv4Addr::LOCALHOST);
         }
 
-        let socket_bind_ip = if (allow_public_peers || !stun_urls.is_empty())
-            && !bind_ip.is_loopback()
-        {
-            Ipv4Addr::UNSPECIFIED
-        } else if !bind_ip.is_unspecified() && cand_ips.len() == 1 && cand_ips[0] == bind_ip {
-            bind_ip
-        } else {
-            Ipv4Addr::UNSPECIFIED
-        };
+        let socket_bind_ip =
+            if (allow_public_peers || !stun_urls.is_empty()) && !bind_ip.is_loopback() {
+                Ipv4Addr::UNSPECIFIED
+            } else if !bind_ip.is_unspecified() && cand_ips.len() == 1 && cand_ips[0] == bind_ip {
+                bind_ip
+            } else {
+                Ipv4Addr::UNSPECIFIED
+            };
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(SockProtocol::UDP))?;
         for size in UDP_SOCKET_BUFFER_SIZES {
             if sock.set_send_buffer_size(size).is_ok() {

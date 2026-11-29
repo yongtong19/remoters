@@ -365,11 +365,7 @@ pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_accou
         let password = read_nullable_jstring(&mut env, &password)?.filter(|s| !s.is_empty());
         let code = read_optional_trimmed_jstring(&mut env, &code)?;
         let client = AccountClient::new(&server_url)?;
-        runtime()?.block_on(client.disable_totp(
-            &token,
-            password.as_deref(),
-            code.as_deref(),
-        ))?;
+        runtime()?.block_on(client.disable_totp(&token, password.as_deref(), code.as_deref()))?;
         Ok(ok_json())
     })();
     finish_account_json(&mut env, result)
@@ -453,9 +449,8 @@ pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_accou
         let server_url = read_jstring(&mut env, &server_url)?;
         let token = read_jstring(&mut env, &token)?;
         let client = AccountClient::new(&server_url)?;
-        let (devices_res, relay_res) = runtime()?.block_on(async {
-            tokio::join!(client.list_devices(&token), client.relay_info())
-        });
+        let (devices_res, relay_res) = runtime()?
+            .block_on(async { tokio::join!(client.list_devices(&token), client.relay_info()) });
         let devices = devices_res?;
         let relay_enabled = relay_res.ok().is_some_and(|info| info.enabled);
         Ok(devices_success_json_with_relay(devices, relay_enabled))

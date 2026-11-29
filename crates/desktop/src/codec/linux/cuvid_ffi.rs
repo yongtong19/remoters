@@ -221,8 +221,16 @@ impl CuvidVideoFormat {
     pub fn target_dimensions(&self) -> (u32, u32) {
         let disp_w = (self.display_area.right - self.display_area.left).max(0) as u32;
         let disp_h = (self.display_area.bottom - self.display_area.top).max(0) as u32;
-        let w = if disp_w >= 2 { disp_w } else { self.coded_width };
-        let h = if disp_h >= 2 { disp_h } else { self.coded_height };
+        let w = if disp_w >= 2 {
+            disp_w
+        } else {
+            self.coded_width
+        };
+        let h = if disp_h >= 2 {
+            disp_h
+        } else {
+            self.coded_height
+        };
         ((w + 1) & !1, (h + 1) & !1)
     }
 }
@@ -462,16 +470,34 @@ mod tests {
     #[test]
     fn decodes_cuvid_vui_color_space_and_range_flags() {
         // Studio BT.709 (default NVENC output)
-        assert_eq!(decode_cuvid_color_info(0x00, 1), (LinuxColorSpace::Bt709, false));
+        assert_eq!(
+            decode_cuvid_color_info(0x00, 1),
+            (LinuxColorSpace::Bt709, false)
+        );
         // Full-range BT.709 (bit 3 = 0x08)
-        assert_eq!(decode_cuvid_color_info(0x08, 1), (LinuxColorSpace::Bt709, true));
+        assert_eq!(
+            decode_cuvid_color_info(0x08, 1),
+            (LinuxColorSpace::Bt709, true)
+        );
         // Studio BT.601
-        assert_eq!(decode_cuvid_color_info(0x05, 5), (LinuxColorSpace::Bt601, false));
-        assert_eq!(decode_cuvid_color_info(0x0d, 6), (LinuxColorSpace::Bt601, true));
+        assert_eq!(
+            decode_cuvid_color_info(0x05, 5),
+            (LinuxColorSpace::Bt601, false)
+        );
+        assert_eq!(
+            decode_cuvid_color_info(0x0d, 6),
+            (LinuxColorSpace::Bt601, true)
+        );
         // BT.2020
-        assert_eq!(decode_cuvid_color_info(0x00, 9), (LinuxColorSpace::Bt2020, false));
+        assert_eq!(
+            decode_cuvid_color_info(0x00, 9),
+            (LinuxColorSpace::Bt2020, false)
+        );
         // Unspecified matrix defaults cleanly to BT.709
-        assert_eq!(decode_cuvid_color_info(0x00, 2), (LinuxColorSpace::Bt709, false));
+        assert_eq!(
+            decode_cuvid_color_info(0x00, 2),
+            (LinuxColorSpace::Bt709, false)
+        );
     }
 
     #[test]

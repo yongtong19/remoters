@@ -16,11 +16,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::{
-    headless::HeadlessConfig,
-    platform::display::DisplaySource,
-    sharing::HostControlMode,
-};
+use crate::{headless::HeadlessConfig, platform::display::DisplaySource, sharing::HostControlMode};
 
 pub const PROTOCOL_VERSION: u32 = 1;
 pub const DEFAULT_MACOS_DAEMON_IPC_SOCKET: &str = "/var/run/remoters-host-ipc.sock";
@@ -85,10 +81,7 @@ impl ServiceConfig {
         match Self::load_from(path) {
             Ok(cfg) => cfg,
             Err(err) => {
-                eprintln!(
-                    "Using default service config ({}): {err:#}",
-                    path.display()
-                );
+                eprintln!("Using default service config ({}): {err:#}", path.display());
                 Self::default()
             }
         }
@@ -99,8 +92,7 @@ impl ServiceConfig {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Could not create directory {}", parent.display()))?;
         }
-        let raw = serde_json::to_vec_pretty(self)
-            .context("Could not serialize service config")?;
+        let raw = serde_json::to_vec_pretty(self).context("Could not serialize service config")?;
         let tmp = path.with_extension("json.tmp");
         fs::write(&tmp, raw)
             .with_context(|| format!("Could not write temporary config {}", tmp.display()))?;
@@ -253,9 +245,7 @@ pub fn resolve_user_ipc_endpoint_from(
     if is_windows {
         return IpcEndpoint::WindowsNamedPipe(DEFAULT_WINDOWS_IPC_PIPE.to_owned());
     }
-    if is_linux
-        && let Some(dir) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty())
-    {
+    if is_linux && let Some(dir) = xdg_runtime_dir.map(str::trim).filter(|s| !s.is_empty()) {
         return IpcEndpoint::UnixSocket(PathBuf::from(dir).join("remoters-service.sock"));
     }
     // Keep Unix socket path short so macOS `sun_path` (104-byte limit) is never exceeded.
@@ -591,12 +581,9 @@ impl PendingApprovalRegistry {
                         .enable_time()
                         .build()
                     {
-                        Ok(rt) => rt.block_on(resolve_approval_wait(
-                            &registry,
-                            request_id,
-                            rx,
-                            timeout,
-                        )),
+                        Ok(rt) => {
+                            rt.block_on(resolve_approval_wait(&registry, request_id, rx, timeout))
+                        }
                         Err(_) => {
                             registry.remove(&request_id);
                             crate::account::HostCommandOutcome::ApprovalDecision {
@@ -627,12 +614,13 @@ impl PendingApprovalRegistry {
             source_ip,
             timeout,
         );
-        rx.blocking_recv()
-            .unwrap_or_else(|_| crate::account::HostCommandOutcome::ApprovalDecision {
+        rx.blocking_recv().unwrap_or_else(|_| {
+            crate::account::HostCommandOutcome::ApprovalDecision {
                 request_id,
                 approved: false,
                 reason: Some(APPROVAL_DENIED_REASON.to_owned()),
-            })
+            }
+        })
     }
 }
 
@@ -857,7 +845,10 @@ pub fn decode_response_line(line: &str) -> Result<ServiceResponse> {
     serde_json::from_str(trimmed).context("Malformed JSON in IPC response")
 }
 
-fn read_bounded_line<R: Read>(reader: &mut BufReader<R>, max_bytes: usize) -> std::io::Result<Option<String>> {
+fn read_bounded_line<R: Read>(
+    reader: &mut BufReader<R>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
     let mut buf = Vec::new();
     loop {
         let available = match reader.fill_buf() {
@@ -916,9 +907,7 @@ fn is_forbidden_windows_sid(sid: &str) -> bool {
     matches!(
         upper.as_str(),
         "" | "WD" | "AN" | "BG" | "S-1-1-0" | "S-1-5-7" | "S-1-5-32-546"
-    ) || !upper
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    ) || !upper.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 /// Builds a restrictive Windows SDDL string for the host Named Pipe DACL.
@@ -1369,16 +1358,16 @@ mod unix_ipc {
                         Ok((stream, _)) => {
                             let handler = handler.clone();
                             let allowed_provider = options.allowed_uid_provider.clone();
-                            let _ = thread::Builder::new()
-                                .name("host-ipc-conn".into())
-                                .spawn(move || {
+                            let _ = thread::Builder::new().name("host-ipc-conn".into()).spawn(
+                                move || {
                                     handle_connection(
                                         stream,
                                         server_uid,
                                         allowed_provider.as_deref(),
                                         handler.as_ref(),
                                     );
-                                });
+                                },
+                            );
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(25));
@@ -1417,10 +1406,8 @@ mod unix_ipc {
         };
         let extra_uid = allowed_uid_provider.and_then(|provider| provider());
         if !peer_uid_allowed(peer_uid, server_uid, extra_uid) {
-            let resp = ServiceResponse::err(
-                format!("Unauthorized IPC client uid {peer_uid}"),
-                None,
-            );
+            let resp =
+                ServiceResponse::err(format!("Unauthorized IPC client uid {peer_uid}"), None);
             if let Ok(bytes) = encode_json_line(&resp) {
                 let _ = stream.write_all(&bytes);
                 let _ = stream.flush();
@@ -1494,9 +1481,7 @@ mod unix_ipc {
         let server_uid = query_peer_uid(&stream)?;
         let client_uid = current_effective_uid();
         if !server_uid_trusted(server_uid, client_uid) {
-            bail!(
-                "Refusing untrusted host IPC server uid {server_uid} (client uid {client_uid})"
-            );
+            bail!("Refusing untrusted host IPC server uid {server_uid} (client uid {client_uid})");
         }
 
         stream.write_all(payload).context("write IPC request")?;
@@ -1527,9 +1512,9 @@ mod windows_ipc {
     use windows::{
         Win32::{
             Foundation::{
-                CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA,
-                ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE,
-                HLOCAL, INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
+                CloseHandle, ERROR_BROKEN_PIPE, ERROR_IO_PENDING, ERROR_MORE_DATA, ERROR_PIPE_BUSY,
+                ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HLOCAL,
+                INVALID_HANDLE_VALUE, LocalFree, WAIT_OBJECT_0, WAIT_TIMEOUT,
             },
             Security::{
                 Authorization::{
@@ -1540,16 +1525,15 @@ mod windows_ipc {
                 TOKEN_USER, TokenUser,
             },
             Storage::FileSystem::{
-                CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-                FILE_SHARE_NONE, FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile,
-                WriteFile,
+                CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_NONE,
+                FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
             },
             System::{
                 IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
                 Pipes::{
-                    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe,
-                    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
-                    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, WaitNamedPipeW,
+                    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
+                    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES,
+                    PIPE_WAIT, WaitNamedPipeW,
                 },
                 Threading::{
                     CreateEventW, GetCurrentProcess, OpenProcessToken, ResetEvent,
@@ -1692,8 +1676,14 @@ mod windows_ipc {
                 ..Default::default()
             };
             let mut written = 0u32;
-            let write_res =
-                unsafe { WriteFile(handle, Some(&data[offset..]), Some(&mut written), Some(&mut overlapped)) };
+            let write_res = unsafe {
+                WriteFile(
+                    handle,
+                    Some(&data[offset..]),
+                    Some(&mut written),
+                    Some(&mut overlapped),
+                )
+            };
             match write_res {
                 Ok(()) => {
                     offset += written as usize;
@@ -1739,8 +1729,14 @@ mod windows_ipc {
                 ..Default::default()
             };
             let mut read = 0u32;
-            let read_res =
-                unsafe { ReadFile(handle, Some(&mut chunk), Some(&mut read), Some(&mut overlapped)) };
+            let read_res = unsafe {
+                ReadFile(
+                    handle,
+                    Some(&mut chunk),
+                    Some(&mut read),
+                    Some(&mut overlapped),
+                )
+            };
             let got = match read_res {
                 Ok(()) => read as usize,
                 Err(err) if err.code() == ERROR_MORE_DATA.to_hresult() => read as usize,
@@ -1753,8 +1749,9 @@ mod windows_ipc {
                         bail!("Timed out waiting for named pipe read");
                     }
                     let mut transferred = 0u32;
-                    match unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, false) }
-                    {
+                    match unsafe {
+                        GetOverlappedResult(handle, &overlapped, &mut transferred, false)
+                    } {
                         Ok(()) => transferred as usize,
                         Err(err) if err.code() == ERROR_MORE_DATA.to_hresult() => {
                             transferred as usize
@@ -1838,7 +1835,12 @@ mod windows_ipc {
                             if wait == WAIT_OBJECT_0 {
                                 let mut transferred = 0u32;
                                 break unsafe {
-                                    GetOverlappedResult(pipe.0, &overlapped, &mut transferred, false)
+                                    GetOverlappedResult(
+                                        pipe.0,
+                                        &overlapped,
+                                        &mut transferred,
+                                        false,
+                                    )
                                 }
                                 .is_ok();
                             }
@@ -1852,16 +1854,17 @@ mod windows_ipc {
 
                     if connected {
                         let handler = handler.clone();
-                        let _ = thread::Builder::new()
-                            .name("host-ipc-conn".into())
-                            .spawn(move || {
-                                let pipe = pipe;
-                                handle_pipe_connection(pipe.raw(), handler.as_ref());
-                                unsafe {
-                                    let _ = FlushFileBuffers(pipe.raw());
-                                    let _ = DisconnectNamedPipe(pipe.raw());
-                                }
-                            });
+                        let _ =
+                            thread::Builder::new()
+                                .name("host-ipc-conn".into())
+                                .spawn(move || {
+                                    let pipe = pipe;
+                                    handle_pipe_connection(pipe.raw(), handler.as_ref());
+                                    unsafe {
+                                        let _ = FlushFileBuffers(pipe.raw());
+                                        let _ = DisconnectNamedPipe(pipe.raw());
+                                    }
+                                });
                     }
                 }
             })
@@ -1921,8 +1924,9 @@ mod windows_ipc {
                     let _ = unsafe { WaitNamedPipeW(PCWSTR(pipe_name_w.as_ptr()), wait_ms) };
                 }
                 Err(err) => {
-                    return Err(err)
-                        .with_context(|| format!("Could not connect to host IPC pipe {pipe_name}"));
+                    return Err(err).with_context(|| {
+                        format!("Could not connect to host IPC pipe {pipe_name}")
+                    });
                 }
             }
         };
@@ -1936,9 +1940,9 @@ mod windows_ipc {
 
 #[cfg(test)]
 mod tests {
-    use std::{io::BufReader, path::PathBuf};
     #[cfg(unix)]
     use std::io::Write;
+    use std::{io::BufReader, path::PathBuf};
     #[cfg(any(unix, windows))]
     use std::{
         sync::{
@@ -1952,9 +1956,9 @@ mod tests {
         APPROVAL_DENIED_REASON, APPROVAL_TIMEOUT_REASON, APPROVAL_VIEW_ONLY_REASON,
         DEFAULT_LINUX_SYSTEM_IPC_SOCKET, DEFAULT_MACOS_DAEMON_IPC_SOCKET, DEFAULT_WINDOWS_IPC_PIPE,
         IpcEndpoint, PROTOCOL_VERSION, PendingApprovalRegistry, ServiceConfig, ServiceRequest,
-        ServiceRequestEnvelope, build_windows_pipe_sddl, decode_request_line,
-        decode_response_line, encode_json_line, peer_uid_allowed, read_bounded_line,
-        resolve_user_ipc_endpoint_from, server_uid_trusted,
+        ServiceRequestEnvelope, build_windows_pipe_sddl, decode_request_line, decode_response_line,
+        encode_json_line, peer_uid_allowed, read_bounded_line, resolve_user_ipc_endpoint_from,
+        server_uid_trusted,
     };
     #[cfg(any(unix, windows))]
     use super::{
@@ -2002,8 +2006,8 @@ mod tests {
         assert_eq!(snap.viewer_count, 2);
 
         // Unsupported future major version is rejected cleanly.
-        let err = decode_request_line(r#"{"version":99,"request":{"type":"get_snapshot"}}"#)
-            .unwrap_err();
+        let err =
+            decode_request_line(r#"{"version":99,"request":{"type":"get_snapshot"}}"#).unwrap_err();
         assert!(err.to_string().contains("Unsupported IPC protocol version"));
 
         // Malformed JSON and empty lines are rejected.
@@ -2114,7 +2118,10 @@ mod tests {
                         ServiceRequest::SetControlMode { mode } => mode.clone(),
                         _ => "collaborative".to_owned(),
                     },
-                    privacy_screen: matches!(req, ServiceRequest::SetPrivacyScreen { enabled: true }),
+                    privacy_screen: matches!(
+                        req,
+                        ServiceRequest::SetPrivacyScreen { enabled: true }
+                    ),
                     viewer_count: 1,
                     peer_addresses: vec!["127.0.0.1:50000".to_owned()],
                     peers: vec![PeerSessionInfo {
@@ -2216,7 +2223,10 @@ mod tests {
                         ServiceRequest::SetControlMode { mode } => mode.clone(),
                         _ => "collaborative".to_owned(),
                     },
-                    privacy_screen: matches!(req, ServiceRequest::SetPrivacyScreen { enabled: true }),
+                    privacy_screen: matches!(
+                        req,
+                        ServiceRequest::SetPrivacyScreen { enabled: true }
+                    ),
                     viewer_count: 1,
                     peer_addresses: vec!["127.0.0.1:50000".to_owned()],
                     peers: vec![PeerSessionInfo {
@@ -2237,11 +2247,8 @@ mod tests {
 
         // Duplicate server on same pipe name must fail due to FILE_FLAG_FIRST_PIPE_INSTANCE.
         assert!(
-            HostServiceServer::start(
-                endpoint.clone(),
-                Arc::new(|_| ServiceResponse::ok_empty()),
-            )
-            .is_err()
+            HostServiceServer::start(endpoint.clone(), Arc::new(|_| ServiceResponse::ok_empty()),)
+                .is_err()
         );
 
         let client = HostServiceClient::with_timeouts(

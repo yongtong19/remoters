@@ -1245,7 +1245,10 @@ impl AccountClient {
         if self.base_path.is_empty() {
             format!("/api/v1/host/control/ws?device_id={encoded}")
         } else {
-            format!("{}/api/v1/host/control/ws?device_id={encoded}", self.base_path)
+            format!(
+                "{}/api/v1/host/control/ws?device_id={encoded}",
+                self.base_path
+            )
         }
     }
 
@@ -1387,7 +1390,12 @@ impl AccountClient {
         req: &CreateRegistrationInviteRequest,
     ) -> Result<RegistrationInviteRecord> {
         let response: RegistrationInviteResponse = self
-            .request_json(Method::POST, "/api/v1/admin/invites", Some(token), Some(req))
+            .request_json(
+                Method::POST,
+                "/api/v1/admin/invites",
+                Some(token),
+                Some(req),
+            )
             .await?;
         Ok(response.invite)
     }
@@ -1891,10 +1899,9 @@ mod tests {
 
     #[test]
     fn legacy_json_payloads_deserialize_with_defaults() {
-        let legacy_user: AccountUser = serde_json::from_str(
-            r#"{"id":"usr_1","username":"alice","created_at_unix_ms":1000}"#,
-        )
-        .unwrap();
+        let legacy_user: AccountUser =
+            serde_json::from_str(r#"{"id":"usr_1","username":"alice","created_at_unix_ms":1000}"#)
+                .unwrap();
         assert_eq!(legacy_user.role, ROLE_MEMBER);
         assert!(!legacy_user.totp_enabled);
         assert!(!legacy_user.is_admin());

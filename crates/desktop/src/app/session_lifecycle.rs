@@ -470,16 +470,18 @@ impl Desktop {
             } else {
                 session_target_key(target.address, raw_code)
             };
-            let relay_fallback = self.account.runtime.auth_credentials().map(|(server_url, token)| {
-                viewer::RelayFallbackContext {
-                    server_url,
-                    token,
-                    device_id: device.device_id.clone(),
-                    iroh_endpoint_id: device.iroh_endpoint_id.clone(),
-                    iroh_relay_url: device.iroh_relay_url.clone(),
-                    iroh_direct_addrs: device.iroh_direct_addrs.clone(),
-                }
-            });
+            let relay_fallback =
+                self.account
+                    .runtime
+                    .auth_credentials()
+                    .map(|(server_url, token)| viewer::RelayFallbackContext {
+                        server_url,
+                        token,
+                        device_id: device.device_id.clone(),
+                        iroh_endpoint_id: device.iroh_endpoint_id.clone(),
+                        iroh_relay_url: device.iroh_relay_url.clone(),
+                        iroh_direct_addrs: device.iroh_direct_addrs.clone(),
+                    });
             self.open_or_focus_session_with_relay(
                 title,
                 target_key,
@@ -806,7 +808,9 @@ impl Desktop {
             };
         for local in self.local_approvals.pending_requests() {
             if !local.is_expired_at(now_ms)
-                && !list.iter().any(|existing| existing.request_id == local.request_id)
+                && !list
+                    .iter()
+                    .any(|existing| existing.request_id == local.request_id)
             {
                 list.push(local);
             }
@@ -818,7 +822,9 @@ impl Desktop {
         !self.pending_approvals().is_empty()
     }
 
-    pub(crate) fn active_pending_approval(&self) -> Option<crate::host_service::PendingApprovalRequest> {
+    pub(crate) fn active_pending_approval(
+        &self,
+    ) -> Option<crate::host_service::PendingApprovalRequest> {
         self.pending_approvals().into_iter().next()
     }
 
@@ -988,7 +994,9 @@ impl Desktop {
     fn spawn_service_ipc_command(
         &mut self,
         cx: &mut Context<Self>,
-        op: impl FnOnce(HostServiceClient) -> (Option<HostServiceSnapshot>, Option<(String, bool)>, bool)
+        op: impl FnOnce(
+            HostServiceClient,
+        ) -> (Option<HostServiceSnapshot>, Option<(String, bool)>, bool)
         + Send
         + 'static,
     ) {
@@ -1136,9 +1144,11 @@ impl Desktop {
     }
 
     pub(crate) fn send_service_privacy_screen(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.spawn_service_ipc_command(cx, move |client| match client.set_privacy_screen(enabled) {
-            Ok(snapshot) => (Some(snapshot), None, false),
-            Err(err) => (None, Some((format!("{err:#}"), true)), true),
+        self.spawn_service_ipc_command(cx, move |client| {
+            match client.set_privacy_screen(enabled) {
+                Ok(snapshot) => (Some(snapshot), None, false),
+                Err(err) => (None, Some((format!("{err:#}"), true)), true),
+            }
         });
     }
 
@@ -1162,11 +1172,9 @@ impl Desktop {
             return;
         }
         let disconnected_msg = i18n::tr().peer_disconnected.to_owned();
-        self.spawn_service_ipc_command(cx, move |client| {
-            match client.disconnect_peer(address) {
-                Ok(snapshot) => (Some(snapshot), Some((disconnected_msg, false)), false),
-                Err(err) => (None, Some((format!("{err:#}"), true)), true),
-            }
+        self.spawn_service_ipc_command(cx, move |client| match client.disconnect_peer(address) {
+            Ok(snapshot) => (Some(snapshot), Some((disconnected_msg, false)), false),
+            Err(err) => (None, Some((format!("{err:#}"), true)), true),
         });
     }
 
@@ -1242,7 +1250,8 @@ impl Desktop {
     pub(crate) fn share(&mut self, cx: &mut Context<Self>) {
         if self.service_ipc.is_none()
             && self.service_status.is_running()
-            && let Some((client, snapshot)) = probe_ipc_service(self.preferred_ipc_endpoint.as_ref())
+            && let Some((client, snapshot)) =
+                probe_ipc_service(self.preferred_ipc_endpoint.as_ref())
         {
             self.service_ipc = Some(ServiceIpcState { client, snapshot });
             self.sync_account_sharing();
@@ -1257,9 +1266,11 @@ impl Desktop {
                 }
             };
             self.status = None;
-            self.spawn_service_ipc_command(cx, move |client| match client.start_share(Some(config)) {
-                Ok(snapshot) => (Some(snapshot), None, false),
-                Err(err) => (None, Some((format!("{err:#}"), true)), true),
+            self.spawn_service_ipc_command(cx, move |client| {
+                match client.start_share(Some(config)) {
+                    Ok(snapshot) => (Some(snapshot), None, false),
+                    Err(err) => (None, Some((format!("{err:#}"), true)), true),
+                }
             });
             return;
         }
@@ -1376,8 +1387,9 @@ impl Desktop {
             };
             let (sender, events) = channel();
             let host_wake = self.wake.clone();
-            let initial_iroh =
-                crate::account::iroh_host_config_from_relay_info(&self.account.runtime.relay_info());
+            let initial_iroh = crate::account::iroh_host_config_from_relay_info(
+                &self.account.runtime.relay_info(),
+            );
             let host = sharing::Host::start_with_iroh(
                 SocketAddrV4::new(address, port),
                 view_only,
@@ -2086,7 +2098,8 @@ impl Desktop {
                                     }
                                 }
                             };
-                            tab.viewer.transfer_notice = Some((message, true, false, Instant::now()));
+                            tab.viewer.transfer_notice =
+                                Some((message, true, false, Instant::now()));
                         }
                         if is_active {
                             changed = true;
@@ -2801,10 +2814,8 @@ mod tests {
             sharing::HostControlMode,
         };
 
-        let sock_path = std::env::temp_dir().join(format!(
-            "remoters-gui-ipc-test-{}.sock",
-            std::process::id()
-        ));
+        let sock_path =
+            std::env::temp_dir().join(format!("remoters-gui-ipc-test-{}.sock", std::process::id()));
         let _ = std::fs::remove_file(&sock_path);
         let endpoint = IpcEndpoint::UnixSocket(sock_path.clone());
 

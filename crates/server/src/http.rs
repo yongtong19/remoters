@@ -139,7 +139,9 @@ impl AccountServer {
             Some(relay_bind) => Some(
                 RelayServer::bind(relay_bind, config.public_host.clone())
                     .await
-                    .with_context(|| format!("Could not bind embedded iroh-relay on {relay_bind}."))?,
+                    .with_context(|| {
+                        format!("Could not bind embedded iroh-relay on {relay_bind}.")
+                    })?,
             ),
             None => None,
         };
@@ -321,8 +323,8 @@ async fn handle_request(
         _ => {}
     }
 
-    let response = dispatch_api_request(&method, &path, query, &parts.headers, body, &peer_ip, state)
-        .await;
+    let response =
+        dispatch_api_request(&method, &path, query, &parts.headers, body, &peer_ip, state).await;
     with_cors(response)
 }
 
@@ -599,10 +601,23 @@ async fn dispatch_api_request(
 
         // Parameterized sub-routes
         (_, p) if p.starts_with("/api/v1/auth/sessions/") => {
-            handle_auth_session_subroute(method, &p["/api/v1/auth/sessions/".len()..], headers, peer_ip, state).await
+            handle_auth_session_subroute(
+                method,
+                &p["/api/v1/auth/sessions/".len()..],
+                headers,
+                peer_ip,
+                state,
+            )
+            .await
         }
         (_, p) if p.starts_with("/api/v1/admin/invites/") => {
-            handle_admin_invite_subroute(method, &p["/api/v1/admin/invites/".len()..], headers, state).await
+            handle_admin_invite_subroute(
+                method,
+                &p["/api/v1/admin/invites/".len()..],
+                headers,
+                state,
+            )
+            .await
         }
         (_, p) if p.starts_with("/api/v1/guest/") => {
             handle_guest_public_subroute(method, &p["/api/v1/guest/".len()..], peer_ip, state).await
@@ -915,7 +930,10 @@ async fn handle_device_subroute(
                 return error_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.");
             }
             let Some(grantee_user_id) = decode_path_segment(encoded_grantee) else {
-                return error_response(StatusCode::BAD_REQUEST, "Invalid grantee user ID encoding.");
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "Invalid grantee user ID encoding.",
+                );
             };
             let token = match bearer_token(headers) {
                 Ok(t) => t,
@@ -1173,7 +1191,10 @@ async fn handle_device_wol(
             Err(err) => last_error = Some(err),
         }
 
-        if let Some(delegate) = state.control_hub.find_wol_delegate(&user.id, device_id, None) {
+        if let Some(delegate) = state
+            .control_hub
+            .find_wol_delegate(&user.id, device_id, None)
+        {
             let cmd = ServerToHostCommand::SendWol {
                 mac_address: mac_formatted.clone(),
                 broadcast_addr: payload.broadcast_addr.clone(),
@@ -2147,10 +2168,7 @@ fn parse_query_param(query: Option<&str>, key: &str) -> Option<String> {
     None
 }
 
-fn extract_guest_token<'a>(
-    body_token: Option<&'a str>,
-    headers: &'a HeaderMap,
-) -> Option<&'a str> {
+fn extract_guest_token<'a>(body_token: Option<&'a str>, headers: &'a HeaderMap) -> Option<&'a str> {
     body_token
         .map(str::trim)
         .filter(|s| !s.is_empty())

@@ -563,7 +563,10 @@ async fn webrtc_offer_proxy_requires_auth_and_rejects_public_ips_and_invalid_add
     let public_body = r#"{"address":"8.8.8.8:47821","code":"abc","sdp":"v=0\r\n"}"#;
     let (status, _, _) =
         raw_http_request(addr, "POST", "/api/v1/webrtc/offer", Some(public_body)).await;
-    assert_eq!(status, 401, "anonymous WebRTC proxy request must return 401");
+    assert_eq!(
+        status, 401,
+        "anonymous WebRTC proxy request must return 401"
+    );
 
     let session = client
         .register("ssrf_tester", "password-1234", None)

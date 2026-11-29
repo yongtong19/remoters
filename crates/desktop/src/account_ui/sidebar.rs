@@ -128,8 +128,9 @@ impl Desktop {
                     .into_any_element()
             } else {
                 let (owned, shared) = partition_owned_and_shared_devices(&self.account.devices);
-                let mut rows: Vec<AnyElement> =
-                    Vec::with_capacity(self.account.devices.len() + usize::from(!shared.is_empty()));
+                let mut rows: Vec<AnyElement> = Vec::with_capacity(
+                    self.account.devices.len() + usize::from(!shared.is_empty()),
+                );
                 let mut row_idx = 0usize;
                 for device in owned {
                     rows.push(self.account_device_row(row_idx, device, p, cx));

@@ -140,9 +140,9 @@ impl WebRtcOfferSubmitter {
                     tx.send(incoming)
                         .await
                         .map_err(|_| WebRtcOfferError::unavailable("Host is no longer sharing."))?;
-                    reply_rx
-                        .await
-                        .map_err(|_| WebRtcOfferError::unavailable("Host closed before replying."))?
+                    reply_rx.await.map_err(|_| {
+                        WebRtcOfferError::unavailable("Host closed before replying.")
+                    })?
                 })
                 .await
                 {
@@ -1685,10 +1685,7 @@ impl ActiveBroadcast {
             let Some(peer) = self.peers.get_mut(peer_id) else {
                 continue;
             };
-            let transport_snap = peer
-                .transport_stats
-                .as_ref()
-                .and_then(|rx| *rx.borrow());
+            let transport_snap = peer.transport_stats.as_ref().and_then(|rx| *rx.borrow());
             if let Some(snapshot) = transport_snap {
                 if snapshot.stats.rtt > max_rtt {
                     max_rtt = snapshot.stats.rtt;
@@ -1731,9 +1728,7 @@ impl ActiveBroadcast {
                     "webrtc"
                 },
                 rtt_ms: snap.stats.rtt.as_secs_f64() * 1000.0,
-                min_rtt_ms: snap
-                    .min_rtt
-                    .map_or(0.0, |d| d.as_secs_f64() * 1000.0),
+                min_rtt_ms: snap.min_rtt.map_or(0.0, |d| d.as_secs_f64() * 1000.0),
                 lost_packets: snap.stats.lost_packets,
                 congestion_events: snap.congestion_events,
                 datagram_backlog_bytes: snap.datagram_backlog_bytes,
@@ -1803,7 +1798,8 @@ impl ActiveBroadcast {
         let input_tx = self.peer_events_tx.clone();
         let transport_drops = Arc::new(AtomicU64::new(0));
         let video_drops = transport_drops.clone();
-        let (aux, transport_stats, transport_abr, video_task, input_task, mic_task) = match session {
+        let (aux, transport_stats, transport_abr, video_task, input_task, mic_task) = match session
+        {
             PeerSession::Quic(session) => {
                 let aux = PeerAux::Quic(session.aux_sender());
                 if let Some(update) = self.media().cursor_watcher.latest_cursor() {
@@ -1917,7 +1913,14 @@ impl ActiveBroadcast {
                     };
                     let _ = input_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
                 });
-                (aux, Some(stats_rx), transport_abr, video_task, input_task, mic_task)
+                (
+                    aux,
+                    Some(stats_rx),
+                    transport_abr,
+                    video_task,
+                    input_task,
+                    mic_task,
+                )
             }
             PeerSession::WebRtc(session) => {
                 let aux = PeerAux::WebRtc(session.aux_sender());
@@ -2056,9 +2059,7 @@ impl ActiveBroadcast {
                 return;
             }
             DisplaySwitchPlan::NotFound => {
-                eprintln!(
-                    "Ignoring display switch request to unknown display '{requested_id}'."
-                );
+                eprintln!("Ignoring display switch request to unknown display '{requested_id}'.");
                 self.broadcast_host_displays();
                 return;
             }
@@ -2125,9 +2126,7 @@ impl ActiveBroadcast {
                 let new_encoder = match new_encoder {
                     Ok(encoder) => encoder,
                     Err(error) => {
-                        eprintln!(
-                            "Could not restart encoder on display {monitor_id}: {error:#}"
-                        );
+                        eprintln!("Could not restart encoder on display {monitor_id}: {error:#}");
                         self.broadcast_host_displays();
                         return;
                     }
@@ -3113,7 +3112,13 @@ pub(crate) fn allows_display_switch(
     peer_id: u64,
     peer_can_control: bool,
 ) -> bool {
-    allows_peer_input(host_view_only, mode, controller_id, peer_id, peer_can_control)
+    allows_peer_input(
+        host_view_only,
+        mode,
+        controller_id,
+        peer_id,
+        peer_can_control,
+    )
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -4036,8 +4041,7 @@ mod tests {
 
         let host_view_only = Arc::new(AtomicBool::new(false));
         let mode = Arc::new(AtomicU8::new(HostControlMode::Collaborative as u8));
-        let collab =
-            super::MicAccessState::new(host_view_only.clone(), mode.clone(), Some(1));
+        let collab = super::MicAccessState::new(host_view_only.clone(), mode.clone(), Some(1));
         assert!(collab.allows(1, true));
         assert!(collab.allows(2, true));
         assert!(!collab.allows(2, false));

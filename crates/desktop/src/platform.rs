@@ -30,6 +30,9 @@ pub mod macos_cg_input;
 mod macos_mouse;
 #[cfg(target_os = "macos")]
 pub use macos_mouse::install_drag_handlers;
+#[cfg(any(target_os = "linux", test))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub mod linux_video_layer;
 #[cfg(target_os = "macos")]
 pub mod macos_power;
 #[cfg(any(target_os = "macos", test))]
@@ -37,9 +40,6 @@ pub mod macos_video_layer;
 #[cfg(any(target_os = "windows", test))]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub mod windows_video_layer;
-#[cfg(any(target_os = "linux", test))]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub mod linux_video_layer;
 
 #[derive(Debug, Eq, PartialEq)]
 enum InputInitOutcome<E, C> {

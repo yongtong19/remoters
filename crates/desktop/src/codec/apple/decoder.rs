@@ -468,7 +468,12 @@ impl DecodeSession {
         Ok(drained)
     }
 
-    fn decode_block(&self, block: Owned, length: usize, timestamp: u64) -> Result<Option<VideoFrame>> {
+    fn decode_block(
+        &self,
+        block: Owned,
+        length: usize,
+        timestamp: u64,
+    ) -> Result<Option<VideoFrame>> {
         self.submit_async(block, length, timestamp)?;
         self.wait_for_asynchronous_frames()?;
         self.try_recv_decoded()

@@ -407,8 +407,8 @@ impl MicFrame {
 
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
-        let sample_count = u16::try_from(self.pcm.len())
-            .context("Mic frame sample count exceeds wire limit.")?;
+        let sample_count =
+            u16::try_from(self.pcm.len()).context("Mic frame sample count exceeds wire limit.")?;
         let mut out = Vec::with_capacity(MIC_FRAME_HEADER_BYTES + self.pcm.len() * 2);
         out.extend_from_slice(&self.sequence.to_be_bytes());
         out.extend_from_slice(&self.timestamp_ms.to_be_bytes());

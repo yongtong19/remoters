@@ -102,12 +102,7 @@ impl SampleRing {
         if self.len == 0 {
             return 0.0;
         }
-        self.samples[..self.len]
-            .iter()
-            .copied()
-            .max()
-            .unwrap_or(0) as f64
-            / 1000.0
+        self.samples[..self.len].iter().copied().max().unwrap_or(0) as f64 / 1000.0
     }
 
     fn jitter_ms(&self) -> f64 {
@@ -437,8 +432,7 @@ impl LiveViewerMetrics {
                 window.published.present_interval_max_ms = window.present_interval_ring.max_ms();
             }
             window.published.present_stutters = self.present_stutters.load(Ordering::Relaxed);
-            window.published.present_queue_depth =
-                self.present_queue_depth.load(Ordering::Relaxed);
+            window.published.present_queue_depth = self.present_queue_depth.load(Ordering::Relaxed);
             window.published.jitter_buffer_target_frames =
                 self.jitter_buffer_target_frames.load(Ordering::Relaxed);
 

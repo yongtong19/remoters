@@ -1119,9 +1119,9 @@ mod tests {
 
     use super::{
         PORTAL_DBUS_STEP_TIMEOUT, PORTAL_INTERACTIVE_START_TIMEOUT, PORTAL_RESTART_COOLDOWN,
-        PORTAL_RESTORE_START_TIMEOUT, PortalCursorPreference, PortalInputCommand, PortalOpenFailure,
-        PortalScrollAxis, coalesce_command, portal_start_timeout, select_cursor_preference,
-        should_attempt_portal_restart, vk_to_evdev,
+        PORTAL_RESTORE_START_TIMEOUT, PortalCursorPreference, PortalInputCommand,
+        PortalOpenFailure, PortalScrollAxis, coalesce_command, portal_start_timeout,
+        select_cursor_preference, should_attempt_portal_restart, vk_to_evdev,
     };
 
     #[test]
@@ -1291,7 +1291,10 @@ mod tests {
 
         assert!(PORTAL_DBUS_STEP_TIMEOUT < PORTAL_RESTORE_START_TIMEOUT);
         assert_eq!(portal_start_timeout(true), PORTAL_RESTORE_START_TIMEOUT);
-        assert_eq!(portal_start_timeout(false), PORTAL_INTERACTIVE_START_TIMEOUT);
+        assert_eq!(
+            portal_start_timeout(false),
+            PORTAL_INTERACTIVE_START_TIMEOUT
+        );
 
         assert!(should_attempt_portal_restart(
             PortalOpenFailure::TimedOut,

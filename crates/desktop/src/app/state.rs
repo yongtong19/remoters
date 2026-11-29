@@ -616,9 +616,7 @@ impl Desktop {
                         && (desktop.is_sharing_active() || desktop.has_pending_approvals())
                     {
                         2
-                    } else if desktop.active_tab == ActiveTab::Home
-                        && desktop.role == Role::Share
-                    {
+                    } else if desktop.active_tab == ActiveTab::Home && desktop.role == Role::Share {
                         4
                     } else {
                         8
@@ -980,11 +978,7 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(crate) fn set_host_control_mode(
-        &mut self,
-        mode: HostControlMode,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_host_control_mode(&mut self, mode: HostControlMode, cx: &mut Context<Self>) {
         self.host_control_mode = mode;
         if self.service_ipc.is_some() {
             self.send_service_control_mode(mode, cx);
@@ -1589,7 +1583,10 @@ mod tests {
         };
         assert!(!resolve_effective_sharing_active(true, Some(&snap)));
         assert_eq!(resolve_tray_sharing_state(Some(3), Some(&snap)), (false, 0));
-        assert_eq!(resolve_service_display_endpoint(&snap), "192.168.1.50:47821");
+        assert_eq!(
+            resolve_service_display_endpoint(&snap),
+            "192.168.1.50:47821"
+        );
 
         snap.sharing = true;
         snap.viewer_count = 2;
@@ -1621,11 +1618,11 @@ mod tests {
 
     #[test]
     fn desktop_host_control_handler_supports_in_process_approvals_and_timeout() {
-        use std::sync::{Arc, Mutex};
         use crate::{
             account::{HostCommandOutcome, HostControlHandler, LocalSharingSnapshot},
             host_service::{APPROVAL_TIMEOUT_REASON, PendingApprovalRegistry},
         };
+        use std::sync::{Arc, Mutex};
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_time()

@@ -23,7 +23,9 @@ use tokio::{
 };
 
 use super::{
-    aux_stream::{AuxSender, accept_aux_loop, audio_send_loop, cursor_send_loop, recv_optional_aux},
+    aux_stream::{
+        AuxSender, accept_aux_loop, audio_send_loop, cursor_send_loop, recv_optional_aux,
+    },
     aux_types::{
         AudioFrame, AudioSendQueue, ClipboardData, CursorUpdate, HOST_MIC_QUEUE_CAPACITY,
         MicFrameQueue, MicFrameReceiver, ReceivedFile, SessionAuxiliary,
@@ -189,9 +191,14 @@ impl SessionHost {
                             SocketAddr::V4(v4) if v4.ip().is_unspecified() => {
                                 SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, v4.port()))
                             }
-                            SocketAddr::V6(v6) if v6.ip().is_unspecified() => SocketAddr::V6(
-                                std::net::SocketAddrV6::new(std::net::Ipv6Addr::LOCALHOST, v6.port(), 0, 0),
-                            ),
+                            SocketAddr::V6(v6) if v6.ip().is_unspecified() => {
+                                SocketAddr::V6(std::net::SocketAddrV6::new(
+                                    std::net::Ipv6Addr::LOCALHOST,
+                                    v6.port(),
+                                    0,
+                                    0,
+                                ))
+                            }
                             other => other,
                         };
                         if !addrs.contains(&dialable) {
@@ -600,8 +607,7 @@ impl PendingHostSession {
         let (aux_tx, aux_rx) = mpsc::channel(64);
         let (cursor_tx, cursor_rx) = watch::channel(None);
         let audio_queue = AudioSendQueue::new();
-        let mic_queue =
-            (!effective_view_only).then(|| MicFrameQueue::new(HOST_MIC_QUEUE_CAPACITY));
+        let mic_queue = (!effective_view_only).then(|| MicFrameQueue::new(HOST_MIC_QUEUE_CAPACITY));
         let worker = tokio::spawn(read_input(
             self.connection.clone(),
             control,

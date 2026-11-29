@@ -652,7 +652,10 @@ impl DebugRegistry {
         let mut drop_detail = None;
         {
             let mut host = self.host.lock().unwrap_or_else(|e| e.into_inner());
-            let record_encode_metrics = host.encoder.as_ref().is_none_or(|e| e.encoder_backend != "nvenc");
+            let record_encode_metrics = host
+                .encoder
+                .as_ref()
+                .is_none_or(|e| e.encoder_backend != "nvenc");
             if record_encode_metrics {
                 host.frames_total = host.frames_total.saturating_add(1);
                 host.window_frames = host.window_frames.saturating_add(1);
@@ -666,9 +669,8 @@ impl DebugRegistry {
                 host.prune_keyframes(now);
             }
             if dropped_peers > 0 {
-                host.fanout_drops_total = host
-                    .fanout_drops_total
-                    .saturating_add(dropped_peers as u64);
+                host.fanout_drops_total =
+                    host.fanout_drops_total.saturating_add(dropped_peers as u64);
                 drop_detail = Some(format!(
                     "dropped_peers={dropped_peers} kf={is_keyframe} frame_kb={:.1}",
                     bytes as f64 / 1024.0
@@ -764,7 +766,11 @@ impl DebugRegistry {
 
     fn viewer_stats_json(&self) -> Vec<u8> {
         let now = Instant::now();
-        let mut snap = self.viewer.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let mut snap = self
+            .viewer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         snap.uptime_ms = self.uptime_ms(now);
         serde_json::to_vec(&snap).unwrap_or_else(|_| b"{}".to_vec())
     }
@@ -992,10 +998,8 @@ mod tests {
 
     #[test]
     fn debug_registry_writes_and_rotates_log_file() {
-        let temp_dir = std::env::temp_dir().join(format!(
-            "remoters-debug-test-{}",
-            std::process::id()
-        ));
+        let temp_dir =
+            std::env::temp_dir().join(format!("remoters-debug-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&temp_dir);
         let log_path = temp_dir.join("host.log");
 

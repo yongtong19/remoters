@@ -232,7 +232,10 @@ mod tests {
 
         let path = viewer.transport_path();
         assert!(path.is_iroh(), "expected iroh path, got {path:?}");
-        assert!(path.is_relayed(), "expected relayed iroh path, got {path:?}");
+        assert!(
+            path.is_relayed(),
+            "expected relayed iroh path, got {path:?}"
+        );
         assert_eq!(viewer.format(), format);
         assert!(viewer.can_control());
 
@@ -290,7 +293,10 @@ mod tests {
 
         // 4. Verify embedded iroh-relay actively forwarded packets.
         let stats = relay.stats().await;
-        assert!(stats.accepts >= 2, "expected both peers to connect to relay: {stats:?}");
+        assert!(
+            stats.accepts >= 2,
+            "expected both peers to connect to relay: {stats:?}"
+        );
         assert!(stats.bytes_sent > 0 && stats.bytes_recv > 0);
 
         viewer.disconnect().await;
@@ -424,7 +430,10 @@ mod tests {
         let host_task = tokio::spawn(async move {
             let pending = iroh_host.accept_pending().await.unwrap();
             // Enforce per-session view_only override (e.g. for a shared/guest viewer)
-            pending.start_with_options(format, Some(true), None).await.unwrap()
+            pending
+                .start_with_options(format, Some(true), None)
+                .await
+                .unwrap()
         });
 
         let viewer = ViewerSession::connect_with_iroh_fallback(
@@ -436,7 +445,10 @@ mod tests {
         .await
         .unwrap();
         let _host_session = host_task.await.unwrap();
-        assert!(!viewer.can_control(), "per-session view_only override must be enforced");
+        assert!(
+            !viewer.can_control(),
+            "per-session view_only override must be enforced"
+        );
         assert!(viewer.transport_path().is_iroh());
 
         viewer.disconnect().await;

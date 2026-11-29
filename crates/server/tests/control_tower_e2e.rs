@@ -39,7 +39,9 @@ async fn http_json(
             "{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{p}",
             p.len()
         ),
-        None => format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n"),
+        None => {
+            format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\n{auth}Connection: close\r\n\r\n")
+        }
     };
     stream.write_all(req.as_bytes()).await.unwrap();
 
@@ -106,7 +108,10 @@ async fn connect_host_ws(
     (WsReader::new(read_half, false), write_half)
 }
 
-async fn spawn_mock_webrtc_host(expected_code: &'static str, expect_view_only: Option<bool>) -> (u16, tokio::task::JoinHandle<()>) {
+async fn spawn_mock_webrtc_host(
+    expected_code: &'static str,
+    expect_view_only: Option<bool>,
+) -> (u16, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let sig_port = listener.local_addr().unwrap().port();
     assert!(sig_port > 1);
@@ -240,9 +245,13 @@ async fn host_ws_control_channel_commands_and_audit_log() {
             ..Default::default()
         }),
     };
-    write_ws_text(&mut ws_writer, &serde_json::to_string(&hello).unwrap(), true)
-        .await
-        .unwrap();
+    write_ws_text(
+        &mut ws_writer,
+        &serde_json::to_string(&hello).unwrap(),
+        true,
+    )
+    .await
+    .unwrap();
 
     // Spawn a mock host responder loop handling 2 remote commands.
     let host_loop = tokio::spawn(async move {
@@ -297,9 +306,13 @@ async fn host_ws_control_channel_commands_and_audit_log() {
                 }
                 other => panic!("unexpected command: {other:?}"),
             };
-            write_ws_text(&mut ws_writer, &serde_json::to_string(&reply).unwrap(), true)
-                .await
-                .unwrap();
+            write_ws_text(
+                &mut ws_writer,
+                &serde_json::to_string(&reply).unwrap(),
+                true,
+            )
+            .await
+            .unwrap();
         }
         let _ = write_ws_close(&mut ws_writer, 1000, "done", true).await;
     });
@@ -364,7 +377,10 @@ async fn host_ws_control_channel_commands_and_audit_log() {
             Some(&bad_cmd),
         )
         .await;
-        assert_eq!(status, 400, "internal/wol command must be rejected on /commands: {bad_cmd}");
+        assert_eq!(
+            status, 400,
+            "internal/wol command must be rejected on /commands: {bad_cmd}"
+        );
     }
 
     // IDOR: Bob must be rejected when sending a command to Alice's device.
@@ -513,9 +529,13 @@ async fn wol_sends_udp_magic_packet_and_supports_peer_host_delegation() {
             message: Some("LAN magic packet dispatched".into()),
             snapshot: None,
         };
-        write_ws_text(&mut ws_writer, &serde_json::to_string(&reply).unwrap(), true)
-            .await
-            .unwrap();
+        write_ws_text(
+            &mut ws_writer,
+            &serde_json::to_string(&reply).unwrap(),
+            true,
+        )
+        .await
+        .unwrap();
         let _ = write_ws_close(&mut ws_writer, 1000, "done", true).await;
     });
 
@@ -753,7 +773,10 @@ async fn guest_invite_lifecycle_atomic_max_uses_view_only_enforcement_and_approv
     let (status, _) = http_json(
         addr,
         "DELETE",
-        &format!("/api/v1/devices/demo-box/guest-invites/{}", created.invite.id),
+        &format!(
+            "/api/v1/devices/demo-box/guest-invites/{}",
+            created.invite.id
+        ),
         Some(&alice.token),
         None,
     )
@@ -840,13 +863,16 @@ async fn device_update_sharing_and_idor_rejection() {
         "PATCH",
         "/api/v1/devices/office-pc",
         Some(&alice.token),
-        Some(&serde_json::to_value(UpdateDeviceRequest {
-            name: Some("Office Workstation".into()),
-            group_name: Some("Engineering".into()),
-            tags: Some(vec!["gpu".into(), "4k".into()]),
-            mac_address: Some("11:22:33:44:55:66".into()),
-            require_approval: Some(false),
-        }).unwrap()),
+        Some(
+            &serde_json::to_value(UpdateDeviceRequest {
+                name: Some("Office Workstation".into()),
+                group_name: Some("Engineering".into()),
+                tags: Some(vec!["gpu".into(), "4k".into()]),
+                mac_address: Some("11:22:33:44:55:66".into()),
+                require_approval: Some(false),
+            })
+            .unwrap(),
+        ),
     )
     .await;
     assert_eq!(status, 200, "PATCH failed: {body}");
@@ -888,7 +914,10 @@ async fn device_update_sharing_and_idor_rejection() {
     let bob_devices = client.list_devices(&bob.token).await.unwrap();
     assert_eq!(bob_devices.len(), 1);
     assert_eq!(bob_devices[0].access_role, "shared");
-    assert_eq!(bob_devices[0].owner_username.as_deref(), Some("alice_share"));
+    assert_eq!(
+        bob_devices[0].owner_username.as_deref(),
+        Some("alice_share")
+    );
     assert!(bob_devices[0].view_only);
     assert!(bob_devices[0].pairing_code.is_none());
 
@@ -1050,7 +1079,14 @@ async fn totp_2fa_sessions_password_change_and_registration_modes() {
     assert!(!member.user.is_admin());
 
     // Non-admin member cannot list/create admin invites -> 403.
-    let (status, _) = http_json(addr, "GET", "/api/v1/admin/invites", Some(&member.token), None).await;
+    let (status, _) = http_json(
+        addr,
+        "GET",
+        "/api/v1/admin/invites",
+        Some(&member.token),
+        None,
+    )
+    .await;
     assert_eq!(status, 403);
 
     // Reusing exhausted single-use invite fails.
@@ -1277,8 +1313,14 @@ async fn relay_info_and_ticket_issuance_notifies_online_host() {
     let info: RelayInfoResponse = serde_json::from_str(&body).unwrap();
     assert!(info.enabled);
     assert_eq!(info.mode, "iroh");
-    assert_eq!(info.iroh_relay_url.as_deref(), Some(expected_relay_url.as_str()));
-    assert_eq!(info.relay_addr.as_deref(), Some(expected_relay_url.as_str()));
+    assert_eq!(
+        info.iroh_relay_url.as_deref(),
+        Some(expected_relay_url.as_str())
+    );
+    assert_eq!(
+        info.relay_addr.as_deref(),
+        Some(expected_relay_url.as_str())
+    );
 
     let alice = client
         .register("alice_relay", "password-1234", None)
@@ -1418,7 +1460,10 @@ async fn relay_info_and_ticket_issuance_notifies_online_host() {
     .await
     .unwrap();
     let (ok_status, ok_body) = approve_req_task.await.unwrap();
-    assert_eq!(ok_status, 200, "approved shared relay ticket failed: {ok_body}");
+    assert_eq!(
+        ok_status, 200,
+        "approved shared relay ticket failed: {ok_body}"
+    );
     let eve_ticket: RelayTicketResponse = serde_json::from_str(&ok_body).unwrap();
     assert!(eve_ticket.view_only);
     assert!(
@@ -1550,7 +1595,10 @@ async fn webrtc_ws_relayed_signaling_and_ice_servers_end_to_end() {
     assert_eq!(status, 401);
 
     // Register owner and heartbeat a cloud/NATted host with NO reachable host_address!
-    let alice = client.register("ws_alice", "password-1234", None).await.unwrap();
+    let alice = client
+        .register("ws_alice", "password-1234", None)
+        .await
+        .unwrap();
     client
         .heartbeat(
             &alice.token,
@@ -1589,7 +1637,10 @@ async fn webrtc_ws_relayed_signaling_and_ice_servers_end_to_end() {
         ice_resp.ice_servers[1].urls,
         vec!["turn:turn.example.invalid:3478"]
     );
-    assert_eq!(ice_resp.ice_servers[1].username.as_deref(), Some("turn-user"));
+    assert_eq!(
+        ice_resp.ice_servers[1].username.as_deref(),
+        Some("turn-user")
+    );
     assert_eq!(
         ice_resp.ice_servers[1].credential.as_deref(),
         Some("turn-pass")

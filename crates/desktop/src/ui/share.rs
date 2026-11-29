@@ -323,11 +323,7 @@ impl Desktop {
                                     div()
                                         .text_xs()
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(rgb(if running {
-                                            p.online
-                                        } else {
-                                            p.muted
-                                        }))
+                                        .text_color(rgb(if running { p.online } else { p.muted }))
                                         .child(label),
                                 ),
                         )
@@ -509,9 +505,11 @@ impl Desktop {
                                         .flex()
                                         .items_center()
                                         .gap(px(6.))
-                                        .child(div().size(px(6.)).rounded_full().bg(rgb(
-                                            if connected { p.online } else { p.subtle },
-                                        )))
+                                        .child(
+                                            div().size(px(6.)).rounded_full().bg(rgb(
+                                                if connected { p.online } else { p.subtle },
+                                            )),
+                                        )
                                         .child(
                                             div()
                                                 .text_xs()
@@ -595,9 +593,9 @@ impl Desktop {
                                 .small()
                                 .icon(IconName::Copy)
                                 .label(s.copy)
-                                .on_click(cx.listener(|desktop, _, _, cx| {
-                                    desktop.copy_invite(true, cx)
-                                })),
+                                .on_click(
+                                    cx.listener(|desktop, _, _, cx| desktop.copy_invite(true, cx)),
+                                ),
                         ),
                 ))
                 .child(
@@ -714,171 +712,170 @@ impl Desktop {
             meta_parts.push(s.discoverable_on_lan.to_string());
         }
 
-        let form = div()
-            .w_full()
-            .max_w(px(460.))
-            .mx_auto()
-            .pb(px(12.))
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_size(px(20.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(p.ink))
-                                    .child(s.invitation),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div().size(px(6.)).rounded_full().bg(rgb(if connected {
-                                            p.online
-                                        } else {
-                                            p.subtle
-                                        })),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(if connected {
-                                                p.online
-                                            } else {
-                                                p.muted
-                                            }))
-                                            .child(status_text),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(rgb(p.muted))
-                            .child(meta_parts.join(" · ")),
-                    )
-                    .when(!connected_ips.is_empty(), |col| {
-                        col.child(
+        let form =
+            div()
+                .w_full()
+                .max_w(px(460.))
+                .mx_auto()
+                .pb(px(12.))
+                .flex()
+                .flex_col()
+                .gap(px(14.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_size(px(20.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.ink))
+                                        .child(s.invitation),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .child(
+                                            div().size(px(6.)).rounded_full().bg(rgb(
+                                                if connected { p.online } else { p.subtle },
+                                            )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(rgb(if connected {
+                                                    p.online
+                                                } else {
+                                                    p.muted
+                                                }))
+                                                .child(status_text),
+                                        ),
+                                ),
+                        )
+                        .child(
                             div()
                                 .text_xs()
-                                .font_family("monospace")
                                 .text_color(rgb(p.muted))
-                                .child(connected_ips.join(" · ")),
+                                .child(meta_parts.join(" · ")),
                         )
-                    }),
-            )
-            .child(invite_field(
-                s.host_address,
-                address,
-                p,
-                Button::new("copy-address")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Copy)
-                    .label(s.copy)
-                    .on_click(cx.listener(|desktop, _, _, cx| desktop.copy_invite(false, cx))),
-            ))
-            .child(invite_field(
-                s.pairing_code,
-                code,
-                p,
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(
-                        Button::new("reveal-code")
-                            .ghost()
-                            .small()
-                            .icon(if self.reveal {
-                                IconName::EyeOff
-                            } else {
-                                IconName::Eye
-                            })
-                            .label(if self.reveal { s.hide } else { s.show })
-                            .on_click(cx.listener(|desktop, _, _, cx| {
-                                desktop.reveal = !desktop.reveal;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("copy-code")
-                            .ghost()
-                            .small()
-                            .icon(IconName::Copy)
-                            .label(s.copy)
-                            .on_click(
-                                cx.listener(|desktop, _, _, cx| desktop.copy_invite(true, cx)),
-                            ),
-                    ),
-            ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        Checkbox::new("active-privacy-screen")
-                            .checked(self.privacy_screen)
-                            .label(s.privacy_screen)
-                            .on_click(cx.listener(|desktop, value, _, cx| {
-                                desktop.set_privacy_screen(*value, cx);
-                            })),
-                    )
-                    .child(muted(s.privacy_screen_hint, p).ml(px(23.))),
-            )
-            .children(self.notice(p))
-            .child(
-                div()
-                    .pt(px(14.))
-                    .border_t_1()
-                    .border_color(rgb(p.border))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_3()
-                    .child(muted(
-                        if self.view_only {
-                            s.view_only_access
-                        } else if self.host_control_mode == HostControlMode::SingleController {
-                            s.single_controller_access
-                        } else {
-                            s.collaborative_control_access
-                        },
-                        p,
-                    ))
-                    .child(
-                        Button::new("stop-sharing")
-                            .danger()
-                            .small()
-                            .h(px(30.))
-                            .px(px(14.))
-                            .child(
+                        .when(!connected_ips.is_empty(), |col| {
+                            col.child(
                                 div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .child(s.stop_sharing),
+                                    .text_xs()
+                                    .font_family("monospace")
+                                    .text_color(rgb(p.muted))
+                                    .child(connected_ips.join(" · ")),
                             )
-                            .on_click(cx.listener(|desktop, _, _, cx| {
-                                desktop.stop_sharing(cx);
-                            })),
-                    ),
-            )
-            .child(self.background_service_card(p, cx));
+                        }),
+                )
+                .child(invite_field(
+                    s.host_address,
+                    address,
+                    p,
+                    Button::new("copy-address")
+                        .ghost()
+                        .small()
+                        .icon(IconName::Copy)
+                        .label(s.copy)
+                        .on_click(cx.listener(|desktop, _, _, cx| desktop.copy_invite(false, cx))),
+                ))
+                .child(invite_field(
+                    s.pairing_code,
+                    code,
+                    p,
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(4.))
+                        .child(
+                            Button::new("reveal-code")
+                                .ghost()
+                                .small()
+                                .icon(if self.reveal {
+                                    IconName::EyeOff
+                                } else {
+                                    IconName::Eye
+                                })
+                                .label(if self.reveal { s.hide } else { s.show })
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.reveal = !desktop.reveal;
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("copy-code")
+                                .ghost()
+                                .small()
+                                .icon(IconName::Copy)
+                                .label(s.copy)
+                                .on_click(
+                                    cx.listener(|desktop, _, _, cx| desktop.copy_invite(true, cx)),
+                                ),
+                        ),
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(
+                            Checkbox::new("active-privacy-screen")
+                                .checked(self.privacy_screen)
+                                .label(s.privacy_screen)
+                                .on_click(cx.listener(|desktop, value, _, cx| {
+                                    desktop.set_privacy_screen(*value, cx);
+                                })),
+                        )
+                        .child(muted(s.privacy_screen_hint, p).ml(px(23.))),
+                )
+                .children(self.notice(p))
+                .child(
+                    div()
+                        .pt(px(14.))
+                        .border_t_1()
+                        .border_color(rgb(p.border))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(muted(
+                            if self.view_only {
+                                s.view_only_access
+                            } else if self.host_control_mode == HostControlMode::SingleController {
+                                s.single_controller_access
+                            } else {
+                                s.collaborative_control_access
+                            },
+                            p,
+                        ))
+                        .child(
+                            Button::new("stop-sharing")
+                                .danger()
+                                .small()
+                                .h(px(30.))
+                                .px(px(14.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .child(s.stop_sharing),
+                                )
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.stop_sharing(cx);
+                                })),
+                        ),
+                )
+                .child(self.background_service_card(p, cx));
         div().w_full().flex().flex_col().child(form)
     }
 

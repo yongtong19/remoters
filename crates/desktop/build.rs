@@ -85,7 +85,8 @@ fn main() {
 fn embed_windows_icon() {
     use std::path::PathBuf;
 
-    let manifest_dir = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let manifest_dir =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ico_path = manifest_dir.join("../../packaging/icons/remoters.ico");
     println!("cargo:rerun-if-changed={}", ico_path.display());
 
@@ -133,12 +134,21 @@ fn ico_to_win32_res(ico: &[u8]) -> Result<Vec<u8>, &'static str> {
         let entry = &ico[6 + idx * 16..6 + (idx + 1) * 16];
         let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
         let offset = u32::from_le_bytes([entry[12], entry[13], entry[14], entry[15]]) as usize;
-        let end = offset.checked_add(size).ok_or("icon entry offset overflow")?;
+        let end = offset
+            .checked_add(size)
+            .ok_or("icon entry offset overflow")?;
         if end > ico.len() {
             return Err("icon entry exceeds file size");
         }
         let icon_id = u16::try_from(idx + 1).map_err(|_| "too many icon entries")?;
-        push_res_record(&mut res, RT_ICON, icon_id, 0x1010, LANG_EN_US, &ico[offset..end]);
+        push_res_record(
+            &mut res,
+            RT_ICON,
+            icon_id,
+            0x1010,
+            LANG_EN_US,
+            &ico[offset..end],
+        );
         // GRPICONDIRENTRY: first 12 bytes of ICONDIRENTRY + 2-byte resource ID.
         group_icon.extend_from_slice(&entry[0..12]);
         group_icon.extend_from_slice(&icon_id.to_le_bytes());
@@ -148,7 +158,14 @@ fn ico_to_win32_res(ico: &[u8]) -> Result<Vec<u8>, &'static str> {
     Ok(res)
 }
 
-fn push_res_record(buf: &mut Vec<u8>, type_id: u16, name_id: u16, flags: u16, lang_id: u16, data: &[u8]) {
+fn push_res_record(
+    buf: &mut Vec<u8>,
+    type_id: u16,
+    name_id: u16,
+    flags: u16,
+    lang_id: u16,
+    data: &[u8],
+) {
     let data_size = u32::try_from(data.len()).expect("resource too large");
     buf.extend_from_slice(&data_size.to_le_bytes());
     buf.extend_from_slice(&32u32.to_le_bytes()); // HeaderSize for numeric TYPE + NAME

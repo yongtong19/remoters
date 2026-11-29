@@ -239,9 +239,10 @@ impl ControlHub {
             )
         };
         if let Some(old) = replaced {
-            let _ = old
-                .tx
-                .try_send(WsOutgoing::Close(1000, "Replaced by newer connection".into()));
+            let _ = old.tx.try_send(WsOutgoing::Close(
+                1000,
+                "Replaced by newer connection".into(),
+            ));
         }
 
         (conn_id, rx)
@@ -375,8 +376,10 @@ impl ControlHub {
                                 let _ = tx.send(HostWebRtcAnswer {
                                     ok: false,
                                     error: reason.or_else(|| {
-                                        Some("Unexpected approval decision for WebRTC offer."
-                                            .to_owned())
+                                        Some(
+                                            "Unexpected approval decision for WebRTC offer."
+                                                .to_owned(),
+                                        )
                                     }),
                                     ..Default::default()
                                 });
@@ -804,8 +807,9 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
                     if (raw & (1u64 << 63)) != 0 {
                         return Err("Invalid 64-bit WebSocket payload length.".into());
                     }
-                    usize::try_from(raw)
-                        .map_err(|_| "WebSocket payload length exceeds platform usize.".to_owned())?
+                    usize::try_from(raw).map_err(|_| {
+                        "WebSocket payload length exceeds platform usize.".to_owned()
+                    })?
                 }
                 _ => unreachable!(),
             };
@@ -863,7 +867,10 @@ impl<R: AsyncRead + Unpin> WsReader<R> {
                 }
                 OPCODE_TEXT | OPCODE_BINARY => {
                     if self.frag_opcode.is_some() {
-                        return Err("Received new data frame before previous fragmented message finished.".into());
+                        return Err(
+                            "Received new data frame before previous fragmented message finished."
+                                .into(),
+                        );
                     }
                     if fin {
                         return decode_data_message(opcode, payload).map(Some);
@@ -992,10 +999,7 @@ pub async fn run_host_ws_connection(
         let mut ws_reader = WsReader::new(read_half, true);
         loop {
             let result = ws_reader.read_message().await;
-            let stop = matches!(
-                result,
-                Ok(None) | Ok(Some(WsMessage::Close(_))) | Err(_)
-            );
+            let stop = matches!(result, Ok(None) | Ok(Some(WsMessage::Close(_))) | Err(_));
             if in_tx.send(result).await.is_err() || stop {
                 break;
             }
@@ -1196,7 +1200,9 @@ fn from_hex(byte: u8) -> Option<u8> {
 mod tests {
     use std::time::Duration;
 
-    use hyper::header::{CONNECTION, HeaderValue, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE};
+    use hyper::header::{
+        CONNECTION, HeaderValue, SEC_WEBSOCKET_KEY, SEC_WEBSOCKET_VERSION, UPGRADE,
+    };
     use remoters_core::account::{
         HostControlSnapshot, HostToServerEvent, ServerControlEnvelope, ServerToHostCommand,
     };

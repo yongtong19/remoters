@@ -43,7 +43,7 @@ use crate::{
     Input,
     network::{
         self, Pairing,
-        nat_relay::{IrohConnectConfig, IROH_ALPN, TransportPath, build_iroh_endpoint},
+        nat_relay::{IROH_ALPN, IrohConnectConfig, TransportPath, build_iroh_endpoint},
     },
     session::{
         delay_cc::{DelayFeedback, DelayGradientEstimator},

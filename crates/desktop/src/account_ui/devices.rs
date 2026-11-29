@@ -163,10 +163,7 @@ impl Desktop {
                                     .items_center()
                                     .gap(px(6.))
                                     .child(
-                                        div()
-                                            .size(px(6.))
-                                            .rounded_full()
-                                            .bg(rgb(status_dot_color)),
+                                        div().size(px(6.)).rounded_full().bg(rgb(status_dot_color)),
                                     )
                                     .child(
                                         div()

@@ -885,7 +885,9 @@ pub(crate) fn build_iroh_connect_config(
 ) -> Result<IrohConnectConfig> {
     let endpoint_id = non_empty_trimmed(ticket.iroh_endpoint_id.as_deref())
         .or_else(|| non_empty_trimmed(fallback_endpoint_id))
-        .ok_or_else(|| anyhow!("Relay ticket did not include an iroh_endpoint_id for this host."))?;
+        .ok_or_else(|| {
+            anyhow!("Relay ticket did not include an iroh_endpoint_id for this host.")
+        })?;
     let relay_url = non_empty_trimmed(ticket.iroh_relay_url.as_deref())
         .or_else(|| {
             let trimmed = ticket.relay_addr.trim();
@@ -1074,7 +1076,8 @@ impl Connection {
                                     )
                                 })
                                 .transpose()?;
-                            let _viewer_debug_http = crate::webrtc_http::start_viewer_debug_server();
+                            let _viewer_debug_http =
+                                crate::webrtc_http::start_viewer_debug_server();
                             let _viewer_debug_guard = ViewerDebugClearGuard;
                             let result = tokio::select! {
                                 _ = &mut stopped => Ok(()),
@@ -1298,10 +1301,9 @@ async fn run(
                                        encoded_bytes: usize,
                                        elapsed: Duration| {
                     decode_telemetry.record_decode(elapsed);
-                    if let (Ok(w), Ok(h)) = (
-                        u16::try_from(decoded.width),
-                        u16::try_from(decoded.height),
-                    ) {
+                    if let (Ok(w), Ok(h)) =
+                        (u16::try_from(decoded.width), u16::try_from(decoded.height))
+                    {
                         decode_telemetry.set_dimensions(w, h);
                     }
                     let now = Instant::now();
@@ -1351,35 +1353,36 @@ async fn run(
                     VecDeque::with_capacity(MACOS_MAX_ASYNC_IN_FLIGHT);
 
                 #[cfg(target_os = "macos")]
-                let flush_in_flight =
-                    |decoder: &mut Decoder, in_flight: &mut VecDeque<InFlightDecode>| -> Result<()> {
-                        let drained = decoder.flush()?;
-                        let now = Instant::now();
-                        if in_flight.len() > drained.len() {
-                            let skipped = in_flight.len() - drained.len();
-                            for meta in in_flight.drain(..skipped) {
-                                let elapsed = now.saturating_duration_since(meta.submitted_at);
-                                decode_telemetry.record_decode(elapsed);
-                                decode_stats.lock().unwrap().record_decode(elapsed, false);
-                            }
-                        }
-                        for decoded in drained {
-                            let Some(meta) = in_flight.pop_front() else {
-                                break;
-                            };
+                let flush_in_flight = |decoder: &mut Decoder,
+                                       in_flight: &mut VecDeque<InFlightDecode>|
+                 -> Result<()> {
+                    let drained = decoder.flush()?;
+                    let now = Instant::now();
+                    if in_flight.len() > drained.len() {
+                        let skipped = in_flight.len() - drained.len();
+                        for meta in in_flight.drain(..skipped) {
                             let elapsed = now.saturating_duration_since(meta.submitted_at);
-                            publish_decoded(
-                                decoded,
-                                meta.received_at,
-                                meta.decode_queue_wait,
-                                meta.host_latency_us,
-                                meta.encoded_bytes,
-                                elapsed,
-                            );
+                            decode_telemetry.record_decode(elapsed);
+                            decode_stats.lock().unwrap().record_decode(elapsed, false);
                         }
-                        in_flight.clear();
-                        Ok(())
-                    };
+                    }
+                    for decoded in drained {
+                        let Some(meta) = in_flight.pop_front() else {
+                            break;
+                        };
+                        let elapsed = now.saturating_duration_since(meta.submitted_at);
+                        publish_decoded(
+                            decoded,
+                            meta.received_at,
+                            meta.decode_queue_wait,
+                            meta.host_latency_us,
+                            meta.encoded_bytes,
+                            elapsed,
+                        );
+                    }
+                    in_flight.clear();
+                    Ok(())
+                };
 
                 while let Some(((frame, received_at), flushed)) =
                     decoder_queue.pop_blocking(&decode_pacing)
@@ -1492,8 +1495,10 @@ async fn run(
     let mut last_cursor: Option<CursorUpdate> = None;
     let mut mic_capture: Option<crate::audio::MicCapture> = None;
     let mut mic_generation: u64 = 0;
-    let (mic_init_tx, mut mic_init_rx) =
-        tokio::sync::mpsc::channel::<(u64, std::result::Result<crate::audio::MicCapture, MicStatusError>)>(4);
+    let (mic_init_tx, mut mic_init_rx) = tokio::sync::mpsc::channel::<(
+        u64,
+        std::result::Result<crate::audio::MicCapture, MicStatusError>,
+    )>(4);
     let loop_result: Result<()> = loop {
         let can_recv_video = decode_queue.has_space();
         tokio::select! {
@@ -1981,39 +1986,70 @@ mod tests {
         let mut queue = PresentQueue::new(120);
 
         // LowestLatency: 2 frames arriving before a vsync drain cleanly across 2 vsyncs with 0 drops.
-        assert_eq!(queue.push(1u32, FramePacingMode::LowestLatency, t0), (0, true));
         assert_eq!(
-            queue.push(2u32, FramePacingMode::LowestLatency, t0 + Duration::from_millis(4)),
+            queue.push(1u32, FramePacingMode::LowestLatency, t0),
+            (0, true)
+        );
+        assert_eq!(
+            queue.push(
+                2u32,
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(4)
+            ),
             (0, false)
         );
         assert_eq!(
-            queue.pop_for_vsync(FramePacingMode::LowestLatency, t0 + Duration::from_millis(8)),
+            queue.pop_for_vsync(
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(8)
+            ),
             (Some(1), 0, true)
         );
         assert_eq!(
-            queue.pop_for_vsync(FramePacingMode::LowestLatency, t0 + Duration::from_millis(16)),
+            queue.pop_for_vsync(
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(16)
+            ),
             (Some(2), 0, false)
         );
 
         // Burst of 3 frames before one vsync evicts only the oldest frame (1 drop).
         assert_eq!(
-            queue.push(3u32, FramePacingMode::LowestLatency, t0 + Duration::from_millis(24)),
+            queue.push(
+                3u32,
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(24)
+            ),
             (0, true)
         );
         assert_eq!(
-            queue.push(4u32, FramePacingMode::LowestLatency, t0 + Duration::from_millis(25)),
+            queue.push(
+                4u32,
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(25)
+            ),
             (0, false)
         );
         assert_eq!(
-            queue.push(5u32, FramePacingMode::LowestLatency, t0 + Duration::from_millis(26)),
+            queue.push(
+                5u32,
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(26)
+            ),
             (1, false)
         );
         assert_eq!(
-            queue.pop_for_vsync(FramePacingMode::LowestLatency, t0 + Duration::from_millis(33)),
+            queue.pop_for_vsync(
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(33)
+            ),
             (Some(4), 0, true)
         );
         assert_eq!(
-            queue.pop_for_vsync(FramePacingMode::LowestLatency, t0 + Duration::from_millis(41)),
+            queue.pop_for_vsync(
+                FramePacingMode::LowestLatency,
+                t0 + Duration::from_millis(41)
+            ),
             (Some(5), 0, false)
         );
 
@@ -2029,7 +2065,10 @@ mod tests {
 
         let mut jittered = PresentQueue::new(120);
         // Empty pop enters priming state.
-        assert_eq!(jittered.pop_for_vsync(FramePacingMode::Balanced, t0), (None, 0, false));
+        assert_eq!(
+            jittered.pop_for_vsync(FramePacingMode::Balanced, t0),
+            (None, 0, false)
+        );
         // Simulate repeated 32 ms inter-clump gaps followed by 4-frame bursts so arrival jitter
         // exceeds 23 ms and expands Balanced adaptive target to 3-4 frames.
         let mut jt = t0;
@@ -2062,26 +2101,46 @@ mod tests {
             (None, 0, false)
         );
         let prime_t = jt + Duration::from_millis(60);
-        assert_eq!(jittered.push(100, FramePacingMode::Balanced, prime_t), (0, true));
         assert_eq!(
-            jittered.pop_for_vsync(FramePacingMode::Balanced, prime_t + Duration::from_millis(4)),
+            jittered.push(100, FramePacingMode::Balanced, prime_t),
+            (0, true)
+        );
+        assert_eq!(
+            jittered.pop_for_vsync(
+                FramePacingMode::Balanced,
+                prime_t + Duration::from_millis(4)
+            ),
             (None, 0, true)
         );
         assert_eq!(
-            jittered.push(101, FramePacingMode::Balanced, prime_t + Duration::from_millis(6)),
+            jittered.push(
+                101,
+                FramePacingMode::Balanced,
+                prime_t + Duration::from_millis(6)
+            ),
             (0, false)
         );
         assert_eq!(
-            jittered.push(102, FramePacingMode::Balanced, prime_t + Duration::from_millis(8)),
+            jittered.push(
+                102,
+                FramePacingMode::Balanced,
+                prime_t + Duration::from_millis(8)
+            ),
             (0, false)
         );
         assert_eq!(
-            jittered.push(103, FramePacingMode::Balanced, prime_t + Duration::from_millis(10)),
+            jittered.push(
+                103,
+                FramePacingMode::Balanced,
+                prime_t + Duration::from_millis(10)
+            ),
             (0, false)
         );
         // Either reaches target and releases oldest (100) cleanly with 0 drops or releases at max prime wait.
-        let (first, dropped, keep) =
-            jittered.pop_for_vsync(FramePacingMode::Balanced, prime_t + Duration::from_millis(12));
+        let (first, dropped, keep) = jittered.pop_for_vsync(
+            FramePacingMode::Balanced,
+            prime_t + Duration::from_millis(12),
+        );
         assert_eq!(first, Some(100));
         assert_eq!(dropped, 0);
         assert!(keep);
@@ -2161,7 +2220,10 @@ mod tests {
             assert_eq!(dropped, 0, "transient clump should not trim immediately");
         }
         while hyst.has_pending() {
-            let _ = hyst.pop_for_vsync(FramePacingMode::Balanced, clump_start + Duration::from_secs(1));
+            let _ = hyst.pop_for_vsync(
+                FramePacingMode::Balanced,
+                clump_start + Duration::from_secs(1),
+            );
         }
         let sus_t = clump_start + Duration::from_secs(2);
         for i in 0..(hyst_target + 2) {
@@ -2877,7 +2939,11 @@ mod tests {
         let (f, d, _) = q.pop_for_vsync(FramePacingMode::Balanced, t + Duration::from_micros(500));
         presented.push(f.unwrap());
         surplus_drops += d;
-        assert_eq!(q.len(), target, "post-pop depth should be stuck at target (pre-pop target + 1)");
+        assert_eq!(
+            q.len(),
+            target,
+            "post-pop depth should be stuck at target (pre-pop target + 1)"
+        );
 
         let trim_tick = usize::from(STEADY_SURPLUS_TRIM_VSYNCS);
         for tick in 2..=30usize {
@@ -2910,7 +2976,11 @@ mod tests {
             t += step;
             q.push_with_size(seq, 50_000, FramePacingMode::Balanced, t);
             seq += 1;
-            assert_eq!(q.len(), target, "steady-state pre-pop depth must sit right at target");
+            assert_eq!(
+                q.len(),
+                target,
+                "steady-state pre-pop depth must sit right at target"
+            );
             let (frame, dropped, _) = q.pop_for_vsync(FramePacingMode::Balanced, t);
             assert_eq!(dropped, 0);
             presented.push(frame.unwrap());
@@ -2995,14 +3065,8 @@ mod tests {
             device_id: "dev-1".to_owned(),
             iroh_endpoint_id: Some("endpoint-from-ticket".to_owned()),
             iroh_relay_url: Some(" https://relay.example.com ".to_owned()),
-            direct_addrs: vec![
-                "192.0.2.10:47821".to_owned(),
-                "invalid-addr".to_owned(),
-            ],
-            host_candidates: vec![
-                "192.0.2.10:47821".to_owned(),
-                "192.0.2.11:47821".to_owned(),
-            ],
+            direct_addrs: vec!["192.0.2.10:47821".to_owned(), "invalid-addr".to_owned()],
+            host_candidates: vec!["192.0.2.10:47821".to_owned(), "192.0.2.11:47821".to_owned()],
             ..Default::default()
         };
         let cfg = super::build_iroh_connect_config(
@@ -3023,13 +3087,8 @@ mod tests {
             device_id: "dev-2".to_owned(),
             ..Default::default()
         };
-        let n0_cfg = super::build_iroh_connect_config(
-            &n0_ticket,
-            Some("fallback-ep"),
-            None,
-            &[],
-        )
-        .expect("n0 fallback config");
+        let n0_cfg = super::build_iroh_connect_config(&n0_ticket, Some("fallback-ep"), None, &[])
+            .expect("n0 fallback config");
         assert_eq!(n0_cfg.endpoint_id, "fallback-ep");
         assert!(n0_cfg.relay_url.is_none());
         assert!(n0_cfg.use_n0_defaults);

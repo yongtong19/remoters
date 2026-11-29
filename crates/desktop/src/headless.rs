@@ -32,9 +32,9 @@ use tokio::sync::Notify;
 
 use crate::{
     account::{
-        AccountEvent, AccountRuntime, HostCommandOutcome, HostControlHandler,
-        LocalSharingSnapshot, collect_device_metrics, iroh_host_config_from_relay_info,
-        resolve_heartbeat_address, send_wol_packet,
+        AccountEvent, AccountRuntime, HostCommandOutcome, HostControlHandler, LocalSharingSnapshot,
+        collect_device_metrics, iroh_host_config_from_relay_info, resolve_heartbeat_address,
+        send_wol_packet,
     },
     app::{StartupOptions, host_platform, local_interface_addresses},
     codec,
@@ -222,10 +222,7 @@ impl ActiveHostSlot {
             && let Err(err) =
                 write_invite_file(path, bound_address, &pairing_code, &display_summary)
         {
-            eprintln!(
-                "Could not write invite file {}: {err:#}",
-                path.display()
-            );
+            eprintln!("Could not write invite file {}: {err:#}", path.display());
         }
 
         let beacon = start_discovery_beacon(
@@ -728,7 +725,9 @@ impl HeadlessServiceController {
             } => match send_wol_packet(&mac_address, broadcast_addr.as_deref()) {
                 Ok(normalized_mac) => HostCommandOutcome::CommandResult {
                     ok: true,
-                    message: Some(format!("Sent Wake-on-LAN magic packet for {normalized_mac}.")),
+                    message: Some(format!(
+                        "Sent Wake-on-LAN magic packet for {normalized_mac}."
+                    )),
                     snapshot: Some(self.control_snapshot(device_id)),
                 },
                 Err(err) => HostCommandOutcome::CommandResult {
@@ -889,7 +888,9 @@ impl HeadlessServiceController {
         };
 
         let info = ready.ok_or_else(|| {
-            anyhow!("Timed out waiting for host iroh endpoint to initialize for session {session_id}.")
+            anyhow!(
+                "Timed out waiting for host iroh endpoint to initialize for session {session_id}."
+            )
         })?;
         self.on_peers_updated();
         Ok(format!(
@@ -929,7 +930,10 @@ impl HeadlessServiceController {
                         if let Some(account) = guard.account.as_ref() {
                             account.update_sharing(sharing_snap);
                         }
-                        ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
+                        ServiceResponse::ok_snapshot(build_snapshot(
+                            &guard,
+                            &self.pending_approvals,
+                        ))
                     }
                     Err(err) => {
                         let msg = format!("{err:#}");
@@ -970,7 +974,10 @@ impl HeadlessServiceController {
                         if let Some(account) = guard.account.as_ref() {
                             account.update_sharing(sharing_snap);
                         }
-                        ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
+                        ServiceResponse::ok_snapshot(build_snapshot(
+                            &guard,
+                            &self.pending_approvals,
+                        ))
                     }
                     Err(err) => {
                         let msg = format!("{err:#}");
@@ -1032,7 +1039,8 @@ impl HeadlessServiceController {
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .peers
                     .clone();
-                if let Some(target_addr) = address.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                if let Some(target_addr) =
+                    address.as_deref().map(str::trim).filter(|s| !s.is_empty())
                     && !peers_snapshot.iter().any(|p| p.address == target_addr)
                 {
                     return ServiceResponse::err(
@@ -1058,7 +1066,10 @@ impl HeadlessServiceController {
                         if let Some(account) = guard.account.as_ref() {
                             account.update_sharing(sharing_snap);
                         }
-                        ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
+                        ServiceResponse::ok_snapshot(build_snapshot(
+                            &guard,
+                            &self.pending_approvals,
+                        ))
                     }
                     Err(err) => {
                         let msg = format!("{err:#}");
@@ -1091,7 +1102,8 @@ impl HeadlessServiceController {
                         guard.active = None;
                         let headless_cfg = guard.config.to_headless_config();
                         let initial_iroh = initial_iroh_from_account(guard.account.as_ref());
-                        match ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak.clone()) {
+                        match ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak.clone())
+                        {
                             Ok(slot) => {
                                 guard.last_error = None;
                                 guard.active = Some(slot);
@@ -1187,10 +1199,9 @@ impl HeadlessServiceController {
                     }
                     ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
                 }
-                Err(err) => ServiceResponse::err(
-                    err,
-                    Some(build_snapshot(&guard, &self.pending_approvals)),
-                ),
+                Err(err) => {
+                    ServiceResponse::err(err, Some(build_snapshot(&guard, &self.pending_approvals)))
+                }
             },
             ServiceRequest::Shutdown => {
                 self.shutdown_requested.store(true, Ordering::Release);
@@ -1387,12 +1398,8 @@ impl RunningHeadlessHost {
             .as_ref()
             .map(IpcEndpoint::display_string)
             .unwrap_or_default();
-        let controller = HeadlessServiceController::new_arc(
-            config,
-            config_path,
-            endpoint_label,
-            start_sharing,
-        )?;
+        let controller =
+            HeadlessServiceController::new_arc(config, config_path, endpoint_label, start_sharing)?;
         let ipc_server = match ipc_endpoint {
             Some(ep) => Some(HostServiceServer::start(ep, controller.clone())?),
             None => None,
@@ -1472,7 +1479,8 @@ pub(crate) fn run_headless_service(
     ipc_endpoint: IpcEndpoint,
     stop_flag: Option<&AtomicBool>,
 ) -> Result<()> {
-    let running = RunningHeadlessHost::start_managed(config, config_path, Some(ipc_endpoint), true)?;
+    let running =
+        RunningHeadlessHost::start_managed(config, config_path, Some(ipc_endpoint), true)?;
     let signal_flag = install_shutdown_signal_flag();
     while !signal_flag.load(Ordering::Acquire)
         && !running.shutdown_requested()
@@ -1546,10 +1554,8 @@ fn resolve_display_target(source: DisplaySource) -> Result<(HostDisplayTarget, S
                 let (_, w, h, fps) = platform::linux::linux_primary_display_spec()
                     .unwrap_or_else(|| ("Main".to_owned(), 1920, 1080, 60));
                 let format = codec::virtual_format(w, h, fps)?;
-                let label = i18n::fmt_main_display_size(
-                    u32::from(format.width),
-                    u32::from(format.height),
-                );
+                let label =
+                    i18n::fmt_main_display_size(u32::from(format.width), u32::from(format.height));
                 return Ok((
                     HostDisplayTarget::Fixed {
                         display_id: 0,
@@ -1562,10 +1568,9 @@ fn resolve_display_target(source: DisplaySource) -> Result<(HostDisplayTarget, S
             let format = codec::desktop_format(&monitor, false)?;
             let display_id = monitor.id()?;
             let label = match source {
-                DisplaySource::Primary => i18n::fmt_main_display_size(
-                    u32::from(format.width),
-                    u32::from(format.height),
-                ),
+                DisplaySource::Primary => {
+                    i18n::fmt_main_display_size(u32::from(format.width), u32::from(format.height))
+                }
                 DisplaySource::Existing(_) => format!(
                     "{} · {} × {}",
                     monitor.name().unwrap_or_else(|_| t.display.into()),
@@ -1812,8 +1817,10 @@ mod tests {
         );
         assert!(!from_cached.use_n0_defaults);
 
-        let fallback_n0 =
-            resolve_iroh_host_config_for_relay_request("192.0.2.1:47822", &RelayInfoResponse::default());
+        let fallback_n0 = resolve_iroh_host_config_for_relay_request(
+            "192.0.2.1:47822",
+            &RelayInfoResponse::default(),
+        );
         assert!(fallback_n0.relay_url.is_none());
         assert!(fallback_n0.use_n0_defaults);
     }
@@ -1856,13 +1863,18 @@ mod tests {
         assert_eq!(merged.display.as_deref(), Some("virtual"));
         assert_eq!(merged.control_mode.as_deref(), Some("single"));
         assert!(merged.privacy_screen);
-        assert_eq!(merged.account_server.as_deref(), Some("http://10.0.0.1:8787"));
+        assert_eq!(
+            merged.account_server.as_deref(),
+            Some("http://10.0.0.1:8787")
+        );
         assert_eq!(merged.config_dir.as_deref(), Some("/var/lib/remoters"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn test_controller(timeout: std::time::Duration) -> std::sync::Arc<super::HeadlessServiceController> {
+    fn test_controller(
+        timeout: std::time::Duration,
+    ) -> std::sync::Arc<super::HeadlessServiceController> {
         std::sync::Arc::new_cyclic(|weak| super::HeadlessServiceController {
             inner: std::sync::Mutex::new(super::ManagedHostInner {
                 config: ServiceConfig::default(),
@@ -1873,7 +1885,9 @@ mod tests {
                 last_error: None,
                 self_weak: weak.clone(),
             }),
-            pending_approvals: std::sync::Arc::new(crate::host_service::PendingApprovalRegistry::default()),
+            pending_approvals: std::sync::Arc::new(
+                crate::host_service::PendingApprovalRegistry::default(),
+            ),
             approval_timeout: timeout,
             shutdown_requested: std::sync::atomic::AtomicBool::new(false),
         })
@@ -1911,11 +1925,8 @@ mod tests {
         );
 
         // Concurrent GetSnapshot remote command completes immediately while approval is pending.
-        let non_blocking = ctrl.execute_remote_command(
-            "dev-1",
-            "env-snap",
-            ServerToHostCommand::GetSnapshot,
-        );
+        let non_blocking =
+            ctrl.execute_remote_command("dev-1", "env-snap", ServerToHostCommand::GetSnapshot);
         assert!(matches!(
             non_blocking,
             HostCommandOutcome::CommandResult { ok: true, .. }
@@ -1970,12 +1981,7 @@ mod tests {
 
         // 3. Deny via ServiceRequest::RespondApproval.
         let rx_deny = rt.block_on(async {
-            ctrl.start_approval(
-                "req-3".into(),
-                "Guest".into(),
-                "view_only".into(),
-                None,
-            )
+            ctrl.start_approval("req-3".into(), "Guest".into(), "view_only".into(), None)
         });
         let resp = ctrl.handle_request(ServiceRequest::RespondApproval {
             request_id: "req-3".into(),

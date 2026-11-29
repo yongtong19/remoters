@@ -293,8 +293,14 @@ fn mic_frame_codec_validation_and_roundtrip() {
 fn mic_jitter_queue_drops_oldest_and_tracks_drops() {
     let mut jitter = MicJitterQueue::new(3);
     for seq in 0..6u32 {
-        let frame = MicFrame::new(seq, seq * 20, MIC_SAMPLE_RATE, MIC_CHANNELS, vec![seq as i16])
-            .unwrap();
+        let frame = MicFrame::new(
+            seq,
+            seq * 20,
+            MIC_SAMPLE_RATE,
+            MIC_CHANNELS,
+            vec![seq as i16],
+        )
+        .unwrap();
         let dropped = jitter.push(frame).unwrap();
         assert_eq!(dropped, usize::from(seq >= 3));
     }
@@ -311,7 +317,16 @@ fn mic_jitter_queue_drops_oldest_and_tracks_drops() {
     let async_queue = MicFrameQueue::new(2);
     for seq in 0..4u32 {
         async_queue
-            .push(MicFrame::new(seq, seq * 20, MIC_SAMPLE_RATE, MIC_CHANNELS, vec![seq as i16]).unwrap())
+            .push(
+                MicFrame::new(
+                    seq,
+                    seq * 20,
+                    MIC_SAMPLE_RATE,
+                    MIC_CHANNELS,
+                    vec![seq as i16],
+                )
+                .unwrap(),
+            )
             .unwrap();
     }
     assert_eq!(async_queue.dropped_frames(), 2);
@@ -419,7 +434,11 @@ async fn view_only_host_rejects_viewer_mic_audio_and_state() -> Result<()> {
     send_state.write_all(&[AUX_MIC_STATE, 1]).await?;
     send_state.finish()?;
     let mut state_ack = [0u8; 1];
-    timeout(Duration::from_secs(2), recv_state.read_exact(&mut state_ack)).await??;
+    timeout(
+        Duration::from_secs(2),
+        recv_state.read_exact(&mut state_ack),
+    )
+    .await??;
     assert_eq!(state_ack[0], 1);
 
     viewer.disconnect().await;

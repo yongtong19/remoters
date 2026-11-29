@@ -17,7 +17,8 @@ use tokio::sync::{Notify, mpsc};
 
 use super::{TrayCommand, TraySnapshot};
 
-const ICON_PNG_32: &[u8] = include_bytes!("../../../../packaging/icons/hicolor/32x32/apps/remoters.png");
+const ICON_PNG_32: &[u8] =
+    include_bytes!("../../../../packaging/icons/hicolor/32x32/apps/remoters.png");
 
 const ITEM_ID_ROOT: i32 = 0;
 const ITEM_ID_STATUS: i32 = 1;
@@ -268,7 +269,10 @@ impl DbusMenu {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        (rev, self.build_layout_node(parent_id, recursion_depth, &snap))
+        (
+            rev,
+            self.build_layout_node(parent_id, recursion_depth, &snap),
+        )
     }
 
     async fn get_group_properties(
@@ -463,8 +467,8 @@ async fn run_linux_tray(
                     let _ = StatusNotifierItem::new_tool_tip(iface.signal_emitter()).await;
                 }
                 if let Some(ref iface) = menu_iface {
-                    let _ = DbusMenu::layout_updated(iface.signal_emitter(), rev, ITEM_ID_ROOT)
-                        .await;
+                    let _ =
+                        DbusMenu::layout_updated(iface.signal_emitter(), rev, ITEM_ID_ROOT).await;
                 }
             }
             LinuxTrayControl::Shutdown => break,

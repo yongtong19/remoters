@@ -213,11 +213,12 @@ impl ServerConfig {
         let mut iroh_relay_url_raw = non_empty_env("REMOTERS_IROH_RELAY_URL");
         let mut public_host = non_empty_env("REMOTERS_PUBLIC_HOST");
         let mut relay_secret_raw = non_empty_env("REMOTERS_RELAY_SECRET");
-        let mut allow_anonymous_webrtc_proxy = non_empty_env("REMOTERS_ALLOW_ANONYMOUS_WEBRTC_PROXY")
-            .as_deref()
-            .map(parse_bool_flag)
-            .transpose()?
-            .unwrap_or(false);
+        let mut allow_anonymous_webrtc_proxy =
+            non_empty_env("REMOTERS_ALLOW_ANONYMOUS_WEBRTC_PROXY")
+                .as_deref()
+                .map(parse_bool_flag)
+                .transpose()?
+                .unwrap_or(false);
         let mut cf_turn_token_id = non_empty_env("REMOTERS_CF_TURN_TOKEN_ID");
         let mut cf_turn_api_token = non_empty_env("REMOTERS_CF_TURN_API_TOKEN");
         let mut ice_stun_urls_raw = non_empty_env("REMOTERS_ICE_STUN_URLS");
@@ -249,9 +250,9 @@ impl ServerConfig {
             {
                 db_raw = value.to_owned();
             } else if arg == "--registration-mode" {
-                let value = iter
-                    .next()
-                    .context("Expected `open`, `invite`, or `closed` after `--registration-mode`.")?;
+                let value = iter.next().context(
+                    "Expected `open`, `invite`, or `closed` after `--registration-mode`.",
+                )?;
                 reg_mode_raw = value.as_ref().to_owned();
             } else if let Some(value) = arg.strip_prefix("--registration-mode=") {
                 reg_mode_raw = value.to_owned();
@@ -291,8 +292,7 @@ impl ServerConfig {
                 let value = iter
                     .next()
                     .context("Expected a token ID after `--cf-turn-token-id`.")?;
-                cf_turn_token_id =
-                    Some(value.as_ref().trim().to_owned()).filter(|s| !s.is_empty());
+                cf_turn_token_id = Some(value.as_ref().trim().to_owned()).filter(|s| !s.is_empty());
             } else if let Some(value) = arg.strip_prefix("--cf-turn-token-id=") {
                 cf_turn_token_id = Some(value.trim().to_owned()).filter(|s| !s.is_empty());
             } else if arg == "--cf-turn-api-token" {
@@ -304,9 +304,9 @@ impl ServerConfig {
             } else if let Some(value) = arg.strip_prefix("--cf-turn-api-token=") {
                 cf_turn_api_token = Some(value.trim().to_owned()).filter(|s| !s.is_empty());
             } else if arg == "--ice-stun-urls" {
-                let value = iter
-                    .next()
-                    .context("Expected comma-separated STUN URLs (or `disabled`) after `--ice-stun-urls`.")?;
+                let value = iter.next().context(
+                    "Expected comma-separated STUN URLs (or `disabled`) after `--ice-stun-urls`.",
+                )?;
                 ice_stun_urls_raw = Some(value.as_ref().to_owned());
             } else if let Some(value) = arg.strip_prefix("--ice-stun-urls=") {
                 ice_stun_urls_raw = Some(value.to_owned());
@@ -581,10 +581,7 @@ mod tests {
         assert_eq!(custom.cf_turn_api_token.as_deref(), Some("cf-api-tok"));
         assert_eq!(
             custom.ice_stun_urls,
-            vec![
-                "stun:stun1.example.com:3478",
-                "stun:stun2.example.com:3478"
-            ]
+            vec!["stun:stun1.example.com:3478", "stun:stun2.example.com:3478"]
         );
         assert_eq!(
             custom.ice_turn_url.as_deref(),
@@ -593,12 +590,10 @@ mod tests {
         assert_eq!(custom.ice_turn_username.as_deref(), Some("turnuser"));
         assert_eq!(custom.ice_turn_credential.as_deref(), Some("turnpass"));
 
-        let disabled_stun = ServerConfig::from_env_and_args([
-            "remoters-server",
-            "--ice-stun-urls=disabled",
-        ])
-        .unwrap()
-        .unwrap();
+        let disabled_stun =
+            ServerConfig::from_env_and_args(["remoters-server", "--ice-stun-urls=disabled"])
+                .unwrap()
+                .unwrap();
         assert!(disabled_stun.ice_stun_urls.is_empty());
     }
 }

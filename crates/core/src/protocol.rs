@@ -52,8 +52,7 @@ impl Control {
         if bytes.is_empty() || bytes.len() > MAX_CONTROL_JSON_BYTES {
             return Err(invalid("Control message payload length out of range"));
         }
-        serde_json::from_slice(bytes)
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        serde_json::from_slice(bytes).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }
 
@@ -387,7 +386,8 @@ mod tests {
     #[test]
     fn control_deserialization_is_backward_and_forward_compatible() {
         // Missing optional/new fields default cleanly via #[serde(default)].
-        let sparse_host_displays = br#"{"type":"host_displays","displays":[{"id":"1","width":1920,"height":1080}]}"#;
+        let sparse_host_displays =
+            br#"{"type":"host_displays","displays":[{"id":"1","width":1920,"height":1080}]}"#;
         let parsed = Control::decode_json(sparse_host_displays).expect("sparse HostDisplays");
         assert_eq!(
             parsed,

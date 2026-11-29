@@ -14,7 +14,9 @@ use super::{
         Palette, bitrate_options, codec_options, dynamic_range_options, fps_options,
         frame_pacing_options, os_icon,
     },
-    widgets::{PreviewCardProps, field, muted, quality_control_row, screen_preview_card, segmented_control},
+    widgets::{
+        PreviewCardProps, field, muted, quality_control_row, screen_preview_card, segmented_control,
+    },
 };
 
 impl Desktop {
@@ -82,7 +84,9 @@ impl Desktop {
                                     .child(
                                         selected_host
                                             .map(|host| host.host_name.clone())
-                                            .unwrap_or_else(|| s.title_connect_to_device.to_string()),
+                                            .unwrap_or_else(|| {
+                                                s.title_connect_to_device.to_string()
+                                            }),
                                     ),
                             ),
                     )

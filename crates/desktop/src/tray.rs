@@ -11,12 +11,12 @@ use tokio::sync::Notify;
 
 use crate::i18n;
 
+#[cfg(target_os = "linux")]
+mod linux;
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
-#[cfg(target_os = "linux")]
-mod linux;
 
 const CMD_SHOW_WINDOW: u32 = 1;
 const CMD_TOGGLE_SHARING: u32 = 2;
@@ -120,7 +120,8 @@ impl TrayHandle {
         #[cfg(target_os = "macos")]
         {
             let sink_ptr = Box::into_raw(Box::new(CallbackSink { tx, wake }));
-            match macos::MacosTray::start(tray_native_callback, sink_ptr as *mut c_void, &snapshot) {
+            match macos::MacosTray::start(tray_native_callback, sink_ptr as *mut c_void, &snapshot)
+            {
                 Some(backend) => Some(Self {
                     rx,
                     sink_ptr: Some(sink_ptr),

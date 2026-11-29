@@ -39,7 +39,10 @@ impl TotpLoginState {
     ///
     /// Returns `Ok(None)` when no 2FA code is required yet, `Ok(Some(digits))` when a valid
     /// 6-digit code was provided, or `Err(msg)` when 2FA is active and the input is invalid.
-    pub fn validate_submission(&self, raw_code: &str) -> std::result::Result<Option<String>, &'static str> {
+    pub fn validate_submission(
+        &self,
+        raw_code: &str,
+    ) -> std::result::Result<Option<String>, &'static str> {
         if !self.required {
             return Ok(None);
         }

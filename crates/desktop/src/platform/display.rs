@@ -344,7 +344,9 @@ pub fn parse_display_id(id: &str) -> Option<u32> {
 
 /// Normalizes labels and orders host display descriptors deterministically:
 /// primary physical display first, remaining physical displays next, virtual display last.
-pub fn normalize_host_displays(mut displays: Vec<HostDisplayDescriptor>) -> Vec<HostDisplayDescriptor> {
+pub fn normalize_host_displays(
+    mut displays: Vec<HostDisplayDescriptor>,
+) -> Vec<HostDisplayDescriptor> {
     let mut physical_index = 0usize;
     for display in &mut displays {
         let trimmed = display.label.trim();
@@ -392,8 +394,7 @@ pub fn list_displays(active_virtual_display_id: Option<u32>) -> Vec<HostDisplayD
     let primary_id = monitors
         .iter()
         .find(|monitor| {
-            monitor.is_primary().unwrap_or(false)
-                && monitor.id().ok() != active_virtual_display_id
+            monitor.is_primary().unwrap_or(false) && monitor.id().ok() != active_virtual_display_id
         })
         .or_else(|| {
             monitors

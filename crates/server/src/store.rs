@@ -364,8 +364,12 @@ impl AccountStore {
             .await?;
         self.add_column_if_missing("devices", "metrics_json", "TEXT")
             .await?;
-        self.add_column_if_missing("devices", "require_approval", "BOOLEAN NOT NULL DEFAULT FALSE")
-            .await?;
+        self.add_column_if_missing(
+            "devices",
+            "require_approval",
+            "BOOLEAN NOT NULL DEFAULT FALSE",
+        )
+        .await?;
         self.add_column_if_missing("devices", "iroh_endpoint_id", "TEXT")
             .await?;
         self.add_column_if_missing("devices", "iroh_relay_url", "TEXT")
@@ -685,7 +689,9 @@ impl AccountStore {
         let now_i64 = to_db_timestamp(now_ms)?;
         let expires_i64 = to_db_timestamp(expires_at_unix_ms)?;
 
-        let row = self.fetch_user_credentials_by_lower(&username_lower).await?;
+        let row = self
+            .fetch_user_credentials_by_lower(&username_lower)
+            .await?;
 
         let Some(user) = row else {
             let _ = self
@@ -862,7 +868,8 @@ impl AccountStore {
             }
         });
 
-        result.ok_or_else(|| StoreError::Unauthorized("Invalid or expired session token.".to_owned()))
+        result
+            .ok_or_else(|| StoreError::Unauthorized("Invalid or expired session token.".to_owned()))
     }
 
     pub async fn logout(&self, token: &str) -> std::result::Result<(), StoreError> {
@@ -925,10 +932,9 @@ impl AccountStore {
         }
 
         let new_owned = new_password.to_owned();
-        let (new_salt, new_hash) =
-            tokio::task::spawn_blocking(move || hash_password(&new_owned))
-                .await
-                .map_err(|error| anyhow!("Password hashing task failed: {error}"))??;
+        let (new_salt, new_hash) = tokio::task::spawn_blocking(move || hash_password(&new_owned))
+            .await
+            .map_err(|error| anyhow!("Password hashing task failed: {error}"))??;
 
         with_pool!(self, |pool| {
             let mut tx = pool.begin().await?;
@@ -1016,9 +1022,7 @@ impl AccountStore {
     ) -> std::result::Result<(), StoreError> {
         let session_id = session_id.trim();
         if session_id.is_empty() {
-            return Err(StoreError::BadRequest(
-                "Session ID is required.".to_owned(),
-            ));
+            return Err(StoreError::BadRequest("Session ID is required.".to_owned()));
         }
         let user = self.authenticate(token).await?;
 
@@ -1066,7 +1070,11 @@ impl AccountStore {
         })
     }
 
-    pub async fn enable_totp(&self, token: &str, code: &str) -> std::result::Result<(), StoreError> {
+    pub async fn enable_totp(
+        &self,
+        token: &str,
+        code: &str,
+    ) -> std::result::Result<(), StoreError> {
         let user = self.authenticate(token).await?;
         let creds = self
             .fetch_user_credentials_by_id(&user.id)
@@ -1254,23 +1262,25 @@ impl AccountStore {
             .await?;
 
             rows.into_iter()
-                .map(|r| -> std::result::Result<RegistrationInviteRecord, sqlx::Error> {
-                    let max_uses: i32 = r.try_get("max_uses")?;
-                    let uses_count: i32 = r.try_get("uses_count")?;
-                    let expires: Option<i64> = r.try_get("expires_at_unix_ms")?;
-                    let revoked: Option<i64> = r.try_get("revoked_at_unix_ms")?;
-                    let created: i64 = r.try_get("created_at_unix_ms")?;
-                    Ok(RegistrationInviteRecord {
-                        id: r.try_get("id")?,
-                        code: r.try_get("code")?,
-                        created_by_user_id: r.try_get("created_by_user_id")?,
-                        max_uses: u32::try_from(max_uses).unwrap_or_default(),
-                        uses_count: u32::try_from(uses_count).unwrap_or_default(),
-                        expires_at_unix_ms: expires.and_then(|v| u64::try_from(v).ok()),
-                        revoked_at_unix_ms: revoked.and_then(|v| u64::try_from(v).ok()),
-                        created_at_unix_ms: u64::try_from(created).unwrap_or_default(),
-                    })
-                })
+                .map(
+                    |r| -> std::result::Result<RegistrationInviteRecord, sqlx::Error> {
+                        let max_uses: i32 = r.try_get("max_uses")?;
+                        let uses_count: i32 = r.try_get("uses_count")?;
+                        let expires: Option<i64> = r.try_get("expires_at_unix_ms")?;
+                        let revoked: Option<i64> = r.try_get("revoked_at_unix_ms")?;
+                        let created: i64 = r.try_get("created_at_unix_ms")?;
+                        Ok(RegistrationInviteRecord {
+                            id: r.try_get("id")?,
+                            code: r.try_get("code")?,
+                            created_by_user_id: r.try_get("created_by_user_id")?,
+                            max_uses: u32::try_from(max_uses).unwrap_or_default(),
+                            uses_count: u32::try_from(uses_count).unwrap_or_default(),
+                            expires_at_unix_ms: expires.and_then(|v| u64::try_from(v).ok()),
+                            revoked_at_unix_ms: revoked.and_then(|v| u64::try_from(v).ok()),
+                            created_at_unix_ms: u64::try_from(created).unwrap_or_default(),
+                        })
+                    },
+                )
                 .collect::<std::result::Result<Vec<_>, _>>()?
         });
 
@@ -1290,9 +1300,7 @@ impl AccountStore {
         }
         let invite_id = invite_id.trim();
         if invite_id.is_empty() {
-            return Err(StoreError::BadRequest(
-                "Invite ID is required.".to_owned(),
-            ));
+            return Err(StoreError::BadRequest("Invite ID is required.".to_owned()));
         }
         let now_i64 = to_db_timestamp(unix_now_ms())?;
 
@@ -1379,7 +1387,8 @@ impl AccountStore {
             .as_ref()
             .map(|m| serde_json::to_string(m).context("Could not serialize device metrics."))
             .transpose()?;
-        let iroh_endpoint_id = normalize_optional_label(heartbeat.iroh_endpoint_id.as_deref(), 128)?;
+        let iroh_endpoint_id =
+            normalize_optional_label(heartbeat.iroh_endpoint_id.as_deref(), 128)?;
         let iroh_relay_url = normalize_iroh_relay_url(heartbeat.iroh_relay_url.as_deref())?;
         let iroh_direct_addrs_json =
             serialize_iroh_direct_addrs(heartbeat.iroh_direct_addrs.as_deref().unwrap_or(&[]))?;
@@ -2150,9 +2159,7 @@ impl AccountStore {
         let (owner, _device) = self.get_owned_device(token, device_id).await?;
         let invite_id = invite_id.trim();
         if invite_id.is_empty() {
-            return Err(StoreError::BadRequest(
-                "Invite ID is required.".to_owned(),
-            ));
+            return Err(StoreError::BadRequest("Invite ID is required.".to_owned()));
         }
         let now_i64 = to_db_timestamp(unix_now_ms())?;
 
@@ -2894,8 +2901,7 @@ fn normalize_iroh_relay_url(raw: Option<&str>) -> std::result::Result<Option<Str
         return Ok(None);
     };
     let trimmed = val.trim_end_matches('/');
-    if trimmed.len() > 256
-        || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
+    if trimmed.len() > 256 || (!trimmed.starts_with("http://") && !trimmed.starts_with("https://"))
     {
         return Err(StoreError::BadRequest(
             "iroh_relay_url must be an http:// or https:// URL up to 256 characters.".to_owned(),
@@ -2958,7 +2964,10 @@ pub fn normalize_mac_address(raw: &str) -> std::result::Result<String, StoreErro
         ));
     };
     let parts: Vec<&str> = trimmed.split(sep).collect();
-    if parts.len() != 6 || parts.iter().any(|p| p.len() != 2 || u8::from_str_radix(p, 16).is_err())
+    if parts.len() != 6
+        || parts
+            .iter()
+            .any(|p| p.len() != 2 || u8::from_str_radix(p, 16).is_err())
     {
         return Err(StoreError::BadRequest(
             "MAC address must contain 6 hexadecimal octets (e.g. AA:BB:CC:DD:EE:FF).".to_owned(),
@@ -3347,15 +3356,13 @@ mod tests {
             .execute(&pool)
             .await
             .unwrap();
-            sqlx::query(
-                "INSERT INTO users VALUES ('usr_old_2', 'bob', 'bob', 'Bob', $1, $2, $3)",
-            )
-            .bind(&salt)
-            .bind(&hash)
-            .bind(now)
-            .execute(&pool)
-            .await
-            .unwrap();
+            sqlx::query("INSERT INTO users VALUES ('usr_old_2', 'bob', 'bob', 'Bob', $1, $2, $3)")
+                .bind(&salt)
+                .bind(&hash)
+                .bind(now)
+                .execute(&pool)
+                .await
+                .unwrap();
             let legacy_token = "legacy_raw_token_value";
             let legacy_hash = super::hash_token_b64(legacy_token).unwrap();
             sqlx::query("INSERT INTO sessions VALUES ($1, 'usr_old_1', $2, $3)")
@@ -3809,7 +3816,11 @@ mod tests {
         let admin_logs = store.list_audit_logs(&alice.token, None, 50).await.unwrap();
         assert!(admin_logs.iter().any(|l| l.event_type == "guest_redeem"));
         let bob_logs = store.list_audit_logs(&bob.token, None, 50).await.unwrap();
-        assert!(bob_logs.iter().all(|l| l.user_id.as_deref() == Some(bob.user.id.as_str())));
+        assert!(
+            bob_logs
+                .iter()
+                .all(|l| l.user_id.as_deref() == Some(bob.user.id.as_str()))
+        );
         assert!(!bob_logs.iter().any(|l| l.event_type == "guest_redeem"));
         let bob_dev_logs = store
             .list_audit_logs(&bob.token, Some("dev-studio"), 50)

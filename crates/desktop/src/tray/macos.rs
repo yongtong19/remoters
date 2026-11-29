@@ -28,11 +28,7 @@ pub struct MacosTray {
 }
 
 impl MacosTray {
-    pub fn start(
-        cb: NativeCallback,
-        ctx: *mut c_void,
-        initial: &TraySnapshot,
-    ) -> Option<Self> {
+    pub fn start(cb: NativeCallback, ctx: *mut c_void, initial: &TraySnapshot) -> Option<Self> {
         let handle = unsafe { remoters_macos_tray_create(cb, ctx) };
         if handle.is_null() {
             return None;

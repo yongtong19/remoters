@@ -98,19 +98,13 @@ struct CuvidApi {
     cuvid_ctx_lock_destroy: unsafe extern "C" fn(*mut c_void) -> i32,
     cuvid_create_video_parser:
         unsafe extern "C" fn(*mut *mut c_void, *mut CuvidParserParams) -> i32,
-    cuvid_parse_video_data:
-        unsafe extern "C" fn(*mut c_void, *mut CuvidSourceDataPacket) -> i32,
+    cuvid_parse_video_data: unsafe extern "C" fn(*mut c_void, *mut CuvidSourceDataPacket) -> i32,
     cuvid_destroy_video_parser: unsafe extern "C" fn(*mut c_void) -> i32,
     cuvid_create_decoder: unsafe extern "C" fn(*mut *mut c_void, *mut CuvidDecodeCreateInfo) -> i32,
     cuvid_destroy_decoder: unsafe extern "C" fn(*mut c_void) -> i32,
     cuvid_decode_picture: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32,
-    cuvid_map_video_frame64: unsafe extern "C" fn(
-        *mut c_void,
-        i32,
-        *mut u64,
-        *mut u32,
-        *mut CuvidProcParams,
-    ) -> i32,
+    cuvid_map_video_frame64:
+        unsafe extern "C" fn(*mut c_void, i32, *mut u64, *mut u32, *mut CuvidProcParams) -> i32,
     cuvid_unmap_video_frame64: unsafe extern "C" fn(*mut c_void, u64) -> i32,
 }
 
@@ -229,9 +223,7 @@ impl SharedCudaContext {
     fn push(&self) -> Result<CudaCtxGuard> {
         let rc = unsafe { (self.rt.cuda.cu_ctx_push_current_v2)(self.ctx) };
         ensure!(rc == CU_SUCCESS, "cuCtxPushCurrent_v2 failed (rc={rc}).");
-        Ok(CudaCtxGuard {
-            cuda: self.rt.cuda,
-        })
+        Ok(CudaCtxGuard { cuda: self.rt.cuda })
     }
 }
 
@@ -294,7 +286,12 @@ fn probe_direct_cuvid_uncached(codec: Codec) -> Result<bool> {
         return Ok(false);
     }
     let supports_nv12 = (caps.output_format_mask & (1u16 << CUDA_VIDEO_SURFACE_FORMAT_NV12)) != 0;
-    Ok(caps.is_supported != 0 && supports_nv12 && caps.max_width >= 1920 && caps.max_height >= 1080)
+    Ok(
+        caps.is_supported != 0
+            && supports_nv12
+            && caps.max_width >= 1920
+            && caps.max_height >= 1080,
+    )
 }
 
 /// Diagnostic probe for VA-API DRM runtime libraries (`libva.so.2` + `libva-drm.so.2`).
@@ -606,7 +603,10 @@ impl ParserState {
                 height,
             };
             let rc = unsafe { (self.rt.cuda.cu_memcpy_2d_async_v2)(&copy_y, self.stream) };
-            ensure!(rc == CU_SUCCESS, "cuMemcpy2DAsync_v2 (Y plane) failed (rc={rc}).");
+            ensure!(
+                rc == CU_SUCCESS,
+                "cuMemcpy2DAsync_v2 (Y plane) failed (rc={rc})."
+            );
 
             // GPU VRAM -> GPU VRAM copy of interleaved CbCr (UV) plane.
             let src_uv_ptr = src_ptr
@@ -633,7 +633,10 @@ impl ParserState {
                 height: uv_height,
             };
             let rc = unsafe { (self.rt.cuda.cu_memcpy_2d_async_v2)(&copy_uv, self.stream) };
-            ensure!(rc == CU_SUCCESS, "cuMemcpy2DAsync_v2 (UV plane) failed (rc={rc}).");
+            ensure!(
+                rc == CU_SUCCESS,
+                "cuMemcpy2DAsync_v2 (UV plane) failed (rc={rc})."
+            );
 
             // Synchronize the CUDA stream so VRAM writes are 100% visible to Vulkan before handing
             // the `LinuxSurface` handle to GPUI's presentation queue.
@@ -862,9 +865,8 @@ impl Drop for CuvidZeroCopyDecoder {
                 self.state.stream = ptr::null_mut();
             }
             if !self.state.ctx_lock.is_null() {
-                let _ = unsafe {
-                    (self.state.rt.cuvid.cuvid_ctx_lock_destroy)(self.state.ctx_lock)
-                };
+                let _ =
+                    unsafe { (self.state.rt.cuvid.cuvid_ctx_lock_destroy)(self.state.ctx_lock) };
                 self.state.ctx_lock = ptr::null_mut();
             }
         }

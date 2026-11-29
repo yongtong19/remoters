@@ -4,10 +4,7 @@ use anyhow::Result;
 use gpui::{AssetSource, SharedString};
 
 use crate::{
-    platform::display::DisplaySource,
-    sharing::HostControlMode,
-    ui,
-    viewer::FramePacingMode,
+    platform::display::DisplaySource, sharing::HostControlMode, ui, viewer::FramePacingMode,
 };
 
 #[derive(Debug, Default, Eq, PartialEq)]
@@ -367,7 +364,9 @@ mod tests {
         );
         assert_eq!(
             service.config_dir,
-            Some(std::path::PathBuf::from("/Library/Application Support/remoters"))
+            Some(std::path::PathBuf::from(
+                "/Library/Application Support/remoters"
+            ))
         );
         assert_eq!(
             service.service_socket,
@@ -392,7 +391,10 @@ impl AssetSource for DesktopAssets {
         if path == ui::APP_ICON_PNG_PATH {
             return Ok(Some(std::borrow::Cow::Borrowed(ui::APP_ICON_PNG_BYTES)));
         }
-        if let Some((_, svg)) = ui::CUSTOM_ICONS.iter().find(|(icon_path, _)| *icon_path == path) {
+        if let Some((_, svg)) = ui::CUSTOM_ICONS
+            .iter()
+            .find(|(icon_path, _)| *icon_path == path)
+        {
             return Ok(Some(std::borrow::Cow::Borrowed(svg.as_bytes())));
         }
         gpui_component_assets::Assets.load(path)

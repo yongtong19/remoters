@@ -713,10 +713,7 @@ pub fn build_stun_binding_request(transaction_id: [u8; 12]) -> [u8; 20] {
 
 /// Parses an RFC 5389 STUN Binding Success Response and extracts the reflexive `SocketAddr`
 /// from `XOR-MAPPED-ADDRESS` (preferred) or `MAPPED-ADDRESS` (fallback).
-pub fn parse_stun_binding_response(
-    packet: &[u8],
-    expected_tx_id: &[u8; 12],
-) -> Option<SocketAddr> {
+pub fn parse_stun_binding_response(packet: &[u8], expected_tx_id: &[u8; 12]) -> Option<SocketAddr> {
     if packet.len() < 20 {
         return None;
     }
@@ -773,11 +770,7 @@ pub fn parse_stun_binding_response(
     mapped_fallback
 }
 
-fn parse_stun_address_attr(
-    val: &[u8],
-    xor: bool,
-    tx_id: &[u8; 12],
-) -> Option<SocketAddr> {
+fn parse_stun_address_attr(val: &[u8], xor: bool, tx_id: &[u8; 12]) -> Option<SocketAddr> {
     if val.len() < 4 {
         return None;
     }
@@ -859,7 +852,9 @@ pub async fn gather_stun_srflx_on_socket(
         if now >= deadline {
             break;
         }
-        let remaining = deadline.saturating_duration_since(now).min(STUN_DNS_TIMEOUT);
+        let remaining = deadline
+            .saturating_duration_since(now)
+            .min(STUN_DNS_TIMEOUT);
         if let Ok(ip) = host.parse::<Ipv4Addr>() {
             let sa = SocketAddrV4::new(ip, *port);
             if !targets.contains(&sa) {
@@ -867,7 +862,8 @@ pub async fn gather_stun_srflx_on_socket(
             }
             continue;
         }
-        if let Ok(Ok(addrs)) = timeout(remaining, tokio::net::lookup_host((host.as_str(), *port))).await
+        if let Ok(Ok(addrs)) =
+            timeout(remaining, tokio::net::lookup_host((host.as_str(), *port))).await
         {
             for addr in addrs {
                 if let SocketAddr::V4(v4) = addr
@@ -1083,7 +1079,10 @@ pub async fn fetch_host_preview_png(
             status == StatusCode::OK,
             "Preview endpoint returned HTTP {status}."
         );
-        ensure!(!body.is_empty(), "Preview endpoint returned an empty image.");
+        ensure!(
+            !body.is_empty(),
+            "Preview endpoint returned an empty image."
+        );
         Ok(body.to_vec())
     })
     .await
@@ -1239,7 +1238,9 @@ fn parse_stream_interval_ms(query: Option<&str>) -> u64 {
     let parsed = query.and_then(|q| {
         q.split('&').find_map(|pair| {
             let (k, v) = pair.split_once('=')?;
-            (k == "interval_ms").then(|| v.parse::<u64>().ok()).flatten()
+            (k == "interval_ms")
+                .then(|| v.parse::<u64>().ok())
+                .flatten()
         })
     });
     parsed
@@ -1281,7 +1282,9 @@ async fn handle_http_request(
         });
     }
 
-    if method == Method::GET && let Some(handler) = debug_handler {
+    if method == Method::GET
+        && let Some(handler) = debug_handler
+    {
         let stream_target = match path {
             "/api/debug/stream" => Some("/api/debug/stats"),
             "/api/debug/viewer/stream" => Some("/api/debug/viewer"),
@@ -1512,9 +1515,8 @@ mod tests {
     use tokio::net::TcpStream;
 
     use super::{
-        DebugHttpHandler, PendingWebRtcPeer, WebRtcHttpServer, WebRtcOfferError,
-        WebRtcOfferFormat, WebRtcOfferResponse, WebRtcStaticAsset, offer_supports_codec,
-        verify_pairing_code,
+        DebugHttpHandler, PendingWebRtcPeer, WebRtcHttpServer, WebRtcOfferError, WebRtcOfferFormat,
+        WebRtcOfferResponse, WebRtcStaticAsset, offer_supports_codec, verify_pairing_code,
     };
     use crate::{
         network::Pairing,
@@ -1935,7 +1937,10 @@ mod tests {
 
         assert_eq!(
             super::parse_stun_binding_response(&resp, &tx_id),
-            Some(SocketAddr::V4(SocketAddrV4::new(expected_ip, expected_port)))
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                expected_ip,
+                expected_port
+            )))
         );
 
         // Wrong transaction ID must be rejected.
@@ -1956,7 +1961,10 @@ mod tests {
         mapped_resp.extend_from_slice(&expected_ip.octets());
         assert_eq!(
             super::parse_stun_binding_response(&mapped_resp, &tx_id),
-            Some(SocketAddr::V4(SocketAddrV4::new(expected_ip, expected_port)))
+            Some(SocketAddr::V4(SocketAddrV4::new(
+                expected_ip,
+                expected_port
+            )))
         );
     }
 

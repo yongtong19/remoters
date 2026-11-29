@@ -96,10 +96,7 @@ impl AuxSender {
         send.finish()?;
         let mut ack = [0u8; 1];
         timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
-        ensure!(
-            ack[0] == 0,
-            "Remote host rejected microphone passthrough."
-        );
+        ensure!(ack[0] == 0, "Remote host rejected microphone passthrough.");
         Ok(())
     }
 
@@ -702,15 +699,15 @@ async fn handle_aux_stream(
         }
         AUX_MIC_STATE => {
             if !allow_incoming || mic_tx.is_none() {
-                Err(anyhow::anyhow!("Incoming microphone state updates disabled."))
+                Err(anyhow::anyhow!(
+                    "Incoming microphone state updates disabled."
+                ))
             } else {
                 let mut flag = [0u8; 1];
                 recv.read_exact(&mut flag).await?;
                 ensure!(flag[0] <= 1, "Invalid microphone state flag: {}.", flag[0]);
                 let enabled = flag[0] == 1;
-                if !enabled
-                    && let Some(queue) = &mic_tx
-                {
+                if !enabled && let Some(queue) = &mic_tx {
                     queue.clear();
                 }
                 tx.send(SessionAuxiliary::MicState(enabled))

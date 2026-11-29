@@ -228,7 +228,14 @@ pub enum TransportPath {
 
 impl TransportPath {
     pub fn is_direct(&self) -> bool {
-        matches!(self, Self::Direct(_) | Self::Iroh { is_direct: true, .. })
+        matches!(
+            self,
+            Self::Direct(_)
+                | Self::Iroh {
+                    is_direct: true,
+                    ..
+                }
+        )
     }
 
     pub fn is_iroh(&self) -> bool {
@@ -236,7 +243,13 @@ impl TransportPath {
     }
 
     pub fn is_relayed(&self) -> bool {
-        matches!(self, Self::Iroh { is_direct: false, .. })
+        matches!(
+            self,
+            Self::Iroh {
+                is_direct: false,
+                ..
+            }
+        )
     }
 }
 

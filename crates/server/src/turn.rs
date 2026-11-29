@@ -114,7 +114,10 @@ impl TurnManager {
         self.assemble_ice_servers(cf_servers)
     }
 
-    fn assemble_ice_servers(&self, cf_servers: Option<Vec<IceServerConfig>>) -> Vec<IceServerConfig> {
+    fn assemble_ice_servers(
+        &self,
+        cf_servers: Option<Vec<IceServerConfig>>,
+    ) -> Vec<IceServerConfig> {
         let mut out = Vec::new();
         let mut seen_stun: Vec<String> = Vec::new();
 

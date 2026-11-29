@@ -463,7 +463,13 @@ struct ClickTracker {
 }
 
 impl ClickTracker {
-    fn record(&mut self, button: CgMouseButton, down: bool, position: (i32, i32), now: Instant) -> i64 {
+    fn record(
+        &mut self,
+        button: CgMouseButton,
+        down: bool,
+        position: (i32, i32),
+        now: Instant,
+    ) -> i64 {
         let entry = &mut self.entries[button.index()];
         if down {
             let is_multi_click = entry.at.is_some_and(|prev| {
@@ -1031,16 +1037,31 @@ mod tests {
         let t0 = Instant::now();
         assert_eq!(tracker.record(CgMouseButton::Left, true, (100, 100), t0), 1);
         assert_eq!(
-            tracker.record(CgMouseButton::Left, false, (100, 100), t0 + Duration::from_millis(20)),
+            tracker.record(
+                CgMouseButton::Left,
+                false,
+                (100, 100),
+                t0 + Duration::from_millis(20)
+            ),
             1
         );
         assert_eq!(
-            tracker.record(CgMouseButton::Left, true, (102, 101), t0 + Duration::from_millis(120)),
+            tracker.record(
+                CgMouseButton::Left,
+                true,
+                (102, 101),
+                t0 + Duration::from_millis(120)
+            ),
             2
         );
         // Moved too far -> resets to single click.
         assert_eq!(
-            tracker.record(CgMouseButton::Left, true, (200, 200), t0 + Duration::from_millis(180)),
+            tracker.record(
+                CgMouseButton::Left,
+                true,
+                (200, 200),
+                t0 + Duration::from_millis(180)
+            ),
             1
         );
         // Expired timeout -> resets to single click.
@@ -1087,13 +1108,19 @@ mod tests {
 
         // Middle button press + drag sets OtherMouseDragged & button number 2 & delta.
         let mid_down = cg.build_mouse_button_event(CgMouseButton::Middle, true)?;
-        assert_eq!(unsafe { CGEventGetType(mid_down.0) }, CG_EVENT_OTHER_MOUSE_DOWN);
+        assert_eq!(
+            unsafe { CGEventGetType(mid_down.0) },
+            CG_EVENT_OTHER_MOUSE_DOWN
+        );
         assert_eq!(
             unsafe { CGEventGetIntegerValueField(mid_down.0, CG_MOUSE_EVENT_BUTTON_NUMBER) },
             2
         );
         let drag = cg.build_mouse_move_event(150, 260)?;
-        assert_eq!(unsafe { CGEventGetType(drag.0) }, CG_EVENT_OTHER_MOUSE_DRAGGED);
+        assert_eq!(
+            unsafe { CGEventGetType(drag.0) },
+            CG_EVENT_OTHER_MOUSE_DRAGGED
+        );
         let loc = unsafe { CGEventGetLocation(drag.0) };
         assert_eq!((loc.x, loc.y), (150.0, 260.0));
         assert_eq!(

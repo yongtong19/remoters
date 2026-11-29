@@ -484,11 +484,12 @@ mod win32_runtime {
     use windows::Win32::{
         Foundation::{
             CloseHandle, ERROR_CALL_NOT_IMPLEMENTED, ERROR_CANCELLED, ERROR_NO_TOKEN,
-            ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, HLOCAL,
-            LocalFree, NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
+            ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST, HANDLE, HLOCAL, LocalFree,
+            NO_ERROR, WAIT_OBJECT_0, WAIT_TIMEOUT,
         },
         Security::{
-            ACL, Authorization::{
+            ACL,
+            Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
                 SE_FILE_OBJECT, SetNamedSecurityInfoW,
             },
@@ -654,7 +655,9 @@ mod win32_runtime {
                 &mut sd,
                 None,
             )
-            .with_context(|| format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed for {sddl}"))?;
+            .with_context(|| {
+                format!("ConvertStringSecurityDescriptorToSecurityDescriptorW failed for {sddl}")
+            })?;
         }
         let _sd_guard = OwnedLocalAlloc(sd.0);
 
@@ -716,12 +719,16 @@ mod win32_runtime {
 
     #[allow(dead_code)]
     pub fn query_service_status() -> ServicePlatformStatus {
-        let Ok(scm_raw) = (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }) else {
+        let Ok(scm_raw) =
+            (unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) })
+        else {
             return ServicePlatformStatus::NotInstalled;
         };
         let scm = OwnedScHandle(scm_raw);
         let name_wide = wide_null(SERVICE_NAME);
-        let svc_raw = match unsafe { OpenServiceW(scm.raw(), PCWSTR(name_wide.as_ptr()), SERVICE_QUERY_STATUS) } {
+        let svc_raw = match unsafe {
+            OpenServiceW(scm.raw(), PCWSTR(name_wide.as_ptr()), SERVICE_QUERY_STATUS)
+        } {
             Ok(handle) => handle,
             Err(err) => {
                 if error_matches_win32(&err, ERROR_SERVICE_DOES_NOT_EXIST.0) {
@@ -811,8 +818,9 @@ mod win32_runtime {
             SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
                 let ctrl = scm_control();
                 ctrl.stop_requested.store(true, Ordering::SeqCst);
-                let handle =
-                    SERVICE_STATUS_HANDLE(ctrl.status_handle.load(Ordering::Acquire) as *mut c_void);
+                let handle = SERVICE_STATUS_HANDLE(
+                    ctrl.status_handle.load(Ordering::Acquire) as *mut c_void
+                );
                 report_service_status(handle, SERVICE_STOP_PENDING, 0, 0, 1, 5_000);
                 NO_ERROR.0
             }
@@ -865,8 +873,8 @@ mod win32_runtime {
             )
             .context("OpenProcessToken(LocalSystem) failed")?;
         }
-        let self_token =
-            OwnedHandle::new(raw_self).ok_or_else(|| anyhow!("LocalSystem token handle invalid"))?;
+        let self_token = OwnedHandle::new(raw_self)
+            .ok_or_else(|| anyhow!("LocalSystem token handle invalid"))?;
 
         let mut raw_primary = HANDLE::default();
         unsafe {
@@ -895,7 +903,9 @@ mod win32_runtime {
         Ok(primary)
     }
 
-    fn acquire_worker_token(target: WorkerSessionTarget) -> Result<(OwnedHandle, WindowsDesktopTarget)> {
+    fn acquire_worker_token(
+        target: WorkerSessionTarget,
+    ) -> Result<(OwnedHandle, WindowsDesktopTarget)> {
         if target.use_local_system_token {
             let token = acquire_local_system_session_token(target.session_id)?;
             return Ok((token, WindowsDesktopTarget::Winlogon));
@@ -952,7 +962,8 @@ mod win32_runtime {
                 let client = HostServiceClient::new(endpoint);
                 let _ = client.shutdown();
             }
-            let waited = unsafe { WaitForSingleObject(self.process.raw(), WORKER_GRACEFUL_STOP_MS) };
+            let waited =
+                unsafe { WaitForSingleObject(self.process.raw(), WORKER_GRACEFUL_STOP_MS) };
             if waited != WAIT_OBJECT_0 {
                 unsafe {
                     let _ = TerminateProcess(self.process.raw(), 0);
@@ -1051,8 +1062,7 @@ mod win32_runtime {
             }
         };
 
-        let accepted =
-            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE;
+        let accepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN | SERVICE_ACCEPT_SESSIONCHANGE;
         report_service_status(status_handle, SERVICE_RUNNING, accepted, 0, 0, 0);
 
         let started_at = Instant::now();
@@ -1114,7 +1124,8 @@ mod win32_runtime {
                                 target.session_id,
                                 target.desktop.desktop_name()
                             );
-                            state.on_worker_started(target, started_at.elapsed().as_millis() as u64);
+                            state
+                                .on_worker_started(target, started_at.elapsed().as_millis() as u64);
                             worker = Some(spawned);
                         }
                         Err(err) => {
@@ -1229,7 +1240,8 @@ mod win32_runtime {
                 std::env::set_var(remoters_core::account::CONFIG_DIR_ENV, config_dir);
             }
         }
-        let ipc_endpoint = IpcEndpoint::parse(&resolve_ipc_endpoint(startup.ipc_endpoint.as_deref()))?;
+        let ipc_endpoint =
+            IpcEndpoint::parse(&resolve_ipc_endpoint(startup.ipc_endpoint.as_deref()))?;
         crate::headless::run_headless_host_with_service_config(&service_cfg, Some(ipc_endpoint))
     }
 
@@ -1246,10 +1258,8 @@ mod win32_runtime {
                     size_of::<SERVICE_STATUS_PROCESS>(),
                 )
             };
-            if unsafe {
-                QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed)
-            }
-            .is_ok()
+            if unsafe { QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed) }
+                .is_ok()
                 && proc_status.dwCurrentState == SERVICE_STOPPED
             {
                 break;
@@ -1269,10 +1279,8 @@ mod win32_runtime {
                     size_of::<SERVICE_STATUS_PROCESS>(),
                 )
             };
-            if unsafe {
-                QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed)
-            }
-            .is_ok()
+            if unsafe { QueryServiceStatusEx(svc, SC_STATUS_PROCESS_INFO, Some(buf), &mut needed) }
+                .is_ok()
                 && proc_status.dwCurrentState == SERVICE_RUNNING
             {
                 break;
@@ -1360,8 +1368,7 @@ mod win32_runtime {
         if path.exists() {
             let _ = fs::remove_file(path);
         }
-        fs::rename(&tmp, path)
-            .with_context(|| format!("Could not replace {}", path.display()))?;
+        fs::rename(&tmp, path).with_context(|| format!("Could not replace {}", path.display()))?;
         Ok(())
     }
 
@@ -1417,19 +1424,23 @@ mod win32_runtime {
         // Cleanly stop/disable legacy RemotersHostElevated scheduled task ONLY during explicit install/migration.
         disable_legacy_elevated_scheduled_task();
 
-        let exe = std::env::current_exe().context("Could not determine current remoters.exe path")?;
+        let exe =
+            std::env::current_exe().context("Could not determine current remoters.exe path")?;
         let ipc_endpoint = resolve_ipc_endpoint(ipc_endpoint_override);
         let binary_path_str = build_service_binary_path(&exe, target_config_path, &ipc_endpoint);
 
-        let scm_raw = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
-            .context("OpenSCManagerW failed")?;
+        let scm_raw =
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+                .context("OpenSCManagerW failed")?;
         let scm = OwnedScHandle(scm_raw);
 
         let name_wide = wide_null(SERVICE_NAME);
         let display_wide = wide_null(SERVICE_DISPLAY_NAME);
         let bin_wide = wide_null(&binary_path_str);
 
-        let svc = match unsafe { OpenServiceW(scm.raw(), PCWSTR(name_wide.as_ptr()), SERVICE_ALL_ACCESS) } {
+        let svc = match unsafe {
+            OpenServiceW(scm.raw(), PCWSTR(name_wide.as_ptr()), SERVICE_ALL_ACCESS)
+        } {
             Ok(existing_raw) => {
                 let existing = OwnedScHandle(existing_raw);
                 stop_service_and_wait(existing.raw(), Duration::from_secs(10));
@@ -1490,11 +1501,14 @@ mod win32_runtime {
         if !is_current_process_elevated() {
             bail!("--windows-uninstall-service requires Administrator privileges");
         }
-        let scm_raw = unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
-            .context("OpenSCManagerW failed")?;
+        let scm_raw =
+            unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_ALL_ACCESS) }
+                .context("OpenSCManagerW failed")?;
         let scm = OwnedScHandle(scm_raw);
         let name_wide = wide_null(SERVICE_NAME);
-        let svc_raw = match unsafe { OpenServiceW(scm.raw(), PCWSTR(name_wide.as_ptr()), SERVICE_ALL_ACCESS) } {
+        let svc_raw = match unsafe {
+            OpenServiceW(scm.raw(), PCWSTR(name_wide.as_ptr()), SERVICE_ALL_ACCESS)
+        } {
             Ok(handle) => handle,
             Err(err) if error_matches_win32(&err, ERROR_SERVICE_DOES_NOT_EXIST.0) => return Ok(()),
             Err(err) => return Err(anyhow!("OpenServiceW failed: {err}")),
@@ -1551,7 +1565,9 @@ mod win32_runtime {
             let _ = WaitForSingleObject(proc_handle.raw(), INFINITE);
         }
         let mut exit_code = 0u32;
-        if unsafe { GetExitCodeProcess(proc_handle.raw(), &mut exit_code) }.is_ok() && exit_code != 0 {
+        if unsafe { GetExitCodeProcess(proc_handle.raw(), &mut exit_code) }.is_ok()
+            && exit_code != 0
+        {
             return Err((
                 format!("Elevated service installer exited with code {exit_code}"),
                 false,
@@ -1655,17 +1671,15 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        CONFIG_DIR_SDDL, DEFAULT_SERVICE_CONFIG_PATH, INVALID_SESSION_ID,
-        MAX_RESTART_BACKOFF_MS, SERVICE_CONFIG_FILE_SDDL, SERVICE_NAME, SERVICE_SUPPORT_DIR,
-        STABLE_RUN_RESET_MS, SessionChangeKind, SupervisorAction, WindowsDesktopTarget,
-        WorkerSessionTarget, WorkerSupervisorState, build_sc_failure_args,
-        build_service_binary_path, build_uac_install_parameters, build_windows_command_line,
-        build_worker_command_line, compute_restart_backoff_ms, normalize_windows_service_config,
-        parse_sc_query_state, service_status_from_win32_state, windows_quote_arg, xml_escape,
+        CONFIG_DIR_SDDL, DEFAULT_SERVICE_CONFIG_PATH, INVALID_SESSION_ID, MAX_RESTART_BACKOFF_MS,
+        SERVICE_CONFIG_FILE_SDDL, SERVICE_NAME, SERVICE_SUPPORT_DIR, STABLE_RUN_RESET_MS,
+        SessionChangeKind, SupervisorAction, WindowsDesktopTarget, WorkerSessionTarget,
+        WorkerSupervisorState, build_sc_failure_args, build_service_binary_path,
+        build_uac_install_parameters, build_windows_command_line, build_worker_command_line,
+        compute_restart_backoff_ms, normalize_windows_service_config, parse_sc_query_state,
+        service_status_from_win32_state, windows_quote_arg, xml_escape,
     };
-    use crate::host_service::{
-        DEFAULT_WINDOWS_IPC_PIPE, ServiceConfig, ServicePlatformStatus,
-    };
+    use crate::host_service::{DEFAULT_WINDOWS_IPC_PIPE, ServiceConfig, ServicePlatformStatus};
 
     #[test]
     fn windows_command_line_quoting_and_xml_escaping_handle_edge_cases() {
@@ -1675,10 +1689,7 @@ mod tests {
             windows_quote_arg(r"C:\Program Files\Remote.rs\remoters.exe"),
             r#""C:\Program Files\Remote.rs\remoters.exe""#
         );
-        assert_eq!(
-            windows_quote_arg(r#"say "hi"\"#),
-            r#""say \"hi\"\\""#
-        );
+        assert_eq!(windows_quote_arg(r#"say "hi"\"#), r#""say \"hi\"\\""#);
         assert_eq!(
             windows_quote_arg(r"C:\ProgramData\Remote.rs\"),
             r"C:\ProgramData\Remote.rs\"
@@ -1811,10 +1822,16 @@ mod tests {
             desktop: WindowsDesktopTarget::Winlogon,
             use_local_system_token: true,
         };
-        assert_eq!(sup.reconcile(false, 100), SupervisorAction::StartWorker(login_target));
+        assert_eq!(
+            sup.reconcile(false, 100),
+            SupervisorAction::StartWorker(login_target)
+        );
         assert_eq!(login_target.desktop.desktop_name(), r"winsta0\winlogon");
         sup.on_worker_started(login_target, 100);
-        assert!(matches!(sup.reconcile(true, 200), SupervisorAction::Wait(_)));
+        assert!(matches!(
+            sup.reconcile(true, 200),
+            SupervisorAction::Wait(_)
+        ));
 
         // User logs into session 1 -> must stop Winlogon worker and spawn Default user worker.
         sup.on_session_change(SessionChangeKind::SessionLogon(1), 500);
@@ -1827,21 +1844,30 @@ mod tests {
             use_local_system_token: false,
         };
         assert_eq!(user_target.desktop.desktop_name(), r"winsta0\default");
-        assert_eq!(sup.reconcile(false, 550), SupervisorAction::StartWorker(user_target));
+        assert_eq!(
+            sup.reconcile(false, 550),
+            SupervisorAction::StartWorker(user_target)
+        );
         sup.on_worker_started(user_target, 550);
 
         // User locks screen -> handover back to LocalSystem on winsta0\winlogon.
         sup.on_session_change(SessionChangeKind::SessionLock(1), 2_000);
         assert_eq!(sup.reconcile(true, 2_000), SupervisorAction::StopWorker);
         sup.on_worker_exited(2_100, true);
-        assert_eq!(sup.reconcile(false, 2_100), SupervisorAction::StartWorker(login_target));
+        assert_eq!(
+            sup.reconcile(false, 2_100),
+            SupervisorAction::StartWorker(login_target)
+        );
         sup.on_worker_started(login_target, 2_100);
 
         // User unlocks -> handover back to Default user session.
         sup.on_session_change(SessionChangeKind::SessionUnlock(1), 3_000);
         assert_eq!(sup.reconcile(true, 3_000), SupervisorAction::StopWorker);
         sup.on_worker_exited(3_100, true);
-        assert_eq!(sup.reconcile(false, 3_100), SupervisorAction::StartWorker(user_target));
+        assert_eq!(
+            sup.reconcile(false, 3_100),
+            SupervisorAction::StartWorker(user_target)
+        );
         sup.on_worker_started(user_target, 3_100);
 
         // Fast user switch to session 2.
@@ -1854,7 +1880,10 @@ mod tests {
             desktop: WindowsDesktopTarget::Default,
             use_local_system_token: false,
         };
-        assert_eq!(sup.reconcile(false, 4_100), SupervisorAction::StartWorker(session2));
+        assert_eq!(
+            sup.reconcile(false, 4_100),
+            SupervisorAction::StartWorker(session2)
+        );
         sup.on_worker_started(session2, 4_100);
 
         // Crash loop exponential backoff: 1s, 2s, 4s, 8s, 15s, 30s cap.
@@ -1870,8 +1899,14 @@ mod tests {
         // Unexpected quick exit triggers backoff wait until now_ms >= 4_200 + 1_000.
         sup.on_worker_exited(4_200, false);
         assert_eq!(sup.consecutive_failures, 1);
-        assert!(matches!(sup.reconcile(false, 4_500), SupervisorAction::Wait(_)));
-        assert_eq!(sup.reconcile(false, 5_200), SupervisorAction::StartWorker(session2));
+        assert!(matches!(
+            sup.reconcile(false, 4_500),
+            SupervisorAction::Wait(_)
+        ));
+        assert_eq!(
+            sup.reconcile(false, 5_200),
+            SupervisorAction::StartWorker(session2)
+        );
         sup.on_worker_started(session2, 5_200);
 
         // Stable run (>= 30s) resets backoff count back to 1 on a later exit.
@@ -1893,7 +1928,10 @@ mod tests {
         use std::os::windows::ffi::OsStrExt;
         use windows::Win32::Foundation::{HLOCAL, LocalFree};
         use windows::Win32::Security::{
-            ACL, Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1},
+            ACL,
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
             GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR,
         };
         use windows_core::{BOOL, PCWSTR};

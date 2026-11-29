@@ -470,38 +470,39 @@ impl Desktop {
                                 cx,
                             ));
                         }
-                        col.child(div().h(px(1.)).mx(px(4.)).bg(rgb(p.border))).child(
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .child(
-                                    div()
-                                        .px(px(10.))
-                                        .py(px(4.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .child(
-                                            div()
-                                                .text_size(px(11.))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(rgb(p.subtle))
-                                                .child(t.nearby_devices),
-                                        )
-                                        .child(
-                                            Button::new("sidebar-refresh")
-                                                .ghost()
-                                                .xsmall()
-                                                .icon(refresh_icon())
-                                                .tooltip(t.scan_nearby_devices)
-                                                .on_click(cx.listener(|desktop, _, _, cx| {
-                                                    desktop.refresh_discovered(cx);
-                                                })),
-                                        ),
-                                )
-                                .children(rows),
-                        )
+                        col.child(div().h(px(1.)).mx(px(4.)).bg(rgb(p.border)))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .px(px(10.))
+                                            .py(px(4.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(rgb(p.subtle))
+                                                    .child(t.nearby_devices),
+                                            )
+                                            .child(
+                                                Button::new("sidebar-refresh")
+                                                    .ghost()
+                                                    .xsmall()
+                                                    .icon(refresh_icon())
+                                                    .tooltip(t.scan_nearby_devices)
+                                                    .on_click(cx.listener(|desktop, _, _, cx| {
+                                                        desktop.refresh_discovered(cx);
+                                                    })),
+                                            ),
+                                    )
+                                    .children(rows),
+                            )
                     })
                     .child(div().h(px(1.)).mx(px(4.)).bg(rgb(p.border)))
                     .child(
@@ -570,11 +571,9 @@ impl Desktop {
                                                 .flex()
                                                 .items_center()
                                                 .gap(px(9.))
-                                                .child(
-                                                    Icon::new(icon).size(px(15.)).text_color(rgb(
-                                                        if selected { p.ink } else { p.muted },
-                                                    )),
-                                                )
+                                                .child(Icon::new(icon).size(px(15.)).text_color(
+                                                    rgb(if selected { p.ink } else { p.muted }),
+                                                ))
                                                 .child(
                                                     div()
                                                         .text_size(px(13.))

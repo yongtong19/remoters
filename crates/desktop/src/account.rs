@@ -55,10 +55,7 @@ static CACHED_PRIMARY_MAC: OnceLock<Option<String>> = OnceLock::new();
 static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn process_uptime_secs() -> u64 {
-    PROCESS_START
-        .get_or_init(Instant::now)
-        .elapsed()
-        .as_secs()
+    PROCESS_START.get_or_init(Instant::now).elapsed().as_secs()
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1248,8 +1245,8 @@ async fn run_host_control_ws_loop(
                 }
             }
             Err(err) => {
-                let is_auth_reject = err.to_string().contains("HTTP 401")
-                    || err.to_string().contains("HTTP 403");
+                let is_auth_reject =
+                    err.to_string().contains("HTTP 401") || err.to_string().contains("HTTP 403");
                 if is_auth_reject {
                     attempt = attempt.max(4);
                 }
@@ -1640,10 +1637,7 @@ async fn serve_control_ws_session(
     Ok(())
 }
 
-fn host_outcome_to_ws_event(
-    request_id: String,
-    outcome: HostCommandOutcome,
-) -> HostToServerEvent {
+fn host_outcome_to_ws_event(request_id: String, outcome: HostCommandOutcome) -> HostToServerEvent {
     match outcome {
         HostCommandOutcome::CommandResult {
             ok,
@@ -1769,7 +1763,10 @@ impl<R: AsyncRead + Unpin> WsClientReader<R> {
                     let mut ext = [0u8; 8];
                     self.reader.read_exact(&mut ext).await?;
                     let raw = u64::from_be_bytes(ext);
-                    ensure!((raw & (1u64 << 63)) == 0, "Invalid 64-bit WebSocket length.");
+                    ensure!(
+                        (raw & (1u64 << 63)) == 0,
+                        "Invalid 64-bit WebSocket length."
+                    );
                     usize::try_from(raw)
                         .map_err(|_| anyhow!("WebSocket payload length exceeds usize."))?
                 }
@@ -1779,11 +1776,15 @@ impl<R: AsyncRead + Unpin> WsClientReader<R> {
             let is_control = (opcode & 0x08) != 0;
             if is_control {
                 ensure!(fin, "WebSocket control frames must not be fragmented.");
-                ensure!(payload_len <= 125, "WebSocket control frame exceeds 125 bytes.");
+                ensure!(
+                    payload_len <= 125,
+                    "WebSocket control frame exceeds 125 bytes."
+                );
             } else {
                 ensure!(
                     payload_len <= self.max_message_bytes
-                        && self.frag_buf.len().saturating_add(payload_len) <= self.max_message_bytes,
+                        && self.frag_buf.len().saturating_add(payload_len)
+                            <= self.max_message_bytes,
                     "WebSocket message exceeds maximum allowed size."
                 );
             }
@@ -2135,7 +2136,10 @@ fn best_local_ipv4_interface() -> Option<(String, Ipv4Addr)> {
         })
         .collect();
     candidates.sort_by(|a, b| (a.0, a.2).cmp(&(b.0, b.2)));
-    candidates.into_iter().next().map(|(_, name, ip)| (name, ip))
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, name, ip)| (name, ip))
 }
 
 fn discover_primary_lan_mac_address() -> Option<String> {
@@ -2215,8 +2219,7 @@ fn discover_macos_interface_mac(target_iface: &str) -> Option<[u8; 6]> {
     while !cursor.is_null() {
         let entry = unsafe { &*cursor };
         if !entry.ifa_name.is_null() && !entry.ifa_addr.is_null() {
-            let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }
-                .to_string_lossy();
+            let name = unsafe { std::ffi::CStr::from_ptr(entry.ifa_name) }.to_string_lossy();
             let dl = unsafe { &*entry.ifa_addr };
             if name == target_iface && dl.sdl_family == AF_LINK && dl.sdl_alen == 6 {
                 let offset = 8usize + usize::from(dl.sdl_nlen);
@@ -2342,7 +2345,8 @@ pub fn current_process_memory_mb() -> Option<u64> {
             policy: 0,
             suspend_count: 0,
         };
-        let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+        let mut count =
+            (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
         let kr = unsafe { task_info(mach_task_self_, MACH_TASK_BASIC_INFO, &mut info, &mut count) };
         if kr == 0 && info.resident_size > 0 {
             return Some((info.resident_size / (1024 * 1024)).max(1));
@@ -2386,7 +2390,8 @@ pub fn current_process_memory_mb() -> Option<u64> {
 
         let mut counters: ProcessMemoryCounters = unsafe { std::mem::zeroed() };
         counters.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
-        let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+        let ok =
+            unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
         if ok != 0 && counters.working_set_size > 0 {
             return Some(((counters.working_set_size as u64) / (1024 * 1024)).max(1));
         }
@@ -2461,8 +2466,7 @@ mod tests {
         WS_OPCODE_PING, WS_OPCODE_TEXT, WsClientReader, WsFrameMessage, build_wol_magic_packet,
         collect_device_metrics, compute_ws_accept, current_process_memory_mb, encode_ws_frame,
         format_mac_address, is_usable_interface_mac, parse_mac_address, reconnect_backoff_delay,
-        resolve_heartbeat_address, resolve_server_url, sha1_digest,
-        validate_ws_handshake_response,
+        resolve_heartbeat_address, resolve_server_url, sha1_digest, validate_ws_handshake_response,
     };
 
     #[test]
@@ -2552,7 +2556,10 @@ mod tests {
         assert_eq!(metrics.encoder.as_deref(), Some("VideoToolbox"));
 
         let ctrl_snap = sharing_snap.to_control_snapshot("dev-1");
-        assert_eq!(ctrl_snap.iroh_endpoint_id.as_deref(), Some("endpoint-test-1"));
+        assert_eq!(
+            ctrl_snap.iroh_endpoint_id.as_deref(),
+            Some("endpoint-test-1")
+        );
         assert_eq!(
             ctrl_snap.iroh_relay_url.as_deref(),
             Some("https://relay.example.com")
@@ -2661,8 +2668,8 @@ mod tests {
         assert_eq!(
             sha1_digest(b"abc"),
             [
-                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78,
-                0x50, 0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
+                0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
+                0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d
             ]
         );
         // RFC 6455 section 1.3 example key/accept vector.
@@ -2762,8 +2769,12 @@ mod tests {
 
         assert!(!is_usable_interface_mac([0, 0, 0, 0, 0, 0]));
         assert!(!is_usable_interface_mac([0xFF; 6]));
-        assert!(!is_usable_interface_mac([0x01, 0x00, 0x5E, 0x00, 0x00, 0x01]));
-        assert!(is_usable_interface_mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]));
+        assert!(!is_usable_interface_mac([
+            0x01, 0x00, 0x5E, 0x00, 0x00, 0x01
+        ]));
+        assert!(is_usable_interface_mac([
+            0x02, 0x11, 0x22, 0x33, 0x44, 0x55
+        ]));
     }
 
     #[test]

@@ -274,11 +274,7 @@ pub fn encode_rgba_preview_png(rgba: &RgbaImage) -> Option<Vec<u8>> {
         image::imageops::resize(rgba, dst_w, dst_h, FilterType::Triangle)
     };
     let mut out = Vec::with_capacity((dst_w as usize * dst_h as usize) / 4);
-    let encoder = PngEncoder::new_with_quality(
-        &mut out,
-        CompressionType::Fast,
-        PngFilterType::Sub,
-    );
+    let encoder = PngEncoder::new_with_quality(&mut out, CompressionType::Fast, PngFilterType::Sub);
     image::ImageEncoder::write_image(
         encoder,
         resized.as_raw(),
@@ -360,7 +356,10 @@ pub fn snapshot_video_frame(
         let width = frame.width;
         let height = frame.height;
         let bgra = frame.surface.as_bytes(0)?;
-        let expected = usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)?.checked_mul(4)?;
+        let expected = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?
+            .checked_mul(4)?;
         if bgra.len() < expected {
             return None;
         }
@@ -386,8 +385,7 @@ fn snapshot_macos_pixel_buffer(
 ) -> Option<(Vec<u8>, Arc<gpui::RenderImage>, u32, u32)> {
     use core_foundation::base::TCFType;
     use core_video::pixel_buffer::{
-        CVPixelBuffer, kCVPixelFormatType_32BGRA,
-        kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+        CVPixelBuffer, kCVPixelFormatType_32BGRA, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
         kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
         kCVPixelFormatType_420YpCbCr10BiPlanarFullRange,
         kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
@@ -475,10 +473,7 @@ fn snapshot_macos_pixel_buffer(
                             u16::from_le_bytes([*uv_row.add(cx * 4), *uv_row.add(cx * 4 + 1)])
                         };
                         let v16v = unsafe {
-                            u16::from_le_bytes([
-                                *uv_row.add(cx * 4 + 2),
-                                *uv_row.add(cx * 4 + 3),
-                            ])
+                            u16::from_le_bytes([*uv_row.add(cx * 4 + 2), *uv_row.add(cx * 4 + 3)])
                         };
                         (
                             f32::from(y16 >> 6) / 4.0,
@@ -519,7 +514,11 @@ fn yuv_to_rgb(y: f32, cb: f32, cr: f32, full_range: bool) -> (u8, u8, u8) {
     let (yy, u, v) = if full_range {
         (y, cb - 128.0, cr - 128.0)
     } else {
-        ((y - 16.0).max(0.0) * (255.0 / 219.0), cb - 128.0, cr - 128.0)
+        (
+            (y - 16.0).max(0.0) * (255.0 / 219.0),
+            cb - 128.0,
+            cr - 128.0,
+        )
     };
     let (r_coef_v, g_coef_u, g_coef_v, b_coef_u) = if full_range {
         (1.402, 0.344_136, 0.714_136, 1.772)

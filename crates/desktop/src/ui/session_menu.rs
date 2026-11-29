@@ -579,12 +579,7 @@ impl Desktop {
                             .gap_1()
                             .text_size(px(11.))
                             .text_color(rgba(hud.subtle))
-                            .child(
-                                div()
-                                    .max_w(px(110.))
-                                    .truncate()
-                                    .child(active_display_label),
-                            )
+                            .child(div().max_w(px(110.)).truncate().child(active_display_label))
                             .child(
                                 Icon::new(if viewer.displays_expanded {
                                     IconName::ChevronDown
@@ -947,16 +942,8 @@ impl Desktop {
                         } else {
                             mic_off_icon()
                         },
-                        if mic_active {
-                            t.mic_mute
-                        } else {
-                            t.mic_unmute
-                        },
-                        if mic_active {
-                            hud.online
-                        } else {
-                            hud.ink
-                        },
+                        if mic_active { t.mic_mute } else { t.mic_unmute },
+                        if mic_active { hud.online } else { hud.ink },
                         false,
                         !mic_allowed,
                         trailing,

@@ -8,6 +8,7 @@ use std::sync::{
 };
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::thread::{self, JoinHandle};
+use std::time::Instant;
 #[cfg(target_os = "linux")]
 use std::{
     io::{Read, Write},
@@ -18,7 +19,6 @@ use std::{
     sync::mpsc::{Receiver, RecvTimeoutError},
     time::Duration,
 };
-use std::time::Instant;
 
 use remoters_core::session::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioFrame, MIC_CHANNELS as CORE_MIC_CHANNELS,
@@ -898,10 +898,9 @@ pub fn select_mic_output_device(
         }
     }
 
-    if let Some(virtual_dev) = devices
-        .iter()
-        .find(|dev| is_virtual_audio_device_name(&dev.name) || is_virtual_audio_device_name(&dev.id))
-    {
+    if let Some(virtual_dev) = devices.iter().find(|dev| {
+        is_virtual_audio_device_name(&dev.name) || is_virtual_audio_device_name(&dev.id)
+    }) {
         return MicOutputSelection::VirtualAuto(virtual_dev.clone());
     }
 
@@ -988,7 +987,10 @@ pub fn list_output_devices() -> Vec<AudioOutputDevice> {
     }
     #[cfg(target_os = "linux")]
     {
-        let Ok(output) = Command::new("pactl").args(["list", "short", "sinks"]).output() else {
+        let Ok(output) = Command::new("pactl")
+            .args(["list", "short", "sinks"])
+            .output()
+        else {
             return Vec::new();
         };
         if !output.status.success() {
@@ -1127,8 +1129,9 @@ impl MicCapture {
             });
             let ctx = Box::into_raw(ctx_box).cast::<c_void>();
             let mut err_code: i32 = -1;
-            let handle =
-                unsafe { remoters_macos_mic_capture_start(on_native_mic_chunk, ctx, &mut err_code) };
+            let handle = unsafe {
+                remoters_macos_mic_capture_start(on_native_mic_chunk, ctx, &mut err_code)
+            };
             if handle.is_null() {
                 unsafe { drop(Box::from_raw(ctx.cast::<NativeMicCaptureCtx>())) };
                 return Err(map_native_mic_error(err_code));
@@ -1324,10 +1327,9 @@ mod tests {
         AudioChunker, AudioOutputDevice, AudioPlayer, AudioRingBuffer, CHANNELS, CHUNK_SAMPLES,
         MAX_DRIFT_SAMPLES, MIC_CHANNELS, MIC_CHUNK_FRAMES, MIC_SAMPLE_RATE, MicChunkEmitter,
         MicOutputSelection, MicSink, SAMPLE_RATE, SILENCE_TAIL_CHUNKS, TARGET_DRIFT_SAMPLES,
-        float32_to_i16, interleaved_f32_to_stereo_i16, is_silent_pcm,
-        is_virtual_audio_device_name, le_bytes_to_pcm_i16, parse_pactl_short_sinks,
-        pcm_i16_to_le_bytes, planar_f32_to_stereo_i16, resample_stereo_i16,
-        select_mic_output_device,
+        float32_to_i16, interleaved_f32_to_stereo_i16, is_silent_pcm, is_virtual_audio_device_name,
+        le_bytes_to_pcm_i16, parse_pactl_short_sinks, pcm_i16_to_le_bytes,
+        planar_f32_to_stereo_i16, resample_stereo_i16, select_mic_output_device,
     };
 
     #[test]
@@ -1439,13 +1441,17 @@ mod tests {
     #[test]
     fn virtual_audio_device_matching_and_env_override() {
         assert!(is_virtual_audio_device_name("BlackHole 2ch"));
-        assert!(is_virtual_audio_device_name("CABLE Input (VB-Audio Virtual Cable)"));
+        assert!(is_virtual_audio_device_name(
+            "CABLE Input (VB-Audio Virtual Cable)"
+        ));
         assert!(is_virtual_audio_device_name("VB-Cable Input"));
         assert!(is_virtual_audio_device_name("VoiceMeeter Input (VB-Audio)"));
         assert!(is_virtual_audio_device_name("remoters_virtual_sink"));
         assert!(is_virtual_audio_device_name("PipeWire null-sink"));
         assert!(!is_virtual_audio_device_name("MacBook Pro Speakers"));
-        assert!(!is_virtual_audio_device_name("Realtek High Definition Audio"));
+        assert!(!is_virtual_audio_device_name(
+            "Realtek High Definition Audio"
+        ));
         assert!(!is_virtual_audio_device_name(""));
 
         let speakers = AudioOutputDevice {

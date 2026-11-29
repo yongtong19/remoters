@@ -13,6 +13,7 @@ mod viewer;
 #[cfg(test)]
 mod tests;
 
+pub use crate::network::nat_relay::{IrohConnectConfig, IrohHostConfig, TransportPath};
 pub use aux_stream::AuxSender;
 pub use aux_types::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioFrame, ClipboardData, ClipboardImageFormat,
@@ -28,6 +29,5 @@ pub use protocol::{
     CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, CodecPreference, DisplayPreference,
     RecoveryRequest, StreamPreference, negotiate_codec,
 };
-pub use crate::network::nat_relay::{IrohConnectConfig, IrohHostConfig, TransportPath};
 pub use transport::TransportStats;
 pub use viewer::{KeyframeRequestBreakdown, ViewerSession};
