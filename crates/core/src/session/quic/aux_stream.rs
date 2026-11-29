@@ -1,7 +1,10 @@
 use std::{
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
@@ -23,6 +26,7 @@ use super::{
         validate_audio_params,
     },
     conn::{QuicConnection, QuicReadExactError, QuicRecvStream, QuicSendStream},
+    protocol::{CAP_AUX_LZ4, LOCAL_AUX_CAPABILITIES},
     transport::{normal_close, normal_read_close},
 };
 
@@ -39,7 +43,7 @@ const AUX_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const AUX_UI_TREE_TIMEOUT: Duration = Duration::from_secs(8);
 const AUX_UI_TREE_COLLECT_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_CONCURRENT_UI_TREE_QUERIES: usize = 2;
-const AUX_CLIPBOARD: u8 = 1;
+pub(super) const AUX_CLIPBOARD: u8 = 1;
 const AUX_FILE: u8 = 2;
 const AUX_CURSOR: u8 = 3;
 pub(super) const AUX_AUDIO: u8 = 4;
@@ -50,10 +54,170 @@ pub(super) const AUX_MIC_STATE: u8 = 8;
 pub(super) const AUX_FILE_BATCH: u8 = 9;
 pub(super) const AUX_STATIC_FRAME: u8 = 10;
 pub(super) const AUX_UI_TREE: u8 = 11;
+pub(super) const AUX_CLIPBOARD_LZ4: u8 = 14;
+pub(super) const AUX_FILE_BATCH_LZ4: u8 = 15;
+pub(super) const AUX_CAPABILITIES: u8 = 16;
 const FILE_PURPOSE_DROP_NO_POINT: u8 = 0;
 const FILE_PURPOSE_DROP_POINT: u8 = 1;
 const FILE_PURPOSE_CLIPBOARD: u8 = 2;
-const AUX_FILE_CHUNK_SIZE: usize = 128 * 1024;
+pub(super) const AUX_FILE_CHUNK_SIZE: usize = 128 * 1024;
+pub(super) const AUX_CLIPBOARD_LZ4_THRESHOLD_BYTES: usize = 4096;
+pub(super) const FILE_CHUNK_FLAG_RAW: u8 = 0;
+pub(super) const FILE_CHUNK_FLAG_LZ4: u8 = 1;
+const LZ4_LEN_PREFIX_BYTES: usize = 4;
+
+const ALREADY_COMPRESSED_EXTENSIONS: &[&str] = &[
+    "zip", "7z", "rar", "gz", "bz2", "xz", "zst", "dmg", "apk", "ipa", "deb", "mp4", "mkv", "mov",
+    "webm", "mp3", "aac", "opus", "flac", "jpg", "jpeg", "png", "webp", "avif", "gif", "heic",
+    "pdf", "woff2",
+];
+
+pub(super) fn has_already_compressed_extension(relative_path: &str) -> bool {
+    Path::new(relative_path)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ALREADY_COMPRESSED_EXTENSIONS
+                .iter()
+                .any(|known| ext.eq_ignore_ascii_case(known))
+        })
+}
+
+pub(super) enum ClipboardWirePayload<'a> {
+    Raw(&'a [u8]),
+    Lz4 {
+        compressed: Vec<u8>,
+        uncompressed_len: usize,
+    },
+}
+
+pub(super) fn encode_clipboard_text_wire(
+    text: &str,
+    peer_supports_aux_lz4: bool,
+) -> ClipboardWirePayload<'_> {
+    let raw = text.as_bytes();
+    if peer_supports_aux_lz4 && raw.len() > AUX_CLIPBOARD_LZ4_THRESHOLD_BYTES {
+        let compressed = lz4_flex::block::compress(raw);
+        if LZ4_LEN_PREFIX_BYTES
+            .checked_add(compressed.len())
+            .is_some_and(|lz4_total| lz4_total < raw.len())
+        {
+            return ClipboardWirePayload::Lz4 {
+                compressed,
+                uncompressed_len: raw.len(),
+            };
+        }
+    }
+    ClipboardWirePayload::Raw(raw)
+}
+
+pub(super) enum EncodedFileChunk {
+    Raw {
+        len: usize,
+    },
+    Lz4 {
+        compressed: Vec<u8>,
+        uncompressed_len: usize,
+    },
+}
+
+pub(super) struct AdaptiveFileChunkEncoder {
+    bypass_lz4: bool,
+    chunks_seen: usize,
+    initial_incompressible: usize,
+    #[cfg(test)]
+    pub(super) lz4_attempts: usize,
+    #[cfg(test)]
+    pub(super) lz4_emitted: usize,
+    #[cfg(test)]
+    pub(super) raw_emitted: usize,
+}
+
+impl AdaptiveFileChunkEncoder {
+    pub(super) fn new(relative_path: &str) -> Self {
+        Self {
+            bypass_lz4: has_already_compressed_extension(relative_path),
+            chunks_seen: 0,
+            initial_incompressible: 0,
+            #[cfg(test)]
+            lz4_attempts: 0,
+            #[cfg(test)]
+            lz4_emitted: 0,
+            #[cfg(test)]
+            raw_emitted: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_bypassed(&self) -> bool {
+        self.bypass_lz4
+    }
+
+    pub(super) fn encode_chunk(&mut self, chunk: &[u8]) -> EncodedFileChunk {
+        let chunk_idx = self.chunks_seen;
+        self.chunks_seen += 1;
+        if self.bypass_lz4 || chunk.len() <= LZ4_LEN_PREFIX_BYTES {
+            #[cfg(test)]
+            {
+                self.raw_emitted += 1;
+            }
+            return EncodedFileChunk::Raw { len: chunk.len() };
+        }
+
+        #[cfg(test)]
+        {
+            self.lz4_attempts += 1;
+        }
+        let compressed = lz4_flex::block::compress(chunk);
+        let lz4_wire_len = LZ4_LEN_PREFIX_BYTES.saturating_add(compressed.len());
+
+        // ZFS-style early abort: if the first 2 consecutive chunks of a file fail to compress
+        // by at least ~5% (wire <= 95% of raw), mark the remainder of the file incompressible.
+        if chunk_idx < 2 && lz4_wire_len.saturating_mul(20) > chunk.len().saturating_mul(19) {
+            self.initial_incompressible += 1;
+            if self.initial_incompressible >= 2 {
+                self.bypass_lz4 = true;
+            }
+        }
+
+        if lz4_wire_len < chunk.len() {
+            #[cfg(test)]
+            {
+                self.lz4_emitted += 1;
+            }
+            EncodedFileChunk::Lz4 {
+                compressed,
+                uncompressed_len: chunk.len(),
+            }
+        } else {
+            #[cfg(test)]
+            {
+                self.raw_emitted += 1;
+            }
+            EncodedFileChunk::Raw { len: chunk.len() }
+        }
+    }
+}
+
+/// Advertises local auxiliary capabilities (`AUX_CAPABILITIES = 16`) to a peer that indicated
+/// support during handshake. Returns `true` iff the peer acknowledged cleanly with `ack = 0`.
+pub(super) async fn advertise_aux_capabilities(connection: &QuicConnection, caps: u64) -> bool {
+    let Ok((mut send, mut recv)) = connection.open_bi().await else {
+        return false;
+    };
+    let _ = send.set_priority(8);
+    let mut msg = [0u8; 9];
+    msg[0] = AUX_CAPABILITIES;
+    msg[1..9].copy_from_slice(&caps.to_be_bytes());
+    if send.write_all(&msg).await.is_err() || send.finish().is_err() {
+        return false;
+    }
+    let mut ack = [0u8; 1];
+    matches!(
+        timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await,
+        Ok(Ok(())) if ack[0] == 0
+    )
+}
 
 #[derive(Clone)]
 pub(super) struct AuxFileConfig {
@@ -84,9 +248,20 @@ pub struct AuxSender {
     pub(super) audio: Option<Arc<AudioSendQueue>>,
     pub(super) mic: Option<Arc<MicFrameQueue>>,
     pub(super) static_frame: Option<watch::Sender<Option<StaticFrameBatch>>>,
+    pub(super) peer_aux_caps: Arc<AtomicU64>,
 }
 
 impl AuxSender {
+    /// Returns `true` if the remote peer negotiated `CAP_AUX_LZ4` support.
+    pub fn peer_supports_aux_lz4(&self) -> bool {
+        (self.peer_aux_caps.load(Ordering::Acquire) & CAP_AUX_LZ4) != 0
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_peer_aux_caps_for_test(&self, caps: u64) {
+        self.peer_aux_caps.store(caps, Ordering::Release);
+    }
+
     pub fn send_cursor(&self, update: CursorUpdate) -> Result<()> {
         update.validate()?;
         let cursor = self
@@ -253,35 +428,62 @@ impl AuxSender {
     }
 
     pub async fn send_clipboard(&self, data: &ClipboardData) -> Result<()> {
-        let (variant, payload): (u8, &[u8]) = match data {
+        match data {
             ClipboardData::Text(text) => {
                 ensure!(
                     text.len() <= MAX_CLIPBOARD_TEXT_BYTES,
                     "Clipboard text exceeds the size limit."
                 );
-                (0, text.as_bytes())
+                let (mut send, mut recv) = self.connection.open_bi().await?;
+                send.set_priority(2)?;
+                match encode_clipboard_text_wire(text, self.peer_supports_aux_lz4()) {
+                    ClipboardWirePayload::Lz4 {
+                        compressed,
+                        uncompressed_len,
+                    } => {
+                        let mut header = [0u8; 10];
+                        header[0] = AUX_CLIPBOARD_LZ4;
+                        header[1] = 0; // Text variant
+                        header[2..6].copy_from_slice(&(compressed.len() as u32).to_be_bytes());
+                        header[6..10].copy_from_slice(&(uncompressed_len as u32).to_be_bytes());
+                        send.write_all(&header).await?;
+                        send.write_all(&compressed).await?;
+                    }
+                    ClipboardWirePayload::Raw(payload) => {
+                        let mut header = [0u8; 6];
+                        header[0] = AUX_CLIPBOARD;
+                        header[1] = 0;
+                        header[2..6].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+                        send.write_all(&header).await?;
+                        send.write_all(payload).await?;
+                    }
+                }
+                send.finish()?;
+                let mut ack = [0u8; 1];
+                timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
+                ensure!(ack[0] == 0, "Remote clipboard sync was rejected.");
+                Ok(())
             }
             ClipboardData::Image { format, bytes } => {
                 ensure!(
                     bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES,
                     "Clipboard image exceeds the size limit."
                 );
-                (*format as u8, bytes.as_slice())
+                let (mut send, mut recv) = self.connection.open_bi().await?;
+                send.set_priority(2)?;
+                let mut header = [0u8; 6];
+                header[0] = AUX_CLIPBOARD;
+                header[1] = *format as u8;
+                header[2..6].copy_from_slice(&(bytes.len() as u32).to_be_bytes());
+                send.write_all(&header).await?;
+                send.write_all(bytes.as_slice()).await?;
+                send.finish()?;
+                let mut ack = [0u8; 1];
+                timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
+                ensure!(ack[0] == 0, "Remote clipboard sync was rejected.");
+                Ok(())
             }
-        };
-        let (mut send, mut recv) = self.connection.open_bi().await?;
-        send.set_priority(2)?;
-        let mut header = [0u8; 6];
-        header[0] = AUX_CLIPBOARD;
-        header[1] = variant;
-        header[2..6].copy_from_slice(&(payload.len() as u32).to_be_bytes());
-        send.write_all(&header).await?;
-        send.write_all(payload).await?;
-        send.finish()?;
-        let mut ack = [0u8; 1];
-        timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
-        ensure!(ack[0] == 0, "Remote clipboard sync was rejected.");
-        Ok(())
+        }
     }
 
     pub async fn send_file<F>(
@@ -390,8 +592,13 @@ impl AuxSender {
         };
         send.set_priority(priority)?;
 
+        let use_lz4_framing = self.peer_supports_aux_lz4();
         let mut header = Vec::with_capacity(36 + path_bytes.len());
-        header.push(AUX_FILE_BATCH);
+        header.push(if use_lz4_framing {
+            AUX_FILE_BATCH_LZ4
+        } else {
+            AUX_FILE_BATCH
+        });
         let (purpose_tag, drop_point) = match meta.purpose {
             FileTransferPurpose::Drop { point: None } => (FILE_PURPOSE_DROP_NO_POINT, None),
             FileTransferPurpose::Drop { point: Some(pt) } => (FILE_PURPOSE_DROP_POINT, Some(pt)),
@@ -413,21 +620,66 @@ impl AuxSender {
         on_progress(0, file_size);
         let mut sent = 0u64;
         let mut buf = vec![0u8; AUX_FILE_CHUNK_SIZE];
-        while sent < file_size {
-            let (returned_file, returned_buf, count) =
-                tokio::task::spawn_blocking(move || -> Result<_> {
-                    let count = file.read(&mut buf)?;
-                    Ok((file, buf, count))
-                })
-                .await??;
-            file = returned_file;
-            buf = returned_buf;
-            if count == 0 {
-                break;
+        if use_lz4_framing {
+            let mut encoder = AdaptiveFileChunkEncoder::new(&wire_path);
+            while sent < file_size {
+                let (returned_file, returned_buf, returned_encoder, count, encoded) =
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        let count = file.read(&mut buf)?;
+                        let encoded = if count == 0 {
+                            None
+                        } else {
+                            Some(encoder.encode_chunk(&buf[..count]))
+                        };
+                        Ok((file, buf, encoder, count, encoded))
+                    })
+                    .await??;
+                file = returned_file;
+                buf = returned_buf;
+                encoder = returned_encoder;
+                let Some(encoded) = encoded else {
+                    break;
+                };
+                match encoded {
+                    EncodedFileChunk::Raw { len } => {
+                        let mut chunk_hdr = [0u8; 5];
+                        chunk_hdr[0] = FILE_CHUNK_FLAG_RAW;
+                        chunk_hdr[1..5].copy_from_slice(&(len as u32).to_be_bytes());
+                        send.write_all(&chunk_hdr).await?;
+                        send.write_all(&buf[..len]).await?;
+                    }
+                    EncodedFileChunk::Lz4 {
+                        compressed,
+                        uncompressed_len,
+                    } => {
+                        let mut chunk_hdr = [0u8; 9];
+                        chunk_hdr[0] = FILE_CHUNK_FLAG_LZ4;
+                        chunk_hdr[1..5].copy_from_slice(&(compressed.len() as u32).to_be_bytes());
+                        chunk_hdr[5..9].copy_from_slice(&(uncompressed_len as u32).to_be_bytes());
+                        send.write_all(&chunk_hdr).await?;
+                        send.write_all(&compressed).await?;
+                    }
+                }
+                sent += count as u64;
+                on_progress(sent, file_size);
             }
-            send.write_all(&buf[..count]).await?;
-            sent += count as u64;
-            on_progress(sent, file_size);
+        } else {
+            while sent < file_size {
+                let (returned_file, returned_buf, count) =
+                    tokio::task::spawn_blocking(move || -> Result<_> {
+                        let count = file.read(&mut buf)?;
+                        Ok((file, buf, count))
+                    })
+                    .await??;
+                file = returned_file;
+                buf = returned_buf;
+                if count == 0 {
+                    break;
+                }
+                send.write_all(&buf[..count]).await?;
+                sent += count as u64;
+                on_progress(sent, file_size);
+            }
         }
         ensure!(sent == file_size, "Source file changed size while sending.");
         send.finish()?;
@@ -809,6 +1061,110 @@ async fn stream_incoming_file_to_disk(
     }
 }
 
+async fn stream_incoming_lz4_file_to_disk(
+    recv: &mut QuicRecvStream,
+    root: PathBuf,
+    rel_path: PathBuf,
+    file_size: u64,
+) -> Result<PathBuf> {
+    let (dest_path, mut file) =
+        tokio::task::spawn_blocking(move || create_safe_destination(&root, &rel_path)).await??;
+
+    let stream_result: Result<()> = async {
+        let mut written = 0u64;
+        let mut wire_buf = vec![0u8; AUX_FILE_CHUNK_SIZE];
+        while written < file_size {
+            let mut chunk_hdr = [0u8; 5];
+            recv.read_exact(&mut chunk_hdr).await?;
+            let flags = chunk_hdr[0];
+            let wire_len = usize::try_from(u32::from_be_bytes([
+                chunk_hdr[1],
+                chunk_hdr[2],
+                chunk_hdr[3],
+                chunk_hdr[4],
+            ]))?;
+            match flags {
+                FILE_CHUNK_FLAG_RAW => {
+                    ensure!(
+                        (1..=AUX_FILE_CHUNK_SIZE).contains(&wire_len),
+                        "Incoming raw file chunk length ({wire_len}) out of range."
+                    );
+                    ensure!(
+                        written.saturating_add(wire_len as u64) <= file_size,
+                        "Received more bytes than declared."
+                    );
+                    recv.read_exact(&mut wire_buf[..wire_len]).await?;
+                    let (returned_file, returned_buf) =
+                        tokio::task::spawn_blocking(move || -> Result<_> {
+                            file.write_all(&wire_buf[..wire_len])?;
+                            Ok((file, wire_buf))
+                        })
+                        .await??;
+                    file = returned_file;
+                    wire_buf = returned_buf;
+                    written += wire_len as u64;
+                }
+                FILE_CHUNK_FLAG_LZ4 => {
+                    let mut uncompressed_bytes = [0u8; 4];
+                    recv.read_exact(&mut uncompressed_bytes).await?;
+                    let uncompressed_len =
+                        usize::try_from(u32::from_be_bytes(uncompressed_bytes))?;
+                    // Strict zip-bomb guard BEFORE allocating or calling decompress.
+                    ensure!(
+                        (1..=AUX_FILE_CHUNK_SIZE).contains(&uncompressed_len),
+                        "Incoming LZ4 file chunk uncompressed length ({uncompressed_len}) exceeds limit ({AUX_FILE_CHUNK_SIZE})."
+                    );
+                    ensure!(
+                        (1..=AUX_FILE_CHUNK_SIZE).contains(&wire_len),
+                        "Incoming LZ4 file chunk wire length ({wire_len}) out of range."
+                    );
+                    ensure!(
+                        written.saturating_add(uncompressed_len as u64) <= file_size,
+                        "Incoming LZ4 file chunk exceeds declared file size."
+                    );
+                    recv.read_exact(&mut wire_buf[..wire_len]).await?;
+                    let (returned_file, returned_buf) =
+                        tokio::task::spawn_blocking(move || -> Result<_> {
+                            let decompressed =
+                                lz4_flex::block::decompress(&wire_buf[..wire_len], uncompressed_len)
+                                    .map_err(|err| {
+                                        anyhow::anyhow!("Failed to decompress LZ4 file chunk: {err}")
+                                    })?;
+                            ensure!(
+                                decompressed.len() == uncompressed_len,
+                                "LZ4 file chunk decompressed size ({}) does not match declared length ({uncompressed_len}).",
+                                decompressed.len()
+                            );
+                            file.write_all(&decompressed)?;
+                            Ok((file, wire_buf))
+                        })
+                        .await??;
+                    file = returned_file;
+                    wire_buf = returned_buf;
+                    written += uncompressed_len as u64;
+                }
+                other => bail!("Unsupported LZ4 file chunk flag: {other}."),
+            }
+        }
+        let mut trailing = [0u8; 1];
+        ensure!(
+            recv.read(&mut trailing).await?.is_none(),
+            "Trailing bytes after completed LZ4 file transfer."
+        );
+        tokio::task::spawn_blocking(move || file.flush()).await??;
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = stream_result {
+        let cleanup = dest_path.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(cleanup)).await;
+        Err(error)
+    } else {
+        Ok(dest_path)
+    }
+}
+
 async fn read_relative_path_and_size(recv: &mut QuicRecvStream) -> Result<(String, PathBuf, u64)> {
     let mut path_len_bytes = [0u8; 2];
     recv.read_exact(&mut path_len_bytes).await?;
@@ -951,6 +1307,7 @@ pub(super) async fn accept_aux_loop(
     audio_tx: Option<mpsc::Sender<AudioFrame>>,
     mic_tx: Option<Arc<MicFrameQueue>>,
     ui_tree_handler: Option<UiTreeHandler>,
+    peer_aux_caps: Arc<AtomicU64>,
 ) -> Result<()> {
     let _mic_guard = mic_tx.clone().map(MicQueueGuard);
     let batch_tracker = Arc::new(StdMutex::new(FileBatchTracker::default()));
@@ -967,6 +1324,7 @@ pub(super) async fn accept_aux_loop(
                     let batch_tracker = batch_tracker.clone();
                     let ui_tree_handler = ui_tree_handler.clone();
                     let ui_tree_semaphore = ui_tree_semaphore.clone();
+                    let peer_aux_caps = peer_aux_caps.clone();
                     tasks.spawn(async move {
                         let _ = handle_aux_stream(
                             send,
@@ -980,6 +1338,7 @@ pub(super) async fn accept_aux_loop(
                             mic_tx,
                             ui_tree_handler,
                             ui_tree_semaphore,
+                            peer_aux_caps,
                         )
                         .await;
                     });
@@ -1005,6 +1364,7 @@ async fn handle_aux_stream(
     mic_tx: Option<Arc<MicFrameQueue>>,
     ui_tree_handler: Option<UiTreeHandler>,
     ui_tree_semaphore: Arc<Semaphore>,
+    peer_aux_caps: Arc<AtomicU64>,
 ) -> Result<()> {
     let mut kind = [0u8; 1];
     recv.read_exact(&mut kind).await?;
@@ -1064,6 +1424,16 @@ async fn handle_aux_stream(
         return Ok(());
     }
     let outcome: Result<()> = match kind[0] {
+        AUX_CAPABILITIES => {
+            async {
+                let mut caps_bytes = [0u8; 8];
+                recv.read_exact(&mut caps_bytes).await?;
+                let advertised = u64::from_be_bytes(caps_bytes) & LOCAL_AUX_CAPABILITIES;
+                peer_aux_caps.store(advertised, Ordering::Release);
+                Ok(())
+            }
+            .await
+        }
         AUX_CLIPBOARD => {
             if !allow_incoming {
                 Err(anyhow::anyhow!("Incoming clipboard disabled."))
@@ -1099,6 +1469,45 @@ async fn handle_aux_stream(
                 Ok(())
             }
         }
+        AUX_CLIPBOARD_LZ4 => {
+            async {
+                ensure!(allow_incoming, "Incoming clipboard disabled.");
+                let mut meta = [0u8; 9];
+                recv.read_exact(&mut meta).await?;
+                let variant = meta[0];
+                ensure!(variant == 0, "Unsupported LZ4 clipboard variant: {variant}.");
+                let wire_len =
+                    usize::try_from(u32::from_be_bytes([meta[1], meta[2], meta[3], meta[4]]))?;
+                let uncompressed_len =
+                    usize::try_from(u32::from_be_bytes([meta[5], meta[6], meta[7], meta[8]]))?;
+                // Strict zip-bomb guard BEFORE allocating or decompressing.
+                ensure!(
+                    (1..=MAX_CLIPBOARD_TEXT_BYTES).contains(&uncompressed_len),
+                    "Compressed clipboard text length ({uncompressed_len}) out of allowed range."
+                );
+                ensure!(
+                    (1..=MAX_CLIPBOARD_TEXT_BYTES).contains(&wire_len),
+                    "Compressed clipboard wire length ({wire_len}) out of allowed range."
+                );
+                let mut compressed = vec![0u8; wire_len];
+                recv.read_exact(&mut compressed).await?;
+                let bytes = lz4_flex::block::decompress(&compressed, uncompressed_len)
+                    .map_err(|err| {
+                        anyhow::anyhow!("Failed to decompress LZ4 clipboard text: {err}")
+                    })?;
+                ensure!(
+                    bytes.len() == uncompressed_len,
+                    "LZ4 clipboard decompressed length ({}) does not match declared length ({uncompressed_len}).",
+                    bytes.len()
+                );
+                let text = String::from_utf8(bytes).context("Invalid UTF-8 clipboard text.")?;
+                tx.send(SessionAuxiliary::Clipboard(ClipboardData::Text(text)))
+                    .await
+                    .context("Auxiliary receiver closed.")?;
+                Ok(())
+            }
+            .await
+        }
         AUX_FILE => {
             async {
                 ensure!(allow_incoming, "Incoming files disabled.");
@@ -1124,8 +1533,9 @@ async fn handle_aux_stream(
             }
             .await
         }
-        AUX_FILE_BATCH => {
-            async {
+        AUX_FILE_BATCH | AUX_FILE_BATCH_LZ4 => {
+            let is_lz4 = kind[0] == AUX_FILE_BATCH_LZ4;
+            async move {
                 ensure!(allow_incoming, "Incoming file batches disabled.");
                 let mut fixed = [0u8; 17];
                 recv.read_exact(&mut fixed).await?;
@@ -1180,8 +1590,12 @@ async fn handle_aux_stream(
                     .unwrap_or_else(|e| e.into_inner())
                     .reserve_slot(meta, file_size, &staging_root)?;
 
-                let write_result =
-                    stream_incoming_file_to_disk(&mut recv, batch_dir, rel_path, file_size).await;
+                let write_result = if is_lz4 {
+                    stream_incoming_lz4_file_to_disk(&mut recv, batch_dir, rel_path, file_size)
+                        .await
+                } else {
+                    stream_incoming_file_to_disk(&mut recv, batch_dir, rel_path, file_size).await
+                };
                 let dest_path = match write_result {
                     Ok(path) => path,
                     Err(error) => {

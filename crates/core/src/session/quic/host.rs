@@ -36,10 +36,11 @@ use super::{
         QuicWriteError,
     },
     protocol::{
-        BITRATE_REQUEST, DELAY_FEEDBACK, DELAY_FEEDBACK_SIZE, DisplayPreference, FEC_FEEDBACK,
-        FEC_FEEDBACK_SIZE, FRAME_HEADER, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST,
-        RFI_REQUEST, RFI_REQUEST_SIZE, RFI_STREAM_LATENCY_FLAG, RecoveryRequest, StreamPreference,
-        decode_bitrate_mbps, decode_delay_feedback, decode_fec_feedback, decode_rfi_request,
+        BITRATE_REQUEST, CAP_AUX_LZ4, DELAY_FEEDBACK, DELAY_FEEDBACK_SIZE, DisplayPreference,
+        FEC_FEEDBACK, FEC_FEEDBACK_SIZE, FRAME_HEADER, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE,
+        KEYFRAME_REQUEST, LOCAL_AUX_CAPABILITIES, RFI_REQUEST, RFI_REQUEST_SIZE,
+        RFI_STREAM_LATENCY_FLAG, RecoveryRequest, StreamPreference, decode_bitrate_mbps,
+        decode_delay_feedback, decode_fec_feedback, decode_rfi_request, encode_handshake_caps,
         format_packet,
     },
     transport::{
@@ -404,6 +405,8 @@ impl SessionHost {
             ui_tree_handler: self.ui_tree_handler.clone(),
             #[cfg(test)]
             udp_offer_port_override: None,
+            #[cfg(test)]
+            skip_handshake_caps_for_test: false,
             finished: false,
         })
     }
@@ -431,6 +434,8 @@ pub struct PendingHostSession {
     ui_tree_handler: Option<UiTreeHandler>,
     #[cfg(test)]
     udp_offer_port_override: Option<u16>,
+    #[cfg(test)]
+    skip_handshake_caps_for_test: bool,
     finished: bool,
 }
 
@@ -478,6 +483,12 @@ impl PendingHostSession {
     #[cfg(test)]
     pub(super) fn with_udp_offer_port_override(mut self, port: u16) -> Self {
         self.udp_offer_port_override = Some(port);
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_skip_handshake_caps_for_test(mut self, skip: bool) -> Self {
+        self.skip_handshake_caps_for_test = skip;
         self
     }
 
@@ -594,6 +605,15 @@ impl PendingHostSession {
             .write_all(&format_packet(format, !effective_view_only))
             .await?;
         reply.write_all(&udp_offer.encode()).await?;
+        #[cfg(test)]
+        let send_caps = !self.skip_handshake_caps_for_test;
+        #[cfg(not(test))]
+        let send_caps = true;
+        if send_caps {
+            reply
+                .write_all(&encode_handshake_caps(LOCAL_AUX_CAPABILITIES))
+                .await?;
+        }
         reply.finish()?;
         self.finished = true;
         let default_bitrate_bps = default_target_bitrate_bps(format);
@@ -655,6 +675,7 @@ impl PendingHostSession {
             allow_drop_batch: !effective_view_only,
             allow_clipboard_batch: !effective_view_only,
         };
+        let peer_aux_caps = Arc::new(AtomicU64::new(0));
         let ui_tree_handler = self.ui_tree_handler.take();
         let aux_worker = tokio::spawn(accept_aux_loop(
             self.connection.clone(),
@@ -665,6 +686,7 @@ impl PendingHostSession {
             None,
             mic_queue.clone(),
             ui_tree_handler,
+            peer_aux_caps.clone(),
         ));
         let cursor_worker = tokio::spawn(cursor_send_loop(self.connection.clone(), cursor_rx));
         let static_frame_worker = tokio::spawn(static_frame_send_loop(
@@ -688,6 +710,7 @@ impl PendingHostSession {
                 cursor: cursor_tx,
                 static_frame: static_frame_tx,
                 audio: audio_queue,
+                peer_aux_caps,
                 telemetry,
                 pacer: PacketPacer::new(initial_bitrate_bps, now),
                 #[cfg(windows)]
@@ -853,6 +876,7 @@ pub struct HostVideoSender {
     cursor: watch::Sender<Option<CursorUpdate>>,
     static_frame: watch::Sender<Option<StaticFrameBatch>>,
     audio: Arc<AudioSendQueue>,
+    peer_aux_caps: Arc<AtomicU64>,
     telemetry: Arc<HostTransportTelemetry>,
     pacer: PacketPacer,
     #[cfg(windows)]
@@ -862,6 +886,10 @@ pub struct HostVideoSender {
 }
 
 impl HostVideoSender {
+    pub fn peer_supports_aux_lz4(&self) -> bool {
+        (self.peer_aux_caps.load(Ordering::Acquire) & CAP_AUX_LZ4) != 0
+    }
+
     pub fn aux_sender(&self) -> AuxSender {
         AuxSender {
             connection: self.connection.clone(),
@@ -869,6 +897,7 @@ impl HostVideoSender {
             audio: Some(self.audio.clone()),
             mic: None,
             static_frame: Some(self.static_frame.clone()),
+            peer_aux_caps: self.peer_aux_caps.clone(),
         }
     }
 
@@ -1399,6 +1428,10 @@ impl HostSession {
 
     pub fn aux_sender(&self) -> AuxSender {
         self.video.aux_sender()
+    }
+
+    pub fn peer_supports_aux_lz4(&self) -> bool {
+        self.video.peer_supports_aux_lz4()
     }
 
     pub fn send_cursor(&self, update: CursorUpdate) -> Result<()> {

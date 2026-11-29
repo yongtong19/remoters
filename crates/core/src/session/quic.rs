@@ -30,7 +30,7 @@ pub use host::{
     HostInput, HostInputReceiver, HostSession, HostVideoSender, PendingHostSession, SessionHost,
 };
 pub use protocol::{
-    CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, CodecPreference, DisplayPreference,
+    CAP_AUX_LZ4, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, CodecPreference, DisplayPreference,
     RecoveryRequest, StreamPreference, negotiate_codec,
 };
 pub use transport::TransportStats;

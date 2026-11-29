@@ -11,7 +11,10 @@ use tokio::time::timeout;
 use super::aux_types::create_safe_destination;
 use super::{
     aux_stream::{
-        AUX_AUDIO, AUX_FILE_BATCH, AUX_MIC_AUDIO, AUX_MIC_STATE, AUX_STATIC_FRAME, AUX_UI_TREE,
+        AUX_AUDIO, AUX_CLIPBOARD_LZ4, AUX_CLIPBOARD_LZ4_THRESHOLD_BYTES, AUX_FILE_BATCH,
+        AUX_FILE_BATCH_LZ4, AUX_FILE_CHUNK_SIZE, AUX_MIC_AUDIO, AUX_MIC_STATE, AUX_STATIC_FRAME,
+        AUX_UI_TREE, AdaptiveFileChunkEncoder, ClipboardWirePayload, EncodedFileChunk,
+        FILE_CHUNK_FLAG_LZ4, encode_clipboard_text_wire, has_already_compressed_extension,
     },
     aux_types::{AudioSendQueue, FileBatchTracker, MicFrameQueue},
     protocol::{
@@ -2930,4 +2933,450 @@ async fn quic_aux_ui_tree_roundtrip_and_rejection_paths() -> Result<()> {
         Ok::<_, anyhow::Error>(())
     })
     .await?
+}
+
+#[test]
+fn aux_lz4_clipboard_and_file_chunk_adaptive_policies() {
+    assert_eq!(AUX_CLIPBOARD_LZ4, 14);
+    assert_eq!(AUX_FILE_BATCH_LZ4, 15);
+    assert_eq!(CAP_AUX_LZ4, 1);
+
+    // 1) Clipboard text adaptive policy.
+    let small_text = "a".repeat(AUX_CLIPBOARD_LZ4_THRESHOLD_BYTES);
+    assert!(matches!(
+        encode_clipboard_text_wire(&small_text, true),
+        ClipboardWirePayload::Raw(_)
+    ));
+
+    let large_text =
+        "fn remote_desktop_frame_pipeline() { /* lossless adaptive lz4 */ }\n".repeat(1024);
+    assert!(large_text.len() > AUX_CLIPBOARD_LZ4_THRESHOLD_BYTES);
+    match encode_clipboard_text_wire(&large_text, true) {
+        ClipboardWirePayload::Lz4 {
+            compressed,
+            uncompressed_len,
+        } => {
+            assert_eq!(uncompressed_len, large_text.len());
+            assert!(
+                4 + compressed.len() < large_text.len(),
+                "LZ4 clipboard must strictly shrink wire size"
+            );
+            let round_trip = lz4_flex::block::decompress(&compressed, uncompressed_len).unwrap();
+            assert_eq!(round_trip, large_text.as_bytes());
+        }
+        ClipboardWirePayload::Raw(_) => {
+            panic!("expected large compressible clipboard text to use LZ4");
+        }
+    }
+    // Legacy peer (peer_supports_aux_lz4 == false) always uses Raw.
+    assert!(matches!(
+        encode_clipboard_text_wire(&large_text, false),
+        ClipboardWirePayload::Raw(_)
+    ));
+
+    // Large high-entropy ASCII text must bypass LZ4 (ZFS-style zero bloat).
+    let mut seed = 0x517c_c1b7_2722_0a95u64;
+    let mut next_u8 = || -> u8 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 33) as u8
+    };
+    let random_ascii: String = (0..16 * 1024)
+        .map(|_| (33u8 + (next_u8() % 94)) as char)
+        .collect();
+    assert!(matches!(
+        encode_clipboard_text_wire(&random_ascii, true),
+        ClipboardWirePayload::Raw(_)
+    ));
+
+    // 2) Already-compressed extension skip list (case-insensitive).
+    for ext in [
+        "bundle.zip",
+        "ARCHIVE.ZIP",
+        "data.7z",
+        "pack.rar",
+        "logs.tar.gz",
+        "a.bz2",
+        "b.xz",
+        "c.zst",
+        "app.dmg",
+        "app.apk",
+        "app.ipa",
+        "pkg.deb",
+        "clip.mp4",
+        "CLIP.MP4",
+        "movie.mkv",
+        "cap.mov",
+        "vid.webm",
+        "song.mp3",
+        "track.aac",
+        "voice.opus",
+        "lossless.flac",
+        "photo.jpg",
+        "photo.jpeg",
+        "shot.png",
+        "img.webp",
+        "hdr.avif",
+        "anim.gif",
+        "ios.heic",
+        "doc.pdf",
+        "font.woff2",
+    ] {
+        assert!(
+            has_already_compressed_extension(ext),
+            "expected {ext} to skip LZ4"
+        );
+    }
+    for plain in [
+        "main.rs",
+        "config.json",
+        "notes.txt",
+        "payload.bin",
+        "Makefile",
+    ] {
+        assert!(
+            !has_already_compressed_extension(plain),
+            "expected {plain} to be eligible for LZ4"
+        );
+    }
+
+    // 3) AdaptiveFileChunkEncoder: compressible source vs known-compressed vs early-abort binary.
+    let text_chunk = b"pub struct StaticFrameBatch { pub generation: u64 }\n"
+        .repeat(AUX_FILE_CHUNK_SIZE / 52 + 1)[..AUX_FILE_CHUNK_SIZE]
+        .to_vec();
+    let mut text_enc = AdaptiveFileChunkEncoder::new("src/static_frame.rs");
+    for _ in 0..4 {
+        assert!(matches!(
+            text_enc.encode_chunk(&text_chunk),
+            EncodedFileChunk::Lz4 { .. }
+        ));
+    }
+    assert!(!text_enc.is_bypassed());
+    assert_eq!(text_enc.lz4_attempts, 4);
+    assert_eq!(text_enc.lz4_emitted, 4);
+    assert_eq!(text_enc.raw_emitted, 0);
+
+    // Known-compressed extension (.zip / .mp4): 0 calls to lz4_flex::block::compress.
+    for path in ["backup.zip", "recording.MP4"] {
+        let mut skip_enc = AdaptiveFileChunkEncoder::new(path);
+        assert!(skip_enc.is_bypassed());
+        for _ in 0..4 {
+            assert!(matches!(
+                skip_enc.encode_chunk(&text_chunk),
+                EncodedFileChunk::Raw {
+                    len
+                } if len == AUX_FILE_CHUNK_SIZE
+            ));
+        }
+        assert_eq!(skip_enc.lz4_attempts, 0);
+        assert_eq!(skip_enc.lz4_emitted, 0);
+        assert_eq!(skip_enc.raw_emitted, 4);
+    }
+
+    // Unknown random binary: first 2 chunks fail >=5% compression -> ZFS early-abort marks rest raw.
+    let mut bin_enc = AdaptiveFileChunkEncoder::new("encrypted.bin");
+    for _ in 0..5 {
+        let random_chunk: Vec<u8> = (0..AUX_FILE_CHUNK_SIZE).map(|_| next_u8()).collect();
+        assert!(matches!(
+            bin_enc.encode_chunk(&random_chunk),
+            EncodedFileChunk::Raw {
+                len
+            } if len == AUX_FILE_CHUNK_SIZE
+        ));
+    }
+    assert!(bin_enc.is_bypassed());
+    assert_eq!(
+        bin_enc.lz4_attempts, 2,
+        "early abort must stop calling LZ4 after 2 consecutive incompressible chunks"
+    );
+    assert_eq!(bin_enc.lz4_emitted, 0);
+    assert_eq!(bin_enc.raw_emitted, 5);
+}
+
+#[tokio::test]
+async fn quic_aux_lz4_clipboard_and_file_batch_round_trips_and_zip_bomb_guards() -> Result<()> {
+    let format = Format {
+        codec: Codec::H264,
+        width: 1280,
+        height: 720,
+        frames_per_second: 60,
+        hdr: false,
+    };
+    let nonce = next_file_batch_id();
+    let root = std::env::temp_dir().join(format!("remoters-aux-lz4-test-{nonce}"));
+    let src_dir = root.join("src");
+    let host_stage = root.join("host_stage");
+    let viewer_stage = root.join("viewer_stage");
+    std::fs::create_dir_all(&src_dir)?;
+    std::fs::create_dir_all(&host_stage)?;
+    std::fs::create_dir_all(&viewer_stage)?;
+
+    let result = async {
+        let host = SessionHost::bind_dynamic("127.0.0.1:0".parse()?, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let host_stage_clone = host_stage.clone();
+        let (mut host_session, mut viewer) = tokio::try_join!(
+            async {
+                let pending = host.accept_pending().await?;
+                pending
+                    .with_file_staging_dir(Some(host_stage_clone))
+                    .start(format)
+                    .await
+            },
+            ViewerSession::connect(address, ticket)
+        )?;
+        viewer.set_file_staging_dir(viewer_stage.clone());
+
+        assert!(
+            viewer.peer_supports_aux_lz4(),
+            "v0.4 viewer must negotiate CAP_AUX_LZ4 with v0.4 host"
+        );
+        assert!(
+            host_session.peer_supports_aux_lz4(),
+            "v0.4 host must negotiate CAP_AUX_LZ4 with v0.4 viewer"
+        );
+
+        // 1) Large (>4 KiB) compressible clipboard text round-trips in both directions via LZ4.
+        let large_text =
+            "const REMOTERS_LZ4_CLIPBOARD_LINE: &str = \"fast lossless sync\";\n".repeat(1024);
+        viewer
+            .aux_sender()
+            .send_clipboard(&ClipboardData::Text(large_text.clone()))
+            .await?;
+        let host_clip = timeout(Duration::from_secs(3), host_session.next_input()).await??;
+        assert!(matches!(
+            host_clip,
+            Some(HostInput::Clipboard(ClipboardData::Text(ref t))) if t == &large_text
+        ));
+
+        host_session
+            .aux_sender()
+            .send_clipboard(&ClipboardData::Text(large_text.clone()))
+            .await?;
+        let viewer_clip = timeout(Duration::from_secs(3), viewer.recv_aux()).await?;
+        assert!(matches!(
+            viewer_clip,
+            Some(SessionAuxiliary::Clipboard(ClipboardData::Text(ref t))) if t == &large_text
+        ));
+
+        // Small clipboard text bypasses LZ4 cleanly.
+        viewer
+            .aux_sender()
+            .send_clipboard(&ClipboardData::Text("short".into()))
+            .await?;
+        let host_short = timeout(Duration::from_secs(3), host_session.next_input()).await??;
+        assert!(matches!(
+            host_short,
+            Some(HostInput::Clipboard(ClipboardData::Text(ref t))) if t == "short"
+        ));
+
+        // 2) Clipboard zip-bomb rejection (uncompressed_len > MAX_CLIPBOARD_TEXT_BYTES & u32::MAX).
+        for bomb_len in [(MAX_CLIPBOARD_TEXT_BYTES + 1) as u32, u32::MAX] {
+            let (mut send, mut recv) = viewer.connection.open_bi().await?;
+            let mut hdr = [0u8; 10];
+            hdr[0] = AUX_CLIPBOARD_LZ4;
+            hdr[1] = 0;
+            hdr[2..6].copy_from_slice(&4u32.to_be_bytes());
+            hdr[6..10].copy_from_slice(&bomb_len.to_be_bytes());
+            send.write_all(&hdr).await?;
+            send.write_all(&[0u8; 4]).await?;
+            send.finish()?;
+            let mut ack = [0u8; 1];
+            timeout(Duration::from_secs(2), recv.read_exact(&mut ack)).await??;
+            assert_eq!(
+                ack[0], 1,
+                "clipboard zip-bomb uncompressed_len={bomb_len} must be rejected with NACK"
+            );
+        }
+
+        // 3) AUX_FILE_BATCH_LZ4 end-to-end with compressible source, .zip skip, and random early-abort.
+        let src_text_bytes =
+            b"// Remoters v0.4.0 adaptive LZ4 file batch transfer test payload\n".repeat(6200); // ~403 KiB (> 3 chunks)
+        let zip_bytes = b"PK\x03\x04fake-zip-stream-compressible-pattern".repeat(7500); // ~300 KiB (.zip skips LZ4)
+        let mut seed = 0xdead_beef_1234_5678u64;
+        let random_bytes: Vec<u8> = (0..AUX_FILE_CHUNK_SIZE * 4 + 1234)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                (seed >> 33) as u8
+            })
+            .collect();
+
+        let text_path = src_dir.join("large.rs");
+        let zip_path = src_dir.join("archive.zip");
+        let bin_path = src_dir.join("random.bin");
+        std::fs::write(&text_path, &src_text_bytes)?;
+        std::fs::write(&zip_path, &zip_bytes)?;
+        std::fs::write(&bin_path, &random_bytes)?;
+
+        let batch_files = vec![
+            ("nested/large.rs".to_owned(), text_path),
+            ("archive.zip".to_owned(), zip_path),
+            ("random.bin".to_owned(), bin_path),
+        ];
+        viewer
+            .aux_sender()
+            .send_file_batch(
+                FileTransferPurpose::Drop {
+                    point: Some((0.5, 0.25)),
+                },
+                &batch_files,
+                |_, _, _, _| {},
+            )
+            .await?;
+
+        let received_batch =
+            match timeout(Duration::from_secs(5), host_session.next_input()).await?? {
+                Some(HostInput::FileBatchReceived(batch)) => batch,
+                other => anyhow::bail!("Expected FileBatchReceived, got {other:?}"),
+            };
+        assert_eq!(received_batch.files.len(), 3);
+        assert_eq!(
+            std::fs::read(&received_batch.files[0].saved_path)?,
+            src_text_bytes
+        );
+        assert_eq!(
+            std::fs::read(&received_batch.files[1].saved_path)?,
+            zip_bytes
+        );
+        assert_eq!(
+            std::fs::read(&received_batch.files[2].saved_path)?,
+            random_bytes
+        );
+
+        // 4) AUX_FILE_BATCH_LZ4 zip-bomb guard: uncompressed_len > AUX_FILE_CHUNK_SIZE & u32::MAX.
+        for bomb_chunk_len in [(AUX_FILE_CHUNK_SIZE + 1) as u32, u32::MAX] {
+            let (mut send, mut recv) = viewer.connection.open_bi().await?;
+            let path = b"bomb.txt";
+            let mut hdr = Vec::new();
+            hdr.push(AUX_FILE_BATCH_LZ4);
+            hdr.push(0); // Drop no point
+            hdr.extend_from_slice(&next_file_batch_id().to_be_bytes());
+            hdr.extend_from_slice(&0u32.to_be_bytes());
+            hdr.extend_from_slice(&1u32.to_be_bytes());
+            hdr.extend_from_slice(&(path.len() as u16).to_be_bytes());
+            hdr.extend_from_slice(path);
+            hdr.extend_from_slice(&(AUX_FILE_CHUNK_SIZE as u64 * 2).to_be_bytes());
+            // Malicious LZ4 chunk header claiming oversized uncompressed_len
+            hdr.push(FILE_CHUNK_FLAG_LZ4);
+            hdr.extend_from_slice(&4u32.to_be_bytes()); // wire_len = 4
+            hdr.extend_from_slice(&bomb_chunk_len.to_be_bytes());
+            hdr.extend_from_slice(&[0u8; 4]);
+            send.write_all(&hdr).await?;
+            send.finish()?;
+            let mut ack = [0u8; 1];
+            timeout(Duration::from_secs(2), recv.read_exact(&mut ack)).await??;
+            assert_eq!(
+                ack[0], 1,
+                "file chunk zip-bomb uncompressed_len={bomb_chunk_len} must be rejected with NACK"
+            );
+        }
+
+        viewer.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    let _ = std::fs::remove_dir_all(&root);
+    result
+}
+
+#[tokio::test]
+async fn quic_aux_lz4_legacy_v03_peer_fallback() -> Result<()> {
+    let format = Format {
+        codec: Codec::H264,
+        width: 1280,
+        height: 720,
+        frames_per_second: 60,
+        hdr: false,
+    };
+    let nonce = next_file_batch_id();
+    let root = std::env::temp_dir().join(format!("remoters-aux-lz4-legacy-{nonce}"));
+    let src_dir = root.join("src");
+    let host_stage = root.join("host_stage");
+    std::fs::create_dir_all(&src_dir)?;
+    std::fs::create_dir_all(&host_stage)?;
+
+    let result = async {
+        // Simulate a legacy v0.3.0 host that omits HANDSHAKE_CAPS_MAGIC on reply.
+        let host = SessionHost::bind_dynamic("127.0.0.1:0".parse()?, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let host_stage_clone = host_stage.clone();
+        let (mut host_session, mut viewer) = tokio::try_join!(
+            async {
+                let pending = host.accept_pending().await?;
+                pending
+                    .with_skip_handshake_caps_for_test(true)
+                    .with_file_staging_dir(Some(host_stage_clone))
+                    .start(format)
+                    .await
+            },
+            ViewerSession::connect(address, ticket)
+        )?;
+
+        assert!(
+            !viewer.peer_supports_aux_lz4(),
+            "viewer connected to legacy v0.3.0 host must disable CAP_AUX_LZ4"
+        );
+        assert!(
+            !host_session.peer_supports_aux_lz4(),
+            "legacy host simulation must stay at peer_supports_aux_lz4 == false"
+        );
+
+        // Large clipboard (>4 KiB) still round-trips via legacy uncompressed AUX_CLIPBOARD = 1.
+        let large_text = "legacy-v030-clipboard-fallback-text\n".repeat(400);
+        viewer
+            .aux_sender()
+            .send_clipboard(&ClipboardData::Text(large_text.clone()))
+            .await?;
+        let host_clip = timeout(Duration::from_secs(3), host_session.next_input()).await??;
+        assert!(matches!(
+            host_clip,
+            Some(HostInput::Clipboard(ClipboardData::Text(ref t))) if t == &large_text
+        ));
+
+        host_session
+            .aux_sender()
+            .send_clipboard(&ClipboardData::Text(large_text.clone()))
+            .await?;
+        let viewer_clip = timeout(Duration::from_secs(3), viewer.recv_aux()).await?;
+        assert!(matches!(
+            viewer_clip,
+            Some(SessionAuxiliary::Clipboard(ClipboardData::Text(ref t))) if t == &large_text
+        ));
+
+        // File batch still round-trips via legacy uncompressed AUX_FILE_BATCH = 9.
+        let src_bytes = b"legacy v0.3.0 file batch fallback content\n".repeat(5000);
+        let src_path = src_dir.join("legacy.txt");
+        std::fs::write(&src_path, &src_bytes)?;
+        viewer
+            .aux_sender()
+            .send_file_batch(
+                FileTransferPurpose::Drop { point: None },
+                &[("legacy.txt".to_owned(), src_path)],
+                |_, _, _, _| {},
+            )
+            .await?;
+        let received = match timeout(Duration::from_secs(5), host_session.next_input()).await?? {
+            Some(HostInput::FileBatchReceived(batch)) => batch,
+            other => anyhow::bail!("Expected FileBatchReceived, got {other:?}"),
+        };
+        assert_eq!(received.files.len(), 1);
+        assert_eq!(std::fs::read(&received.files[0].saved_path)?, src_bytes);
+
+        // Also test dynamic peer_supports_aux_lz4 == false override via AuxSender.
+        viewer.aux_sender().set_peer_aux_caps_for_test(0);
+        assert!(!viewer.aux_sender().peer_supports_aux_lz4());
+
+        viewer.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+
+    let _ = std::fs::remove_dir_all(&root);
+    result
 }

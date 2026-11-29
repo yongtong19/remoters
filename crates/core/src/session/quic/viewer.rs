@@ -19,7 +19,9 @@ use tokio::{
 };
 
 use super::{
-    aux_stream::{AuxFileConfig, AuxSender, accept_aux_loop, mic_send_loop},
+    aux_stream::{
+        AuxFileConfig, AuxSender, accept_aux_loop, advertise_aux_capabilities, mic_send_loop,
+    },
     aux_types::{
         AudioFrame, MicFrame, MicFrameQueue, SessionAuxiliary, VIEWER_AUDIO_CHANNEL_CAPACITY,
         VIEWER_MIC_QUEUE_CAPACITY, default_file_staging_dir,
@@ -29,10 +31,10 @@ use super::{
         QuicSendStream,
     },
     protocol::{
-        BITRATE_REQUEST, DisplayPreference, FRAME_HEADER, FecFeedbackReport, HELLO_SIZE,
-        INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST, RFI_STREAM_LATENCY_FLAG, StreamPreference,
-        encode_bitrate_mbps, encode_delay_feedback, encode_fec_feedback, encode_rfi_request,
-        parse_format,
+        BITRATE_REQUEST, CAP_AUX_LZ4, DisplayPreference, FRAME_HEADER, FecFeedbackReport,
+        HANDSHAKE_CAPS_MAGIC, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST,
+        LOCAL_AUX_CAPABILITIES, RFI_STREAM_LATENCY_FLAG, StreamPreference, encode_bitrate_mbps,
+        encode_delay_feedback, encode_fec_feedback, encode_rfi_request, parse_format,
     },
     transport::{
         ALPN, CLOSE_NORMAL, CONNECT_TIMEOUT, FRAME_EXPIRED, FRAME_TIMEOUT, MAX_VIDEO_STREAMS,
@@ -111,6 +113,7 @@ pub struct ViewerSession {
     aux: Option<mpsc::Receiver<SessionAuxiliary>>,
     audio: Option<mpsc::Receiver<AudioFrame>>,
     mic: Option<Arc<MicFrameQueue>>,
+    peer_aux_caps: Arc<AtomicU64>,
     file_staging_dir: Arc<StdMutex<PathBuf>>,
     worker: Option<JoinHandle<Result<()>>>,
     feedback_worker: Option<JoinHandle<()>>,
@@ -257,7 +260,7 @@ impl ViewerSession {
             .await
             .map_err(|_| anyhow::anyhow!("Direct connection to {address} timed out."))??;
         let connection = QuicConnection::Direct(raw_conn);
-        let (control, format, can_control, udp_offer) = timeout(
+        let (control, format, can_control, udp_offer, peer_caps) = timeout(
             handshake_timeout,
             complete_viewer_handshake(&connection, &pairing, encoded_preference),
         )
@@ -270,6 +273,7 @@ impl ViewerSession {
             format,
             can_control,
             udp_offer,
+            peer_caps,
             Some((local, *address.ip())),
         )
     }
@@ -297,12 +301,19 @@ impl ViewerSession {
         let outcome = timeout(connect_timeout, async {
             let raw_conn = ep.connect(target_addr, IROH_ALPN).await?;
             let connection = QuicConnection::Iroh(raw_conn);
-            let (control, format, can_control, udp_offer) =
+            let (control, format, can_control, udp_offer, peer_caps) =
                 complete_viewer_handshake(&connection, &pairing, encoded_preference).await?;
-            Ok::<_, anyhow::Error>((connection, control, format, can_control, udp_offer))
+            Ok::<_, anyhow::Error>((
+                connection,
+                control,
+                format,
+                can_control,
+                udp_offer,
+                peer_caps,
+            ))
         })
         .await;
-        let (connection, control, format, can_control, udp_offer) = match outcome {
+        let (connection, control, format, can_control, udp_offer, peer_caps) = match outcome {
             Ok(Ok(parts)) => parts,
             Ok(Err(error)) => {
                 ep.close().await;
@@ -320,10 +331,12 @@ impl ViewerSession {
             format,
             can_control,
             udp_offer,
+            peer_caps,
             None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_session(
         endpoint: QuicEndpoint,
         connection: QuicConnection,
@@ -331,6 +344,7 @@ impl ViewerSession {
         format: Format,
         can_control: bool,
         udp_offer: Option<UdpVideoOffer>,
+        peer_caps: u64,
         direct_udp_route: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
     ) -> Result<Self> {
         let supports_rfi = udp_offer.is_some_and(|offer| offer.supports_rfi);
@@ -362,6 +376,7 @@ impl ViewerSession {
             allow_drop_batch: false,
             allow_clipboard_batch: true,
         };
+        let peer_aux_caps = Arc::new(AtomicU64::new(peer_caps));
         let aux_worker = tokio::spawn(accept_aux_loop(
             connection.clone(),
             true,
@@ -371,6 +386,7 @@ impl ViewerSession {
             Some(audio_tx),
             None,
             None,
+            peer_aux_caps.clone(),
         ));
         let mic = can_control.then(|| MicFrameQueue::new(VIEWER_MIC_QUEUE_CAPACITY));
         let mic_worker = mic
@@ -385,6 +401,7 @@ impl ViewerSession {
             aux: Some(aux_rx),
             audio: Some(audio_rx),
             mic,
+            peer_aux_caps,
             file_staging_dir,
             worker: Some(worker),
             feedback_worker: Some(feedback_worker),
@@ -396,6 +413,10 @@ impl ViewerSession {
             input_epoch: 0,
             movement: 0,
         })
+    }
+
+    pub fn peer_supports_aux_lz4(&self) -> bool {
+        (self.peer_aux_caps.load(Ordering::Acquire) & CAP_AUX_LZ4) != 0
     }
 
     pub fn set_file_staging_dir(&self, dir: PathBuf) {
@@ -419,6 +440,7 @@ impl ViewerSession {
             audio: None,
             mic: self.mic.clone(),
             static_frame: None,
+            peer_aux_caps: self.peer_aux_caps.clone(),
         }
     }
 
@@ -603,7 +625,7 @@ async fn complete_viewer_handshake(
     connection: &QuicConnection,
     pairing: &Pairing,
     encoded_preference: [u8; 13],
-) -> Result<(QuicSendStream, Format, bool, Option<UdpVideoOffer>)> {
+) -> Result<(QuicSendStream, Format, bool, Option<UdpVideoOffer>, u64)> {
     let (mut control, mut reply) = connection.open_bi().await?;
     control.set_priority(10)?;
     let mut hello = [0; HELLO_SIZE];
@@ -628,24 +650,43 @@ async fn complete_viewer_handshake(
             other => anyhow::Error::new(other).context("QUIC pairing was not accepted."),
         })?;
     let (format, can_control) = parse_format(metadata)?;
-    let udp_offer = read_optional_udp_offer(&mut reply).await?;
-    Ok((control, format, can_control, udp_offer))
+    let (udp_offer, mut peer_caps) = read_handshake_extensions(&mut reply).await?;
+    if (peer_caps & LOCAL_AUX_CAPABILITIES) != 0
+        && !advertise_aux_capabilities(connection, LOCAL_AUX_CAPABILITIES).await
+    {
+        peer_caps = 0;
+    }
+    Ok((control, format, can_control, udp_offer, peer_caps))
 }
 
-async fn read_optional_udp_offer(reply: &mut QuicRecvStream) -> Result<Option<UdpVideoOffer>> {
-    let mut tag = [0u8; 1];
-    match reply.read_exact(&mut tag).await {
-        Ok(()) => {}
-        Err(QuicReadExactError::FinishedEarly(0)) => return Ok(None),
-        Err(error) => return Err(error.into()),
+async fn read_handshake_extensions(
+    reply: &mut QuicRecvStream,
+) -> Result<(Option<UdpVideoOffer>, u64)> {
+    let mut udp_offer = None;
+    let mut peer_caps = 0u64;
+    for _ in 0..4 {
+        let mut tag = [0u8; 1];
+        match reply.read_exact(&mut tag).await {
+            Ok(()) => {}
+            Err(QuicReadExactError::FinishedEarly(0)) => break,
+            Err(error) => return Err(error.into()),
+        }
+        match tag[0] {
+            UDP_VIDEO_OFFER_MAGIC if udp_offer.is_none() => {
+                let mut raw = [0u8; UDP_VIDEO_OFFER_SIZE];
+                raw[0] = tag[0];
+                reply.read_exact(&mut raw[1..]).await?;
+                udp_offer = Some(UdpVideoOffer::decode(&raw)?);
+            }
+            HANDSHAKE_CAPS_MAGIC => {
+                let mut raw_caps = [0u8; 8];
+                reply.read_exact(&mut raw_caps).await?;
+                peer_caps = u64::from_be_bytes(raw_caps) & LOCAL_AUX_CAPABILITIES;
+            }
+            _ => break,
+        }
     }
-    if tag[0] != UDP_VIDEO_OFFER_MAGIC {
-        return Ok(None);
-    }
-    let mut raw = [0u8; UDP_VIDEO_OFFER_SIZE];
-    raw[0] = tag[0];
-    reply.read_exact(&mut raw[1..]).await?;
-    Ok(Some(UdpVideoOffer::decode(&raw)?))
+    Ok((udp_offer, peer_caps))
 }
 
 async fn recv_optional_udp(

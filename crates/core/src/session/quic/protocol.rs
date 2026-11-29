@@ -29,6 +29,23 @@ pub const CODEC_BIT_HEVC: u8 = 2;
 pub const CODEC_BIT_AV1: u8 = 4;
 const ALL_CODEC_BITS: u8 = CODEC_BIT_H264 | CODEC_BIT_HEVC | CODEC_BIT_AV1;
 
+/// Optional trailing handshake reply extension tag advertising host capabilities (`u64` BE).
+/// Legacy v0.3.0 viewers stop reading right after `UdpVideoOffer` and ignore this cleanly.
+pub(super) const HANDSHAKE_CAPS_MAGIC: u8 = 0x02;
+pub(super) const HANDSHAKE_CAPS_SIZE: usize = 9;
+/// Capability flag: peer supports adaptive LZ4 auxiliary streams (`AUX_CLIPBOARD_LZ4 = 14`,
+/// `AUX_FILE_BATCH_LZ4 = 15`).
+pub const CAP_AUX_LZ4: u64 = 1 << 0;
+/// Capability mask advertised by this build.
+pub(super) const LOCAL_AUX_CAPABILITIES: u64 = CAP_AUX_LZ4;
+
+pub(super) fn encode_handshake_caps(caps: u64) -> [u8; HANDSHAKE_CAPS_SIZE] {
+    let mut out = [0u8; HANDSHAKE_CAPS_SIZE];
+    out[0] = HANDSHAKE_CAPS_MAGIC;
+    out[1..9].copy_from_slice(&caps.to_be_bytes());
+    out
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct DisplayPreference {
     pub width: u16,
