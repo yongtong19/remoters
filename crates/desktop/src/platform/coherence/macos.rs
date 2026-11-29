@@ -609,30 +609,63 @@ impl CoherenceBackend for MacosCoherenceBackend {
         bounds.validate()?;
         let (_app, win) = self.find_ax_window(window_id)?;
         let (vx, vy, vw, vh) = monitor_relative_to_virtual_rect(bounds, monitor_bounds);
-        let point = CGPoint::new(f64::from(vx), f64::from(vy));
-        let size = CGSize::new(f64::from(vw), f64::from(vh));
-        let pos_val = OwnedCf(unsafe {
-            AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&point as *const CGPoint).cast())
+        let cur_rect = copy_ax_rect(win.as_ptr());
+        let move_needed = cur_rect.is_none_or(|(cx, cy, _, _)| {
+            (cx - vx as f32).abs() >= 1.0 || (cy - vy as f32).abs() >= 1.0
         });
-        let size_val = OwnedCf(unsafe {
-            AXValueCreate(K_AX_VALUE_CGSIZE_TYPE, (&size as *const CGSize).cast())
+        let resize_needed = cur_rect.is_none_or(|(_, _, cw, ch)| {
+            (cw - vw as f32).abs() >= 1.0 || (ch - vh as f32).abs() >= 1.0
         });
-        ensure!(
-            !pos_val.as_ptr().is_null() && !size_val.as_ptr().is_null(),
-            "AXValueCreate failed for window {window_id}."
-        );
-        let pos_key = CFString::new("AXPosition");
-        let size_key = CFString::new("AXSize");
-        unsafe {
-            let _ = AXUIElementSetAttributeValue(
-                win.as_ptr(),
-                pos_key.as_concrete_TypeRef().cast(),
-                pos_val.as_ptr(),
+        if !move_needed && !resize_needed {
+            return Ok(());
+        }
+        if move_needed {
+            let point = CGPoint::new(f64::from(vx), f64::from(vy));
+            let pos_val = OwnedCf(unsafe {
+                AXValueCreate(K_AX_VALUE_CGPOINT_TYPE, (&point as *const CGPoint).cast())
+            });
+            ensure!(
+                !pos_val.as_ptr().is_null(),
+                "AXValueCreate failed for window {window_id}."
             );
-            let _ = AXUIElementSetAttributeValue(
-                win.as_ptr(),
-                size_key.as_concrete_TypeRef().cast(),
-                size_val.as_ptr(),
+            let pos_key = CFString::new("AXPosition");
+            unsafe {
+                let _ = AXUIElementSetAttributeValue(
+                    win.as_ptr(),
+                    pos_key.as_concrete_TypeRef().cast(),
+                    pos_val.as_ptr(),
+                );
+            }
+        }
+        if resize_needed {
+            let size = CGSize::new(f64::from(vw), f64::from(vh));
+            let size_val = OwnedCf(unsafe {
+                AXValueCreate(K_AX_VALUE_CGSIZE_TYPE, (&size as *const CGSize).cast())
+            });
+            ensure!(
+                !size_val.as_ptr().is_null(),
+                "AXValueCreate failed for window {window_id}."
+            );
+            let size_key = CFString::new("AXSize");
+            unsafe {
+                let _ = AXUIElementSetAttributeValue(
+                    win.as_ptr(),
+                    size_key.as_concrete_TypeRef().cast(),
+                    size_val.as_ptr(),
+                );
+            }
+        }
+        if let Some(entry) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(&window_id)
+        {
+            entry.virtual_bounds = (
+                vx,
+                vy,
+                u32::try_from(vw).unwrap_or(bounds.width),
+                u32::try_from(vh).unwrap_or(bounds.height),
             );
         }
         Ok(())

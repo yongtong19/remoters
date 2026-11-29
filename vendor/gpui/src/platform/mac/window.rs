@@ -618,6 +618,9 @@ impl MacWindow {
             } else {
                 style_mask = NSWindowStyleMask::NSTitledWindowMask
                     | NSWindowStyleMask::NSFullSizeContentViewWindowMask;
+                if is_resizable {
+                    style_mask |= NSWindowStyleMask::NSResizableWindowMask;
+                }
             }
 
             let native_window: id = match kind {
@@ -984,6 +987,38 @@ impl PlatformWindow for MacWindow {
                 }
             })
             .detach();
+    }
+
+    fn move_to(&mut self, origin: Point<Pixels>) {
+        let this = self.0.lock();
+        let window = this.native_window;
+        this.executor
+            .spawn(async move {
+                unsafe {
+                    let screen = NSWindow::screen(window);
+                    if screen == nil {
+                        return;
+                    }
+                    let screen_frame = NSScreen::frame(screen);
+                    let top_left = NSPoint::new(
+                        screen_frame.origin.x + origin.x.0 as f64,
+                        screen_frame.origin.y + screen_frame.size.height - origin.y.0 as f64,
+                    );
+                    let _: () = msg_send![window, setFrameTopLeftPoint: top_left];
+                }
+            })
+            .detach();
+    }
+
+    fn start_window_move(&self) {
+        let native_window = self.0.lock().native_window;
+        unsafe {
+            let app: id = msg_send![class!(NSApplication), sharedApplication];
+            let event: id = msg_send![app, currentEvent];
+            if event != nil {
+                let _: () = msg_send![native_window, performWindowDragWithEvent: event];
+            }
+        }
     }
 
     fn merge_all_windows(&self) {

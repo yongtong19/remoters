@@ -40,8 +40,8 @@ pub(crate) struct CoherenceWindowView {
     shared: Arc<Mutex<CoherenceSharedViewState>>,
     focus_handle: FocusHandle,
     canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    last_local_bounds: Option<CoherenceWindowRect>,
-    last_move_sent_at: Option<Instant>,
+    last_local_size: Option<(u32, u32)>,
+    last_resize_sent_at: Option<Instant>,
 }
 
 impl CoherenceWindowView {
@@ -59,8 +59,8 @@ impl CoherenceWindowView {
             shared,
             focus_handle: cx.focus_handle(),
             canvas_bounds: Rc::new(Cell::new(None)),
-            last_local_bounds: None,
-            last_move_sent_at: None,
+            last_local_size: None,
+            last_resize_sent_at: None,
         }
     }
 
@@ -93,51 +93,68 @@ impl CoherenceWindowView {
     }
 
     fn sync_local_bounds_to_host(&mut self, window: &Window, cx: &mut Context<Self>) {
-        let Some((desc, _, _, can_control)) = self.current_descriptor() else {
-            return;
+        let wb = window.bounds();
+        let local_x = f32::from(wb.origin.x);
+        let local_y = f32::from(wb.origin.y);
+        let current_w = (f32::from(wb.size.width).round() as i32).max(120) as u32;
+        let current_h = (f32::from(wb.size.height).round() as i32)
+            .saturating_sub(COHERENCE_WINDOW_CHROME_H as i32)
+            .max(80) as u32;
+
+        let (desc, can_control, scale) = {
+            let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .local_origins
+                .insert(self.window_id, (local_x, local_y));
+            let Some(desc) = guard.windows.get(&self.window_id).cloned() else {
+                return;
+            };
+            let scale = guard
+                .projection_scales
+                .get(&self.window_id)
+                .copied()
+                .unwrap_or(1.0)
+                .max(0.25);
+            (desc, guard.can_control, scale)
         };
         if !can_control || desc.is_popup {
             return;
         }
-        let wb = window.bounds();
-        let chrome_h = COHERENCE_WINDOW_CHROME_H;
-        let current = CoherenceWindowRect {
-            x: f32::from(wb.origin.x).round() as i32,
-            y: f32::from(wb.origin.y).round() as i32,
-            width: (f32::from(wb.size.width).round() as u32).max(120),
-            height: (f32::from(wb.size.height).round() as u32)
-                .saturating_sub(chrome_h)
-                .max(80),
-        };
-        let Some(prev) = self.last_local_bounds else {
-            self.last_local_bounds = Some(current);
+        let Some((prev_w, prev_h)) = self.last_local_size else {
+            self.last_local_size = Some((current_w, current_h));
             return;
         };
-        if prev == current {
+        if prev_w.abs_diff(current_w) <= 1 && prev_h.abs_diff(current_h) <= 1 {
             return;
         }
         let now = Instant::now();
         if self
-            .last_move_sent_at
+            .last_resize_sent_at
             .is_some_and(|t| now.saturating_duration_since(t) < MOVE_RESIZE_THROTTLE)
         {
             return;
         }
-        self.last_local_bounds = Some(current);
-        self.last_move_sent_at = Some(now);
+        self.last_local_size = Some((current_w, current_h));
+        self.last_resize_sent_at = Some(now);
         {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard
                 .suppress_host_bounds_until
                 .insert(self.window_id, now + LOCAL_DRAG_SUPPRESS_WINDOW);
-            if let Some(entry) = guard.windows.get_mut(&self.window_id) {
-                entry.bounds = current;
-            }
         }
+        // Decouple local window position from host window coordinates: pure dragging moves only the
+        // local GPUI window without mutating host bounds or distorting video crop geometry. Only local
+        // resizes are synced back to the host while preserving host `(x, y)`.
+        let target_host_rect = CoherenceWindowRect {
+            x: desc.bounds.x,
+            y: desc.bounds.y,
+            width: ((current_w as f32 / scale).round() as u32).max(120),
+            height: ((current_h as f32 / scale).round() as u32).max(80),
+        };
         let tab_id = self.tab_id;
         let window_id = self.window_id;
         let _ = self.desktop.update(cx, |desktop, _| {
-            desktop.coherence_move_resize_window(tab_id, window_id, current);
+            desktop.coherence_move_resize_window(tab_id, window_id, target_host_rect);
         });
     }
 

@@ -1694,6 +1694,11 @@ impl Window {
         self.platform_window.resize(size);
     }
 
+    /// Move the window's top-left origin in screen logical coordinates.
+    pub fn move_to(&mut self, origin: Point<Pixels>) {
+        self.platform_window.move_to(origin);
+    }
+
     /// Returns whether or not the window is currently fullscreen
     pub fn is_fullscreen(&self) -> bool {
         self.platform_window.is_fullscreen()

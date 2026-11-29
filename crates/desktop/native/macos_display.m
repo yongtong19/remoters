@@ -326,3 +326,74 @@ double remoters_macos_display_refresh_hz(uint32_t display_id) {
         return 0.0;
     }
 }
+
+bool remoters_macos_convert_rgba_to_srgb(
+    uint32_t display_id,
+    const uint8_t *src_rgba,
+    uint32_t src_w,
+    uint32_t src_h,
+    uint32_t target_w,
+    uint32_t target_h,
+    uint8_t *out_rgba
+) {
+    if (src_rgba == NULL || out_rgba == NULL || src_w == 0 || src_h == 0 ||
+        target_w == 0 || target_h == 0) {
+        return false;
+    }
+    CGDirectDisplayID target_display = display_id == 0 ? CGMainDisplayID() : (CGDirectDisplayID)display_id;
+    CGColorSpaceRef src_cs = CGDisplayCopyColorSpace(target_display);
+    if (src_cs == NULL) {
+        src_cs = CGColorSpaceCreateDeviceRGB();
+    }
+    CGColorSpaceRef dst_cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    if (src_cs == NULL || dst_cs == NULL) {
+        if (src_cs) CGColorSpaceRelease(src_cs);
+        if (dst_cs) CGColorSpaceRelease(dst_cs);
+        return false;
+    }
+    const size_t src_bytes = (size_t)src_w * (size_t)src_h * 4;
+    CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, src_rgba, src_bytes, NULL);
+    if (provider == NULL) {
+        CGColorSpaceRelease(src_cs);
+        CGColorSpaceRelease(dst_cs);
+        return false;
+    }
+    CGImageRef img = CGImageCreate(
+        (size_t)src_w,
+        (size_t)src_h,
+        8,
+        32,
+        (size_t)src_w * 4,
+        src_cs,
+        (CGBitmapInfo)kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big,
+        provider,
+        NULL,
+        false,
+        kCGRenderingIntentDefault
+    );
+    CGDataProviderRelease(provider);
+    CGColorSpaceRelease(src_cs);
+    if (img == NULL) {
+        CGColorSpaceRelease(dst_cs);
+        return false;
+    }
+    CGContextRef ctx = CGBitmapContextCreate(
+        out_rgba,
+        (size_t)target_w,
+        (size_t)target_h,
+        8,
+        (size_t)target_w * 4,
+        dst_cs,
+        (CGBitmapInfo)kCGImageAlphaNoneSkipLast | kCGBitmapByteOrder32Big
+    );
+    CGColorSpaceRelease(dst_cs);
+    if (ctx == NULL) {
+        CGImageRelease(img);
+        return false;
+    }
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)target_w, (CGFloat)target_h), img);
+    CGContextRelease(ctx);
+    CGImageRelease(img);
+    return true;
+}

@@ -12,14 +12,14 @@ use remoters_core::{
     MAX_COHERENCE_APPS, MAX_COHERENCE_WINDOWS,
 };
 use windows::Win32::{
-    Foundation::{CloseHandle, HWND, LPARAM, RECT, WPARAM},
+    Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT, WPARAM},
     System::Threading::{
         GetCurrentProcessId, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
         QueryFullProcessImageNameW,
     },
     UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE,
-        SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, WM_CLOSE,
+        SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, WM_CLOSE,
     },
 };
 use windows_core::PWSTR;
@@ -27,6 +27,7 @@ use windows_core::PWSTR;
 use super::{
     CoherenceBackend, CoherencePlatformSnapshot, assign_popup_owners, canonical_path_within_roots,
     monitor_relative_to_virtual_rect, normalize_window_rect_to_monitor, resolve_whitelisted_app,
+    scale_rect_div, scale_rect_mul, scale_screen_div,
 };
 
 const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
@@ -79,6 +80,14 @@ unsafe extern "system" {
     fn BringWindowToTop(hwnd: *mut c_void) -> i32;
     fn PostMessageW(hwnd: *mut c_void, msg: u32, w_param: WPARAM, l_param: LPARAM) -> i32;
     fn GetSystemMetrics(n_index: i32) -> i32;
+    fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> *mut c_void;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+    fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+    fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
 }
 
 #[link(name = "shell32")]
@@ -165,6 +174,82 @@ fn query_window_rect(hwnd: *mut c_void) -> Option<RECT> {
         return Some(rect);
     }
     None
+}
+
+fn monitor_dpi_scale(monitor_bounds: Option<(i32, i32, u32, u32)>) -> f32 {
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
+    const MDT_EFFECTIVE_DPI: u32 = 0;
+    let center = match monitor_bounds {
+        Some((mx, my, mw, mh)) => POINT {
+            x: mx.saturating_add((mw / 2) as i32),
+            y: my.saturating_add((mh / 2) as i32),
+        },
+        None => POINT { x: 0, y: 0 },
+    };
+    unsafe {
+        let hmon = MonitorFromPoint(center, MONITOR_DEFAULTTONEAREST);
+        if !hmon.is_null() {
+            let shcore = to_wide_null("shcore.dll");
+            let mut hmod = GetModuleHandleW(shcore.as_ptr());
+            if hmod.is_null() {
+                hmod = LoadLibraryW(shcore.as_ptr());
+            }
+            if !hmod.is_null() {
+                let proc = GetProcAddress(hmod, b"GetDpiForMonitor\0".as_ptr());
+                if !proc.is_null() {
+                    let func: unsafe extern "system" fn(
+                        *mut c_void,
+                        u32,
+                        *mut u32,
+                        *mut u32,
+                    ) -> i32 = std::mem::transmute(proc);
+                    let mut dpi_x = 96u32;
+                    let mut dpi_y = 96u32;
+                    if func(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) == 0 && dpi_x > 0 {
+                        return (dpi_x as f32 / 96.0).clamp(1.0, 4.0);
+                    }
+                }
+            }
+        }
+        let user32 = to_wide_null("user32.dll");
+        let huser = GetModuleHandleW(user32.as_ptr());
+        if !huser.is_null() {
+            let proc = GetProcAddress(huser, b"GetDpiForSystem\0".as_ptr());
+            if !proc.is_null() {
+                let func: unsafe extern "system" fn() -> u32 = std::mem::transmute(proc);
+                let dpi = func();
+                if dpi > 0 {
+                    return (dpi as f32 / 96.0).clamp(1.0, 4.0);
+                }
+            }
+        }
+    }
+    1.0
+}
+
+fn dwm_frame_insets(hwnd: *mut c_void) -> (i32, i32, i32, i32) {
+    let mut win_rect = RECT::default();
+    let mut ext_rect = RECT::default();
+    if unsafe { GetWindowRect(hwnd, &mut win_rect) } == 0 {
+        return (0, 0, 0, 0);
+    }
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&mut ext_rect as *mut RECT).cast(),
+            std::mem::size_of::<RECT>() as u32,
+        )
+    };
+    if hr != 0 || ext_rect.right <= ext_rect.left || ext_rect.bottom <= ext_rect.top {
+        return (0, 0, 0, 0);
+    }
+    (
+        (ext_rect.left - win_rect.left).max(0),
+        (ext_rect.top - win_rect.top).max(0),
+        (win_rect.right - ext_rect.right).max(0),
+        (win_rect.bottom - ext_rect.bottom).max(0),
+    )
 }
 
 fn process_name_for_pid(pid: u32) -> String {
@@ -439,7 +524,8 @@ impl CoherenceBackend for WindowsCoherenceBackend {
         &self,
         monitor_bounds: Option<(i32, i32, u32, u32)>,
     ) -> Result<CoherencePlatformSnapshot> {
-        let (screen_width, screen_height) = match monitor_bounds {
+        let dpi_scale = monitor_dpi_scale(monitor_bounds);
+        let (phys_width, phys_height) = match monitor_bounds {
             Some((_, _, w, h)) if w > 0 && h > 0 => (w, h),
             _ => {
                 let w = unsafe { GetSystemMetrics(0) }.max(1) as u32;
@@ -453,17 +539,22 @@ impl CoherenceBackend for WindowsCoherenceBackend {
             self_pid,
             fg_hwnd,
             monitor_bounds,
-            screen_width,
-            screen_height,
+            screen_width: phys_width,
+            screen_height: phys_height,
             windows: Vec::with_capacity(32),
         };
         unsafe {
             let _ = EnumWindows(enum_windows_proc, (&mut ctx as *mut EnumContext) as isize);
         }
+        let (logical_w, logical_h) =
+            scale_screen_div(ctx.screen_width, ctx.screen_height, dpi_scale);
+        for win in &mut ctx.windows {
+            win.bounds = scale_rect_div(win.bounds, dpi_scale);
+        }
         assign_popup_owners(&mut ctx.windows);
         Ok(CoherencePlatformSnapshot {
-            screen_width: ctx.screen_width,
-            screen_height: ctx.screen_height,
+            screen_width: logical_w,
+            screen_height: logical_h,
             windows: ctx.windows,
         })
     }
@@ -488,19 +579,36 @@ impl CoherenceBackend for WindowsCoherenceBackend {
     ) -> Result<()> {
         bounds.validate()?;
         let hwnd = hwnd_from_id(window_id)?;
-        let (vx, vy, vw, vh) = monitor_relative_to_virtual_rect(bounds, monitor_bounds);
+        let dpi_scale = monitor_dpi_scale(monitor_bounds);
+        let phys_bounds = scale_rect_mul(bounds, dpi_scale);
+        let (vx, vy, vw, vh) = monitor_relative_to_virtual_rect(phys_bounds, monitor_bounds);
         unsafe {
             if IsZoomed(hwnd) != 0 || IsIconic(hwnd) != 0 {
                 let _ = ShowWindow(hwnd, SW_RESTORE.0);
             }
+            let (in_l, in_t, in_r, in_b) = dwm_frame_insets(hwnd);
+            let mut flags = SWP_NOZORDER.0 | SWP_NOACTIVATE.0;
+            if let Some(cur) = query_window_rect(hwnd) {
+                let cur_w = cur.right.saturating_sub(cur.left);
+                let cur_h = cur.bottom.saturating_sub(cur.top);
+                if (cur.left - vx).abs() <= 1 && (cur.top - vy).abs() <= 1 {
+                    flags |= SWP_NOMOVE.0;
+                }
+                if (cur_w - vw).abs() <= 1 && (cur_h - vh).abs() <= 1 {
+                    flags |= SWP_NOSIZE.0;
+                }
+            }
+            if (flags & SWP_NOMOVE.0) != 0 && (flags & SWP_NOSIZE.0) != 0 {
+                return Ok(());
+            }
             let ok = SetWindowPos(
                 hwnd,
                 std::ptr::null_mut(),
-                vx,
-                vy,
-                vw,
-                vh,
-                SWP_NOZORDER.0 | SWP_NOACTIVATE.0,
+                vx.saturating_sub(in_l),
+                vy.saturating_sub(in_t),
+                vw.saturating_add(in_l).saturating_add(in_r),
+                vh.saturating_add(in_t).saturating_add(in_b),
+                flags,
             );
             ensure!(ok != 0, "SetWindowPos failed for window {window_id}.");
         }

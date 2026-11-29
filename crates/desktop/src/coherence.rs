@@ -28,13 +28,19 @@ use crate::platform::{
     coherence::{CoherenceBackend, CoherencePlatformSnapshot},
 };
 
-/// Polling cadence while at least one peer has Coherence Mode enabled (~12.5 Hz).
-const HOST_POLL_INTERVAL: Duration = Duration::from_millis(80);
+/// Idle polling cadence while Coherence Mode is active (~12.5 Hz).
+const HOST_POLL_IDLE: Duration = Duration::from_millis(80);
+/// High-frequency polling cadence during active pointer drags / window motion (~60 Hz).
+const HOST_POLL_ACTIVE: Duration = Duration::from_millis(16);
+/// Duration to stay in high-frequency polling after pointer drag or snapshot motion.
+const HOST_FAST_TRACK_WINDOW: Duration = Duration::from_millis(450);
+/// Minimum interval between wake nudges triggered by pointer motion.
+const HOST_NUDGE_MIN_INTERVAL: Duration = Duration::from_millis(16);
 /// Hard cap on simultaneous native GPUI windows projected on the client.
 pub(crate) const MAX_PROJECTED_WINDOWS: usize = 32;
-/// Grace window after a local drag/resize during which host echo bounds are suppressed.
+/// Grace window after a local resize during which host echo resize is suppressed.
 pub(crate) const LOCAL_DRAG_SUPPRESS_WINDOW: Duration = Duration::from_millis(280);
-/// Minimum interval between outbound `MoveResizeWindow` updates while dragging/resizing.
+/// Minimum interval between outbound `MoveResizeWindow` updates while resizing.
 pub(crate) const MOVE_RESIZE_THROTTLE: Duration = Duration::from_millis(33);
 
 // ============================================================================
@@ -47,6 +53,10 @@ struct HostCoherenceShared {
     peers: Mutex<HashMap<u64, AuxSender>>,
     pending_full_peers: Mutex<HashSet<u64>>,
     cached_apps: Mutex<Vec<CoherenceAppEntry>>,
+    fast_until: Mutex<Option<Instant>>,
+    last_nudge: Mutex<Option<Instant>>,
+    command_gate: tokio::sync::Mutex<()>,
+    pending_move_resize: Mutex<HashMap<u64, CoherenceWindowRect>>,
     stop: AtomicBool,
     generation: AtomicU64,
     wake: Notify,
@@ -71,6 +81,10 @@ impl HostCoherenceController {
                 peers: Mutex::new(HashMap::new()),
                 pending_full_peers: Mutex::new(HashSet::new()),
                 cached_apps: Mutex::new(Vec::new()),
+                fast_until: Mutex::new(None),
+                last_nudge: Mutex::new(None),
+                command_gate: tokio::sync::Mutex::new(()),
+                pending_move_resize: Mutex::new(HashMap::new()),
                 stop: AtomicBool::new(false),
                 generation: AtomicU64::new(0),
                 wake: Notify::new(),
@@ -162,11 +176,65 @@ impl HostCoherenceController {
         });
     }
 
-    /// Executes a validated mutating coherence command on a blocking worker and nudges
-    /// the snapshot tracker immediately for low-latency feedback.
+    /// Boosts host window snapshot tracking to ~60Hz briefly during active pointer drags.
+    pub(crate) fn notify_pointer_activity(&self) {
+        let now = Instant::now();
+        *self
+            .shared
+            .fast_until
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(now + HOST_FAST_TRACK_WINDOW);
+        let should_wake = {
+            let mut last = self
+                .shared
+                .last_nudge
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last
+                .is_none_or(|prev| now.saturating_duration_since(prev) >= HOST_NUDGE_MIN_INTERVAL)
+            {
+                *last = Some(now);
+                true
+            } else {
+                false
+            }
+        };
+        if should_wake {
+            self.shared.wake.notify_one();
+        }
+    }
+
+    /// Executes a validated mutating coherence command sequentially through `command_gate`
+    /// with latest-wins coalescing for `MoveResizeWindow`, then nudges the tracker.
     pub(crate) fn execute_mutating_command(&self, cmd: CoherenceViewerCommand) {
         let shared = self.shared.clone();
+        if let CoherenceViewerCommand::MoveResizeWindow { window_id, bounds } = &cmd {
+            shared
+                .pending_move_resize
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(*window_id, *bounds);
+        }
         tokio::spawn(async move {
+            let _gate = shared.command_gate.lock().await;
+            let cmd = match cmd {
+                CoherenceViewerCommand::MoveResizeWindow { window_id, .. } => {
+                    let Some(latest_bounds) = shared
+                        .pending_move_resize
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&window_id)
+                    else {
+                        return;
+                    };
+                    CoherenceViewerCommand::MoveResizeWindow {
+                        window_id,
+                        bounds: latest_bounds,
+                    }
+                }
+                other => other,
+            };
+
             let backend = shared.backend.clone();
             let bounds = *shared
                 .monitor_bounds
@@ -217,6 +285,8 @@ impl HostCoherenceController {
             if let Ok(Err(err)) = result {
                 eprintln!("Coherence host command error: {err:#}");
             }
+            *shared.fast_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Instant::now() + HOST_FAST_TRACK_WINDOW);
             shared.wake.notify_one();
         });
     }
@@ -292,6 +362,10 @@ async fn run_host_tracker(shared: Arc<HostCoherenceShared>) {
             };
 
             if changed || !pending_full.is_empty() {
+                if changed {
+                    *shared.fast_until.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Instant::now() + HOST_FAST_TRACK_WINDOW);
+                }
                 let generation = if changed {
                     shared.generation.fetch_add(1, Ordering::AcqRel) + 1
                 } else {
@@ -316,8 +390,21 @@ async fn run_host_tracker(shared: Arc<HostCoherenceShared>) {
             }
         }
 
+        let interval = {
+            let now = Instant::now();
+            if shared
+                .fast_until
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some_and(|until| until > now)
+            {
+                HOST_POLL_ACTIVE
+            } else {
+                HOST_POLL_IDLE
+            }
+        };
         tokio::select! {
-            _ = tokio::time::sleep(HOST_POLL_INTERVAL) => {}
+            _ = tokio::time::sleep(interval) => {}
             _ = shared.wake.notified() => {}
         }
     }
@@ -387,6 +474,43 @@ pub(crate) fn translate_coherence_modifiers(
         std::mem::swap(&mut modifiers.platform, &mut modifiers.control);
     }
     modifiers
+}
+
+/// Uniformly scaled projected GPUI window geometry preserving remote window aspect ratio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ProjectedGeometry {
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) scale: f32,
+}
+
+/// Computes projected GPUI canvas dimensions `(width, height)` for a remote window.
+/// Fits 1:1 in logical points by default and scales down uniformly only when larger than
+/// the local usable desktop bounds, avoiding aspect-ratio distortion.
+pub(crate) fn compute_projected_window_geometry(
+    host_rect: CoherenceWindowRect,
+    local_usable_w: f32,
+    local_usable_h: f32,
+    chrome_h: u32,
+    is_popup: bool,
+) -> ProjectedGeometry {
+    let min_w = if is_popup { 24.0 } else { 140.0 };
+    let min_h = if is_popup { 20.0 } else { 90.0 };
+    let host_w = (host_rect.width as f32).max(min_w);
+    let host_h = (host_rect.height as f32).max(min_h);
+    let max_w = (local_usable_w - 40.0).max(min_w);
+    let max_h = (local_usable_h - 60.0 - chrome_h as f32).max(min_h);
+
+    let scale = if host_w > max_w || host_h > max_h {
+        (max_w / host_w).min(max_h / host_h).clamp(0.25, 1.0)
+    } else {
+        1.0
+    };
+    ProjectedGeometry {
+        width: (host_w * scale).round().max(min_w),
+        height: (host_h * scale).round().max(min_h),
+        scale,
+    }
 }
 
 /// GPU surface draw placement for zero-copy cropping of a single remote window region
@@ -618,6 +742,9 @@ pub(crate) struct CoherenceSharedViewState {
     pub(crate) host_os: RemoteHostOs,
     pub(crate) frame: Option<CoherenceFrameSnapshot>,
     pub(crate) suppress_host_bounds_until: HashMap<u64, Instant>,
+    pub(crate) local_origins: HashMap<u64, (f32, f32)>,
+    pub(crate) projection_scales: HashMap<u64, f32>,
+    pub(crate) host_deltas: HashMap<u64, (i32, i32)>,
 }
 
 impl CoherenceSharedViewState {
@@ -632,6 +759,9 @@ impl CoherenceSharedViewState {
             host_os,
             frame: None,
             suppress_host_bounds_until: HashMap::new(),
+            local_origins: HashMap::new(),
+            projection_scales: HashMap::new(),
+            host_deltas: HashMap::new(),
         }
     }
 }
@@ -838,14 +968,25 @@ impl CoherenceClientState {
                 .suppress_host_bounds_until
                 .retain(|_, until| *until > now);
             let mut next_map = HashMap::with_capacity(windows.len());
-            for mut w in windows.clone() {
-                if guard.suppress_host_bounds_until.contains_key(&w.window_id)
-                    && let Some(prev) = guard.windows.get(&w.window_id)
-                {
-                    w.bounds = prev.bounds;
+            for w in &windows {
+                if let Some(prev) = guard.windows.get(&w.window_id) {
+                    let dx = w.bounds.x - prev.bounds.x;
+                    let dy = w.bounds.y - prev.bounds.y;
+                    if dx != 0 || dy != 0 {
+                        let entry = guard.host_deltas.entry(w.window_id).or_insert((0, 0));
+                        entry.0 += dx;
+                        entry.1 += dy;
+                    }
                 }
-                next_map.insert(w.window_id, w);
+                next_map.insert(w.window_id, w.clone());
             }
+            guard
+                .local_origins
+                .retain(|id, _| next_map.contains_key(id));
+            guard
+                .projection_scales
+                .retain(|id, _| next_map.contains_key(id));
+            guard.host_deltas.retain(|id, _| next_map.contains_key(id));
             guard.windows = next_map;
         }
         self.windows = windows;
@@ -1048,5 +1189,69 @@ mod tests {
             ),
             RemoteHostOs::Macos
         );
+    }
+
+    #[test]
+    fn projected_geometry_fits_1_to_1_and_clamps_uniformly_without_distortion() {
+        let small = CoherenceWindowRect {
+            x: 100,
+            y: 80,
+            width: 960,
+            height: 640,
+        };
+        let fit = compute_projected_window_geometry(
+            small,
+            1512.0,
+            982.0,
+            COHERENCE_WINDOW_CHROME_H,
+            false,
+        );
+        assert!((fit.scale - 1.0).abs() < 1e-5);
+        assert_eq!((fit.width as u32, fit.height as u32), (960, 640));
+
+        // 4K 16:9 remote window projected onto a 1440x900 client screen scales uniformly.
+        let oversized = CoherenceWindowRect {
+            x: 0,
+            y: 0,
+            width: 3200,
+            height: 1800,
+        };
+        let clamped = compute_projected_window_geometry(
+            oversized,
+            1440.0,
+            900.0,
+            COHERENCE_WINDOW_CHROME_H,
+            false,
+        );
+        assert!(clamped.scale < 1.0 && clamped.scale >= 0.25);
+        assert!(clamped.width <= 1400.0);
+        assert!(clamped.height <= (900.0 - 60.0 - COHERENCE_WINDOW_CHROME_H as f32));
+        let ratio = clamped.width / clamped.height;
+        assert!((ratio - (16.0 / 9.0)).abs() < 0.02);
+    }
+
+    #[test]
+    fn apply_snapshot_never_overrides_authoritative_host_bounds_and_tracks_deltas() {
+        let mut client = CoherenceClientState::new("Studio".into(), true, RemoteHostOs::Macos);
+        let mut w1 = sample_win(10, None, 100, false, CoherenceWindowState::Normal);
+        assert!(client.apply_snapshot(1, 1920, 1080, vec![w1.clone()]));
+        {
+            let mut guard = client.shared.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .suppress_host_bounds_until
+                .insert(10, Instant::now() + LOCAL_DRAG_SUPPRESS_WINDOW);
+        }
+
+        // Authoritative host bounds update even while local resize suppression is active.
+        w1.bounds.x = 240;
+        w1.bounds.y = 180;
+        w1.bounds.width = 1024;
+        assert!(client.apply_snapshot(2, 1920, 1080, vec![w1]));
+        let guard = client.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let stored = guard.windows.get(&10).unwrap();
+        assert_eq!(stored.bounds.x, 240);
+        assert_eq!(stored.bounds.y, 180);
+        assert_eq!(stored.bounds.width, 1024);
+        assert_eq!(guard.host_deltas.get(&10), Some(&(140, 100)));
     }
 }

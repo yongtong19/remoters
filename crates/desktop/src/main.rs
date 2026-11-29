@@ -55,7 +55,38 @@ fn attach_parent_console_if_needed() {
     }
 }
 
+#[cfg(target_os = "windows")]
+fn enable_windows_dpi_awareness() {
+    use std::ffi::c_void;
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SetProcessDPIAware() -> i32;
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
+        fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
+    }
+    unsafe {
+        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(user32.as_ptr());
+        if !hmod.is_null() {
+            let proc = GetProcAddress(hmod, b"SetProcessDpiAwarenessContext\0".as_ptr());
+            if !proc.is_null() {
+                let func: unsafe extern "system" fn(*mut c_void) -> i32 = std::mem::transmute(proc);
+                if func(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 as *mut c_void) != 0 {
+                    return;
+                }
+            }
+        }
+        let _ = SetProcessDPIAware();
+    }
+}
+
 fn main() {
+    #[cfg(target_os = "windows")]
+    enable_windows_dpi_awareness();
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).as_deref()
         == Some(std::ffi::OsStr::new("--virtual-display-worker"))

@@ -16,8 +16,9 @@ use core_foundation::{
     string::{CFString, CFStringRef},
 };
 use core_video::image_buffer::{
-    kCVImageBufferColorPrimaries_ITU_R_2020, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ,
-    kCVImageBufferYCbCrMatrix_ITU_R_2020,
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimaries_ITU_R_2020,
+    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunction_sRGB,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_2020,
 };
 use remoters_core::video::{Codec, Format};
 use screencapturekit::cv::CVPixelBuffer;
@@ -201,6 +202,19 @@ impl HardwareEncoder {
                     kVTCompressionPropertyKey_YCbCrMatrix,
                     &CFString::wrap_under_get_rule(kCVImageBufferYCbCrMatrix_ITU_R_2020),
                 )?;
+            } else {
+                let _ = encoder.property(
+                    kVTCompressionPropertyKey_ColorPrimaries,
+                    &CFString::wrap_under_get_rule(kCVImageBufferColorPrimaries_ITU_R_709_2),
+                );
+                let _ = encoder.property(
+                    kVTCompressionPropertyKey_TransferFunction,
+                    &CFString::wrap_under_get_rule(kCVImageBufferTransferFunction_sRGB),
+                );
+                let _ = encoder.property(
+                    kVTCompressionPropertyKey_YCbCrMatrix,
+                    &CFString::wrap_under_get_rule(kCVImageBufferYCbCrMatrix_ITU_R_709_2),
+                );
             }
             check(
                 VTCompressionSessionPrepareToEncodeFrames(encoder.session.0),

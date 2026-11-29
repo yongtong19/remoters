@@ -562,6 +562,68 @@ impl PlatformWindow for WindowsWindow {
             .detach();
     }
 
+    fn move_to(&mut self, origin: Point<Pixels>) {
+        let hwnd = self.0.hwnd;
+        let bounds =
+            crate::bounds(origin, self.bounds().size).to_device_pixels(self.scale_factor());
+        let rect = calculate_window_rect(bounds, self.0.state.borrow().border_offset);
+
+        self.0
+            .executor
+            .spawn(async move {
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    )
+                    .context("unable to move window")
+                    .log_err();
+                }
+            })
+            .detach();
+    }
+
+    fn start_window_move(&self) {
+        let hwnd = self.0.hwnd;
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = SendMessageW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                Some(WPARAM(HTCAPTION as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
+    fn start_window_resize(&self, edge: ResizeEdge) {
+        let hwnd = self.0.hwnd;
+        let ht = match edge {
+            ResizeEdge::Top => HTTOP,
+            ResizeEdge::TopRight => HTTOPRIGHT,
+            ResizeEdge::Right => HTRIGHT,
+            ResizeEdge::BottomRight => HTBOTTOMRIGHT,
+            ResizeEdge::Bottom => HTBOTTOM,
+            ResizeEdge::BottomLeft => HTBOTTOMLEFT,
+            ResizeEdge::Left => HTLEFT,
+            ResizeEdge::TopLeft => HTTOPLEFT,
+        };
+        unsafe {
+            let _ = ReleaseCapture();
+            let _ = SendMessageW(
+                hwnd,
+                WM_NCLBUTTONDOWN,
+                Some(WPARAM(ht as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+
     fn scale_factor(&self) -> f32 {
         self.0.state.borrow().scale_factor
     }

@@ -550,11 +550,60 @@ fn capture_monitor_rgba(display_id: Option<u32>, target_w: u16, target_h: u16) -
     let captured = monitor.capture_image().ok()?;
     let dst_w = u32::from(target_w);
     let dst_h = u32::from(target_h);
-    if captured.width() == dst_w && captured.height() == dst_h {
-        Some(captured.into_raw())
-    } else {
-        let resized = image::imageops::resize(&captured, dst_w, dst_h, FilterType::Triangle);
-        Some(resized.into_raw())
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn remoters_macos_convert_rgba_to_srgb(
+                display_id: u32,
+                src_rgba: *const u8,
+                src_w: u32,
+                src_h: u32,
+                target_w: u32,
+                target_h: u32,
+                out_rgba: *mut u8,
+            ) -> bool;
+        }
+        let resolved_display_id = monitor.id().ok().or(display_id).unwrap_or(0);
+        let src_w = captured.width();
+        let src_h = captured.height();
+        let raw = captured.into_raw();
+        if let Some(byte_len) = dst_w.checked_mul(dst_h).and_then(|px| px.checked_mul(4))
+            && byte_len > 0
+        {
+            let mut out = vec![0u8; byte_len as usize];
+            let ok = unsafe {
+                remoters_macos_convert_rgba_to_srgb(
+                    resolved_display_id,
+                    raw.as_ptr(),
+                    src_w,
+                    src_h,
+                    dst_w,
+                    dst_h,
+                    out.as_mut_ptr(),
+                )
+            };
+            if ok {
+                for px in out.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+                return Some(out);
+            }
+        }
+        if src_w == dst_w && src_h == dst_h {
+            return Some(raw);
+        }
+        let img = RgbaImage::from_raw(src_w, src_h, raw)?;
+        let resized = image::imageops::resize(&img, dst_w, dst_h, FilterType::Triangle);
+        return Some(resized.into_raw());
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if captured.width() == dst_w && captured.height() == dst_h {
+            Some(captured.into_raw())
+        } else {
+            let resized = image::imageops::resize(&captured, dst_w, dst_h, FilterType::Triangle);
+            Some(resized.into_raw())
+        }
     }
 }
 

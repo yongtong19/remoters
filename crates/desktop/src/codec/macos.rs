@@ -464,6 +464,9 @@ fn build_stream_config(
         let _ = config.set_color_space_name(
             screencapturekit::stream::configuration::color_space::ITUR_2100_PQ,
         );
+    } else {
+        let _ =
+            config.set_color_space_name(screencapturekit::stream::configuration::color_space::SRGB);
     }
     if with_audio {
         config

@@ -29,6 +29,11 @@ pub fn env_enabled() -> bool {
     parse_env_enabled(std::env::var(NATIVE_VIDEO_LAYER_ENV).ok().as_deref())
 }
 
+/// Returns `true` for 8-bit SDR NV12 pixel formats (`420f` and `420v`), excluding 10-bit HDR P010.
+pub fn is_sdr_8bit_pixel_format(pixel_format: u32) -> bool {
+    matches!(pixel_format, 0x3432_3066 | 0x3432_3076)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RectF {
     pub x: f64,
@@ -329,6 +334,51 @@ mod imp {
     #[link(name = "AVFoundation", kind = "framework")]
     unsafe extern "C" {
         static AVLayerVideoGravityResizeAspect: *mut AnyObject;
+    }
+
+    #[link(name = "CoreVideo", kind = "framework")]
+    unsafe extern "C" {
+        static kCVImageBufferColorPrimariesKey: CFRef;
+        static kCVImageBufferColorPrimaries_ITU_R_709_2: CFRef;
+        static kCVImageBufferTransferFunctionKey: CFRef;
+        static kCVImageBufferTransferFunction_sRGB: CFRef;
+        static kCVImageBufferYCbCrMatrixKey: CFRef;
+        static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CFRef;
+        fn CVBufferSetAttachment(buffer: CFRef, key: CFRef, value: CFRef, attachment_mode: u32);
+    }
+
+    const K_CV_ATTACHMENT_MODE_SHOULD_PROPAGATE: u32 = 1;
+
+    fn normalize_sdr_srgb_attachments(pixel_buffer: &CVPixelBuffer) {
+        if !super::is_sdr_8bit_pixel_format(pixel_buffer.pixel_format()) {
+            return;
+        }
+        let image_buffer = pixel_buffer.as_ptr().cast::<c_void>() as CFRef;
+        if image_buffer.is_null() {
+            return;
+        }
+        // Tag 8-bit SDR frames with sRGB transfer (1-13-1) so AVSampleBufferDisplayLayer matches
+        // GPUI's Extended sRGB CAMetalLayer on Mini-LED XDR displays without switching to BT.1886 2.4 gamma.
+        unsafe {
+            CVBufferSetAttachment(
+                image_buffer,
+                kCVImageBufferColorPrimariesKey,
+                kCVImageBufferColorPrimaries_ITU_R_709_2,
+                K_CV_ATTACHMENT_MODE_SHOULD_PROPAGATE,
+            );
+            CVBufferSetAttachment(
+                image_buffer,
+                kCVImageBufferTransferFunctionKey,
+                kCVImageBufferTransferFunction_sRGB,
+                K_CV_ATTACHMENT_MODE_SHOULD_PROPAGATE,
+            );
+            CVBufferSetAttachment(
+                image_buffer,
+                kCVImageBufferYCbCrMatrixKey,
+                kCVImageBufferYCbCrMatrix_ITU_R_709_2,
+                K_CV_ATTACHMENT_MODE_SHOULD_PROPAGATE,
+            );
+        }
     }
 
     #[link(name = "QuartzCore", kind = "framework")]
@@ -730,6 +780,8 @@ mod imp {
                 }
             }
 
+            normalize_sdr_srgb_attachments(pixel_buffer);
+
             let image_buffer = pixel_buffer.as_ptr().cast::<c_void>() as CFRef;
             ensure!(!image_buffer.is_null(), "CVPixelBuffer pointer was null.");
 
@@ -1043,5 +1095,13 @@ mod tests {
         // None before first paint still yields exact expected viewport.
         let initial = resolve_video_viewport(None, 1110.0, 705.0, false, 40.0);
         assert_eq!(initial, Some(RectF::new(0.0, 40.0, 1110.0, 665.0)));
+    }
+
+    #[test]
+    fn sdr_pixel_format_detection_excludes_10bit_hdr() {
+        assert!(super::is_sdr_8bit_pixel_format(0x3432_3066)); // '420f'
+        assert!(super::is_sdr_8bit_pixel_format(0x3432_3076)); // '420v'
+        assert!(!super::is_sdr_8bit_pixel_format(0x7834_3230)); // 'x420' P010 video range
+        assert!(!super::is_sdr_8bit_pixel_format(0x7866_3230)); // 'xf20' P010 full range
     }
 }

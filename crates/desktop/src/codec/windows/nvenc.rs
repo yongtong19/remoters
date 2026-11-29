@@ -499,7 +499,7 @@ fn build_nvenc_config(
             h264.h264VUIParameters.videoFullRangeFlag = 1;
             h264.h264VUIParameters.colourDescriptionPresentFlag = 1;
             h264.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-            h264.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_BT709;
+            h264.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_SRGB;
             h264.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_BT709;
         }
         Codec::Hevc => {
@@ -530,7 +530,7 @@ fn build_nvenc_config(
             } else {
                 hevc.hevcVUIParameters.videoFullRangeFlag = 1; // full 0..255
                 hevc.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-                hevc.hevcVUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_BT709;
+                hevc.hevcVUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_SRGB;
                 hevc.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_BT709;
             }
         }
@@ -557,7 +557,7 @@ fn build_nvenc_config(
                 av1.colorRange = 0; // studio swing
             } else {
                 av1.colorPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-                av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_BT709;
+                av1.transferCharacteristics = NV_ENC_VUI_TRANSFER_SRGB;
                 av1.matrixCoefficients = NV_ENC_VUI_MATRIX_BT709;
                 av1.colorRange = 1; // full swing
             }

@@ -1725,6 +1725,7 @@ struct ActiveBroadcast {
     mic_peers: HashSet<u64>,
     mic_access: Arc<MicAccessState>,
     coherence: Option<crate::coherence::HostCoherenceController>,
+    coherence_pointer_down: bool,
     peer_events_tx: mpsc::Sender<PeerEvent>,
     peer_events_rx: mpsc::Receiver<PeerEvent>,
     peer_order: Vec<u64>,
@@ -2846,6 +2847,23 @@ impl ActiveBroadcast {
     }
 
     fn apply_remote_input(&mut self, input: Input) -> Result<()> {
+        match &input {
+            Input::Button { down, .. } => {
+                self.coherence_pointer_down = *down;
+                if let Some(ctrl) = self.coherence.as_ref() {
+                    ctrl.notify_pointer_activity();
+                }
+            }
+            Input::Move(_) if self.coherence_pointer_down => {
+                if let Some(ctrl) = self.coherence.as_ref() {
+                    ctrl.notify_pointer_activity();
+                }
+            }
+            Input::Release => {
+                self.coherence_pointer_down = false;
+            }
+            _ => {}
+        }
         let media = self.media_mut();
         match input {
             Input::Gamepad(state) => {
@@ -3533,6 +3551,7 @@ fn finalize_broadcast(
         mic_peers: HashSet::new(),
         mic_access,
         coherence: None,
+        coherence_pointer_down: false,
         peer_events_tx,
         peer_events_rx,
         peer_order: Vec::new(),

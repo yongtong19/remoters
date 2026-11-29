@@ -1615,20 +1615,97 @@ impl Desktop {
             }
         }
 
+        let display_bounds = cx
+            .displays()
+            .into_iter()
+            .next()
+            .map(|d| d.bounds())
+            .unwrap_or_else(|| {
+                gpui::Bounds::new(
+                    gpui::point(gpui::px(0.), gpui::px(0.)),
+                    gpui::size(gpui::px(1440.), gpui::px(900.)),
+                )
+            });
+        let screen_left = f32::from(display_bounds.origin.x);
+        let screen_top = f32::from(display_bounds.origin.y);
+        let local_usable_w = f32::from(display_bounds.size.width).max(320.0);
+        let local_usable_h = f32::from(display_bounds.size.height).max(240.0);
+
         // 2. Open independent native borderless GPUI windows for newly visible remote windows & popups.
         let desktop_handle = cx.entity().downgrade();
         for spec in plan.to_open {
             let wid = spec.descriptor.window_id;
-            let origin = gpui::point(
-                gpui::px(spec.descriptor.bounds.x.max(0) as f32),
-                gpui::px(spec.descriptor.bounds.y.max(0) as f32),
-            );
-            let min_w = if spec.descriptor.is_popup { 24 } else { 140 };
-            let min_h = if spec.descriptor.is_popup { 20 } else { 90 };
-            let win_size = gpui::size(
-                gpui::px(spec.descriptor.bounds.width.max(min_w) as f32),
-                gpui::px((spec.descriptor.bounds.height.max(min_h) + spec.chrome_height) as f32),
-            );
+            let (ox, oy, win_w, win_h, proj_scale) = {
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                let owner_desc = if spec.descriptor.is_popup {
+                    spec.descriptor
+                        .owner_id
+                        .and_then(|oid| guard.windows.get(&oid).cloned())
+                        .or_else(|| {
+                            guard
+                                .windows
+                                .values()
+                                .find(|w| !w.is_popup && w.pid != 0 && w.pid == spec.descriptor.pid)
+                                .cloned()
+                        })
+                } else {
+                    None
+                };
+                let (geom, raw_ox, raw_oy) = if let Some(owner) = owner_desc {
+                    let owner_scale = guard
+                        .projection_scales
+                        .get(&owner.window_id)
+                        .copied()
+                        .unwrap_or(1.0)
+                        .max(0.25);
+                    let owner_origin = guard
+                        .local_origins
+                        .get(&owner.window_id)
+                        .copied()
+                        .unwrap_or((screen_left + 40.0, screen_top + 40.0));
+                    let w = ((spec.descriptor.bounds.width as f32 * owner_scale).round())
+                        .clamp(24.0, (local_usable_w - 40.0).max(24.0));
+                    let h = ((spec.descriptor.bounds.height as f32 * owner_scale).round())
+                        .clamp(20.0, (local_usable_h - 60.0).max(20.0));
+                    let px = owner_origin.0
+                        + (spec.descriptor.bounds.x - owner.bounds.x) as f32 * owner_scale;
+                    let py = owner_origin.1
+                        + crate::coherence::COHERENCE_WINDOW_CHROME_H as f32
+                        + (spec.descriptor.bounds.y - owner.bounds.y) as f32 * owner_scale;
+                    (
+                        crate::coherence::ProjectedGeometry {
+                            width: w,
+                            height: h,
+                            scale: owner_scale,
+                        },
+                        px,
+                        py,
+                    )
+                } else {
+                    let g = crate::coherence::compute_projected_window_geometry(
+                        spec.descriptor.bounds,
+                        local_usable_w,
+                        local_usable_h,
+                        spec.chrome_height,
+                        spec.descriptor.is_popup,
+                    );
+                    let px = screen_left + spec.descriptor.bounds.x as f32 * g.scale;
+                    let py = screen_top + spec.descriptor.bounds.y as f32 * g.scale;
+                    (g, px, py)
+                };
+                let total_h = geom.height + spec.chrome_height as f32;
+                let max_ox =
+                    (screen_left + local_usable_w - geom.width - 12.0).max(screen_left + 12.0);
+                let max_oy = (screen_top + local_usable_h - total_h - 12.0).max(screen_top + 28.0);
+                let ox = raw_ox.clamp(screen_left + 12.0, max_ox);
+                let oy = raw_oy.clamp(screen_top + 28.0, max_oy);
+                guard.local_origins.insert(wid, (ox, oy));
+                guard.projection_scales.insert(wid, geom.scale);
+                (ox, oy, geom.width, total_h, geom.scale)
+            };
+            let _ = proj_scale;
+            let origin = gpui::point(gpui::px(ox), gpui::px(oy));
+            let win_size = gpui::size(gpui::px(win_w), gpui::px(win_h));
             let kind = if spec.descriptor.is_popup {
                 gpui::WindowKind::PopUp
             } else {
@@ -1678,7 +1755,7 @@ impl Desktop {
             }
         }
 
-        // 3. Refresh existing projected windows (and resize when remote bounds changed externally).
+        // 3. Refresh existing projected windows (and sync size or host-driven origin moves).
         for spec in plan.to_update {
             let wid = spec.descriptor.window_id;
             let handle = self
@@ -1688,21 +1765,113 @@ impl Desktop {
                 .and_then(|t| t.viewer.coherence.as_ref())
                 .and_then(|c| c.projected_windows.get(&wid).copied());
             if let Some(handle) = handle {
-                let target_w = spec.descriptor.bounds.width.max(24) as f32;
-                let target_h = (spec.descriptor.bounds.height.max(20) + spec.chrome_height) as f32;
-                let suppressed = shared
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .suppress_host_bounds_until
-                    .get(&wid)
-                    .is_some_and(|until| *until > Instant::now());
+                let (suppressed, target_w, target_h, next_origin) = {
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                    let suppressed = guard
+                        .suppress_host_bounds_until
+                        .get(&wid)
+                        .is_some_and(|until| *until > Instant::now());
+                    let host_delta = guard.host_deltas.remove(&wid).unwrap_or((0, 0));
+
+                    let owner_desc = if spec.descriptor.is_popup {
+                        spec.descriptor
+                            .owner_id
+                            .and_then(|oid| guard.windows.get(&oid).cloned())
+                            .or_else(|| {
+                                guard
+                                    .windows
+                                    .values()
+                                    .find(|w| {
+                                        !w.is_popup && w.pid != 0 && w.pid == spec.descriptor.pid
+                                    })
+                                    .cloned()
+                            })
+                    } else {
+                        None
+                    };
+                    let (geom, computed_origin) = if let Some(owner) = owner_desc {
+                        let owner_scale = guard
+                            .projection_scales
+                            .get(&owner.window_id)
+                            .copied()
+                            .unwrap_or(1.0)
+                            .max(0.25);
+                        let owner_origin = guard
+                            .local_origins
+                            .get(&owner.window_id)
+                            .copied()
+                            .unwrap_or((screen_left + 40.0, screen_top + 40.0));
+                        let w = ((spec.descriptor.bounds.width as f32 * owner_scale).round())
+                            .clamp(24.0, (local_usable_w - 40.0).max(24.0));
+                        let h = ((spec.descriptor.bounds.height as f32 * owner_scale).round())
+                            .clamp(20.0, (local_usable_h - 60.0).max(20.0));
+                        let ox = owner_origin.0
+                            + (spec.descriptor.bounds.x - owner.bounds.x) as f32 * owner_scale;
+                        let oy = owner_origin.1
+                            + crate::coherence::COHERENCE_WINDOW_CHROME_H as f32
+                            + (spec.descriptor.bounds.y - owner.bounds.y) as f32 * owner_scale;
+                        guard.projection_scales.insert(wid, owner_scale);
+                        (
+                            crate::coherence::ProjectedGeometry {
+                                width: w,
+                                height: h,
+                                scale: owner_scale,
+                            },
+                            Some((ox, oy)),
+                        )
+                    } else {
+                        let g = crate::coherence::compute_projected_window_geometry(
+                            spec.descriptor.bounds,
+                            local_usable_w,
+                            local_usable_h,
+                            spec.chrome_height,
+                            spec.descriptor.is_popup,
+                        );
+                        if !suppressed {
+                            guard.projection_scales.insert(wid, g.scale);
+                        }
+                        let shifted = if !suppressed && (host_delta.0 != 0 || host_delta.1 != 0) {
+                            guard.local_origins.get(&wid).copied().map(|(ox, oy)| {
+                                let total_h = g.height + spec.chrome_height as f32;
+                                let max_ox = (screen_left + local_usable_w - g.width - 12.0)
+                                    .max(screen_left + 12.0);
+                                let max_oy = (screen_top + local_usable_h - total_h - 12.0)
+                                    .max(screen_top + 28.0);
+                                (
+                                    (ox + host_delta.0 as f32 * g.scale)
+                                        .clamp(screen_left + 12.0, max_ox),
+                                    (oy + host_delta.1 as f32 * g.scale)
+                                        .clamp(screen_top + 28.0, max_oy),
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        (g, shifted)
+                    };
+                    if let Some(origin) = computed_origin {
+                        guard.local_origins.insert(wid, origin);
+                    }
+                    (
+                        suppressed,
+                        geom.width,
+                        geom.height + spec.chrome_height as f32,
+                        computed_origin,
+                    )
+                };
                 let _ = handle.update(cx, |_, win, cx| {
                     if !suppressed {
-                        let cur = win.bounds().size;
-                        if (f32::from(cur.width) - target_w).abs() > 2.0
-                            || (f32::from(cur.height) - target_h).abs() > 2.0
+                        let cur = win.bounds();
+                        if (f32::from(cur.size.width) - target_w).abs() > 2.0
+                            || (f32::from(cur.size.height) - target_h).abs() > 2.0
                         {
                             win.resize(gpui::size(gpui::px(target_w), gpui::px(target_h)));
+                        }
+                        if let Some((ox, oy)) = next_origin
+                            && ((f32::from(cur.origin.x) - ox).abs() > 1.0
+                                || (f32::from(cur.origin.y) - oy).abs() > 1.0)
+                        {
+                            win.move_to(gpui::point(gpui::px(ox), gpui::px(oy)));
                         }
                     }
                     win.refresh();

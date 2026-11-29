@@ -101,6 +101,54 @@ pub(crate) fn monitor_relative_to_virtual_rect(
     (vx, vy, vw, vh)
 }
 
+/// Normalizes a physical monitor screen size `(w, h)` into host logical points using `dpi_scale`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn scale_screen_div(width: u32, height: u32, dpi_scale: f32) -> (u32, u32) {
+    let scale = if dpi_scale.is_finite() && dpi_scale > 0.5 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    (
+        ((width as f32 / scale).round() as i32).max(1) as u32,
+        ((height as f32 / scale).round() as i32).max(1) as u32,
+    )
+}
+
+/// Normalizes a physical monitor-relative [`CoherenceWindowRect`] into host logical points
+/// by dividing coordinates and dimensions by `dpi_scale`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn scale_rect_div(rect: CoherenceWindowRect, dpi_scale: f32) -> CoherenceWindowRect {
+    let scale = if dpi_scale.is_finite() && dpi_scale > 0.5 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    CoherenceWindowRect {
+        x: (rect.x as f32 / scale).round() as i32,
+        y: (rect.y as f32 / scale).round() as i32,
+        width: ((rect.width as f32 / scale).round() as i32).max(1) as u32,
+        height: ((rect.height as f32 / scale).round() as i32).max(1) as u32,
+    }
+}
+
+/// Converts a logical [`CoherenceWindowRect`] back into physical monitor-relative pixels
+/// by multiplying coordinates and dimensions by `dpi_scale`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub(crate) fn scale_rect_mul(rect: CoherenceWindowRect, dpi_scale: f32) -> CoherenceWindowRect {
+    let scale = if dpi_scale.is_finite() && dpi_scale > 0.5 {
+        dpi_scale
+    } else {
+        1.0
+    };
+    CoherenceWindowRect {
+        x: (rect.x as f32 * scale).round() as i32,
+        y: (rect.y as f32 * scale).round() as i32,
+        width: ((rect.width as f32 * scale).round() as i32).max(1) as u32,
+        height: ((rect.height as f32 * scale).round() as i32).max(1) as u32,
+    }
+}
+
 /// Looks up `app_id` strictly inside the host-enumerated whitelist returned by `list_apps()`.
 /// Returns `None` for any unknown, empty, or NUL-containing identifier.
 pub(crate) fn resolve_whitelisted_app<'a>(
@@ -265,5 +313,29 @@ mod tests {
         assign_popup_owners(&mut windows);
         assert_eq!(windows[0].owner_id, Some(1));
         assert_eq!(windows[1].owner_id, None);
+    }
+
+    #[test]
+    fn dpi_scaling_normalizes_and_roundtrips_physical_windows_rects() {
+        assert_eq!(scale_screen_div(3840, 2160, 1.5), (2560, 1440));
+        assert_eq!(scale_screen_div(3840, 2160, 2.0), (1920, 1080));
+
+        let physical = CoherenceWindowRect {
+            x: 300,
+            y: 150,
+            width: 1800,
+            height: 1200,
+        };
+        let logical = scale_rect_div(physical, 1.5);
+        assert_eq!(
+            logical,
+            CoherenceWindowRect {
+                x: 200,
+                y: 100,
+                width: 1200,
+                height: 800,
+            }
+        );
+        assert_eq!(scale_rect_mul(logical, 1.5), physical);
     }
 }
