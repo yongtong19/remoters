@@ -137,8 +137,8 @@ impl Palette {
         input_bg: 0xFAFAFB,
         border: 0xEAECEF,
         ink: 0x18181B,
-        muted: 0x71717A,
-        subtle: 0xA1A1AA,
+        muted: 0x52525B,
+        subtle: 0x6E6E77,
         cta_bg: 0x18181B,
         cta_hover: 0x27272A,
         cta_active: 0x3F3F46,
@@ -157,8 +157,8 @@ impl Palette {
         input_bg: 0x171717,
         border: 0x262626,
         ink: 0xF4F4F4,
-        muted: 0x8E8E8E,
-        subtle: 0x5C5C5C,
+        muted: 0xA1A1A1,
+        subtle: 0x8A8A8A,
         cta_bg: 0xFFFFFF,
         cta_hover: 0xE5E5E5,
         cta_active: 0xD4D4D4,
@@ -239,63 +239,63 @@ pub(super) struct SessionHudPalette {
 impl SessionHudPalette {
     pub const DARK: Self = Self {
         is_dark: true,
-        stats_bg: 0x1010108C,
-        menu_bg: 0x141414BD,
-        pill_bg: 0x141414A6,
-        pill_hover: 0x222222C8,
-        restore_idle_bg: 0x14141480,
-        restore_hover_bg: 0x1E1E1EC8,
-        border: 0xFFFFFF2A,
-        border_hover: 0xFFFFFF44,
-        divider: 0xFFFFFF1C,
-        track_bg: 0x0A0A0A8C,
+        stats_bg: 0x101010CC,
+        menu_bg: 0x141414EB,
+        pill_bg: 0x141414CC,
+        pill_hover: 0x222222E0,
+        restore_idle_bg: 0x141414A6,
+        restore_hover_bg: 0x1E1E1EE0,
+        border: 0xFFFFFF30,
+        border_hover: 0xFFFFFF4C,
+        divider: 0xFFFFFF1E,
+        track_bg: 0x0A0A0AB8,
         row_hover: 0xFFFFFF18,
         badge_bg: 0xFFFFFF16,
         badge_active_bg: 0xFFFFFF2A,
         badge_active_ink: 0xFFFFFF,
         ink: 0xFFFFFF,
-        muted: 0xFFFFFFB8,
-        subtle: 0xFFFFFFA6,
-        shortcut: 0xFFFFFF88,
+        muted: 0xFFFFFFC8,
+        subtle: 0xFFFFFFB3,
+        shortcut: 0xFFFFFF99,
         accent: 0x2E2E2E,
         accent_ink: 0xFFFFFF,
         online: 0x30D158,
         danger: 0xF87171,
         danger_hover: 0xC92A2A24,
-        toast_err_bg: 0x2A1215CC,
-        toast_err_border: 0xC92A2A66,
+        toast_err_bg: 0x2A1215E0,
+        toast_err_border: 0xC92A2A77,
         toast_err_ink: 0xFCA5A5,
         base: Palette::DARK,
     };
 
     pub const LIGHT: Self = Self {
         is_dark: false,
-        stats_bg: 0xFFFFFF94,
-        menu_bg: 0xFFFFFFC4,
-        pill_bg: 0xFFFFFFB3,
-        pill_hover: 0xF4F4F6CC,
-        restore_idle_bg: 0xFFFFFF8C,
-        restore_hover_bg: 0xFFFFFFCC,
-        border: 0x18181B26,
-        border_hover: 0x18181B3E,
+        stats_bg: 0xFFFFFFE6,
+        menu_bg: 0xFFFFFFF5,
+        pill_bg: 0xFFFFFFEB,
+        pill_hover: 0xF4F4F6F5,
+        restore_idle_bg: 0xFFFFFFD9,
+        restore_hover_bg: 0xFFFFFFF2,
+        border: 0x18181B2E,
+        border_hover: 0x18181B48,
         divider: 0x18181B18,
-        track_bg: 0xE8EAEFA6,
-        row_hover: 0x18181B0F,
-        badge_bg: 0x18181B12,
-        badge_active_bg: 0x18181B1E,
+        track_bg: 0xE8EAEFD9,
+        row_hover: 0x18181B10,
+        badge_bg: 0x18181B14,
+        badge_active_bg: 0x18181B20,
         badge_active_ink: 0x18181B,
         ink: 0x18181B,
         muted: 0x3F3F46FF,
         subtle: 0x52525BFF,
-        shortcut: 0x52525BCC,
+        shortcut: 0x52525BE0,
         accent: 0x18181B,
         accent_ink: 0xFFFFFF,
-        online: 0x10B981,
-        danger: 0xDC2626,
-        danger_hover: 0xDC262614,
-        toast_err_bg: 0xFEF2F2D6,
-        toast_err_border: 0xFECACAE6,
-        toast_err_ink: 0xDC2626,
+        online: 0x059669,
+        danger: 0xB91C1C,
+        danger_hover: 0xDC262618,
+        toast_err_bg: 0xFEF2F2F2,
+        toast_err_border: 0xFECACAF0,
+        toast_err_ink: 0xB91C1C,
         base: Palette::LIGHT,
     };
 
@@ -341,6 +341,15 @@ pub const MIC_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" 
 pub const MIC_OFF_ICON_PATH: &str = "icons/mic-off.svg";
 pub const MIC_OFF_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="2" x2="22" y1="2" y2="22"/><path d="M18.89 13.23A7.12 7.12 0 0 0 19 12v-2"/><path d="M5 10v2a7 7 0 0 0 12 5"/><path d="M15 9.34V5a3 3 0 0 0-5.68-1.33"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/><line x1="12" x2="12" y1="19" y2="22"/></svg>"#;
 
+pub const VOLUME_ICON_PATH: &str = "icons/volume-2.svg";
+pub const VOLUME_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>"#;
+
+pub const VOLUME_OFF_ICON_PATH: &str = "icons/volume-x.svg";
+pub const VOLUME_OFF_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M11 5 6 9H2v6h4l5 4V5Z"/><line x1="22" x2="16" y1="9" y2="15"/><line x1="16" x2="22" y1="9" y2="15"/></svg>"#;
+
+pub const DISCONNECT_ICON_PATH: &str = "icons/log-out.svg";
+pub const DISCONNECT_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>"#;
+
 pub const CUSTOM_ICONS: &[(&str, &str)] = &[
     (REFRESH_ICON_PATH, REFRESH_CW_SVG),
     (BRAND_DUAL_SCREEN_PATH, BRAND_DUAL_SCREEN_SVG),
@@ -351,6 +360,9 @@ pub const CUSTOM_ICONS: &[(&str, &str)] = &[
     (OS_DESKTOP_ICON_PATH, OS_DESKTOP_SVG),
     (MIC_ICON_PATH, MIC_SVG),
     (MIC_OFF_ICON_PATH, MIC_OFF_SVG),
+    (VOLUME_ICON_PATH, VOLUME_SVG),
+    (VOLUME_OFF_ICON_PATH, VOLUME_OFF_SVG),
+    (DISCONNECT_ICON_PATH, DISCONNECT_SVG),
 ];
 
 pub fn refresh_icon() -> Icon {
@@ -363,6 +375,18 @@ pub fn mic_icon() -> Icon {
 
 pub fn mic_off_icon() -> Icon {
     Icon::empty().path(MIC_OFF_ICON_PATH)
+}
+
+pub fn volume_icon() -> Icon {
+    Icon::empty().path(VOLUME_ICON_PATH)
+}
+
+pub fn volume_off_icon() -> Icon {
+    Icon::empty().path(VOLUME_OFF_ICON_PATH)
+}
+
+pub fn disconnect_icon() -> Icon {
+    Icon::empty().path(DISCONNECT_ICON_PATH)
 }
 
 #[allow(dead_code)]
@@ -457,9 +481,9 @@ pub fn sync_theme(window: Option<&mut Window>, cx: &mut App) {
     theme.colors.background = rgb(p.canvas).into();
     theme.colors.foreground = rgb(p.ink).into();
     theme.colors.muted = rgb(p.surface).into();
-    theme.colors.muted_foreground = rgb(p.muted).into();
+    theme.colors.muted_foreground = rgb(if dark { 0x737373 } else { 0x94949E }).into();
     theme.colors.border = rgb(p.border).into();
-    theme.colors.input = rgb(p.border).into();
+    theme.colors.input = rgb(if dark { 0x3E3E3E } else { 0xC4C4CC }).into();
     theme.colors.ring = rgb(p.cta_bg).into();
     theme.colors.caret = rgb(p.ink).into();
     theme.colors.primary = rgb(p.cta_bg).into();
@@ -537,6 +561,48 @@ mod tests {
         ] {
             assert_achromatic(color);
         }
+    }
+
+    fn relative_luminance(rgb24: u32) -> f64 {
+        fn lin(channel: u32) -> f64 {
+            let s = (channel as f64) / 255.0;
+            if s <= 0.03928 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        }
+        let r = lin((rgb24 >> 16) & 0xFF);
+        let g = lin((rgb24 >> 8) & 0xFF);
+        let b = lin(rgb24 & 0xFF);
+        0.2126 * r + 0.7152 * g + 0.0722 * b
+    }
+
+    fn contrast_ratio(fg: u32, bg: u32) -> f64 {
+        let l1 = relative_luminance(fg);
+        let l2 = relative_luminance(bg);
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+
+    fn composite_over_black(rgba32: u32) -> u32 {
+        let a = ((rgba32 & 0xFF) as f64) / 255.0;
+        let r = (((rgba32 >> 24) & 0xFF) as f64 * a).round() as u32;
+        let g = (((rgba32 >> 16) & 0xFF) as f64 * a).round() as u32;
+        let b = (((rgba32 >> 8) & 0xFF) as f64 * a).round() as u32;
+        (r << 16) | (g << 8) | b
+    }
+
+    #[test]
+    fn subtle_muted_and_light_hud_danger_meet_wcag_aa_contrast() {
+        assert!(contrast_ratio(Palette::LIGHT.muted, Palette::LIGHT.sidebar) >= 4.5);
+        assert!(contrast_ratio(Palette::LIGHT.subtle, Palette::LIGHT.sidebar) >= 4.5);
+        assert!(contrast_ratio(Palette::DARK.muted, Palette::DARK.canvas) >= 4.5);
+        assert!(contrast_ratio(Palette::DARK.subtle, Palette::DARK.canvas) >= 4.5);
+
+        let light_hud_bg = composite_over_black(SessionHudPalette::LIGHT.menu_bg);
+        assert!(contrast_ratio(SessionHudPalette::LIGHT.danger, light_hud_bg) >= 4.5);
+        assert!(contrast_ratio(SessionHudPalette::LIGHT.ink, light_hud_bg) >= 7.0);
     }
 
     #[test]

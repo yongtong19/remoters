@@ -4,7 +4,7 @@ use gpui::{
     Bounds, Context, Div, FontWeight, MouseButton, RenderImage, SharedString, Window, canvas, div,
     point, prelude::*, px, rgb, rgba, size,
 };
-use gpui_component::{Icon, IconName};
+use gpui_component::{Icon, IconName, tooltip::Tooltip};
 
 use crate::{Desktop, i18n, metrics::SessionTelemetry, preview::PreviewEntry};
 
@@ -168,11 +168,21 @@ fn segmented_control_inner<T: Copy + Eq + 'static>(
                 }
             })
             .when(active, |el| match palette {
-                Some(p) if compact => el.bg(rgb(p.canvas)).shadow_xs(),
+                Some(p) if compact => el
+                    .bg(rgb(if p.is_dark() {
+                        p.surface_active
+                    } else {
+                        p.canvas
+                    }))
+                    .shadow_xs(),
                 Some(p) => el
-                    .bg(rgb(p.canvas))
+                    .bg(rgb(if p.is_dark() {
+                        p.surface_active
+                    } else {
+                        p.canvas
+                    }))
                     .border_1()
-                    .border_color(rgb(p.border))
+                    .border_color(rgb(if p.is_dark() { 0x3A3A3A } else { p.border }))
                     .shadow_xs(),
                 None => el.bg(rgb(0x2E2E2E)).shadow_xs(),
             })
@@ -190,19 +200,15 @@ fn segmented_control_inner<T: Copy + Eq + 'static>(
             .on_click(cx.listener(move |desktop, _, window, cx| {
                 callback(desktop, value, window, cx);
             }))
-            .child(*label);
+            .child(div().min_w_0().truncate().child(*label));
         if compact && !wide_last {
-            pill = pill.flex_1();
+            pill = pill.flex_1().min_w_0();
         } else if compact {
             pill = pill.flex_none();
         }
         track = track.child(pill);
     }
-    if compact {
-        track
-    } else {
-        div().w_full().flex().items_start().child(track)
-    }
+    if compact { track } else { track.flex_none() }
 }
 
 pub(crate) fn format_bitrate_choice(mbps: Option<u16>) -> String {
@@ -282,7 +288,6 @@ pub(crate) struct PreviewCardProps<'a> {
     pub can_refresh_preview: bool,
     pub disabled_reason: Option<&'a str>,
     pub preview: Option<&'a PreviewEntry>,
-    pub advanced_open: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -292,11 +297,11 @@ pub(crate) fn screen_preview_card(
     on_connect: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + Clone + 'static,
     on_refresh_preview: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + Clone + 'static,
     on_copy_address: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + 'static,
-    on_toggle_advanced: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + 'static,
     cx: &mut Context<Desktop>,
 ) -> Div {
     let s = i18n::tr();
     let preview_img: Option<Arc<RenderImage>> = props.preview.and_then(|entry| entry.image.clone());
+    let has_preview_img = preview_img.is_some();
     let img_dims = props
         .preview
         .map(|entry| (entry.width.max(1) as f32, entry.height.max(1) as f32))
@@ -307,30 +312,31 @@ pub(crate) fn screen_preview_card(
     let has_address = props.has_address;
     let platform = props.platform.to_owned();
     let subtitle = props.subtitle.to_owned();
-    let fallback_caption = props
-        .disabled_reason
-        .map(ToOwned::to_owned)
-        .unwrap_or_else(|| {
-            if is_loading {
-                s.loading_preview.to_owned()
-            } else {
-                s.preview_unavailable.to_owned()
-            }
-        });
+    let disabled_reason_owned = props.disabled_reason.map(ToOwned::to_owned);
+    let fallback_caption = disabled_reason_owned.clone().unwrap_or_else(|| {
+        if is_loading {
+            s.loading_preview.to_owned()
+        } else {
+            s.preview_unavailable.to_owned()
+        }
+    });
+    let hero_bg = if p.is_dark() { 0x161922 } else { 0x1E2430 };
 
     let on_hero_connect = on_connect.clone();
-    let on_hero_refresh = on_refresh_preview.clone();
+    let on_hero_refresh = on_refresh_preview;
 
     let hero = div()
         .id(SharedString::from(format!(
             "{}-preview-hero",
             props.id_prefix
         )))
+        .group("preview-hero")
         .w_full()
         .h(px(props.height))
         .relative()
+        .rounded_t(px(11.))
         .overflow_hidden()
-        .bg(rgb(if p.is_dark() { 0x161922 } else { 0x1E2430 }))
+        .bg(rgb(hero_bg))
         .when(can_connect, |el| {
             el.cursor_pointer()
                 .on_click(cx.listener(move |desktop, _, window, cx| {
@@ -340,6 +346,7 @@ pub(crate) fn screen_preview_card(
         .child(if let Some(image) = preview_img {
             div()
                 .size_full()
+                .when(!can_connect, |el| el.opacity(0.65))
                 .child(
                     canvas(
                         |_, _, _| {},
@@ -355,12 +362,7 @@ pub(crate) fn screen_preview_card(
                                     );
                                 let _ = window.paint_image(
                                     Bounds::new(origin, fitted),
-                                    gpui::Corners {
-                                        top_left: px(11.),
-                                        top_right: px(11.),
-                                        bottom_left: px(0.),
-                                        bottom_right: px(0.),
-                                    },
+                                    gpui::Corners::default(),
                                     image,
                                     0,
                                     false,
@@ -400,7 +402,7 @@ pub(crate) fn screen_preview_card(
                     div()
                         .max_w(px(360.))
                         .text_size(px(11.))
-                        .text_color(rgba(0xFFFFFF66))
+                        .text_color(rgba(0xFFFFFF99))
                         .truncate()
                         .child(fallback_caption),
                 )
@@ -410,11 +412,10 @@ pub(crate) fn screen_preview_card(
             hero.child(
                 div()
                     .absolute()
-                    .bottom_0()
-                    .left_0()
-                    .right_0()
-                    .h(px(64.))
-                    .bg(rgba(0x00000048))
+                    .inset_0()
+                    .bg(rgba(0x00000038))
+                    .opacity(0.0)
+                    .group_hover("preview-hero", |style| style.opacity(1.0))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -423,9 +424,9 @@ pub(crate) fn screen_preview_card(
                             .h(px(32.))
                             .px(px(16.))
                             .rounded_full()
-                            .bg(rgba(0x00000080))
+                            .bg(rgba(0x000000B8))
                             .border_1()
-                            .border_color(rgba(0xFFFFFF33))
+                            .border_color(rgba(0xFFFFFF38))
                             .flex()
                             .items_center()
                             .gap(px(7.))
@@ -437,7 +438,35 @@ pub(crate) fn screen_preview_card(
                     ),
             )
         })
+        .when_some(
+            disabled_reason_owned.filter(|_| !can_connect && has_preview_img),
+            |hero, reason| {
+                hero.child(
+                    div()
+                        .absolute()
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .px(px(14.))
+                        .py(px(10.))
+                        .bg(rgba(0x0000009E))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .max_w(px(460.))
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(0xFFFFFF))
+                                .truncate()
+                                .child(reason),
+                        ),
+                )
+            },
+        )
         .when(can_refresh, |hero| {
+            let refresh_tip = s.refresh_preview;
             hero.child(
                 div()
                     .id(SharedString::from(format!(
@@ -450,13 +479,14 @@ pub(crate) fn screen_preview_card(
                     .size(px(28.))
                     .cursor_pointer()
                     .rounded_full()
-                    .bg(rgba(0x00000066))
-                    .hover(|style| style.bg(rgba(0x00000099)))
+                    .bg(rgba(0x00000078))
+                    .hover(|style| style.bg(rgba(0x000000B0)))
                     .border_1()
-                    .border_color(rgba(0xFFFFFF2A))
+                    .border_color(rgba(0xFFFFFF30))
                     .flex()
                     .items_center()
                     .justify_center()
+                    .tooltip(move |window, cx| Tooltip::new(refresh_tip).build(window, cx))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -468,122 +498,98 @@ pub(crate) fn screen_preview_card(
             )
         });
 
-    let divider = || div().w(px(1.)).h(px(18.)).flex_none().bg(rgb(p.border));
-    let on_bar_connect = on_connect;
-    let on_bar_refresh = on_refresh_preview;
-
     let bar = div()
         .w_full()
-        .h(px(44.))
+        .h(px(46.))
         .border_t_1()
         .border_color(rgb(p.border))
         .bg(rgb(p.canvas))
-        .px(px(6.))
+        .px(px(10.))
         .flex()
         .items_center()
-        .child(preview_action_item(
-            SharedString::from(format!("{}-act-connect", props.id_prefix)),
-            Icon::new(IconName::ExternalLink),
-            s.enter_desktop,
-            can_connect,
-            false,
-            p,
-            on_bar_connect,
-            cx,
-        ))
-        .child(divider())
-        .child(preview_action_item(
-            SharedString::from(format!("{}-act-refresh", props.id_prefix)),
-            refresh_icon(),
-            s.refresh_preview,
-            can_refresh,
-            false,
-            p,
-            on_bar_refresh,
-            cx,
-        ))
-        .child(divider())
-        .child(preview_action_item(
-            SharedString::from(format!("{}-act-copy", props.id_prefix)),
-            Icon::new(IconName::Copy),
-            s.copy_address,
-            has_address,
-            false,
-            p,
-            on_copy_address,
-            cx,
-        ))
-        .child(divider())
-        .child(preview_action_item(
-            SharedString::from(format!("{}-act-options", props.id_prefix)),
-            Icon::new(IconName::Settings2),
-            s.advanced_options,
-            true,
-            props.advanced_open,
-            p,
-            on_toggle_advanced,
-            cx,
-        ));
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            div()
+                .id(SharedString::from(format!(
+                    "{}-act-connect",
+                    props.id_prefix
+                )))
+                .h(px(30.))
+                .px(px(14.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .when(can_connect, |el| {
+                    el.cursor_pointer()
+                        .bg(rgb(p.cta_bg))
+                        .hover(move |style| style.bg(rgb(p.cta_hover)))
+                        .active(move |style| style.bg(rgb(p.cta_active)))
+                        .text_color(rgb(p.cta_text))
+                        .on_click(cx.listener(move |desktop, _, window, cx| {
+                            on_connect(desktop, window, cx);
+                        }))
+                })
+                .when(!can_connect, |el| {
+                    el.bg(rgb(p.surface))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .text_color(rgb(p.muted))
+                        .opacity(0.6)
+                })
+                .child(Icon::new(IconName::ExternalLink).size(px(13.)).flex_none())
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(s.enter_desktop),
+                ),
+        )
+        .when(has_address, |bar| {
+            bar.child(
+                div()
+                    .id(SharedString::from(format!("{}-act-copy", props.id_prefix)))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .hover(move |style| style.bg(rgb(p.surface_hover)))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                        on_copy_address(desktop, window, cx);
+                    }))
+                    .child(
+                        Icon::new(IconName::Copy)
+                            .size(px(13.))
+                            .flex_none()
+                            .text_color(rgb(p.muted)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.ink))
+                            .child(s.copy_address),
+                    ),
+            )
+        });
 
     div()
         .w_full()
         .rounded(px(12.))
         .border_1()
         .border_color(rgb(p.border))
-        .bg(rgb(p.canvas))
+        .bg(rgb(hero_bg))
         .shadow_xs()
         .overflow_hidden()
         .flex()
         .flex_col()
         .child(hero)
         .child(bar)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn preview_action_item(
-    id: SharedString,
-    icon: Icon,
-    label: &'static str,
-    enabled: bool,
-    active: bool,
-    p: Palette,
-    on_click: impl Fn(&mut Desktop, &mut Window, &mut Context<Desktop>) + 'static,
-    cx: &mut Context<Desktop>,
-) -> gpui::Stateful<Div> {
-    div()
-        .id(id)
-        .flex_1()
-        .min_w_0()
-        .h(px(32.))
-        .rounded(px(6.))
-        .px(px(6.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .gap(px(6.))
-        .bg(rgb(if active { p.surface } else { p.canvas }))
-        .when(enabled, |el| {
-            el.cursor_pointer()
-                .hover(move |style| style.bg(rgb(p.surface_hover)))
-                .on_click(cx.listener(move |desktop, _, window, cx| {
-                    on_click(desktop, window, cx);
-                }))
-        })
-        .when(!enabled, |el| el.opacity(0.42))
-        .child(
-            icon.size(px(13.))
-                .flex_none()
-                .text_color(rgb(if active { p.ink } else { p.muted })),
-        )
-        .child(
-            div()
-                .min_w_0()
-                .text_xs()
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(p.ink))
-                .truncate()
-                .child(label),
-        )
 }
 
 pub(super) fn monitor_mark(width: f32, height: f32, tint: u32) -> Div {

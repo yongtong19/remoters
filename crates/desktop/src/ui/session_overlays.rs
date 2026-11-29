@@ -51,7 +51,7 @@ pub(super) fn stats_inset(stats: &SessionTelemetry, hud: SessionHudPalette) -> D
             hud,
         ))
         .child(stats_row(
-            "Queue / Jitter",
+            s.queue_jitter,
             format_queue_jitter(stats.queue_ms, stats.jitter_ms),
             hud,
         ))
@@ -60,7 +60,7 @@ pub(super) fn stats_inset(stats: &SessionTelemetry, hud: SessionHudPalette) -> D
             i18n::fmt_rtt_loss(&format_latency(stats.rtt_ms), stats.lost_packets),
             hud,
         ))
-        .child(stats_row("Drops", format_frame_drops(stats), hud))
+        .child(stats_row(s.frame_drops, format_frame_drops(stats), hud))
 }
 
 pub(super) fn quality_inset(
@@ -516,7 +516,7 @@ pub(super) fn stats_hud(stats: &SessionTelemetry, hud: SessionHudPalette) -> Div
             hud,
         ))
         .child(stats_row(
-            "Queue / Jitter",
+            s.queue_jitter,
             format_queue_jitter(stats.queue_ms, stats.jitter_ms),
             hud,
         ))
@@ -525,7 +525,7 @@ pub(super) fn stats_hud(stats: &SessionTelemetry, hud: SessionHudPalette) -> Div
             i18n::fmt_rtt_loss(&format_latency(stats.rtt_ms), stats.lost_packets),
             hud,
         ))
-        .child(stats_row("Drops", format_frame_drops(stats), hud))
+        .child(stats_row(s.frame_drops, format_frame_drops(stats), hud))
 }
 
 fn format_ms_compact(ms: f64) -> String {

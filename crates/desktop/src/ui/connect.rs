@@ -128,7 +128,6 @@ impl Desktop {
                         can_refresh_preview: !refresh_code.is_empty(),
                         disabled_reason,
                         preview: host_preview,
-                        advanced_open: self.advanced_options_open,
                     },
                     p,
                     |desktop, window, cx| desktop.connect(window, cx),
@@ -147,10 +146,6 @@ impl Desktop {
                             desktop.status = Some((s.address_copied.into(), false));
                             cx.notify();
                         }
-                    },
-                    |desktop, _, cx| {
-                        desktop.advanced_options_open = !desktop.advanced_options_open;
-                        cx.notify();
                     },
                     cx,
                 ))

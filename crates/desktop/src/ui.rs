@@ -42,6 +42,7 @@ impl Render for Desktop {
         let native_video = self.is_native_video_visible();
         let narrow = f32::from(window.viewport_size().width) < 915.0;
         let sidebar_width = if narrow { 196. } else { 224. };
+        let has_sidebar = active_session.is_none();
         let root = div()
             .relative()
             .size_full()
@@ -49,8 +50,17 @@ impl Render for Desktop {
             .flex_col()
             .when(!native_video, |el| el.bg(rgb(p.canvas)))
             .text_color(rgb(p.ink))
-            .when(active_session.is_none() || !fullscreen, |root| {
-                root.child(self.title_bar(sidebar_width, p, cx))
+            .on_key_down(cx.listener(|desktop, event: &gpui::KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape"
+                    && let Some(req) = desktop.pending_approvals().into_iter().next()
+                    && !desktop.is_approval_responding(&req.request_id)
+                {
+                    cx.stop_propagation();
+                    desktop.respond_to_approval(req.request_id, false, false, cx);
+                }
+            }))
+            .when(has_sidebar || !fullscreen, |root| {
+                root.child(self.title_bar(sidebar_width, has_sidebar, fullscreen, p, cx))
             });
         let approval_overlay = self.approval_modal_overlay(p, cx);
 

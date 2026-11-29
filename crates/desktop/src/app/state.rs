@@ -8,7 +8,11 @@ use std::{
 };
 
 use gpui::{Bounds, Context, Entity, FocusHandle, Pixels, SharedString, Window, prelude::*};
-use gpui_component::{IndexPath, input::InputState, select::SelectState};
+use gpui_component::{
+    IndexPath,
+    input::{InputEvent, InputState},
+    select::SelectState,
+};
 use remoters_core::{
     Button, DEFAULT_PORT, HostDisplayDescriptor, Point,
     network::{
@@ -283,6 +287,7 @@ pub(crate) struct Desktop {
     pub(crate) active_tab: ActiveTab,
     pub(crate) next_session_id: u64,
     pub(crate) remote_focus: FocusHandle,
+    pub(crate) approval_focus: FocusHandle,
     pub(crate) screen_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     pub(crate) pressed_buttons: HashSet<Button>,
     pub(crate) modifiers: [bool; 4],
@@ -608,7 +613,6 @@ impl Desktop {
                     }
                     if ticks.is_multiple_of(3)
                         && desktop.active_tab == ActiveTab::Home
-                        && desktop.idle()
                         && desktop.sync_discovered()
                     {
                         changed = true;
@@ -710,6 +714,33 @@ impl Desktop {
         })
         .detach();
 
+        for input in [&address, &code] {
+            cx.subscribe_in(
+                input,
+                window,
+                |desktop, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::PressEnter { .. }) {
+                        desktop.connect(window, cx);
+                    }
+                },
+            )
+            .detach();
+        }
+        for input in [
+            &account.server_url,
+            &account.username,
+            &account.display_name,
+            &account.password,
+            &account.totp_code,
+        ] {
+            cx.subscribe_in(input, window, |desktop, _, event: &InputEvent, _, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    desktop.account.submit_auth(cx);
+                }
+            })
+            .detach();
+        }
+
         let mut desktop = Self {
             role: if startup.share {
                 Role::Share
@@ -738,6 +769,7 @@ impl Desktop {
             active_tab: ActiveTab::Home,
             next_session_id: 1,
             remote_focus: cx.focus_handle(),
+            approval_focus: cx.focus_handle(),
             screen_bounds: Default::default(),
             pressed_buttons: HashSet::new(),
             modifiers: [false; 4],
@@ -879,6 +911,7 @@ impl Desktop {
         )
     }
 
+    #[allow(dead_code)]
     pub(crate) fn idle(&self) -> bool {
         self.sharing.is_none()
     }
@@ -964,8 +997,12 @@ impl Desktop {
         self.account.display_name.update(cx, |input, cx| {
             input.set_placeholder(s.display_name_placeholder, window, cx);
         });
+        self.account.totp_code.update(cx, |input, cx| {
+            input.set_placeholder(s.totp_code_placeholder, window, cx);
+        });
         self.refresh_displays(window, cx);
         self.refresh_resolution_choices(window, cx);
+        self.sync_tray();
         cx.notify();
     }
 

@@ -48,6 +48,9 @@ pub struct AccountState {
     pub runtime: AccountRuntime,
     pub user: Option<AccountUser>,
     pub devices: Vec<DeviceRecord>,
+    pub devices_loaded: bool,
+    pub devices_error: Option<String>,
+    pub pending_remove_device_id: Option<String>,
     pub selection: AccountSelection,
     pub auth_mode: AuthMode,
     pub auth_busy: bool,
@@ -104,6 +107,9 @@ impl AccountState {
             runtime,
             user: initial_user,
             devices: Vec::new(),
+            devices_loaded: false,
+            devices_error: None,
+            pending_remove_device_id: None,
             selection: AccountSelection::None,
             auth_mode: AuthMode::SignIn,
             auth_busy: false,
@@ -179,6 +185,9 @@ impl AccountState {
                 AccountEvent::SignedOut { message, is_error } => {
                     self.user = None;
                     self.devices.clear();
+                    self.devices_loaded = false;
+                    self.devices_error = None;
+                    self.pending_remove_device_id = None;
                     self.auth_busy = false;
                     self.auth_error = None;
                     self.totp_state.reset();
@@ -203,12 +212,20 @@ impl AccountState {
                     self.auth_error = Some(error);
                 }
                 AccountEvent::DevicesUpdated(devices) => {
+                    self.devices_loaded = true;
+                    self.devices_error = None;
                     self.selection = reconcile_selection_with_devices(&self.selection, &devices);
                     self.devices = devices;
+                }
+                AccountEvent::DevicesSyncFailed(error) => {
+                    self.devices_error = Some(error);
                 }
                 AccountEvent::DeviceRemoved(device_id) => {
                     self.devices.retain(|device| device.device_id != device_id);
                     self.selection = next_selection_after_removal(&self.selection, &device_id);
+                    if self.pending_remove_device_id.as_deref() == Some(device_id.as_str()) {
+                        self.pending_remove_device_id = None;
+                    }
                     status_notice = Some((crate::i18n::tr().device_removed.to_owned(), false));
                 }
                 AccountEvent::RelayInfoUpdated(_) => {}
@@ -220,7 +237,7 @@ impl AccountState {
         (changed, status_notice)
     }
 
-    pub(super) fn submit_auth(&mut self, cx: &mut Context<Desktop>) {
+    pub(crate) fn submit_auth(&mut self, cx: &mut Context<Desktop>) {
         if self.auth_busy {
             return;
         }

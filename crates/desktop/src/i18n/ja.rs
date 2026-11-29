@@ -16,7 +16,7 @@ pub(super) const STRINGS: Strings = Strings {
     // Sidebar & workspace header
     my_devices: "マイデバイス",
     refresh_my_devices: "マイデバイスを更新",
-    sign_in_to_sync: "サインインしてデバイスを同期",
+    sign_in_to_sync: "サインインして同期",
     syncing_devices: "デバイスを同期中…",
     nearby_devices: "近くのデバイス",
     scan_nearby_devices: "近くのデバイスを検索",
@@ -254,4 +254,18 @@ pub(super) const STRINGS: Strings = Strings {
     approval_approved_control: "フル操作での接続を承認しました。",
     approval_approved_view_only: "閲覧のみでの接続を承認しました。",
     approval_denied: "接続リクエストを拒否しました。",
+
+    // Stats telemetry, sidebar empty/error states & tooltips
+    queue_jitter: "キュー / ジッター",
+    frame_drops: "ドロップ",
+    no_devices_synced: "デバイスがありません",
+    devices_sync_failed: "同期に失敗しました",
+    retry: "再試行",
+    no_nearby_devices: "近くのデバイスなし",
+    confirm_remove: "削除を確認",
+    manage_account: "管理",
+    manage_account_tooltip: "Web コンソールでアカウント・2FA・共有を管理",
+    show_password: "パスワードを表示",
+    hide_password: "パスワードを隠す",
+    session_controls: "セッション操作",
 };

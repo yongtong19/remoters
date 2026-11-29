@@ -2,6 +2,7 @@ use gpui::{AnyElement, Context, Div, FontWeight, div, prelude::*, px, rgb, rgba}
 use gpui_component::{
     Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
+    tooltip::Tooltip,
 };
 use remoters_core::account::DeviceRecord;
 
@@ -92,10 +93,9 @@ impl Desktop {
                     .items_center()
                     .gap(px(8.))
                     .on_click(cx.listener(|desktop, _, window, cx| {
-                        if desktop.idle() {
-                            desktop.account.open_auth(window, cx);
-                            cx.notify();
-                        }
+                        desktop.account.pending_remove_device_id = None;
+                        desktop.account.open_auth(window, cx);
+                        cx.notify();
                     }))
                     .child(
                         Icon::new(IconName::User)
@@ -119,13 +119,57 @@ impl Desktop {
                     )
                     .into_any_element()
             } else if self.account.devices.is_empty() {
-                div()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .text_xs()
-                    .text_color(rgb(p.subtle))
-                    .child(s.syncing_devices)
-                    .into_any_element()
+                if self.account.devices_error.is_some() {
+                    div()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .text_color(rgb(p.danger))
+                                .truncate()
+                                .child(s.devices_sync_failed),
+                        )
+                        .child(
+                            div()
+                                .id("sidebar-devices-retry")
+                                .flex_none()
+                                .cursor_pointer()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(p.muted))
+                                .hover(move |style| style.text_color(rgb(p.ink)))
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    desktop.account.devices_error = None;
+                                    desktop.account.runtime.refresh_devices();
+                                    cx.notify();
+                                }))
+                                .child(s.retry),
+                        )
+                        .into_any_element()
+                } else if self.account.devices_loaded {
+                    div()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_xs()
+                        .text_color(rgb(p.subtle))
+                        .child(s.no_devices_synced)
+                        .into_any_element()
+                } else {
+                    div()
+                        .px(px(10.))
+                        .py(px(6.))
+                        .text_xs()
+                        .text_color(rgb(p.subtle))
+                        .child(s.syncing_devices)
+                        .into_any_element()
+                }
             } else {
                 let (owned, shared) = partition_owned_and_shared_devices(&self.account.devices);
                 let mut rows: Vec<AnyElement> = Vec::with_capacity(
@@ -186,12 +230,40 @@ impl Desktop {
         } else {
             None
         };
+        let subtitle = match (group, badge_text) {
+            (Some(g), Some(b)) => Some(format!("{g} · {b}")),
+            (Some(g), None) => Some(g),
+            (None, Some(b)) => Some(b.to_owned()),
+            (None, None) => None,
+        };
         let icon_color = if selected {
             p.ink
         } else if device.online {
             p.muted
         } else {
             p.subtle
+        };
+        let is_sharing_online = device.online && device.sharing;
+        let status_dot = if is_sharing_online {
+            div()
+                .size(px(7.))
+                .flex_none()
+                .rounded_full()
+                .bg(rgb(p.online))
+        } else if device.online {
+            div()
+                .size(px(7.))
+                .flex_none()
+                .rounded_full()
+                .border_1()
+                .border_color(rgb(p.online))
+        } else {
+            div()
+                .size(px(6.))
+                .flex_none()
+                .rounded_full()
+                .bg(rgb(p.subtle))
+                .opacity(0.45)
         };
 
         div()
@@ -224,18 +296,17 @@ impl Desktop {
             .justify_between()
             .gap(px(8.))
             .on_click(cx.listener(move |desktop, _, _, cx| {
-                if desktop.idle() {
-                    desktop.role = Role::Connect;
-                    desktop.account.selection = AccountSelection::Device(device_id.clone());
-                    desktop.status = None;
-                    desktop.ensure_device_preview(
-                        &device_id,
-                        host_address.as_deref(),
-                        pairing_code.as_deref(),
-                        false,
-                    );
-                    cx.notify();
-                }
+                desktop.role = Role::Connect;
+                desktop.account.selection = AccountSelection::Device(device_id.clone());
+                desktop.account.pending_remove_device_id = None;
+                desktop.status = None;
+                desktop.ensure_device_preview(
+                    &device_id,
+                    host_address.as_deref(),
+                    pairing_code.as_deref(),
+                    false,
+                );
+                cx.notify();
             }))
             .child(
                 div()
@@ -274,55 +345,26 @@ impl Desktop {
                                     .truncate()
                                     .child(device.name.clone()),
                             )
-                            .when_some(group, |col, group_label| {
+                            .when_some(subtitle, |col, sub_label| {
                                 col.child(
                                     div()
                                         .min_w_0()
-                                        .text_size(px(10.))
+                                        .text_size(px(10.5))
                                         .text_color(rgb(p.subtle))
                                         .truncate()
-                                        .child(group_label),
+                                        .child(sub_label),
                                 )
                             }),
                     ),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .when_some(badge_text, |right, label| {
-                        right.child(
-                            div()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(rgb(p.surface))
-                                .border_1()
-                                .border_color(rgb(p.border))
-                                .text_size(px(9.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.muted))
-                                .child(label),
-                        )
-                    })
-                    .child(
-                        div()
-                            .size(px(6.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(rgb(if device.online { p.online } else { p.subtle }))
-                            .when(!device.online, |dot| dot.opacity(0.45)),
-                    ),
-            )
+            .child(status_dot)
             .into_any_element()
     }
 
     pub fn account_sidebar_footer(&self, p: Palette, cx: &mut Context<Self>) -> Div {
         let s = crate::i18n::tr();
-        let idle = self.idle();
         if let Some(user) = &self.account.user {
+            let manage_tip = s.manage_account_tooltip;
             div()
                 .mt_auto()
                 .pt(px(10.))
@@ -330,108 +372,90 @@ impl Desktop {
                 .border_color(rgb(p.border))
                 .px(px(6.))
                 .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.))
+                .flex_col()
+                .gap(px(6.))
                 .child(
                     div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            Icon::new(IconName::User)
-                                .size(px(13.))
-                                .flex_none()
-                                .text_color(rgb(p.muted)),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .text_xs()
-                                .text_color(rgb(p.muted))
-                                .truncate()
-                                .child(format!("@{}", user.username)),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("sidebar-sign-out")
-                        .flex_none()
-                        .text_xs()
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(p.muted))
-                        .when(idle, |el| {
-                            el.cursor_pointer()
-                                .hover(move |style| style.text_color(rgb(p.ink)))
-                        })
-                        .when(!idle, |el| el.opacity(0.5))
-                        .on_click(cx.listener(|desktop, _, _, cx| {
-                            if desktop.idle() {
-                                desktop.account.runtime.sign_out();
-                                cx.notify();
-                            }
-                        }))
-                        .child(s.sign_out),
-                )
-        } else {
-            let selected = matches!(self.account.selection, AccountSelection::Auth);
-            div()
-                .mt_auto()
-                .pt(px(10.))
-                .border_t_1()
-                .border_color(rgb(p.border))
-                .child(
-                    div()
-                        .id("sidebar-account-footer")
                         .w_full()
-                        .cursor_pointer()
-                        .rounded(px(6.))
-                        .px(px(10.))
-                        .py(px(6.))
-                        .bg(rgb(if selected {
-                            p.surface_active
-                        } else {
-                            p.sidebar
-                        }))
-                        .hover(move |style| {
-                            style.bg(rgb(if selected {
-                                p.surface_active
-                            } else {
-                                p.surface_hover
-                            }))
-                        })
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap_2()
-                        .on_click(cx.listener(|desktop, _, window, cx| {
-                            if desktop.idle() {
-                                desktop.account.open_auth(window, cx);
-                                cx.notify();
-                            }
-                        }))
+                        .gap(px(6.))
                         .child(
                             div()
                                 .min_w_0()
                                 .flex_1()
-                                .text_xs()
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(if selected { p.ink } else { p.muted }))
-                                .truncate()
-                                .child(s.account),
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .child(
+                                    Icon::new(IconName::User)
+                                        .size(px(13.))
+                                        .flex_none()
+                                        .text_color(rgb(p.muted)),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(rgb(p.ink))
+                                        .truncate()
+                                        .child(format!("@{}", user.username)),
+                                ),
                         )
                         .child(
                             div()
+                                .id("sidebar-manage-account")
                                 .flex_none()
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(3.))
                                 .text_xs()
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(p.ink))
-                                .child(s.sign_in),
+                                .text_color(rgb(p.muted))
+                                .hover(move |style| style.text_color(rgb(p.ink)))
+                                .tooltip(move |window, cx| {
+                                    Tooltip::new(manage_tip).build(window, cx)
+                                })
+                                .on_click(cx.listener(|desktop, _, _, cx| {
+                                    let url = desktop
+                                        .account
+                                        .server_url
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_owned();
+                                    if url.starts_with("http://") || url.starts_with("https://") {
+                                        cx.open_url(&url);
+                                    }
+                                }))
+                                .child(s.manage_account)
+                                .child(Icon::new(IconName::ExternalLink).size(px(10.))),
                         ),
                 )
+                .child(
+                    div().w_full().flex().items_center().justify_end().child(
+                        div()
+                            .id("sidebar-sign-out")
+                            .flex_none()
+                            .cursor_pointer()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(p.subtle))
+                            .hover(move |style| style.text_color(rgb(p.ink)))
+                            .on_click(cx.listener(|desktop, _, _, cx| {
+                                desktop.account.pending_remove_device_id = None;
+                                desktop.account.runtime.sign_out();
+                                cx.notify();
+                            }))
+                            .child(s.sign_out),
+                    ),
+                )
+        } else {
+            div()
         }
     }
 }

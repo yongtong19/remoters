@@ -119,9 +119,11 @@ impl Desktop {
         let device_id_for_refresh = device.device_id.clone();
         let addr_for_refresh = device.host_address.clone();
         let code_for_refresh = device.pairing_code.clone();
-        let address_for_meta = address_to_copy.clone();
         let address_for_bar = address_to_copy;
+        let device_id_for_arm = device.device_id.clone();
         let device_id_for_remove = device.device_id.clone();
+        let confirming_remove =
+            self.account.pending_remove_device_id.as_deref() == Some(device.device_id.as_str());
 
         let remove_style = ButtonCustomVariant::new(cx)
             .color(rgba(0x00000000).into())
@@ -151,31 +153,8 @@ impl Desktop {
                             .items_center()
                             .gap(px(8.))
                             .child(
-                                div()
-                                    .flex_none()
-                                    .h(px(24.))
-                                    .px(px(9.))
-                                    .rounded_full()
-                                    .bg(rgb(p.surface))
-                                    .border_1()
-                                    .border_color(rgb(p.border))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(
-                                        div().size(px(6.)).rounded_full().bg(rgb(status_dot_color)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(rgb(status_text_color))
-                                            .child(status_label),
-                                    ),
-                            )
-                            .child(
                                 os_icon(&device.platform)
-                                    .size(px(17.))
+                                    .size(px(18.))
                                     .flex_none()
                                     .text_color(rgb(p.muted)),
                             )
@@ -188,6 +167,29 @@ impl Desktop {
                                     .text_color(rgb(p.ink))
                                     .truncate()
                                     .child(device.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .h(px(22.))
+                                    .px(px(8.))
+                                    .rounded_full()
+                                    .bg(rgb(p.surface))
+                                    .border_1()
+                                    .border_color(rgb(p.border))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div().size(px(6.)).rounded_full().bg(rgb(status_dot_color)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(status_text_color))
+                                            .child(status_label),
+                                    ),
                             )
                             .when_some(group_label, |hdr, group| {
                                 hdr.child(
@@ -235,7 +237,7 @@ impl Desktop {
                             .flex_none()
                             .flex()
                             .items_center()
-                            .gap(px(4.))
+                            .gap(px(6.))
                             .child(
                                 Button::new("my-device-refresh")
                                     .ghost()
@@ -247,20 +249,59 @@ impl Desktop {
                                     })),
                             )
                             .when(!shared, |actions| {
-                                actions.child(
-                                    Button::new("account-device-remove")
-                                        .custom(remove_style)
-                                        .small()
-                                        .h(px(28.))
-                                        .child(div().text_xs().child(s.remove))
-                                        .on_click(cx.listener(move |desktop, _, _, cx| {
-                                            desktop
-                                                .account
-                                                .runtime
-                                                .delete_device(device_id_for_remove.clone());
-                                            cx.notify();
-                                        })),
-                                )
+                                actions
+                                    .child(div().w(px(1.)).h(px(16.)).bg(rgb(p.border)))
+                                    .child(if confirming_remove {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.))
+                                            .child(
+                                                Button::new("account-device-remove-confirm")
+                                                    .danger()
+                                                    .small()
+                                                    .h(px(26.))
+                                                    .px(px(8.))
+                                                    .child(div().text_xs().child(s.confirm_remove))
+                                                    .on_click(cx.listener(
+                                                        move |desktop, _, _, cx| {
+                                                            desktop
+                                                                .account
+                                                                .pending_remove_device_id = None;
+                                                            desktop.account.runtime.delete_device(
+                                                                device_id_for_remove.clone(),
+                                                            );
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new("account-device-remove-cancel")
+                                                    .ghost()
+                                                    .small()
+                                                    .h(px(26.))
+                                                    .px(px(6.))
+                                                    .child(div().text_xs().child(s.cancel))
+                                                    .on_click(cx.listener(|desktop, _, _, cx| {
+                                                        desktop.account.pending_remove_device_id =
+                                                            None;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        Button::new("account-device-remove")
+                                            .custom(remove_style)
+                                            .small()
+                                            .h(px(26.))
+                                            .child(div().text_xs().child(s.remove))
+                                            .on_click(cx.listener(move |desktop, _, _, cx| {
+                                                desktop.account.pending_remove_device_id =
+                                                    Some(device_id_for_arm.clone());
+                                                cx.notify();
+                                            }))
+                                            .into_any_element()
+                                    })
                             }),
                     ),
             )
@@ -275,7 +316,6 @@ impl Desktop {
                     can_refresh_preview: can_connect,
                     disabled_reason: disabled_reason.as_deref(),
                     preview,
-                    advanced_open: self.advanced_options_open,
                 },
                 p,
                 move |desktop, window, cx| {
@@ -297,32 +337,16 @@ impl Desktop {
                         cx.notify();
                     }
                 },
-                |desktop, _, cx| {
-                    desktop.advanced_options_open = !desktop.advanced_options_open;
-                    cx.notify();
-                },
                 cx,
             ))
             .child(
                 div()
-                    .id("account-device-copy-address")
                     .w_full()
                     .min_w_0()
                     .text_xs()
                     .font_family("monospace")
                     .text_color(rgb(p.muted))
                     .truncate()
-                    .when(has_address, |el| {
-                        el.cursor_pointer()
-                            .hover(move |style| style.text_color(rgb(p.ink)))
-                            .on_click(cx.listener(move |desktop, _, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    address_for_meta.clone(),
-                                ));
-                                desktop.status = Some((s.address_copied.into(), false));
-                                cx.notify();
-                            }))
-                    })
                     .child(if display_info.is_empty() {
                         meta_line
                     } else {

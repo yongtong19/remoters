@@ -361,6 +361,20 @@ pub struct Strings {
     pub approval_approved_control: &'static str,
     pub approval_approved_view_only: &'static str,
     pub approval_denied: &'static str,
+
+    // Stats telemetry, sidebar empty/error states & tooltips
+    pub queue_jitter: &'static str,
+    pub frame_drops: &'static str,
+    pub no_devices_synced: &'static str,
+    pub devices_sync_failed: &'static str,
+    pub retry: &'static str,
+    pub no_nearby_devices: &'static str,
+    pub confirm_remove: &'static str,
+    pub manage_account: &'static str,
+    pub manage_account_tooltip: &'static str,
+    pub show_password: &'static str,
+    pub hide_password: &'static str,
+    pub session_controls: &'static str,
 }
 
 pub fn locale() -> Locale {
@@ -1202,6 +1216,18 @@ mod tests {
             approval_approved_control,
             approval_approved_view_only,
             approval_denied,
+            queue_jitter,
+            frame_drops,
+            no_devices_synced,
+            devices_sync_failed,
+            retry,
+            no_nearby_devices,
+            confirm_remove,
+            manage_account,
+            manage_account_tooltip,
+            show_password,
+            hide_password,
+            session_controls,
         } = *s;
 
         vec![
@@ -1437,6 +1463,18 @@ mod tests {
             approval_approved_control,
             approval_approved_view_only,
             approval_denied,
+            queue_jitter,
+            frame_drops,
+            no_devices_synced,
+            devices_sync_failed,
+            retry,
+            no_nearby_devices,
+            confirm_remove,
+            manage_account,
+            manage_account_tooltip,
+            show_password,
+            hide_password,
+            session_controls,
         ]
     }
 

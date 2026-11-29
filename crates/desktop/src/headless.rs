@@ -385,6 +385,7 @@ impl AccountHolder {
                             }
                             AccountEvent::AuthBusy(_)
                             | AccountEvent::DevicesUpdated(_)
+                            | AccountEvent::DevicesSyncFailed(_)
                             | AccountEvent::DeviceRemoved(_) => {}
                         }
                     }

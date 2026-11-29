@@ -16,7 +16,7 @@ pub(super) const STRINGS: Strings = Strings {
     // Sidebar & workspace header
     my_devices: "My devices",
     refresh_my_devices: "Refresh My devices",
-    sign_in_to_sync: "Sign in to sync your devices",
+    sign_in_to_sync: "Sign in to sync",
     syncing_devices: "Syncing devices…",
     nearby_devices: "Nearby devices",
     scan_nearby_devices: "Scan nearby devices",
@@ -254,4 +254,18 @@ pub(super) const STRINGS: Strings = Strings {
     approval_approved_control: "Approved connection with full control.",
     approval_approved_view_only: "Approved connection as view only.",
     approval_denied: "Connection request denied.",
+
+    // Stats telemetry, sidebar empty/error states & tooltips
+    queue_jitter: "Queue / Jitter",
+    frame_drops: "Drops",
+    no_devices_synced: "No devices yet",
+    devices_sync_failed: "Sync failed",
+    retry: "Retry",
+    no_nearby_devices: "No nearby devices",
+    confirm_remove: "Confirm remove",
+    manage_account: "Manage",
+    manage_account_tooltip: "Open web console to manage account, 2FA & sharing",
+    show_password: "Show password",
+    hide_password: "Hide password",
+    session_controls: "Session controls",
 };

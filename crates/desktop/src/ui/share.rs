@@ -72,6 +72,7 @@ impl Desktop {
                     .child(field(
                         s.local_or_vpn_ip,
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
                             .gap(px(6.))
@@ -87,6 +88,7 @@ impl Desktop {
                                 Button::new("refresh")
                                     .ghost()
                                     .small()
+                                    .flex_none()
                                     .icon(refresh_icon())
                                     .tooltip(s.refresh)
                                     .on_click(cx.listener(|desktop, _, window, cx| {
@@ -110,17 +112,17 @@ impl Desktop {
             .child(field(
                 s.display,
                 div()
+                    .w_full()
                     .flex()
                     .items_center()
                     .gap(px(6.))
                     .child(
-                        div().flex_1().min_w_0().child(
-                            Select::new(&self.display)
-                                .h(px(30.))
-                                .text_size(px(13.))
-                                .w_full()
-                                .bg(rgb(p.input_bg)),
-                        ),
+                        Select::new(&self.display)
+                            .h(px(30.))
+                            .text_size(px(13.))
+                            .flex_1()
+                            .min_w_0()
+                            .bg(rgb(p.input_bg)),
                     )
                     .child(
                         Button::new("refresh-displays")
@@ -200,7 +202,7 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(segmented_control(
+                        .child(div().w_full().flex().items_start().child(segmented_control(
                             "host-control-mode",
                             &modes,
                             self.host_control_mode,
@@ -210,7 +212,7 @@ impl Desktop {
                                 desktop.set_host_control_mode(next, cx);
                             },
                             cx,
-                        ))
+                        )))
                         .child(muted(s.control_mode_hint, p)),
                     p,
                 ))
@@ -545,10 +547,12 @@ impl Desktop {
                 .child(invite_field(
                     s.host_address,
                     address,
+                    true,
                     p,
                     Button::new("copy-address")
                         .ghost()
                         .small()
+                        .flex_none()
                         .icon(IconName::Copy)
                         .label(s.copy)
                         .on_click(cx.listener(|desktop, _, _, cx| desktop.copy_invite(false, cx))),
@@ -556,8 +560,10 @@ impl Desktop {
                 .child(invite_field(
                     s.pairing_code,
                     code,
+                    !self.reveal,
                     p,
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(4.))
@@ -616,7 +622,7 @@ impl Desktop {
                 .when(!view_only, |form| {
                     form.child(field(
                         s.multi_control_mode,
-                        segmented_control(
+                        div().w_full().flex().items_start().child(segmented_control(
                             "active-host-control-mode",
                             &modes,
                             control_mode,
@@ -626,7 +632,7 @@ impl Desktop {
                                 desktop.set_host_control_mode(next, cx);
                             },
                             cx,
-                        ),
+                        )),
                         p,
                     ))
                 })
@@ -686,20 +692,53 @@ impl Desktop {
         } else {
             s.waiting_for_guest.to_string()
         };
-        let connected_ips: Vec<String> = sharing
+        let peer_rows: Vec<Div> = sharing
             .peers
             .iter()
-            .map(|peer| {
+            .enumerate()
+            .map(|(index, peer)| {
                 let ip = peer.ip().to_string();
-                if sharing.controller == Some(*peer)
+                let label = if sharing.controller == Some(*peer)
                     && self.host_control_mode == HostControlMode::SingleController
                 {
                     format!("{ip} ★")
                 } else {
                     ip
-                }
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(6.))
+                    .bg(rgb(p.input_bg))
+                    .border_1()
+                    .border_color(rgb(p.border))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family("monospace")
+                            .text_color(rgb(p.ink))
+                            .child(label),
+                    )
+                    .child(
+                        Button::new(("disconnect-local-peer", index))
+                            .ghost()
+                            .xsmall()
+                            .label(s.disconnect)
+                            .on_click(cx.listener(|desktop, _, _, cx| {
+                                desktop.disconnect_in_process_peer(cx);
+                            })),
+                    )
             })
             .collect();
+
+        let modes = [
+            (s.control_collaborative, HostControlMode::Collaborative),
+            (s.control_single, HostControlMode::SingleController),
+        ];
 
         let mut meta_parts = vec![sharing.display_summary.clone()];
         if let Some((w, h, fps)) = sharing.active_format {
@@ -768,23 +807,26 @@ impl Desktop {
                                 .text_color(rgb(p.muted))
                                 .child(meta_parts.join(" · ")),
                         )
-                        .when(!connected_ips.is_empty(), |col| {
+                        .when(!peer_rows.is_empty(), |col| {
                             col.child(
                                 div()
-                                    .text_xs()
-                                    .font_family("monospace")
-                                    .text_color(rgb(p.muted))
-                                    .child(connected_ips.join(" · ")),
+                                    .pt(px(4.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .children(peer_rows),
                             )
                         }),
                 )
                 .child(invite_field(
                     s.host_address,
                     address,
+                    true,
                     p,
                     Button::new("copy-address")
                         .ghost()
                         .small()
+                        .flex_none()
                         .icon(IconName::Copy)
                         .label(s.copy)
                         .on_click(cx.listener(|desktop, _, _, cx| desktop.copy_invite(false, cx))),
@@ -792,8 +834,10 @@ impl Desktop {
                 .child(invite_field(
                     s.pairing_code,
                     code,
+                    !self.reveal,
                     p,
                     div()
+                        .flex_none()
                         .flex()
                         .items_center()
                         .gap(px(4.))
@@ -838,6 +882,23 @@ impl Desktop {
                         )
                         .child(muted(s.privacy_screen_hint, p).ml(px(23.))),
                 )
+                .when(!self.view_only, |form| {
+                    form.child(field(
+                        s.multi_control_mode,
+                        div().w_full().flex().items_start().child(segmented_control(
+                            "active-local-host-control-mode",
+                            &modes,
+                            self.host_control_mode,
+                            false,
+                            p,
+                            |desktop, next, _, cx| {
+                                desktop.set_host_control_mode(next, cx);
+                            },
+                            cx,
+                        )),
+                        p,
+                    ))
+                })
                 .children(self.notice(p))
                 .child(
                     div()
@@ -966,10 +1027,42 @@ fn service_error_banner(message: String, p: Palette) -> Div {
         )
 }
 
-fn invite_field(label: &str, value: String, p: Palette, controls: impl IntoElement) -> Div {
-    field(
-        label,
+fn invite_field(
+    label: &str,
+    value: String,
+    inline: bool,
+    p: Palette,
+    controls: impl IntoElement,
+) -> Div {
+    let box_el = if inline {
         div()
+            .w_full()
+            .min_h(px(40.))
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.))
+            .pl(px(12.))
+            .pr(px(6.))
+            .py(px(5.))
+            .rounded(px(8.))
+            .bg(rgb(p.input_bg))
+            .border_1()
+            .border_color(rgb(p.border))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .font_family("monospace")
+                    .text_color(rgb(p.ink))
+                    .truncate()
+                    .child(value),
+            )
+            .child(controls)
+    } else {
+        div()
+            .w_full()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -986,7 +1079,7 @@ fn invite_field(label: &str, value: String, p: Palette, controls: impl IntoEleme
                     .overflow_hidden()
                     .child(value),
             )
-            .child(div().flex().justify_end().child(controls)),
-        p,
-    )
+            .child(div().flex().justify_end().child(controls))
+    };
+    field(label, box_el, p)
 }

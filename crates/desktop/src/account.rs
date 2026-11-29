@@ -240,6 +240,7 @@ pub enum AccountEvent {
     TotpRequired(String),
     AuthError(String),
     DevicesUpdated(Vec<DeviceRecord>),
+    DevicesSyncFailed(String),
     DeviceRemoved(String),
     RelayInfoUpdated(RelayInfoResponse),
     ActionError(String),
@@ -1051,7 +1052,13 @@ async fn sync_heartbeat_and_devices(
                 expire_session(storage, auth_credentials, ws_creds_tx, events_tx, wake);
                 return;
             }
-            Err(_) => {}
+            Err(error) => {
+                emit(
+                    events_tx,
+                    wake,
+                    AccountEvent::DevicesSyncFailed(error.to_string()),
+                );
+            }
         }
         if guard.should_send_heartbeat(&snapshot) {
             let heartbeat = snapshot.to_heartbeat(&storage.device_id);
@@ -1082,7 +1089,13 @@ async fn sync_heartbeat_and_devices(
         Err(error) if is_unauthorized_error(&error) => {
             expire_session(storage, auth_credentials, ws_creds_tx, events_tx, wake);
         }
-        Err(_) => {}
+        Err(error) => {
+            emit(
+                events_tx,
+                wake,
+                AccountEvent::DevicesSyncFailed(error.to_string()),
+            );
+        }
     }
 }
 
@@ -1137,7 +1150,13 @@ async fn refresh_devices(
         Err(error) if is_unauthorized_error(&error) => {
             expire_session(storage, auth_credentials, ws_creds_tx, events_tx, wake);
         }
-        Err(_) => {}
+        Err(error) => {
+            emit(
+                events_tx,
+                wake,
+                AccountEvent::DevicesSyncFailed(error.to_string()),
+            );
+        }
     }
 }
 

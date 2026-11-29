@@ -16,7 +16,7 @@ pub(super) const STRINGS: Strings = Strings {
     // Sidebar & workspace header
     my_devices: "내 기기",
     refresh_my_devices: "내 기기 새로고침",
-    sign_in_to_sync: "로그인하여 기기 동기화",
+    sign_in_to_sync: "로그인하여 동기화",
     syncing_devices: "기기 동기화 중…",
     nearby_devices: "주변 기기",
     scan_nearby_devices: "주변 기기 검색",
@@ -254,4 +254,18 @@ pub(super) const STRINGS: Strings = Strings {
     approval_approved_control: "전체 제어 연결을 승인했습니다.",
     approval_approved_view_only: "보기 전용 연결을 승인했습니다.",
     approval_denied: "연결 요청을 거부했습니다.",
+
+    // Stats telemetry, sidebar empty/error states & tooltips
+    queue_jitter: "대기열 / 지터",
+    frame_drops: "프레임 드롭",
+    no_devices_synced: "동기화된 기기 없음",
+    devices_sync_failed: "동기화 실패",
+    retry: "재시도",
+    no_nearby_devices: "주변 기기 없음",
+    confirm_remove: "제거 확인",
+    manage_account: "관리",
+    manage_account_tooltip: "웹 콘솔에서 계정, 2FA 및 공유 관리",
+    show_password: "비밀번호 표시",
+    hide_password: "비밀번호 숨기기",
+    session_controls: "세션 제어",
 };

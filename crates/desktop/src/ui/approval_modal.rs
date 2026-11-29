@@ -82,6 +82,7 @@ impl Desktop {
         let progress_color = if urgent { p.danger } else { amber_accent };
 
         let req_id_deny = req.request_id.clone();
+        let req_id_esc = req.request_id.clone();
         let req_id_view = req.request_id.clone();
         let req_id_control = req.request_id.clone();
 
@@ -89,7 +90,6 @@ impl Desktop {
             .id("approval-deny")
             .h(px(34.))
             .px(px(14.))
-            .mr_auto()
             .rounded(px(8.))
             .bg(rgb(p.danger_light))
             .border_1()
@@ -471,16 +471,25 @@ impl Desktop {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .justify_end()
+                    .justify_between()
                     .gap(px(8.))
                     .child(deny_btn)
-                    .child(view_only_btn)
-                    .children(allow_control_btn),
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.))
+                            .child(view_only_btn)
+                            .children(allow_control_btn),
+                    ),
             );
 
         div()
             .id("host-approval-scrim")
             .occlude()
+            .track_focus(&self.approval_focus)
             .absolute()
             .inset_0()
             .bg(scrim)
@@ -491,6 +500,16 @@ impl Desktop {
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
             })
+            .on_key_down(
+                cx.listener(move |desktop, event: &gpui::KeyDownEvent, _, cx| {
+                    if event.keystroke.key == "escape"
+                        && !desktop.is_approval_responding(&req_id_esc)
+                    {
+                        cx.stop_propagation();
+                        desktop.respond_to_approval(req_id_esc.clone(), false, false, cx);
+                    }
+                }),
+            )
             .child(card)
             .into_any_element()
     }

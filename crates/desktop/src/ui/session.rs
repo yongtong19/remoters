@@ -175,12 +175,35 @@ impl Desktop {
                 div()
                     .size_full()
                     .flex()
+                    .flex_col()
                     .items_center()
                     .justify_center()
-                    .gap_3()
-                    .text_color(rgb(SESSION_SUBTLE))
-                    .child(monitor_mark(22., 14., SESSION_SUBTLE))
-                    .child(i18n::tr().waiting_for_remote_display)
+                    .gap_4()
+                    .px_6()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_color(rgb(SESSION_SUBTLE))
+                            .child(monitor_mark(22., 14., SESSION_SUBTLE))
+                            .child(i18n::tr().waiting_for_remote_display),
+                    )
+                    .child(
+                        Button::new(("cancel-connecting-tab", tab_id))
+                            .custom(
+                                ButtonCustomVariant::new(cx)
+                                    .color(rgba(0xFFFFFF18).into())
+                                    .foreground(rgb(SESSION_INK).into())
+                                    .hover(rgba(0xFFFFFF2A).into())
+                                    .active(rgba(0xFFFFFF38).into()),
+                            )
+                            .icon(IconName::Close)
+                            .label(i18n::tr().cancel)
+                            .on_click(cx.listener(move |desktop, _, window, cx| {
+                                desktop.close_session_tab(tab_id, window, cx);
+                            })),
+                    )
                     .into_any_element()
             })
             .when(
@@ -580,8 +603,9 @@ fn layout_control_pill(
         + if displays_open { 96.0 } else { 0.0 }
         + if stats_open { 160.0 } else { 0.0 }
         + if quality_open { 340.0 } else { 0.0 };
-    let open_above = pill_y + PILL_H + 6.0 + estimated_menu_h > panel_h - CONTROL_MARGIN
-        && pill_y > panel_h / 2.0;
+    let space_below = panel_h - pill_y - PILL_H - 6.0 - CONTROL_MARGIN;
+    let space_above = pill_y - 6.0 - CONTROL_MARGIN;
+    let open_above = space_below < estimated_menu_h && space_above > space_below;
     ControlLayout {
         pill_x,
         pill_y,
@@ -825,5 +849,17 @@ mod tests {
         );
         assert!(expanded_sessions.open_above);
         assert!(!collapsed_sessions.open_above);
+
+        let short_mid = layout_control_pill(
+            None,
+            Some((24.0, 260.0)),
+            740.0,
+            500.0,
+            false,
+            false,
+            true,
+            false,
+        );
+        assert!(short_mid.open_above);
     }
 }

@@ -26,34 +26,66 @@ impl Desktop {
             .unwrap_or(s.totp_required_hint)
             .to_owned();
 
+        let active_tab_bg = if p.is_dark() {
+            p.surface_active
+        } else {
+            p.canvas
+        };
         let sign_in_tab = ButtonCustomVariant::new(cx)
-            .color(rgb(if !is_register { p.canvas } else { p.surface }).into())
+            .color(
+                rgb(if !is_register {
+                    active_tab_bg
+                } else {
+                    p.surface
+                })
+                .into(),
+            )
             .foreground(rgb(if !is_register { p.ink } else { p.muted }).into())
-            .hover(rgb(p.canvas).into())
+            .hover(
+                rgb(if !is_register {
+                    active_tab_bg
+                } else {
+                    p.surface_hover
+                })
+                .into(),
+            )
             .active(rgb(p.surface_active).into());
         let register_tab = ButtonCustomVariant::new(cx)
-            .color(rgb(if is_register { p.canvas } else { p.surface }).into())
+            .color(
+                rgb(if is_register {
+                    active_tab_bg
+                } else {
+                    p.surface
+                })
+                .into(),
+            )
             .foreground(rgb(if is_register { p.ink } else { p.muted }).into())
-            .hover(rgb(p.canvas).into())
+            .hover(
+                rgb(if is_register {
+                    active_tab_bg
+                } else {
+                    p.surface_hover
+                })
+                .into(),
+            )
             .active(rgb(p.surface_active).into());
 
         let form = div()
             .w_full()
-            .max_w(px(340.))
+            .max_w(px(420.))
             .mx_auto()
             .flex()
             .flex_col()
-            .gap(px(20.))
+            .gap(px(18.))
             .child(
                 div()
+                    .w_full()
                     .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_4()
+                    .flex_col()
+                    .gap(px(12.))
                     .child(
                         div()
-                            .min_w_0()
-                            .flex_1()
+                            .w_full()
                             .flex()
                             .flex_col()
                             .gap(px(4.))
@@ -72,7 +104,7 @@ impl Desktop {
                     )
                     .child(
                         div()
-                            .flex_none()
+                            .w_full()
                             .p(px(2.))
                             .rounded(px(8.))
                             .bg(rgb(p.surface))
@@ -85,6 +117,7 @@ impl Desktop {
                                 Button::new("auth-mode-signin")
                                     .custom(sign_in_tab)
                                     .small()
+                                    .flex_1()
                                     .label(s.sign_in)
                                     .disabled(busy)
                                     .on_click(cx.listener(|desktop, _, _, cx| {
@@ -97,6 +130,7 @@ impl Desktop {
                                 Button::new("auth-mode-register")
                                     .custom(register_tab)
                                     .small()
+                                    .flex_1()
                                     .label(s.create_account)
                                     .disabled(busy)
                                     .on_click(cx.listener(|desktop, _, window, cx| {
@@ -145,21 +179,28 @@ impl Desktop {
                     .child(field(
                         s.password,
                         div()
+                            .w_full()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(6.))
                             .child(
-                                div().flex_1().min_w_0().child(
-                                    Input::new(&self.account.password)
-                                        .h(px(30.))
-                                        .text_size(px(13.))
-                                        .w_full()
-                                        .bg(rgb(p.input_bg)),
-                                ),
+                                Input::new(&self.account.password)
+                                    .h(px(30.))
+                                    .text_size(px(13.))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .bg(rgb(p.input_bg)),
                             )
                             .child(
                                 Button::new("auth-toggle-password")
                                     .ghost()
+                                    .small()
+                                    .flex_none()
+                                    .tooltip(if self.account.show_password {
+                                        s.hide_password
+                                    } else {
+                                        s.show_password
+                                    })
                                     .icon(if self.account.show_password {
                                         IconName::EyeOff
                                     } else {

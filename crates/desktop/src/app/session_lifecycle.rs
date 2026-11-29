@@ -688,11 +688,10 @@ impl Desktop {
 
     pub(crate) fn open_new_session_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.activate_tab(ActiveTab::Home, window, cx);
-        if self.idle() {
-            self.role = Role::Connect;
-            self.account.selection = AccountSelection::None;
-            self.status = None;
-        }
+        self.role = Role::Connect;
+        self.account.selection = AccountSelection::None;
+        self.account.pending_remove_device_id = None;
+        self.status = None;
         cx.notify();
     }
 
@@ -919,8 +918,11 @@ impl Desktop {
         let countdown_changed = next_countdown != self.approval_last_countdown_sec;
         self.approval_last_countdown_sec = next_countdown;
 
-        if newly_arrived && !window.is_window_active() {
-            crate::tray::show_main_window(window, cx);
+        if newly_arrived {
+            window.focus(&self.approval_focus);
+            if !window.is_window_active() {
+                crate::tray::show_main_window(window, cx);
+            }
         }
         newly_arrived || countdown_changed
     }
@@ -1176,6 +1178,19 @@ impl Desktop {
             Ok(snapshot) => (Some(snapshot), Some((disconnected_msg, false)), false),
             Err(err) => (None, Some((format!("{err:#}"), true)), true),
         });
+    }
+
+    pub(crate) fn disconnect_in_process_peer(&mut self, cx: &mut Context<Self>) {
+        if self.sharing.is_none() {
+            return;
+        }
+        self.sharing = None;
+        self.last_clipboard_hash = None;
+        self.share(cx);
+        if self.sharing.is_some() {
+            self.status = Some((i18n::tr().peer_disconnected.into(), false));
+        }
+        cx.notify();
     }
 
     pub(crate) fn reload_service_account(&mut self, cx: &mut Context<Self>) {
@@ -2333,7 +2348,7 @@ impl Desktop {
                 {
                     self.sync_clipboard(cx);
                 }
-                if self.active_tab == ActiveTab::Home && self.idle() && self.sync_discovered() {
+                if self.active_tab == ActiveTab::Home && self.sync_discovered() {
                     changed = true;
                 }
                 let (account_changed, account_notice) = self.account.poll(window, cx);

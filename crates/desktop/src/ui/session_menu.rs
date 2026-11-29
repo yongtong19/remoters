@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use gpui::{Context, CursorStyle, Div, FontWeight, MouseButton, div, prelude::*, px, rgb, rgba};
-use gpui_component::{Icon, IconName};
+use gpui_component::{Icon, IconName, tooltip::Tooltip};
 
 use crate::{Desktop, SessionTabStatus, Viewer, i18n, metrics::format_latency};
 
@@ -10,7 +10,7 @@ use super::{
     session_overlays::{quality_inset, stats_inset},
     theme::{
         CONTROL_MARGIN, PILL_DOCKED_W, PILL_H, PILL_W, SessionHudPalette, brand_dual_screen_icon,
-        mic_icon, mic_off_icon,
+        disconnect_icon, mic_icon, mic_off_icon, volume_icon, volume_off_icon,
     },
     widgets::quality_summary_label,
 };
@@ -164,12 +164,14 @@ impl Desktop {
         let mic_active = viewer.mic_enabled;
         let mic_allowed = viewer.can_control;
 
+        let pill_tip = t.session_controls;
         let toggle = div()
             .id("session-menu-toggle")
             .occlude()
             .cursor_pointer()
             .flex()
             .items_center()
+            .tooltip(move |window, cx| Tooltip::new(pill_tip).build(window, cx))
             .on_hover(cx.listener(|desktop, is_hovered, _, cx| {
                 if let Some(viewer) = desktop.active_viewer_mut() {
                     viewer.pill_hovered = *is_hovered;
@@ -210,6 +212,13 @@ impl Desktop {
                 el.pl(px(CONTROL_MARGIN)).flex_row_reverse().justify_end()
             })
             .when(show_pill_mic, |bar| {
+                let mic_tip = if !mic_allowed {
+                    t.view_only
+                } else if mic_active {
+                    t.mic_mute
+                } else {
+                    t.mic_unmute
+                };
                 let mic_btn = div()
                     .id("session-pill-mic-toggle")
                     .occlude()
@@ -222,6 +231,7 @@ impl Desktop {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .tooltip(move |window, cx| Tooltip::new(mic_tip).build(window, cx))
                     .when(mic_allowed, |el| el.cursor_pointer())
                     .when(!mic_allowed, |el| el.cursor_default().opacity(0.45))
                     .bg(rgba(if mic_active {
@@ -341,11 +351,13 @@ impl Desktop {
             viewer.active_bitrate_mbps,
         );
         let connected_gamepads = viewer.connection.connected_gamepads();
-        let max_menu_h = if layout.open_above {
-            (layout.pill_y - 6.0 - CONTROL_MARGIN).max(220.0)
+        let available_menu_h = if layout.open_above {
+            layout.pill_y - 6.0 - CONTROL_MARGIN
         } else {
-            (panel_h - layout.pill_y - PILL_H - 6.0 - CONTROL_MARGIN).max(220.0)
+            panel_h - layout.pill_y - PILL_H - 6.0 - CONTROL_MARGIN
         };
+        let panel_cap_h = (panel_h - 2.0 * CONTROL_MARGIN).max(120.0);
+        let max_menu_h = available_menu_h.clamp(120.0, panel_cap_h);
 
         let menu = div()
             .id("session-control-menu")
@@ -874,14 +886,20 @@ impl Desktop {
             })
             .when(ready, |menu| {
                 menu.child(
-                    menu_row(
+                    menu_row_with_icon(
                         "session-audio-mute",
-                        IconName::Bell,
+                        if viewer.audio_muted {
+                            volume_off_icon()
+                        } else {
+                            volume_icon()
+                        },
                         if viewer.audio_muted {
                             t.unmute_audio
                         } else {
                             t.mute_audio
                         },
+                        hud.ink,
+                        false,
                         false,
                         div().when(viewer.audio_muted, |slot| {
                             slot.child(
@@ -989,7 +1007,10 @@ impl Desktop {
                     })),
                 )
             })
-            .child(menu_divider(hud))
+            .when(
+                ready || show_session_switcher || show_display_switcher,
+                |menu| menu.child(menu_divider(hud)),
+            )
             .child(
                 menu_row(
                     "session-hide-control-bar",
@@ -1020,11 +1041,17 @@ impl Desktop {
             )
             .child(menu_divider(hud))
             .child(
-                menu_row(
+                menu_row_with_icon(
                     "disconnect",
-                    IconName::ExternalLink,
+                    if ready {
+                        disconnect_icon()
+                    } else {
+                        Icon::new(IconName::Close)
+                    },
                     if ready { t.disconnect } else { t.cancel },
+                    hud.danger,
                     true,
+                    false,
                     div(),
                     hud,
                 )
@@ -1148,17 +1175,22 @@ fn menu_row_with_icon(
         .gap_2()
         .child(
             div()
+                .min_w_0()
+                .flex_1()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(icon.size(px(13.)).text_color(rgb(icon_tint)))
+                .child(icon.size(px(13.)).flex_none().text_color(rgb(icon_tint)))
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
                         .text_size(px(12.))
                         .font_weight(FontWeight::NORMAL)
                         .text_color(rgb(label_tint))
+                        .truncate()
                         .child(label.to_string()),
                 ),
         )
-        .child(trailing)
+        .child(div().flex_none().child(trailing))
 }

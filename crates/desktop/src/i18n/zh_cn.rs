@@ -16,7 +16,7 @@ pub(super) const STRINGS: Strings = Strings {
     // Sidebar & workspace header
     my_devices: "我的设备",
     refresh_my_devices: "刷新我的设备",
-    sign_in_to_sync: "登录以同步你的设备",
+    sign_in_to_sync: "登录以同步设备",
     syncing_devices: "正在同步设备…",
     nearby_devices: "附近设备",
     scan_nearby_devices: "扫描附近设备",
@@ -254,4 +254,18 @@ pub(super) const STRINGS: Strings = Strings {
     approval_approved_control: "已批准远程控制连接。",
     approval_approved_view_only: "已批准为仅观看模式。",
     approval_denied: "已拒绝该连接请求。",
+
+    // Stats telemetry, sidebar empty/error states & tooltips
+    queue_jitter: "队列 / 抖动",
+    frame_drops: "丢帧",
+    no_devices_synced: "暂无同步设备",
+    devices_sync_failed: "同步失败",
+    retry: "重试",
+    no_nearby_devices: "未发现附近设备",
+    confirm_remove: "确认移除",
+    manage_account: "管理",
+    manage_account_tooltip: "打开网页控制台管理账号、2FA 与共享",
+    show_password: "显示密码",
+    hide_password: "隐藏密码",
+    session_controls: "会话控制",
 };
