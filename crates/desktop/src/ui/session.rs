@@ -55,6 +55,7 @@ impl Desktop {
             viewer.host_displays.len() >= 2 && viewer.displays_expanded,
             viewer.stats_section_open,
             viewer.quality_expanded,
+            viewer.replay_expanded,
         );
         let hud_on_right = layout.pill_x < 260.0 && layout.pill_y < 190.0;
 
@@ -800,6 +801,7 @@ fn layout_control_pill(
     displays_open: bool,
     stats_open: bool,
     quality_open: bool,
+    replay_open: bool,
 ) -> ControlLayout {
     let (pill_x, pill_y, align_right) = if let Some((x, y)) = drag_pos {
         let (cx, cy) = clamp_control_pos(x, y, panel_w, panel_h);
@@ -822,7 +824,8 @@ fn layout_control_pill(
         + if sessions_open { 140.0 } else { 0.0 }
         + if displays_open { 96.0 } else { 0.0 }
         + if stats_open { 160.0 } else { 0.0 }
-        + if quality_open { 340.0 } else { 0.0 };
+        + if quality_open { 420.0 } else { 0.0 }
+        + if replay_open { 130.0 } else { 0.0 };
     let space_below = panel_h - pill_y - PILL_H - 6.0 - CONTROL_MARGIN;
     let space_above = pill_y - 6.0 - CONTROL_MARGIN;
     let open_above = space_below < estimated_menu_h && space_above > space_below;
@@ -991,7 +994,7 @@ mod tests {
 
     #[test]
     fn control_pill_layout_defaults_clamps_and_flips_by_quadrant() {
-        let def = layout_control_pill(None, None, 1110.0, 665.0, false, false, true, false);
+        let def = layout_control_pill(None, None, 1110.0, 665.0, false, false, true, false, false);
         assert!((def.pill_x - (1110.0 - PILL_W - CONTROL_MARGIN)).abs() < 0.01);
         assert_eq!(def.pill_y, CONTROL_MARGIN);
         assert!(def.align_right);
@@ -1006,6 +1009,7 @@ mod tests {
             None,
             1600.0,
             900.0,
+            false,
             false,
             false,
             false,
@@ -1043,6 +1047,7 @@ mod tests {
             true,
             true,
             true,
+            false,
         );
         assert!(!left_bottom.align_right);
         assert!(left_bottom.open_above);
@@ -1056,12 +1061,14 @@ mod tests {
             false,
             false,
             false,
+            false,
         );
         let collapsed_sessions = layout_control_pill(
             None,
             Some((24.0, 445.0)),
             1110.0,
             760.0,
+            false,
             false,
             false,
             false,
@@ -1078,6 +1085,7 @@ mod tests {
             false,
             false,
             true,
+            false,
             false,
         );
         assert!(short_mid.open_above);

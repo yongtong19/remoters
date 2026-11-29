@@ -163,6 +163,7 @@ impl Desktop {
             remote_privacy_busy: false,
             remote_privacy_rx: None,
             quality_expanded: false,
+            replay_expanded: false,
             sessions_expanded: false,
             displays_expanded: true,
             host_displays: Vec::new(),
@@ -177,7 +178,7 @@ impl Desktop {
             large_clipboard_prompt: None,
             controlling: false,
             session_menu_open: false,
-            stats_section_open: true,
+            stats_section_open: false,
             stats_hud_open: false,
             menu_dock: None,
             menu_drag: None,
@@ -641,6 +642,7 @@ impl Desktop {
         let stats_section_open = self.sessions[index].viewer.stats_section_open;
         let stats_hud_open = self.sessions[index].viewer.stats_hud_open;
         let quality_expanded = self.sessions[index].viewer.quality_expanded;
+        let replay_expanded = self.sessions[index].viewer.replay_expanded;
         let sessions_expanded = self.sessions[index].viewer.sessions_expanded;
         let menu_dock = self.sessions[index].viewer.menu_dock;
         let paused_by_user = self.sessions[index].viewer.paused_by_user;
@@ -692,6 +694,7 @@ impl Desktop {
                 viewer.stats_section_open = stats_section_open;
                 viewer.stats_hud_open = stats_hud_open;
                 viewer.quality_expanded = quality_expanded;
+                viewer.replay_expanded = replay_expanded;
                 viewer.sessions_expanded = sessions_expanded;
                 viewer.menu_dock = menu_dock;
                 viewer.control_bar_hidden = control_bar_hidden;
@@ -1229,6 +1232,7 @@ impl Desktop {
         let stats_section_open = self.sessions[index].viewer.stats_section_open;
         let stats_hud_open = self.sessions[index].viewer.stats_hud_open;
         let quality_expanded = self.sessions[index].viewer.quality_expanded;
+        let replay_expanded = self.sessions[index].viewer.replay_expanded;
         let sessions_expanded = self.sessions[index].viewer.sessions_expanded;
         let displays_expanded = self.sessions[index].viewer.displays_expanded;
         let menu_dock = self.sessions[index].viewer.menu_dock;
@@ -1258,6 +1262,7 @@ impl Desktop {
                 viewer.stats_section_open = stats_section_open;
                 viewer.stats_hud_open = stats_hud_open;
                 viewer.quality_expanded = quality_expanded;
+                viewer.replay_expanded = replay_expanded;
                 viewer.sessions_expanded = sessions_expanded;
                 viewer.displays_expanded = displays_expanded;
                 viewer.menu_dock = menu_dock;

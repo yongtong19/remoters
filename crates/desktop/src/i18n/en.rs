@@ -360,4 +360,13 @@ pub(super) const STRINGS: Strings = Strings {
     kvm_fullscreen_guard_hint: "Suspend screen-edge crossing while a fullscreen game or app is focused.",
     kvm_status_on: "On",
     kvm_status_off: "Off",
+    menu_section_actions: "Actions",
+    menu_section_settings: "Settings",
+    menu_tile_audio: "Sound",
+    menu_tile_mic: "Mic",
+    menu_tile_privacy: "Privacy",
+    menu_tile_fullscreen: "Fullscreen",
+    quality_and_display: "Quality & display",
+    instant_replay: "Instant replay",
+    static_full_color: "Static full-color",
 };

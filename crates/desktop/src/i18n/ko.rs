@@ -360,4 +360,13 @@ pub(super) const STRINGS: Strings = Strings {
     kvm_fullscreen_guard_hint: "전체 화면 게임이나 앱이 포커스된 동안 가장자리 이동을 중지합니다.",
     kvm_status_on: "켜짐",
     kvm_status_off: "꺼짐",
+    menu_section_actions: "기능",
+    menu_section_settings: "설정",
+    menu_tile_audio: "소리",
+    menu_tile_mic: "마이크",
+    menu_tile_privacy: "프라이버시",
+    menu_tile_fullscreen: "전체 화면",
+    quality_and_display: "화질 및 표시",
+    instant_replay: "리플레이",
+    static_full_color: "정적 풀컬러",
 };

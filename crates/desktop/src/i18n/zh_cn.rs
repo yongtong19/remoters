@@ -360,4 +360,13 @@ pub(super) const STRINGS: Strings = Strings {
     kvm_fullscreen_guard_hint: "当全屏游戏或视频处于前台时暂停边缘穿越。",
     kvm_status_on: "已开启",
     kvm_status_off: "已关闭",
+    menu_section_actions: "功能",
+    menu_section_settings: "设置",
+    menu_tile_audio: "声音",
+    menu_tile_mic: "麦克风",
+    menu_tile_privacy: "隐私",
+    menu_tile_fullscreen: "全屏",
+    quality_and_display: "画质与显示",
+    instant_replay: "即时回放",
+    static_full_color: "静态全彩",
 };

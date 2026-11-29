@@ -360,4 +360,13 @@ pub(super) const STRINGS: Strings = Strings {
     kvm_fullscreen_guard_hint: "Suspend le passage aux bords lorsqu'une application plein écran est active.",
     kvm_status_on: "Activé",
     kvm_status_off: "Désactivé",
+    menu_section_actions: "Actions",
+    menu_section_settings: "Paramètres",
+    menu_tile_audio: "Audio",
+    menu_tile_mic: "Micro",
+    menu_tile_privacy: "Privé",
+    menu_tile_fullscreen: "Plein écran",
+    quality_and_display: "Qualité et affichage",
+    instant_replay: "Replay instantané",
+    static_full_color: "Couleur statique",
 };

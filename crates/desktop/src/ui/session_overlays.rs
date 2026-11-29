@@ -333,6 +333,102 @@ pub(super) fn quality_inset(
                     cx,
                 )),
         )
+        .child({
+            let cursor_choices = [(s.cursor_mode_local, false), (s.cursor_mode_host, true)];
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(hud.muted))
+                                .child(s.cursor_mode),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(hud.ink))
+                                .child(if viewer.host_cursor_mode {
+                                    s.cursor_mode_host
+                                } else {
+                                    s.cursor_mode_local
+                                }),
+                        ),
+                )
+                .child(segmented_control_themed(
+                    "session-quality-cursor-mode",
+                    &cursor_choices,
+                    viewer.host_cursor_mode,
+                    true,
+                    hud.is_dark,
+                    |desktop, host_native, window, cx| {
+                        let mut refocus = false;
+                        if let Some(viewer) = desktop.active_viewer_mut() {
+                            if viewer.host_cursor_mode == host_native {
+                                return;
+                            }
+                            viewer.host_cursor_mode = host_native;
+                            viewer.connection.set_host_cursor_embedded(host_native);
+                            refocus = viewer.controlling;
+                        }
+                        if refocus {
+                            window.focus(&desktop.remote_focus);
+                        }
+                        cx.notify();
+                    },
+                    cx,
+                ))
+        })
+        .child({
+            let static_choices = [(s.kvm_status_on, true), (s.kvm_status_off, false)];
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(rgba(hud.muted))
+                                .child(s.static_full_color),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(hud.ink))
+                                .child(if viewer.static_full_color_enabled {
+                                    s.kvm_status_on
+                                } else {
+                                    s.kvm_status_off
+                                }),
+                        ),
+                )
+                .child(segmented_control_themed(
+                    "session-quality-static-rgb",
+                    &static_choices,
+                    viewer.static_full_color_enabled,
+                    true,
+                    hud.is_dark,
+                    |desktop, enabled, window, cx| {
+                        desktop.set_static_full_color_enabled(enabled, window, cx);
+                    },
+                    cx,
+                ))
+        })
 }
 
 fn format_resolution_choice(choice: ViewerResolution) -> String {

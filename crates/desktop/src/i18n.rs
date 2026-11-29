@@ -467,6 +467,17 @@ pub struct Strings {
     pub kvm_fullscreen_guard_hint: &'static str,
     pub kvm_status_on: &'static str,
     pub kvm_status_off: &'static str,
+
+    // v0.4.0: Compact Session Control Center organization
+    pub menu_section_actions: &'static str,
+    pub menu_section_settings: &'static str,
+    pub menu_tile_audio: &'static str,
+    pub menu_tile_mic: &'static str,
+    pub menu_tile_privacy: &'static str,
+    pub menu_tile_fullscreen: &'static str,
+    pub quality_and_display: &'static str,
+    pub instant_replay: &'static str,
+    pub static_full_color: &'static str,
 }
 
 pub fn locale() -> Locale {
@@ -1552,6 +1563,15 @@ mod tests {
             kvm_fullscreen_guard_hint,
             kvm_status_on,
             kvm_status_off,
+            menu_section_actions,
+            menu_section_settings,
+            menu_tile_audio,
+            menu_tile_mic,
+            menu_tile_privacy,
+            menu_tile_fullscreen,
+            quality_and_display,
+            instant_replay,
+            static_full_color,
         } = *s;
 
         vec![
@@ -1884,6 +1904,15 @@ mod tests {
             kvm_fullscreen_guard_hint,
             kvm_status_on,
             kvm_status_off,
+            menu_section_actions,
+            menu_section_settings,
+            menu_tile_audio,
+            menu_tile_mic,
+            menu_tile_privacy,
+            menu_tile_fullscreen,
+            quality_and_display,
+            instant_replay,
+            static_full_color,
         ]
     }
 

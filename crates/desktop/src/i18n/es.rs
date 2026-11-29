@@ -360,4 +360,13 @@ pub(super) const STRINGS: Strings = Strings {
     kvm_fullscreen_guard_hint: "Suspende el cruce de bordes mientras haya un juego o app a pantalla completa.",
     kvm_status_on: "Sí",
     kvm_status_off: "No",
+    menu_section_actions: "Acciones",
+    menu_section_settings: "Ajustes",
+    menu_tile_audio: "Sonido",
+    menu_tile_mic: "Mic",
+    menu_tile_privacy: "Privacidad",
+    menu_tile_fullscreen: "Pantalla",
+    quality_and_display: "Calidad y pantalla",
+    instant_replay: "Repetición",
+    static_full_color: "Color completo",
 };

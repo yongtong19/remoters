@@ -179,6 +179,7 @@ pub(crate) struct Viewer {
     pub(crate) remote_privacy_busy: bool,
     pub(crate) remote_privacy_rx: Option<Receiver<Result<bool, String>>>,
     pub(crate) quality_expanded: bool,
+    pub(crate) replay_expanded: bool,
     pub(crate) sessions_expanded: bool,
     pub(crate) displays_expanded: bool,
     pub(crate) host_displays: Vec<HostDisplayDescriptor>,
@@ -211,6 +212,14 @@ pub(crate) struct Viewer {
 }
 
 impl Viewer {
+    pub(crate) fn collapse_menu_insets(&mut self) {
+        self.sessions_expanded = false;
+        self.displays_expanded = false;
+        self.stats_section_open = false;
+        self.quality_expanded = false;
+        self.replay_expanded = false;
+    }
+
     pub(crate) fn display_frame(&self) -> Option<&platform::VideoFrame> {
         self.rewind
             .as_ref()
@@ -1166,6 +1175,7 @@ impl Desktop {
                 remote_privacy_busy: false,
                 remote_privacy_rx: None,
                 quality_expanded: false,
+                replay_expanded: false,
                 sessions_expanded: false,
                 displays_expanded: false,
                 host_displays: Vec::new(),
@@ -1268,6 +1278,7 @@ impl Desktop {
             "session-replay" => {
                 let mut tab = make_fixture_tab(1, "Studio Mac", self.wake.clone());
                 tab.viewer.session_menu_open = true;
+                tab.viewer.replay_expanded = true;
                 tab.viewer.replay_preset = remoters_core::replay::ReplayDurationPreset::Secs60;
                 tab.viewer.rewind = Some(crate::replay_dvr::RewindController::fixture(
                     60, 14_200, false,

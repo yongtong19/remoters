@@ -360,4 +360,13 @@ pub(super) const STRINGS: Strings = Strings {
     kvm_fullscreen_guard_hint: "全画面のゲームやアプリがアクティブな間はエッジ移動を停止します。",
     kvm_status_on: "オン",
     kvm_status_off: "オフ",
+    menu_section_actions: "機能",
+    menu_section_settings: "設定",
+    menu_tile_audio: "音声",
+    menu_tile_mic: "マイク",
+    menu_tile_privacy: "プライバシー",
+    menu_tile_fullscreen: "全画面",
+    quality_and_display: "画質と表示",
+    instant_replay: "リプレイ",
+    static_full_color: "静止フルカラー",
 };
