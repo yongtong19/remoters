@@ -12,7 +12,7 @@ pub const NATIVE_VIDEO_LAYER_ENV: &str = "REMOTERS_NATIVE_VIDEO_LAYER";
 /// Linux-specific env toggle disabling zero-copy GPU decode/present (default enabled).
 pub const LINUX_ZERO_COPY_ENV: &str = "REMOTERS_LINUX_ZERO_COPY";
 
-/// Linux decoder override env var (`"software"` forces legacy software `ffmpeg` decode).
+/// Linux decoder override env var (`auto|nvdec|vaapi|ffmpeg`; `"software"` aliases `"ffmpeg"`).
 pub const LINUX_DECODER_ENV: &str = "REMOTERS_LINUX_DECODER";
 
 /// Active Linux decode/presentation path chosen for a viewer session.
@@ -20,6 +20,9 @@ pub const LINUX_DECODER_ENV: &str = "REMOTERS_LINUX_DECODER";
 pub enum LinuxDecodePath {
     /// True zero-copy NVDEC (CUVID) -> Vulkan `OPAQUE_FD` GPU buffer -> `BladeRenderer::paint_surface`.
     ZeroCopyCuvid,
+    /// True zero-copy VA-API -> DRM_PRIME_2 DMA-BUF -> Vulkan `VK_EXT_external_memory_dma_buf`
+    /// -> `BladeRenderer::paint_surface`.
+    ZeroCopyVaapi,
     /// Legacy `ffmpeg` subprocess (CUVID or software) -> BGRA `gpui::RenderImage`.
     FfmpegFallback,
 }
@@ -177,7 +180,26 @@ mod tests {
     fn resolves_zero_copy_enablement_across_all_override_envs() {
         // Default enabled
         assert!(resolve_zero_copy_enabled(None, None, None));
-        assert!(resolve_zero_copy_enabled(Some("1"), Some("1"), Some("cuvid")));
+        assert!(resolve_zero_copy_enabled(
+            Some("1"),
+            Some("1"),
+            Some("auto")
+        ));
+        assert!(resolve_zero_copy_enabled(
+            Some("1"),
+            Some("1"),
+            Some("nvdec")
+        ));
+        assert!(resolve_zero_copy_enabled(
+            Some("1"),
+            Some("1"),
+            Some("cuvid")
+        ));
+        assert!(resolve_zero_copy_enabled(
+            Some("1"),
+            Some("1"),
+            Some("vaapi")
+        ));
         // Disabled by REMOTERS_NATIVE_VIDEO_LAYER
         assert!(!resolve_zero_copy_enabled(Some("0"), None, None));
         assert!(!resolve_zero_copy_enabled(Some("false"), Some("1"), None));

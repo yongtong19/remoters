@@ -569,7 +569,10 @@ fn linux_zero_copy_nvdec_decodes_and_renders_h264_hevc_and_av1_on_gpu() {
         });
         assert_eq!(dec.active_path(), LinuxDecodePath::ZeroCopyCuvid);
         assert_eq!((frame.width, frame.height), (640, 360));
-        assert!(frame.surface.is_zero_copy(), "{codec:?} must use GPU surface");
+        assert!(
+            frame.surface.is_zero_copy(),
+            "{codec:?} must use GPU surface"
+        );
         assert!(
             frame.surface.as_bytes(0).is_none(),
             "{codec:?} zero-copy surface must never expose CPU pixel readback"
@@ -744,4 +747,13 @@ fn linux_decoder_falls_back_to_ffmpeg_when_gpu_context_is_absent() {
     assert_eq!(dec.active_path(), LinuxDecodePath::FfmpegFallback);
     assert!(!frame.surface.is_zero_copy());
     assert!(frame.surface.as_bytes(0).is_some());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_vaapi_dmabuf_probe_and_graceful_skip() {
+    let h264 = super::vaapi_decode::probe_vaapi_decode(Codec::H264);
+    let hevc = super::vaapi_decode::probe_vaapi_decode(Codec::Hevc);
+    let av1 = super::vaapi_decode::probe_vaapi_decode(Codec::Av1);
+    eprintln!("Linux VA-API DMA-BUF probe: h264={h264} hevc={hevc} av1={av1}");
 }

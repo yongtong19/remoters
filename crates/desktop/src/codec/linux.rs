@@ -22,6 +22,8 @@ mod nvenc_ffi;
 mod pipewire;
 #[cfg(test)]
 mod tests;
+#[cfg(any(target_os = "linux", test))]
+mod vaapi_decode;
 
 #[cfg(target_os = "linux")]
 pub use crate::platform::linux::CursorDetector;

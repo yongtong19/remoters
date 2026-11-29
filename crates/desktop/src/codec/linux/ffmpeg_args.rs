@@ -102,8 +102,8 @@ impl LinuxDecodeBackend {
             .map(|v| v.trim().to_ascii_lowercase())
             .as_deref()
         {
-            Some("cuvid") => Self::Cuvid,
-            Some("software") => Self::Software,
+            Some("cuvid") | Some("nvdec") => Self::Cuvid,
+            Some("software") | Some("ffmpeg") => Self::Software,
             _ => {
                 if probe_cuvid_codec(codec) {
                     Self::Cuvid
@@ -522,6 +522,7 @@ pub fn probe_av1_decoder() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
         super::cuvid_decoder::probe_direct_cuvid(Codec::Av1)
+            || super::vaapi_decode::probe_vaapi_decode(Codec::Av1)
             || probe_cuvid_codec(Codec::Av1)
             || ffmpeg_lists_codec("-decoders", "libdav1d")
             || ffmpeg_lists_codec("-decoders", "av1")
@@ -544,6 +545,7 @@ pub fn probe_hevc_decoder() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
         super::cuvid_decoder::probe_direct_cuvid(Codec::Hevc)
+            || super::vaapi_decode::probe_vaapi_decode(Codec::Hevc)
             || probe_cuvid_codec(Codec::Hevc)
             || ffmpeg_lists_codec("-decoders", "hevc")
     })

@@ -18,9 +18,7 @@ use windows::Win32::{
             D3D11_VPOV_DIMENSION_TEXTURE2D, ID3D11VideoContext1,
         },
         Dxgi::{
-            Common::{
-                DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
-            },
+            Common::{DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
             CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1,
         },
     },
@@ -32,8 +30,9 @@ use super::{
     common::{
         DXGI_CS_RGB_FULL_G10_NONE_P709, DXGI_CS_RGB_FULL_G22_NONE_P709,
         DXGI_CS_YCBCR_STUDIO_G2084_LEFT_P2020, DXGI_FORMAT_P010, DXGI_FORMAT_R16G16B16A16_FLOAT,
-        PCI_VENDOR_AMD, VideoDevice, device_adapter_vendor_id, supports_av1_hardware_decoder,
-        supports_av1_hardware_encoder, supports_hevc_hardware_decoder,
+        PCI_VENDOR_AMD, PCI_VENDOR_INTEL, VideoDevice, device_adapter_vendor_id,
+        supports_av1_hardware_decoder, supports_av1_hardware_encoder,
+        supports_hevc_hardware_decoder,
     },
     d3d_convert::{
         Fp16ShaderConverter, SurfaceConverter, compute_fp16_uv_scale,
@@ -47,6 +46,7 @@ use super::{
         NVENC_RFI_MAX_REF_FRAMES, RfiOutcome,
     },
     pipeline::{STATIC_KEEPALIVE_INTERVAL, next_clamped_sample_time},
+    qsv::{self, QsvEncoder},
 };
 
 #[test]
@@ -1423,7 +1423,10 @@ fn run_amf_nv12_encode_decode_roundtrip(codec: Codec, require_decode: bool) {
                 },
             )
             .unwrap_or_else(|e| panic!("AMF {codec:?} encode_texture(seq={seq}) failed: {e:#}"));
-        assert!(produced && got, "expected AMF {codec:?} output for seq={seq}");
+        assert!(
+            produced && got,
+            "expected AMF {codec:?} output for seq={seq}"
+        );
     }
 
     let mut decoder = Decoder::new(gpu.device.clone());
@@ -1525,15 +1528,22 @@ fn amf_hevc_p010_10bit_encode_probe() {
         let pts = seq as i64 * step_100ns;
         let force_idr = seq == 0;
         let mut got = false;
-        enc.encode_texture(&tex, dxgi_fmt, pts, step_100ns, force_idr, |bytes, _, info| {
-            let unit = AccessUnit::from_annex_b(Codec::Hevc, seq, bytes.to_vec().into())
-                .expect("AMF HEVC P010/HDR access unit should parse cleanly");
-            if force_idr {
-                assert!(unit.is_random_access());
-                assert!(info.is_keyframe);
-            }
-            got = true;
-        })
+        enc.encode_texture(
+            &tex,
+            dxgi_fmt,
+            pts,
+            step_100ns,
+            force_idr,
+            |bytes, _, info| {
+                let unit = AccessUnit::from_annex_b(Codec::Hevc, seq, bytes.to_vec().into())
+                    .expect("AMF HEVC P010/HDR access unit should parse cleanly");
+                if force_idr {
+                    assert!(unit.is_random_access());
+                    assert!(info.is_keyframe);
+                }
+                got = true;
+            },
+        )
         .expect("AMF HEVC HDR/P010 encode_texture should succeed");
         assert!(got);
     }
@@ -1546,7 +1556,9 @@ fn amf_hevc_p010_10bit_encode_probe() {
 #[test]
 fn amf_dynamic_bitrate_and_forced_idr() {
     let Some((gpu, adapter_name)) = open_amd_video_device() else {
-        println!("Skipping AMD AMF dynamic bitrate/IDR test: no hardware AMD DXGI adapter (0x1002).");
+        println!(
+            "Skipping AMD AMF dynamic bitrate/IDR test: no hardware AMD DXGI adapter (0x1002)."
+        );
         return;
     };
 
@@ -1556,7 +1568,9 @@ fn amf_dynamic_bitrate_and_forced_idr() {
 
     for codec in [Codec::H264, Codec::Hevc] {
         if !amf::probe_codec_support(&gpu.device, codec) {
-            println!("Skipping AMF dynamic bitrate/IDR for {codec:?} on {adapter_name}: unsupported.");
+            println!(
+                "Skipping AMF dynamic bitrate/IDR for {codec:?} on {adapter_name}: unsupported."
+            );
             continue;
         }
         tested_any = true;
@@ -1728,4 +1742,140 @@ fn amf_av1_probe_and_graceful_handling() {
         "AMD AMF AV1 hardware encode verified on {adapter_name} (api={}).",
         enc.config_summary().api_version
     );
+}
+
+/// Enumerates DXGI adapters to locate the first hardware Intel GPU (`VendorId == 0x8086`),
+/// allowing Intel QSV integration tests to run on hybrid multi-GPU hosts even when the
+/// primary display is driven by NVIDIA/AMD.
+fn find_intel_adapter() -> Option<(IDXGIAdapter1, String)> {
+    const DXGI_ADAPTER_FLAG_SOFTWARE_BIT: u32 = 2;
+    let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }.ok()?;
+    for idx in 0u32.. {
+        let Ok(adapter) = (unsafe { factory.EnumAdapters1(idx) }) else {
+            break;
+        };
+        let Ok(desc) = (unsafe { adapter.GetDesc1() }) else {
+            continue;
+        };
+        if desc.VendorId == PCI_VENDOR_INTEL && (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE_BIT) == 0 {
+            let end = desc
+                .Description
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(desc.Description.len());
+            let name = String::from_utf16_lossy(&desc.Description[..end]);
+            return Some((adapter, name));
+        }
+    }
+    None
+}
+
+fn open_intel_video_device() -> Option<(VideoDevice, String)> {
+    let (adapter, name) = find_intel_adapter()?;
+    let gpu = VideoDevice::new_with_adapter(None, Some(&adapter)).ok()?;
+    assert_eq!(
+        device_adapter_vendor_id(&gpu.device),
+        Some(PCI_VENDOR_INTEL),
+        "Intel VideoDevice must report PCI vendor 0x8086"
+    );
+    Some((gpu, name))
+}
+
+#[test]
+fn qsv_intel_adapter_probe_and_graceful_skip() {
+    let Some((gpu, adapter_name)) = open_intel_video_device() else {
+        println!(
+            "Skipping Intel QSV hardware test: no hardware Intel DXGI adapter (0x8086) detected."
+        );
+        return;
+    };
+
+    let h264_ok = qsv::probe_codec_support(&gpu.device, Codec::H264);
+    let hevc_ok = qsv::probe_codec_support(&gpu.device, Codec::Hevc);
+    let av1_ok = qsv::probe_codec_support(&gpu.device, Codec::Av1);
+    println!("Intel QSV probe on {adapter_name}: h264={h264_ok} hevc={hevc_ok} av1={av1_ok}");
+    if !h264_ok && !hevc_ok && !av1_ok {
+        println!(
+            "Skipping Intel QSV encode roundtrip: Intel oneVPL / Media SDK runtime unavailable on {adapter_name}."
+        );
+        return;
+    }
+
+    let (width, height, fps) = (1280u32, 720u32, 60u32);
+    let step_100ns = 10_000_000i64 / i64::from(fps);
+
+    for (codec, supported) in [
+        (Codec::H264, h264_ok),
+        (Codec::Hevc, hevc_ok),
+        (Codec::Av1, av1_ok),
+    ] {
+        if !supported {
+            continue;
+        }
+        let mut converter = SurfaceConverter::new(width, height, false);
+        let mut enc = QsvEncoder::new(
+            &gpu.device,
+            codec,
+            false,
+            width,
+            height,
+            fps,
+            20_000_000,
+            true,
+        )
+        .unwrap_or_else(|e| {
+            panic!("Intel QSV {codec:?} init failed despite probe=true on {adapter_name}: {e:#}")
+        });
+
+        let encode_one = |enc: &mut QsvEncoder,
+                          converter: &mut SurfaceConverter,
+                          seq: u64,
+                          force_idr: bool|
+         -> (bool, usize) {
+            let src = make_bgra_pattern_texture(&gpu.device, width, height, seq as u8);
+            let slot = converter
+                .convert(&gpu, &src, width as i32, height as i32, || enc.flush())
+                .expect("SurfaceConverter for Intel QSV should succeed");
+            let nv12 = converter.texture(slot);
+            let pts = seq as i64 * step_100ns;
+            let mut result = None;
+            enc.encode_texture(
+                &nv12,
+                DXGI_FORMAT_NV12.0,
+                pts,
+                step_100ns,
+                force_idr,
+                |bytes, _, info| {
+                    let unit = AccessUnit::from_annex_b(codec, seq, bytes.to_vec().into())
+                        .expect("QSV access unit should parse cleanly");
+                    result = Some((unit.is_random_access(), info.bytes));
+                },
+            )
+            .unwrap_or_else(|e| panic!("QSV {codec:?} encode seq={seq} failed: {e:#}"));
+            result.expect("QSV must deliver output bytes")
+        };
+
+        let (is_ra0, len0) = encode_one(&mut enc, &mut converter, 0, true);
+        assert!(is_ra0 && len0 > 0, "QSV {codec:?} frame 0 must be IDR");
+
+        let (_, len1) = encode_one(&mut enc, &mut converter, 1, false);
+        assert!(len1 > 0, "QSV {codec:?} frame 1 must emit bytes");
+
+        let vbv = enc
+            .set_bitrate(30_000_000)
+            .expect("QSV dynamic set_bitrate(30 Mbps) should succeed");
+        assert!(vbv >= 64);
+
+        let (is_ra2, len2) = encode_one(&mut enc, &mut converter, 2, true);
+        assert!(
+            is_ra2 && len2 > 0,
+            "QSV {codec:?} mid-stream forced IDR must produce random-access keyframe"
+        );
+
+        println!(
+            "Intel QSV {codec:?} encode + dynamic bitrate + forced IDR verified on {adapter_name} ({}, dll={}).",
+            enc.config_summary().api_version,
+            enc.config_summary().runtime_dll,
+        );
+    }
 }

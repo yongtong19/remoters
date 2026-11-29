@@ -1,5 +1,6 @@
-//! Linux video decoder: true zero-copy NVDEC (CUVID) -> Vulkan `LinuxSurface` primary path
-//! with automatic fallback to FFmpeg (`cuvid` / software) -> `gpui::RenderImage`.
+//! Linux video decoder: true zero-copy NVDEC (CUVID) -> VA-API DMA-BUF -> Vulkan
+//! `LinuxSurface` primary paths with automatic fallback to FFmpeg (`cuvid` / software)
+//! -> `gpui::RenderImage`.
 
 use std::{
     io::{Read, Write},
@@ -18,6 +19,7 @@ use super::{
     cuvid_decoder::CuvidZeroCopyDecoder,
     ffmpeg_args::{LinuxDecodeBackend, build_decoder_args_for, spawn_ffmpeg},
     ivf::{ivf_file_header, ivf_frame_header},
+    vaapi_decode::{LinuxDecoderPreference, VaapiZeroCopyDecoder, parse_linux_decoder_preference},
 };
 
 const DECODER_READ_TIMEOUT: Duration = Duration::from_millis(120);
@@ -207,7 +209,9 @@ pub struct Decoder {
     height: u32,
     gpu: Option<gpui::LinuxGpuDevice>,
     cuvid: Option<CuvidZeroCopyDecoder>,
-    zero_copy_failed: bool,
+    vaapi: Option<VaapiZeroCopyDecoder>,
+    cuvid_failed: bool,
+    vaapi_failed: bool,
     process: Option<DecoderProcess>,
 }
 
@@ -228,7 +232,9 @@ impl Decoder {
             height: u32::from(format.height),
             gpu,
             cuvid: None,
-            zero_copy_failed: false,
+            vaapi: None,
+            cuvid_failed: false,
+            vaapi_failed: false,
             process: None,
         }
     }
@@ -238,6 +244,8 @@ impl Decoder {
     pub fn active_path(&self) -> LinuxDecodePath {
         if self.cuvid.is_some() {
             LinuxDecodePath::ZeroCopyCuvid
+        } else if self.vaapi.is_some() {
+            LinuxDecodePath::ZeroCopyVaapi
         } else {
             LinuxDecodePath::FfmpegFallback
         }
@@ -256,63 +264,142 @@ impl Decoder {
         &mut self,
         frame: &ReceivedFrame,
     ) -> Option<Result<Option<crate::platform::VideoFrame>>> {
-        if self.zero_copy_failed || !linux_video_layer::env_enabled() {
+        let pref = parse_linux_decoder_preference(
+            std::env::var(linux_video_layer::LINUX_DECODER_ENV)
+                .ok()
+                .as_deref(),
+        );
+        if pref == LinuxDecoderPreference::Ffmpeg || !linux_video_layer::env_enabled() {
             self.cuvid = None;
+            self.vaapi = None;
             return None;
         }
-        let gpu = self.gpu.as_ref()?;
+        let gpu = self.gpu.as_ref()?.clone();
         if gpu.is_software_emulated() {
-            self.zero_copy_failed = true;
+            self.cuvid = None;
+            self.vaapi = None;
+            self.cuvid_failed = true;
+            self.vaapi_failed = true;
             return None;
         }
-        let needs_new_cuvid = self
-            .cuvid
-            .as_ref()
-            .is_none_or(|dec| dec.codec() != frame.codec);
-        if needs_new_cuvid {
-            self.cuvid = None;
-            match CuvidZeroCopyDecoder::new(frame.codec, gpu.clone()) {
-                Ok(dec) => {
-                    self.process = None;
-                    crate::debug::record_event(
-                        "linux_zero_copy",
-                        format!(
-                            "initialized direct NVDEC/CUVID -> Vulkan zero-copy decoder ({:?}) on {}",
-                            frame.codec,
-                            gpu.device_name()
-                        ),
-                    );
-                    self.cuvid = Some(dec);
-                }
-                Err(err) => {
-                    crate::debug::record_event(
-                        "linux_zero_copy",
-                        format!(
-                            "direct NVDEC/CUVID zero-copy unavailable ({:?}), falling back to ffmpeg: {err:#}",
-                            frame.codec
-                        ),
-                    );
-                    self.zero_copy_failed = true;
-                    return None;
-                }
-            }
-        }
-        let dec = self.cuvid.as_mut().unwrap();
-        match dec.decode_packet(&frame.bytes) {
-            Ok(decoded) => Some(Ok(decoded)),
-            Err(err) => {
-                crate::debug::record_event(
-                    "linux_zero_copy",
-                    format!(
-                        "direct NVDEC/CUVID runtime error ({:?}), falling back to ffmpeg: {err:#}",
-                        frame.codec
-                    ),
-                );
+
+        // Priority 1: NVIDIA NVDEC (CUVID -> Vulkan OPAQUE_FD).
+        let allow_nvdec = matches!(
+            pref,
+            LinuxDecoderPreference::Auto | LinuxDecoderPreference::Nvdec
+        );
+        if allow_nvdec && !self.cuvid_failed {
+            let needs_new_cuvid = self
+                .cuvid
+                .as_ref()
+                .is_none_or(|dec| dec.codec() != frame.codec);
+            if needs_new_cuvid {
                 self.cuvid = None;
-                self.zero_copy_failed = true;
-                None
+                match CuvidZeroCopyDecoder::new(frame.codec, gpu.clone()) {
+                    Ok(dec) => {
+                        self.vaapi = None;
+                        self.process = None;
+                        crate::debug::record_event(
+                            "linux_zero_copy",
+                            format!(
+                                "initialized direct NVDEC/CUVID -> Vulkan zero-copy decoder ({:?}) on {}",
+                                frame.codec,
+                                gpu.device_name()
+                            ),
+                        );
+                        self.cuvid = Some(dec);
+                    }
+                    Err(err) => {
+                        crate::debug::record_event(
+                            "linux_zero_copy",
+                            format!(
+                                "direct NVDEC/CUVID zero-copy unavailable ({:?}): {err:#}",
+                                frame.codec
+                            ),
+                        );
+                        self.cuvid_failed = true;
+                    }
+                }
             }
+            if let Some(dec) = self.cuvid.as_mut() {
+                match dec.decode_packet(&frame.bytes) {
+                    Ok(decoded) => return Some(Ok(decoded)),
+                    Err(err) => {
+                        crate::debug::record_event(
+                            "linux_zero_copy",
+                            format!(
+                                "direct NVDEC/CUVID runtime error ({:?}): {err:#}",
+                                frame.codec
+                            ),
+                        );
+                        self.cuvid = None;
+                        self.cuvid_failed = true;
+                    }
+                }
+            }
+        } else {
+            self.cuvid = None;
         }
+
+        // Priority 2: AMD / Intel / Mesa VA-API -> DRM_PRIME_2 DMA-BUF -> Vulkan.
+        let allow_vaapi = matches!(
+            pref,
+            LinuxDecoderPreference::Auto | LinuxDecoderPreference::Vaapi
+        );
+        if allow_vaapi && !self.vaapi_failed {
+            let needs_new_vaapi = self
+                .vaapi
+                .as_ref()
+                .is_none_or(|dec| dec.codec() != frame.codec);
+            if needs_new_vaapi {
+                self.vaapi = None;
+                match VaapiZeroCopyDecoder::new(frame.codec, gpu.clone()) {
+                    Ok(dec) => {
+                        self.process = None;
+                        crate::debug::record_event(
+                            "linux_zero_copy",
+                            format!(
+                                "initialized direct VA-API DMA-BUF -> Vulkan zero-copy decoder ({:?}) on {} via {}",
+                                frame.codec,
+                                gpu.device_name(),
+                                dec.vendor_summary()
+                            ),
+                        );
+                        self.vaapi = Some(dec);
+                    }
+                    Err(err) => {
+                        crate::debug::record_event(
+                            "linux_zero_copy",
+                            format!(
+                                "direct VA-API DMA-BUF zero-copy unavailable ({:?}), falling back to ffmpeg: {err:#}",
+                                frame.codec
+                            ),
+                        );
+                        self.vaapi_failed = true;
+                    }
+                }
+            }
+            if let Some(dec) = self.vaapi.as_mut() {
+                match dec.decode_packet(&frame.bytes) {
+                    Ok(decoded) => return Some(Ok(decoded)),
+                    Err(err) => {
+                        crate::debug::record_event(
+                            "linux_zero_copy",
+                            format!(
+                                "direct VA-API DMA-BUF runtime error ({:?}), falling back to ffmpeg: {err:#}",
+                                frame.codec
+                            ),
+                        );
+                        self.vaapi = None;
+                        self.vaapi_failed = true;
+                    }
+                }
+            }
+        } else {
+            self.vaapi = None;
+        }
+
+        None
     }
 
     pub fn decode(&mut self, frame: &ReceivedFrame) -> Result<Option<crate::platform::VideoFrame>> {

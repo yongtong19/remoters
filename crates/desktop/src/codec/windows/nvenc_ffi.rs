@@ -149,6 +149,7 @@ pub enum WinEncoderPreference {
     Auto,
     Nvenc,
     Amf,
+    Qsv,
     Mft,
 }
 
@@ -157,6 +158,7 @@ pub fn parse_encoder_preference(value: Option<&str>) -> WinEncoderPreference {
         Some(v) if v.eq_ignore_ascii_case("mft") => WinEncoderPreference::Mft,
         Some(v) if v.eq_ignore_ascii_case("nvenc") => WinEncoderPreference::Nvenc,
         Some(v) if v.eq_ignore_ascii_case("amf") => WinEncoderPreference::Amf,
+        Some(v) if v.eq_ignore_ascii_case("qsv") => WinEncoderPreference::Qsv,
         _ => WinEncoderPreference::Auto,
     }
 }
@@ -169,6 +171,7 @@ pub fn env_encoder_preference() -> WinEncoderPreference {
 /// PCI vendor IDs used for automatic Windows GPU encoder routing.
 pub const PCI_VENDOR_NVIDIA: u32 = 0x10DE;
 pub const PCI_VENDOR_AMD: u32 = 0x1002;
+pub const PCI_VENDOR_INTEL: u32 = 0x8086;
 
 /// Primary direct hardware encoder tried before Media Foundation MFT fallback
 /// when `REMOTERS_WIN_ENCODER=auto`.
@@ -176,6 +179,7 @@ pub const PCI_VENDOR_AMD: u32 = 0x1002;
 pub enum AutoVendorBackend {
     Nvenc,
     Amf,
+    Qsv,
     Mft,
 }
 
@@ -183,6 +187,7 @@ pub const fn select_auto_backend(vendor_id: Option<u32>) -> AutoVendorBackend {
     match vendor_id {
         Some(PCI_VENDOR_NVIDIA) => AutoVendorBackend::Nvenc,
         Some(PCI_VENDOR_AMD) => AutoVendorBackend::Amf,
+        Some(PCI_VENDOR_INTEL) => AutoVendorBackend::Qsv,
         _ => AutoVendorBackend::Mft,
     }
 }
@@ -1901,6 +1906,14 @@ mod tests {
             WinEncoderPreference::Amf
         );
         assert_eq!(
+            parse_encoder_preference(Some("qsv")),
+            WinEncoderPreference::Qsv
+        );
+        assert_eq!(
+            parse_encoder_preference(Some(" QSV ")),
+            WinEncoderPreference::Qsv
+        );
+        assert_eq!(
             parse_encoder_preference(Some("auto")),
             WinEncoderPreference::Auto
         );
@@ -1913,7 +1926,11 @@ mod tests {
             select_auto_backend(Some(PCI_VENDOR_AMD)),
             AutoVendorBackend::Amf
         );
-        assert_eq!(select_auto_backend(Some(0x8086)), AutoVendorBackend::Mft);
+        assert_eq!(
+            select_auto_backend(Some(PCI_VENDOR_INTEL)),
+            AutoVendorBackend::Qsv
+        );
+        assert_eq!(select_auto_backend(Some(0x1414)), AutoVendorBackend::Mft);
         assert_eq!(select_auto_backend(None), AutoVendorBackend::Mft);
     }
 
