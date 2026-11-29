@@ -1,21 +1,27 @@
 use std::{
-    io::{BufRead, BufReader, Write},
+    net::{Ipv4Addr, SocketAddrV4},
     sync::{Arc, Mutex},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail};
+use remoters_core::{
+    DEFAULT_PORT,
+    network::discovery::{DiscoveryBeacon, HostAdvertisement, local_hostname, random_instance_id},
+};
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 
-use crate::events::{EngineEventKind, EventBus};
+pub use crate::host_service::{ServiceConfig, ServiceRequest, ServiceResponse};
 
-pub const PROTOCOL_VERSION: u32 = 1;
-pub const DEFAULT_MACOS_DAEMON_IPC_SOCKET: &str = "/var/run/remoters-host-ipc.sock";
-pub const DEFAULT_LINUX_SYSTEM_IPC_SOCKET: &str = "/run/remoters/service.sock";
-pub const DEFAULT_WINDOWS_IPC_PIPE: &str = r"\\.\pipe\remoters-service";
-pub const IPC_ENDPOINT_ENV: &str = "REMOTERS_IPC_ENDPOINT";
-pub const MAX_IPC_LINE_BYTES: usize = 256 * 1024;
+use crate::{
+    codec,
+    events::{EngineEventKind, EventBus},
+    host_service::{
+        HostServiceClient, HostServiceSnapshot, PeerSessionInfo, PendingApprovalRequest,
+    },
+    platform::display::VirtualResolution,
+    sharing::{Host, HostControlMode as SharingControlMode, HostDisplayTarget, HostEvent},
+};
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -33,133 +39,19 @@ impl HostControlMode {
         }
     }
 
+    pub const fn to_sharing(self) -> SharingControlMode {
+        match self {
+            Self::Collaborative => SharingControlMode::Collaborative,
+            Self::SingleController => SharingControlMode::SingleController,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Collaborative => "collaborative",
             Self::SingleController => "single",
         }
     }
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ServiceConfig {
-    pub bind: Option<String>,
-    pub display: Option<String>,
-    pub view_only: bool,
-    pub control_mode: Option<String>,
-    pub privacy_screen: bool,
-    pub account_server: Option<String>,
-    pub invite_file: Option<String>,
-    pub config_dir: Option<String>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PeerSessionInfo {
-    pub address: String,
-    pub is_controller: bool,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PendingApprovalRequest {
-    pub request_id: String,
-    pub requester: String,
-    pub access_role: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_ip: Option<String>,
-    pub requested_view_only: bool,
-    pub expires_at_unix_ms: u64,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct HostServiceSnapshot {
-    pub protocol_version: u32,
-    pub running: bool,
-    pub sharing: bool,
-    pub pairing_code: Option<String>,
-    pub bind_addr: Option<String>,
-    pub lan_addresses: Vec<String>,
-    pub display_target: Option<String>,
-    pub control_mode: String,
-    pub view_only: bool,
-    pub privacy_screen: bool,
-    pub viewer_count: usize,
-    pub peer_addresses: Vec<String>,
-    pub peers: Vec<PeerSessionInfo>,
-    pub active_format: Option<(u16, u16, u16)>,
-    pub account_logged_in: bool,
-    pub account_user: Option<String>,
-    pub account_server: Option<String>,
-    pub account_error: Option<String>,
-    pub last_error: Option<String>,
-    pub service_pid: u32,
-    pub ipc_endpoint: String,
-    pub config: ServiceConfig,
-    pub pending_approvals: Vec<PendingApprovalRequest>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum ServiceRequest {
-    #[default]
-    GetSnapshot,
-    StartShare {
-        #[serde(default)]
-        config: Option<ServiceConfig>,
-    },
-    StopShare,
-    RotatePairingCode,
-    SetControlMode {
-        mode: String,
-    },
-    SetPrivacyScreen {
-        enabled: bool,
-    },
-    DisconnectPeer {
-        #[serde(default)]
-        address: Option<String>,
-    },
-    UpdateConfig {
-        config: ServiceConfig,
-        #[serde(default)]
-        restart_if_sharing: bool,
-    },
-    ReloadAccount,
-    RespondApproval {
-        request_id: String,
-        approved: bool,
-        #[serde(default)]
-        view_only: bool,
-    },
-    Shutdown,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ServiceRequestEnvelope {
-    pub version: u32,
-    pub request: ServiceRequest,
-}
-
-impl Default for ServiceRequestEnvelope {
-    fn default() -> Self {
-        Self {
-            version: PROTOCOL_VERSION,
-            request: ServiceRequest::GetSnapshot,
-        }
-    }
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ServiceResponse {
-    pub version: u32,
-    pub ok: bool,
-    pub error: Option<String>,
-    pub snapshot: Option<HostServiceSnapshot>,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -189,8 +81,15 @@ pub struct HostStartConfig {
     pub privacy_screen: bool,
 }
 
+struct ActiveHost {
+    host: Host,
+    _beacon: Option<DiscoveryBeacon>,
+    config: HostStartConfig,
+}
+
 pub struct HostController {
     state: Arc<Mutex<HostStateDto>>,
+    active: Arc<Mutex<Option<ActiveHost>>>,
     service_snapshot: Arc<Mutex<Option<HostServiceSnapshot>>>,
     events: Arc<EventBus>,
     runtime: Handle,
@@ -203,6 +102,7 @@ impl HostController {
                 control_mode: HostControlMode::Collaborative.as_str().to_owned(),
                 ..HostStateDto::default()
             })),
+            active: Arc::new(Mutex::new(None)),
             service_snapshot: Arc::new(Mutex::new(None)),
             events,
             runtime,
@@ -221,27 +121,119 @@ impl HostController {
     }
 
     pub fn start_host(&self, cfg: HostStartConfig) -> Result<()> {
-        let code = generate_pairing_code();
+        self.stop_host();
+
+        let bind_addr = parse_bind_addr(cfg.bind.as_deref())?;
+        let (target, display_label) = resolve_display_target(cfg.display.as_deref())?;
+        let control_mode = match cfg.control_mode.as_deref().map(str::trim) {
+            Some("single" | "single_controller" | "single-controller") => {
+                HostControlMode::SingleController
+            }
+            _ => HostControlMode::Collaborative,
+        };
+
+        let state_cb = Arc::clone(&self.state);
+        let events_cb = Arc::clone(&self.events);
+        let host = Host::start(
+            bind_addr,
+            cfg.view_only,
+            control_mode.to_sharing(),
+            cfg.privacy_screen,
+            target,
+            move |ev| match ev {
+                HostEvent::PeersChanged {
+                    peers, controller, ..
+                } => {
+                    let peer_infos: Vec<PeerSessionInfo> = peers
+                        .into_iter()
+                        .map(|addr| PeerSessionInfo {
+                            address: addr.to_string(),
+                            is_controller: controller == Some(addr),
+                        })
+                        .collect();
+                    {
+                        let mut s = state_cb.lock().unwrap_or_else(|p| p.into_inner());
+                        s.peers = peer_infos.clone();
+                    }
+                    events_cb.emit_json(EngineEventKind::HostPeersChanged, 0, &peer_infos);
+                }
+                HostEvent::FileReceived(received) => {
+                    events_cb.emit_json(
+                        EngineEventKind::HostFileReceived,
+                        0,
+                        &serde_json::json!({
+                            "name": received.relative_path,
+                            "path": received.saved_path.to_string_lossy(),
+                            "bytes": received.bytes,
+                        }),
+                    );
+                }
+                HostEvent::Finished(Err(err)) => {
+                    let msg = format!("{err:#}");
+                    {
+                        let mut s = state_cb.lock().unwrap_or_else(|p| p.into_inner());
+                        s.last_error = Some(msg.clone());
+                    }
+                    events_cb.emit_json(
+                        EngineEventKind::HostError,
+                        0,
+                        &serde_json::json!({ "error": msg }),
+                    );
+                }
+                HostEvent::Stopped => {
+                    let dto = {
+                        let mut s = state_cb.lock().unwrap_or_else(|p| p.into_inner());
+                        s.sharing = false;
+                        s.peers.clear();
+                        s.clone()
+                    };
+                    events_cb.emit_json(EngineEventKind::HostStateChanged, 0, &dto);
+                }
+                _ => {}
+            },
+        )
+        .context("Failed to start Remote.rs host listener.")?;
+
+        // Real cryptographic CSPRNG pairing code generated by `SessionHost::bind` -> `Pairing::identity()`.
+        let pairing_code = host.code.clone();
+        let actual_addr = host.address;
+        let beacon = random_instance_id().ok().and_then(|instance_id| {
+            DiscoveryBeacon::start(HostAdvertisement {
+                instance_id,
+                port: actual_addr.port(),
+                host_name: local_hostname(),
+                platform: crate::account::host_platform().to_owned(),
+                display_label: display_label.clone(),
+                view_only: cfg.view_only,
+                interfaces: crate::discovery::local_interface_addresses(),
+            })
+            .ok()
+        });
+
         let dto = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.sharing = true;
-            guard.pairing_code = Some(code);
-            guard.bind_addr = Some(cfg.bind.unwrap_or_else(|| "0.0.0.0:47821".to_owned()));
-            guard.display_target = Some(cfg.display.unwrap_or_else(|| "primary".to_owned()));
+            guard.pairing_code = Some(pairing_code);
+            guard.bind_addr = Some(actual_addr.to_string());
+            guard.display_target = Some(display_label);
             guard.view_only = cfg.view_only;
             guard.privacy_screen = cfg.privacy_screen;
-            if let Some(mode) = cfg.control_mode {
-                guard.control_mode = mode;
-            }
+            guard.control_mode = control_mode.as_str().to_owned();
             guard.last_error = None;
             guard.clone()
         };
+        *self.active.lock().unwrap_or_else(|p| p.into_inner()) = Some(ActiveHost {
+            host,
+            _beacon: beacon,
+            config: cfg,
+        });
         self.events
             .emit_json(EngineEventKind::HostStateChanged, 0, &dto);
         Ok(())
     }
 
     pub fn stop_host(&self) {
+        let _prev = self.active.lock().unwrap_or_else(|p| p.into_inner()).take();
         let dto = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.sharing = false;
@@ -255,20 +247,26 @@ impl HostController {
     }
 
     pub fn rotate_pairing_code(&self) -> Result<()> {
-        let dto = {
-            let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if !guard.sharing {
+        if let Ok(resp) = self.send_service_command(&ServiceRequest::RotatePairingCode)
+            && resp.ok
+        {
+            return Ok(());
+        }
+        let cfg = {
+            let guard = self.active.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(active) = guard.as_ref() else {
                 bail!("Host is not currently sharing.");
-            }
-            guard.pairing_code = Some(generate_pairing_code());
-            guard.clone()
+            };
+            active.config.clone()
         };
-        self.events
-            .emit_json(EngineEventKind::HostStateChanged, 0, &dto);
-        Ok(())
+        // Restart host with a fresh cryptographic TLS identity & CSPRNG Pairing secret.
+        self.start_host(cfg)
     }
 
     pub fn set_control_mode(&self, mode: HostControlMode) {
+        if let Some(active) = self.active.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            active.host.set_control_mode(mode.to_sharing());
+        }
         let dto = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.control_mode = mode.as_str().to_owned();
@@ -279,6 +277,9 @@ impl HostController {
     }
 
     pub fn set_privacy_screen(&self, enabled: bool) {
+        if let Some(active) = self.active.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+            active.host.set_privacy_screen(enabled);
+        }
         let dto = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             guard.privacy_screen = enabled;
@@ -289,6 +290,9 @@ impl HostController {
     }
 
     pub fn disconnect_peer(&self, peer_addr: Option<&str>) {
+        let _ = self.send_service_command(&ServiceRequest::DisconnectPeer {
+            address: peer_addr.map(ToOwned::to_owned),
+        });
         let peers = {
             let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(addr) = peer_addr {
@@ -306,8 +310,7 @@ impl HostController {
         if request_id.trim().is_empty() {
             bail!("Approval request_id must not be empty.");
         }
-        // If connected to a background service daemon, forward the approval decision over IPC.
-        let _ = send_ipc_request(&ServiceRequest::RespondApproval {
+        let _ = self.send_service_command(&ServiceRequest::RespondApproval {
             request_id: request_id.to_owned(),
             approved,
             view_only,
@@ -329,23 +332,22 @@ impl HostController {
         let snap_slot = Arc::clone(&self.service_snapshot);
         let events = Arc::clone(&self.events);
         self.runtime.spawn_blocking(move || {
-            match send_ipc_request(&ServiceRequest::GetSnapshot) {
-                Ok(resp) if resp.ok => {
-                    if let Some(snapshot) = resp.snapshot {
-                        {
-                            let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
-                            s.service_installed = true;
-                            s.service_running = snapshot.running;
-                            s.managed_by_service = snapshot.running;
-                        }
-                        *snap_slot.lock().unwrap_or_else(|p| p.into_inner()) =
-                            Some(snapshot.clone());
-                        events.emit_json(EngineEventKind::ServiceSnapshotUpdated, 0, &snapshot);
+            let platform_status = query_platform_service_status();
+            match HostServiceClient::connect_available() {
+                Some((_client, snapshot)) => {
+                    {
+                        let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
+                        s.service_installed = true;
+                        s.service_running = snapshot.running;
+                        s.managed_by_service = snapshot.running;
                     }
+                    *snap_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(snapshot.clone());
+                    events.emit_json(EngineEventKind::ServiceSnapshotUpdated, 0, &snapshot);
                 }
-                _ => {
+                None => {
                     let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
-                    s.service_running = false;
+                    s.service_installed = platform_status.is_installed();
+                    s.service_running = platform_status.is_running();
                     s.managed_by_service = false;
                     *snap_slot.lock().unwrap_or_else(|p| p.into_inner()) = None;
                 }
@@ -354,7 +356,10 @@ impl HostController {
     }
 
     pub fn send_service_command(&self, request: &ServiceRequest) -> Result<ServiceResponse> {
-        let resp = send_ipc_request(request)?;
+        let Some((client, _)) = HostServiceClient::connect_available() else {
+            bail!("Background host service is not reachable.");
+        };
+        let resp = client.request(request.clone())?;
         if let Some(snapshot) = resp.snapshot.clone() {
             *self
                 .service_snapshot
@@ -366,125 +371,130 @@ impl HostController {
         Ok(resp)
     }
 
-    pub fn install_service(&self, _config: Option<ServiceConfig>) {
-        self.events.emit_json(
-            EngineEventKind::ServiceActionFinished,
-            0,
-            &serde_json::json!({
-                "install": true,
-                "ok": false,
-                "error": "Service installation requires running the platform installer elevation helper (--macos-install-service / --windows-install-service)."
-            }),
-        );
+    pub fn install_service(&self, config: Option<ServiceConfig>) {
+        let events = Arc::clone(&self.events);
+        self.runtime.spawn_blocking(move || {
+            #[cfg(target_os = "macos")]
+            let res = crate::macos_service::install_service_with_admin_prompt(
+                &config.unwrap_or_default(),
+            );
+            #[cfg(target_os = "windows")]
+            let res = crate::windows_service::install_service_with_uac_prompt(
+                &config.unwrap_or_default(),
+            );
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            events.emit_json(
+                EngineEventKind::ServiceActionFinished,
+                0,
+                &serde_json::json!({
+                    "install": true,
+                    "ok": res.outcome.is_ok(),
+                    "cancelled": res.cancelled,
+                    "error": res.outcome.err(),
+                }),
+            );
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            {
+                let _ = config;
+                events.emit_json(
+                    EngineEventKind::ServiceActionFinished,
+                    0,
+                    &serde_json::json!({
+                        "install": true,
+                        "ok": false,
+                        "cancelled": false,
+                        "error": "Background service install is supported on macOS and Windows.",
+                    }),
+                );
+            }
+        });
     }
 
     pub fn uninstall_service(&self) {
-        self.events.emit_json(
-            EngineEventKind::ServiceActionFinished,
-            0,
-            &serde_json::json!({
-                "install": false,
-                "ok": false,
-                "error": "Service uninstallation requires running the platform installer elevation helper (--macos-uninstall-service / --windows-uninstall-service)."
-            }),
-        );
+        let events = Arc::clone(&self.events);
+        self.runtime.spawn_blocking(move || {
+            #[cfg(target_os = "macos")]
+            let res = crate::macos_service::uninstall_service_with_admin_prompt();
+            #[cfg(target_os = "windows")]
+            let res = crate::windows_service::uninstall_service_with_uac_prompt();
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
+            events.emit_json(
+                EngineEventKind::ServiceActionFinished,
+                0,
+                &serde_json::json!({
+                    "install": false,
+                    "ok": res.outcome.is_ok(),
+                    "cancelled": res.cancelled,
+                    "error": res.outcome.err(),
+                }),
+            );
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            events.emit_json(
+                EngineEventKind::ServiceActionFinished,
+                0,
+                &serde_json::json!({
+                    "install": false,
+                    "ok": false,
+                    "cancelled": false,
+                    "error": "Background service uninstall is supported on macOS and Windows.",
+                }),
+            );
+        });
     }
 }
 
-fn generate_pairing_code() -> String {
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .subsec_nanos();
-    let pid = std::process::id();
-    let mixed = nanos.wrapping_mul(1_664_525).wrapping_add(pid ^ 0x5A17_93E1);
-    format!("{:06}", mixed % 1_000_000)
-}
-
-pub fn candidate_ipc_endpoints() -> Vec<String> {
-    let mut out = Vec::new();
-    if let Ok(raw) = std::env::var(IPC_ENDPOINT_ENV) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            out.push(trimmed.to_owned());
-        }
-    }
+fn query_platform_service_status() -> crate::host_service::ServicePlatformStatus {
     #[cfg(target_os = "macos")]
     {
-        out.push(DEFAULT_MACOS_DAEMON_IPC_SOCKET.to_owned());
-    }
-    #[cfg(target_os = "linux")]
-    {
-        out.push(DEFAULT_LINUX_SYSTEM_IPC_SOCKET.to_owned());
+        crate::macos_service::query_service_status()
     }
     #[cfg(target_os = "windows")]
     {
-        out.push(DEFAULT_WINDOWS_IPC_PIPE.to_owned());
+        crate::windows_service::query_service_status()
     }
-    out
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        crate::host_service::ServicePlatformStatus::NotInstalled
+    }
 }
 
-pub fn send_ipc_request(request: &ServiceRequest) -> Result<ServiceResponse> {
-    let envelope = ServiceRequestEnvelope {
-        version: PROTOCOL_VERSION,
-        request: request.clone(),
+fn parse_bind_addr(raw: Option<&str>) -> Result<SocketAddrV4> {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DEFAULT_PORT));
     };
-    let mut payload = serde_json::to_vec(&envelope)?;
-    payload.push(b'\n');
+    if let Ok(addr) = val.parse::<SocketAddrV4>() {
+        return Ok(addr);
+    }
+    if let Ok(ip) = val.parse::<Ipv4Addr>() {
+        return Ok(SocketAddrV4::new(ip, DEFAULT_PORT));
+    }
+    bail!("Invalid host bind address `{val}`.")
+}
 
-    let mut last_err = anyhow::anyhow!("No background service IPC endpoint reachable.");
-    for endpoint in candidate_ipc_endpoints() {
-        match send_ipc_over_endpoint(&endpoint, &payload) {
-            Ok(resp) => return Ok(resp),
-            Err(err) => last_err = err,
+fn resolve_display_target(display: Option<&str>) -> Result<(HostDisplayTarget, String)> {
+    match display.map(str::trim) {
+        Some("virtual") => Ok((
+            HostDisplayTarget::Virtual(VirtualResolution::Adaptive),
+            "Virtual Display".to_owned(),
+        )),
+        other => {
+            let monitor = if let Some(id_str) = other.filter(|s| !s.is_empty() && *s != "primary")
+                && let Ok(id) = id_str.parse::<u32>()
+            {
+                crate::platform::display::monitor_by_id(id)
+                    .or_else(|_| crate::platform::primary_monitor())?
+            } else {
+                crate::platform::primary_monitor()?
+            };
+            let display_id = monitor.id()?;
+            let format = codec::desktop_format(&monitor, false)?;
+            let label = format!(
+                "{} · {} × {}",
+                monitor.name().unwrap_or_else(|_| "Primary".to_owned()),
+                format.width,
+                format.height
+            );
+            Ok((HostDisplayTarget::Fixed { display_id, format }, label))
         }
     }
-    Err(last_err)
-}
-
-#[cfg(unix)]
-fn send_ipc_over_endpoint(endpoint: &str, payload: &[u8]) -> Result<ServiceResponse> {
-    use std::{os::unix::net::UnixStream, path::PathBuf, time::Duration};
-
-    let path = PathBuf::from(endpoint);
-    let mut stream = UnixStream::connect(&path)
-        .with_context(|| format!("Failed to connect to IPC socket {}", path.display()))?;
-    stream.set_read_timeout(Some(Duration::from_millis(300)))?;
-    stream.set_write_timeout(Some(Duration::from_millis(300)))?;
-    stream.write_all(payload)?;
-    stream.flush()?;
-
-    let mut reader = BufReader::new(stream);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 || line.len() > MAX_IPC_LINE_BYTES {
-        bail!("Invalid IPC response from {}", path.display());
-    }
-    serde_json::from_str(&line).context("Failed to parse service IPC response JSON.")
-}
-
-#[cfg(windows)]
-fn send_ipc_over_endpoint(endpoint: &str, payload: &[u8]) -> Result<ServiceResponse> {
-    use std::fs::OpenOptions;
-
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(endpoint)
-        .with_context(|| format!("Failed to open Windows named pipe {endpoint}"))?;
-    file.write_all(payload)?;
-    file.flush()?;
-
-    let mut reader = BufReader::new(file);
-    let mut line = String::new();
-    let n = reader.read_line(&mut line)?;
-    if n == 0 || line.len() > MAX_IPC_LINE_BYTES {
-        bail!("Invalid IPC response from {endpoint}");
-    }
-    serde_json::from_str(&line).context("Failed to parse service IPC response JSON.")
-}
-
-#[cfg(not(any(unix, windows)))]
-fn send_ipc_over_endpoint(_endpoint: &str, _payload: &[u8]) -> Result<ServiceResponse> {
-    bail!("Background service IPC is not supported on this platform.")
 }

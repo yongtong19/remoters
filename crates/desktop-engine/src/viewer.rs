@@ -1,34 +1,44 @@
 use std::{
     collections::HashMap,
-    net::SocketAddrV4,
+    net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use remoters_core::{
     Button, CoherenceViewerCommand, GamepadState, HostDisplayDescriptor, Input, Point,
-    kvm::SidecarDisplaySpec,
+    kvm::{KvmControlMessage, SidecarDisplaySpec},
     network::Pairing,
+    replay::ReplayDurationPreset,
     session::{
-        ClipboardImageFormat, CursorShape, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
-        MAX_DROP_FILES_COUNT, sanitize_relative_path,
+        ClipboardData, ClipboardImageFormat, CodecPreference, CursorShape, DisplayPreference,
+        MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, MAX_DROP_FILES_COUNT,
+        StreamPreference, sanitize_relative_path,
     },
 };
 use serde::{Deserialize, Serialize};
-use tokio::runtime::Handle;
+use tokio::{runtime::Handle, sync::Notify};
 
 use crate::{
     coherence::{CoherenceSessionState, CoherenceSnapshotDto, HostOs},
     events::{EngineEventKind, EventBus},
     kvm_sidecar::SidecarPhaseDto,
     replay::{ReplayController, ReplayStatusDto},
+    replay_dvr::RewindController,
     settings::{CodecPref, FramePacingMode},
+    static_overlay::EngineStaticOverlayState,
     video::{
-        FrameSource, StaticOverlayMailbox, StaticOverlaySnapshot, VideoFrameSnapshot, VideoMailbox,
+        EngineGpuContext, FrameSource, StaticOverlayMailbox, StaticOverlaySnapshot,
+        VideoFrameSnapshot, VideoMailbox,
+    },
+    viewer_session::{
+        Connection, DirectFrameSink, Event as SessionEvent, FramePacingMode as SessionPacingMode,
+        RelayFallbackContext,
     },
 };
 
@@ -156,6 +166,7 @@ pub struct SessionStateDto {
 }
 
 struct SessionMeta {
+    params: ConnectParams,
     title: String,
     address: String,
     status: SessionStatus,
@@ -169,13 +180,19 @@ struct SessionMeta {
     error: Option<String>,
 }
 
-/// Thread-safe handle for one viewer session.
+/// Thread-safe handle for one live viewer session.
 ///
-/// Video, rewind, and static-RGB mailboxes are lock-isolated from `meta` so 120/144/360 Hz
-/// frame presentation never contends with UI settings, control commands, or telemetry reads.
+/// Video, rewind, and static-RGB mailboxes are lock-isolated from `meta` and `connection`
+/// so 120/144/360 Hz frame presentation never contends with UI settings or network control.
 pub struct ViewerSessionSlot {
     pub session_id: u64,
     meta: Mutex<SessionMeta>,
+    connection: Mutex<Option<Connection>>,
+    rewind_ctrl: Mutex<Option<RewindController>>,
+    static_state: Mutex<EngineStaticOverlayState>,
+    frame_seq_counter: AtomicU64,
+    rewind_seq_counter: AtomicU64,
+    hdr_active: AtomicBool,
     audio_muted: AtomicBool,
     mic_enabled: AtomicBool,
     remote_privacy: AtomicBool,
@@ -191,11 +208,20 @@ pub struct ViewerSessionSlot {
     coherence: CoherenceSessionState,
     next_transfer_id: AtomicU64,
     active_transfers: Mutex<HashMap<u64, Arc<AtomicBool>>>,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    gpu: Arc<EngineGpuContext>,
     events: Arc<EventBus>,
+    runtime: Handle,
 }
 
 impl ViewerSessionSlot {
-    pub fn new(session_id: u64, params: &ConnectParams, events: Arc<EventBus>) -> Self {
+    pub fn new(
+        session_id: u64,
+        params: &ConnectParams,
+        events: Arc<EventBus>,
+        gpu: Arc<EngineGpuContext>,
+        runtime: Handle,
+    ) -> Self {
         let host_os = params
             .host_os
             .as_deref()
@@ -209,6 +235,7 @@ impl ViewerSessionSlot {
         Self {
             session_id,
             meta: Mutex::new(SessionMeta {
+                params: params.clone(),
                 title,
                 address: params.address.clone(),
                 status: SessionStatus::Connecting,
@@ -221,6 +248,12 @@ impl ViewerSessionSlot {
                 sidecar: SidecarPhaseDto::Inactive,
                 error: None,
             }),
+            connection: Mutex::new(None),
+            rewind_ctrl: Mutex::new(None),
+            static_state: Mutex::new(EngineStaticOverlayState::new()),
+            frame_seq_counter: AtomicU64::new(0),
+            rewind_seq_counter: AtomicU64::new(0),
+            hdr_active: AtomicBool::new(params.hdr),
             audio_muted: AtomicBool::new(false),
             mic_enabled: AtomicBool::new(false),
             remote_privacy: AtomicBool::new(false),
@@ -236,13 +269,346 @@ impl ViewerSessionSlot {
             coherence: CoherenceSessionState::new(host_os),
             next_transfer_id: AtomicU64::new(1),
             active_transfers: Mutex::new(HashMap::new()),
+            gpu,
             events,
+            runtime,
         }
+    }
+
+    pub fn start_live_connection(self: &Arc<Self>) -> Result<()> {
+        let params = self
+            .meta
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .params
+            .clone();
+        let addr = params
+            .address
+            .trim()
+            .parse::<SocketAddrV4>()
+            .unwrap_or_else(|_| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        let pairing = Pairing::parse(params.pairing_code.trim())
+            .context("Invalid pairing code.")?;
+        let pref = build_stream_preference(&params);
+        let relay = params.relay_fallback.map(|r| RelayFallbackContext {
+            server_url: r.server_url,
+            token: r.token,
+            device_id: r.device_id,
+            iroh_endpoint_id: r.iroh_endpoint_id,
+            iroh_relay_url: r.iroh_relay_url,
+            iroh_direct_addrs: r.iroh_direct_addrs,
+        });
+
+        let wake = Arc::new(Notify::new());
+        let weak_for_video = Arc::downgrade(self);
+        let direct_sink: DirectFrameSink = Arc::new(move |frame, encoded_bytes, ts_us| {
+            if let Some(slot) = weak_for_video.upgrade() {
+                slot.on_decoded_platform_frame(frame, encoded_bytes, ts_us);
+            }
+        });
+
+        #[cfg(target_os = "windows")]
+        let device = self.gpu.ensure_d3d11_device()?;
+
+        let conn = Connection::start_with_direct_sink(
+            addr,
+            pairing,
+            pref,
+            relay,
+            Arc::clone(&wake),
+            Some(direct_sink),
+            #[cfg(target_os = "windows")]
+            device,
+        )?;
+        conn.set_audio_muted(self.audio_muted.load(Ordering::Acquire));
+        conn.set_frame_pacing(to_session_pacing(FramePacingMode::from_u8(
+            self.frame_pacing.load(Ordering::Acquire),
+        )));
+
+        *self.connection.lock().unwrap_or_else(|p| p.into_inner()) = Some(conn);
+
+        // Spawn lightweight async event-pump waking on `wake` (0 busy polling).
+        let weak_slot = Arc::downgrade(self);
+        self.runtime.spawn(async move {
+            loop {
+                wake.notified().await;
+                let Some(slot) = weak_slot.upgrade() else {
+                    break;
+                };
+                if slot.closed.load(Ordering::Acquire) {
+                    break;
+                }
+                if !slot.drain_connection_events() {
+                    break;
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn on_decoded_platform_frame(
+        &self,
+        frame: crate::platform::VideoFrame,
+        encoded_bytes: usize,
+        timestamp_us: u64,
+    ) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        let seq = self.frame_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+        let is_hdr = self.hdr_active.load(Ordering::Acquire);
+        if let Some(snap) = VideoFrameSnapshot::from_platform_frame(
+            self.session_id,
+            seq,
+            FrameSource::Live,
+            timestamp_us,
+            is_hdr,
+            &frame,
+        ) {
+            self.publish_video_frame(snap);
+        }
+        // Automatically clear static RGB overlay on motion / resolution change (0 bytes resident).
+        let cleared = self
+            .static_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .on_video_frame(seq, frame.width, frame.height, encoded_bytes, Instant::now());
+        if cleared {
+            self.clear_static_overlay();
+        }
+    }
+
+    fn drain_connection_events(&self) -> bool {
+        let drained: Vec<SessionEvent> = {
+            let guard = self.connection.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(conn) = guard.as_ref() else {
+                return false;
+            };
+            let mut out = Vec::new();
+            while let Ok(ev) = conn.events.try_recv() {
+                out.push(ev);
+            }
+            out
+        };
+
+        let mut alive = true;
+        for ev in drained {
+            match ev {
+                SessionEvent::Ready(can_control) => {
+                    {
+                        let mut meta = self.meta.lock().unwrap_or_else(|p| p.into_inner());
+                        meta.status = SessionStatus::Live;
+                        meta.can_control = can_control;
+                        meta.error = None;
+                    }
+                    self.emit_state();
+                }
+                SessionEvent::Cursor(update) => {
+                    let dto = CursorStateDto {
+                        shape: cursor_shape_name(update.shape).to_owned(),
+                        host_cursor_embedded: self.host_cursor_embedded.load(Ordering::Acquire),
+                        custom_width: update.custom.as_ref().map(|i| i.width),
+                        custom_height: update.custom.as_ref().map(|i| i.height),
+                        hotspot_x: update.custom.as_ref().map(|i| i.hotspot_x),
+                        hotspot_y: update.custom.as_ref().map(|i| i.hotspot_y),
+                    };
+                    self.meta.lock().unwrap_or_else(|p| p.into_inner()).cursor = dto.clone();
+                    self.events.emit_json(
+                        EngineEventKind::SessionCursorUpdated,
+                        self.session_id,
+                        &dto,
+                    );
+                }
+                SessionEvent::StaticFrame(batch) => {
+                    if self.static_rgb_enabled.load(Ordering::Acquire) {
+                        let cur_seq = self.frame_seq_counter.load(Ordering::Acquire);
+                        let applied = self
+                            .static_state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .apply_batch(self.session_id, &batch, cur_seq);
+                        if let Ok(Some(snap)) = applied {
+                            self.publish_static_overlay(snap);
+                        }
+                    }
+                }
+                SessionEvent::Clipboard(data) => match data {
+                    ClipboardData::Text(text) => {
+                        self.events.emit_json(
+                            EngineEventKind::SessionClipboardReceived,
+                            self.session_id,
+                            &serde_json::json!({ "kind": "text", "text": text }),
+                        );
+                    }
+                    ClipboardData::Image { format, bytes } => {
+                        self.events.emit_json(
+                            EngineEventKind::SessionClipboardReceived,
+                            self.session_id,
+                            &serde_json::json!({
+                                "kind": "image",
+                                "format": format as u8,
+                                "byte_len": bytes.len(),
+                            }),
+                        );
+                    }
+                },
+                SessionEvent::ClipboardFiles(paths) => {
+                    let list: Vec<String> = paths
+                        .into_iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                    self.events.emit_json(
+                        EngineEventKind::SessionClipboardFiles,
+                        self.session_id,
+                        &list,
+                    );
+                }
+                SessionEvent::HostDisplays {
+                    displays,
+                    active_id,
+                } => {
+                    {
+                        let mut meta = self.meta.lock().unwrap_or_else(|p| p.into_inner());
+                        meta.host_displays = displays.clone();
+                        meta.active_display_id = Some(active_id.clone());
+                    }
+                    self.events.emit_json(
+                        EngineEventKind::SessionHostDisplays,
+                        self.session_id,
+                        &serde_json::json!({ "displays": displays, "active_id": active_id }),
+                    );
+                }
+                SessionEvent::Kvm(msg) => {
+                    if let KvmControlMessage::SidecarAck {
+                        ok,
+                        display_id,
+                        message,
+                    } = msg
+                    {
+                        let mut meta = self.meta.lock().unwrap_or_else(|p| p.into_inner());
+                        if let SidecarPhaseDto::Requesting { spec } = meta.sidecar.clone() {
+                            meta.sidecar = if ok {
+                                SidecarPhaseDto::Active {
+                                    display_id: display_id.unwrap_or_else(|| "virtual".to_owned()),
+                                    spec,
+                                }
+                            } else {
+                                SidecarPhaseDto::Rejected {
+                                    reason: message
+                                        .unwrap_or_else(|| "Host rejected Sidecar.".to_owned()),
+                                }
+                            };
+                            self.events.emit_json(
+                                EngineEventKind::SidecarStateChanged,
+                                self.session_id,
+                                &meta.sidecar,
+                            );
+                        }
+                    }
+                }
+                SessionEvent::MicStatus { enabled, error } => {
+                    self.mic_enabled.store(enabled, Ordering::Release);
+                    self.events.emit_json(
+                        EngineEventKind::SessionMicStatusChanged,
+                        self.session_id,
+                        &serde_json::json!({
+                            "enabled": enabled,
+                            "error": error.map(|e| format!("{e:?}")),
+                        }),
+                    );
+                }
+                SessionEvent::Coherence(ev) => {
+                    let is_apps = matches!(ev, remoters_core::CoherenceHostEvent::AppsList { .. });
+                    let snap = self.coherence.apply_host_event(ev);
+                    if is_apps {
+                        self.events.emit_json(
+                            EngineEventKind::CoherenceAppsListUpdated,
+                            self.session_id,
+                            &snap.apps,
+                        );
+                    } else {
+                        self.events.emit_json(
+                            EngineEventKind::CoherenceWindowsUpdated,
+                            self.session_id,
+                            &snap,
+                        );
+                    }
+                }
+                SessionEvent::Transfer {
+                    message,
+                    error,
+                    active,
+                } => {
+                    self.events.emit_json(
+                        EngineEventKind::SessionTransferProgress,
+                        self.session_id,
+                        &serde_json::json!({
+                            "message": message,
+                            "error": error,
+                            "active": active,
+                        }),
+                    );
+                }
+                SessionEvent::TransferProgress(p) => {
+                    self.events.emit_json(
+                        EngineEventKind::SessionTransferProgress,
+                        self.session_id,
+                        &serde_json::json!({
+                            "transfer_id": p.transfer_id,
+                            "file_name": p.file_name,
+                            "file_index": p.file_index,
+                            "total_files": p.total_files,
+                            "bytes_sent": p.bytes_sent,
+                            "total_bytes": p.total_bytes,
+                            "speed_bytes_per_sec": p.speed_bytes_per_sec,
+                            "percent": p.percent(),
+                            "is_clipboard": p.is_clipboard,
+                        }),
+                    );
+                }
+                SessionEvent::TransferFinished {
+                    transfer_id,
+                    message,
+                    error,
+                } => {
+                    self.active_transfers
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .remove(&transfer_id);
+                    self.events.emit_json(
+                        EngineEventKind::SessionTransferFinished,
+                        self.session_id,
+                        &serde_json::json!({
+                            "transfer_id": transfer_id,
+                            "message": message,
+                            "error": error,
+                        }),
+                    );
+                }
+                SessionEvent::Closed(res) => {
+                    alive = false;
+                    {
+                        let mut meta = self.meta.lock().unwrap_or_else(|p| p.into_inner());
+                        meta.status = SessionStatus::Closed;
+                        meta.error = res.err().map(|e| format!("{e:#}"));
+                    }
+                    self.emit_state();
+                }
+            }
+        }
+        alive
     }
 
     pub fn state_dto(&self) -> SessionStateDto {
         let meta = self.meta.lock().unwrap_or_else(|p| p.into_inner());
         let bitrate = self.bitrate_mbps.load(Ordering::Acquire);
+        let replay_secs = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|c| c.replay_dvr().preset().as_secs())
+            .unwrap_or_else(|| self.replay.preset_secs());
         SessionStateDto {
             session_id: self.session_id,
             title: meta.title.clone(),
@@ -254,7 +620,7 @@ impl ViewerSessionSlot {
             mic_enabled: self.mic_enabled.load(Ordering::Acquire),
             remote_privacy: self.remote_privacy.load(Ordering::Acquire),
             static_rgb_enabled: self.static_rgb_enabled.load(Ordering::Acquire),
-            replay_preset_secs: self.replay.preset_secs(),
+            replay_preset_secs: replay_secs,
             coherence_enabled: self.coherence.is_enabled(),
             active_display_id: meta.active_display_id.clone(),
             host_displays: meta.host_displays.clone(),
@@ -271,6 +637,35 @@ impl ViewerSessionSlot {
     }
 
     pub fn telemetry_dto(&self) -> SessionTelemetryDto {
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            let t = conn.telemetry();
+            return SessionTelemetryDto {
+                width: t.width,
+                height: t.height,
+                target_fps: t.target_fps,
+                codec: t.codec.to_owned(),
+                hdr: t.hdr,
+                fps: t.fps,
+                video_bps: t.video_bps,
+                net_rx_bytes_per_sec: t.net_rx_bytes_per_sec,
+                net_tx_bytes_per_sec: t.net_tx_bytes_per_sec,
+                rtt_ms: t.rtt_ms,
+                rtt_p95_ms: t.rtt_p95_ms,
+                encode_ms: t.encode_ms,
+                decode_ms: t.decode_ms,
+                queue_ms: t.queue_ms,
+                e2e_ms: t.e2e_ms,
+                jitter_ms: t.jitter_ms,
+                lost_packets: t.lost_packets,
+                dropped_frames: t.total_dropped_frames(),
+                present_queue_depth: t.present_queue_depth,
+            };
+        }
         self.meta
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -289,8 +684,6 @@ impl ViewerSessionSlot {
         dto
     }
 
-    /// Publishes a live video frame into the lock-isolated mailbox and fires the direct
-    /// high-frequency `video_wake_callback` (0 heap allocations, no EventQueue lock).
     pub fn publish_video_frame(&self, frame: VideoFrameSnapshot) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -300,7 +693,6 @@ impl ViewerSessionSlot {
             .notify_video_frame(self.session_id, FrameSource::Live as u32);
     }
 
-    /// Publishes a rewind frame into the rewind mailbox and fires `video_wake_callback`.
     pub fn publish_rewind_frame(&self, frame: VideoFrameSnapshot) {
         if self.closed.load(Ordering::Acquire) {
             return;
@@ -315,6 +707,33 @@ impl ViewerSessionSlot {
     }
 
     pub fn acquire_rewind_frame(&self, last_seen_seq: u64) -> Option<VideoFrameSnapshot> {
+        // Also pull any freshly decoded frame from live RewindController if active.
+        let maybe_frame = {
+            let mut rguard = self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ctrl) = rguard.as_mut() {
+                if ctrl.poll_output() {
+                    let pos_us = ctrl.position_us;
+                    ctrl.current_frame.as_ref().and_then(|f| {
+                        let seq = self.rewind_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                        VideoFrameSnapshot::from_platform_frame(
+                            self.session_id,
+                            seq,
+                            FrameSource::Rewind,
+                            pos_us,
+                            self.hdr_active.load(Ordering::Acquire),
+                            f,
+                        )
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(snap) = maybe_frame {
+            self.rewind_mailbox.publish(snap);
+        }
         self.rewind_mailbox.acquire_if_newer(last_seen_seq)
     }
 
@@ -359,9 +778,20 @@ impl ViewerSessionSlot {
             }
             _ => {}
         }
-        // Clear static overlay immediately on local interaction to prevent ghosting.
         if !matches!(input, Input::Move(_)) {
+            self.static_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .note_local_input(Instant::now());
             self.clear_static_overlay();
+        }
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            let _ = conn.input(input);
         }
         Ok(())
     }
@@ -374,21 +804,53 @@ impl ViewerSessionSlot {
         );
         if !utf8_text.is_empty() {
             self.clear_static_overlay();
+            if let Some(conn) = self
+                .connection
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_ref()
+            {
+                conn.send_clipboard(ClipboardData::Text(utf8_text.to_owned()));
+            }
         }
         Ok(())
     }
 
     pub fn set_host_cursor_embedded(&self, embedded: bool) {
         self.host_cursor_embedded.store(embedded, Ordering::Release);
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.set_host_cursor_embedded(embedded);
+        }
     }
 
     pub fn set_audio_muted(&self, muted: bool) {
         self.audio_muted.store(muted, Ordering::Release);
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.set_audio_muted(muted);
+        }
         self.emit_state();
     }
 
     pub fn set_mic_enabled(&self, enabled: bool) {
         self.mic_enabled.store(enabled, Ordering::Release);
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.set_mic_enabled(enabled);
+        }
         self.events.emit_json(
             EngineEventKind::SessionMicStatusChanged,
             self.session_id,
@@ -414,15 +876,34 @@ impl ViewerSessionSlot {
             bitrate_mbps.clamp(5, 150)
         };
         self.bitrate_mbps.store(normalized, Ordering::Release);
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.set_bitrate_mbps((normalized > 0).then_some(normalized));
+        }
         self.emit_state();
     }
 
     pub fn set_frame_pacing(&self, pacing: FramePacingMode) {
         self.frame_pacing.store(pacing.as_u8(), Ordering::Release);
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.set_frame_pacing(to_session_pacing(pacing));
+        }
         self.emit_state();
     }
 
     pub fn apply_quality_patch(&self, patch: StreamQualityPatch) {
+        if let Some(hdr) = patch.hdr {
+            self.hdr_active.store(hdr, Ordering::Release);
+        }
         if let Some(bitrate) = patch.bitrate_mbps {
             self.set_bitrate(bitrate.unwrap_or(0));
             return;
@@ -437,6 +918,14 @@ impl ViewerSessionSlot {
             let mut meta = self.meta.lock().unwrap_or_else(|p| p.into_inner());
             meta.active_display_id = Some(trimmed.to_owned());
         }
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.switch_display(trimmed.to_owned());
+        }
         self.emit_state();
         Ok(())
     }
@@ -444,6 +933,11 @@ impl ViewerSessionSlot {
     pub fn set_static_rgb_enabled(&self, enabled: bool) {
         self.static_rgb_enabled.store(enabled, Ordering::Release);
         if !enabled {
+            let _ = self
+                .static_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clear_active();
             self.clear_static_overlay();
         }
         self.emit_state();
@@ -455,6 +949,14 @@ impl ViewerSessionSlot {
             text.len() <= MAX_CLIPBOARD_TEXT_BYTES,
             "Clipboard text exceeds maximum limit."
         );
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.send_clipboard(ClipboardData::Text(text.to_owned()));
+        }
         Ok(())
     }
 
@@ -465,7 +967,17 @@ impl ViewerSessionSlot {
             bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES,
             "Clipboard image exceeds maximum limit."
         );
-        let _ = format;
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.send_clipboard(ClipboardData::Image {
+                format,
+                bytes: bytes.to_vec(),
+            });
+        }
         Ok(())
     }
 
@@ -484,10 +996,14 @@ impl ViewerSessionSlot {
         );
         if let Some((x, y)) = drop_point {
             ensure!(
-                x.is_finite() && y.is_finite() && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y),
+                x.is_finite()
+                    && y.is_finite()
+                    && (0.0..=1.0).contains(&x)
+                    && (0.0..=1.0).contains(&y),
                 "Drop point coordinates must be finite and within [0.0, 1.0]."
             );
         }
+        let mut entries = Vec::with_capacity(paths.len());
         for raw in paths {
             let p = Path::new(raw);
             let file_name = p
@@ -496,14 +1012,26 @@ impl ViewerSessionSlot {
                 .ok_or_else(|| anyhow!("Invalid file path: {raw}"))?;
             sanitize_relative_path(file_name)
                 .with_context(|| format!("Unsafe file name in path: {raw}"))?;
+            entries.push((file_name.to_owned(), p.to_path_buf()));
         }
-        let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+        let _ = coherence_window_id;
+        let transfer_id = {
+            let guard = self.connection.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(conn) = guard.as_ref() {
+                if is_clipboard {
+                    conn.send_clipboard_files(entries)
+                } else {
+                    conn.send_files(entries, drop_point)
+                }
+            } else {
+                self.next_transfer_id.fetch_add(1, Ordering::Relaxed)
+            }
+        };
         let cancel_flag = Arc::new(AtomicBool::new(false));
         self.active_transfers
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert(transfer_id, cancel_flag);
-        let _ = (coherence_window_id, is_clipboard);
         Ok(transfer_id)
     }
 
@@ -517,6 +1045,14 @@ impl ViewerSessionSlot {
             bail!("Transfer {transfer_id} not found.");
         };
         flag.store(true, Ordering::Release);
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            let _ = conn.cancel_active_transfer();
+        }
         self.events.emit_json(
             EngineEventKind::SessionTransferFinished,
             self.session_id,
@@ -531,26 +1067,88 @@ impl ViewerSessionSlot {
     }
 
     pub fn set_replay_preset(&self, preset_secs: u32) -> ReplayStatusDto {
+        let preset = ReplayDurationPreset::from_secs(preset_secs);
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.replay_dvr().set_preset(preset);
+        }
         let status = self.replay.set_preset_secs(preset_secs);
+        if !preset.is_enabled() {
+            *self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = None;
+            self.rewind_mailbox.clear();
+        }
+        let live_status = self.replay_status();
         self.events.emit_json(
             EngineEventKind::ReplayStatusUpdated,
             self.session_id,
-            &status,
+            &live_status,
         );
         self.emit_state();
-        status
+        let _ = status;
+        live_status
     }
 
     pub fn replay_status(&self) -> ReplayStatusDto {
-        self.replay.status()
+        let live_dvr = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|c| c.replay_dvr().status());
+        let mut dto = self.replay.status();
+        if let Some(st) = live_dvr {
+            dto.enabled = st.preset.is_enabled();
+            dto.preset_secs = st.preset.as_secs();
+            dto.buffered_ms = st.buffered_ms;
+            dto.gop_count = st.gop_count;
+            dto.frame_count = st.frame_count;
+            dto.total_bytes = st.total_bytes;
+        }
+        if let Some(ctrl) = self
+            .rewind_ctrl
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            dto.rewind_active = true;
+            dto.rewind_playing = ctrl.playing;
+            dto.rewind_position_us = ctrl.position_us;
+            dto.rewind_duration_us = ctrl.duration_us;
+        }
+        dto
     }
 
     pub fn save_replay_clip_async(&self, output_dir: Option<PathBuf>, runtime: &Handle) {
-        let replay = Arc::clone(&self.replay);
+        let live_dvr = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|c| Arc::clone(c.replay_dvr()));
+        let fallback_replay = Arc::clone(&self.replay);
         let events = Arc::clone(&self.events);
         let session_id = self.session_id;
         runtime.spawn_blocking(move || {
-            match replay.save_clip_to_dir(output_dir.as_deref()) {
+            let result = if let Some(dvr) = live_dvr {
+                let target_dir = output_dir.unwrap_or_else(crate::replay_dvr::default_replay_dir);
+                let secs = dvr.preset().as_secs();
+                dvr.save_last_seconds(secs, &target_dir).map(|saved| {
+                    crate::replay::SavedReplayClipDto {
+                        path: saved.path.to_string_lossy().into_owned(),
+                        duration_secs: saved.duration_secs,
+                        size_bytes: saved.size_bytes,
+                        video_frames: saved.video_frames,
+                        audio_packets: saved.audio_packets,
+                    }
+                })
+            } else {
+                fallback_replay.save_clip_to_dir(output_dir.as_deref())
+            };
+            match result {
                 Ok(saved) => {
                     events.emit_json(EngineEventKind::ReplayClipSaved, session_id, &saved);
                 }
@@ -558,7 +1156,7 @@ impl ViewerSessionSlot {
                     events.emit_json(
                         EngineEventKind::ReplayClipSaveFailed,
                         session_id,
-                        &serde_json::json!({ "error": err.to_string() }),
+                        &serde_json::json!({ "error": format!("{err:#}") }),
                     );
                 }
             }
@@ -566,6 +1164,36 @@ impl ViewerSessionSlot {
     }
 
     pub fn rewind_enter(&self) -> Result<ReplayStatusDto> {
+        let snapshot_and_fmt = {
+            let guard = self.connection.lock().unwrap_or_else(|p| p.into_inner());
+            guard.as_ref().and_then(|c| {
+                let dvr = c.replay_dvr();
+                let fmt = dvr.format()?;
+                let snap = dvr.snapshot_all();
+                (!snap.is_empty()).then_some((snap, fmt))
+            })
+        };
+        if let Some((snap, fmt)) = snapshot_and_fmt {
+            let wake = Arc::new(Notify::new());
+            #[cfg(target_os = "windows")]
+            let device = self.gpu.ensure_d3d11_device()?;
+            let ctrl = RewindController::enter(
+                snap,
+                fmt,
+                self.audio_muted.load(Ordering::Acquire),
+                Arc::clone(&wake),
+                #[cfg(target_os = "windows")]
+                device,
+            )?;
+            *self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = Some(ctrl);
+            let status = self.replay_status();
+            self.events.emit_json(
+                EngineEventKind::ReplayStatusUpdated,
+                self.session_id,
+                &status,
+            );
+            return Ok(status);
+        }
         let status = self.replay.enter_rewind()?;
         self.events.emit_json(
             EngineEventKind::ReplayStatusUpdated,
@@ -576,8 +1204,10 @@ impl ViewerSessionSlot {
     }
 
     pub fn rewind_exit(&self) -> ReplayStatusDto {
+        *self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.rewind_mailbox.clear();
-        let status = self.replay.exit_rewind();
+        let _ = self.replay.exit_rewind();
+        let status = self.replay_status();
         self.events.emit_json(
             EngineEventKind::ReplayStatusUpdated,
             self.session_id,
@@ -587,6 +1217,21 @@ impl ViewerSessionSlot {
     }
 
     pub fn rewind_seek(&self, position_us: u64) -> Result<ReplayStatusDto> {
+        if let Some(ctrl) = self
+            .rewind_ctrl
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            ctrl.seek_to_us(position_us);
+            let status = self.replay_status();
+            self.events.emit_json(
+                EngineEventKind::ReplayStatusUpdated,
+                self.session_id,
+                &status,
+            );
+            return Ok(status);
+        }
         let status = self.replay.seek_rewind(position_us)?;
         self.events.emit_json(
             EngineEventKind::ReplayStatusUpdated,
@@ -597,6 +1242,23 @@ impl ViewerSessionSlot {
     }
 
     pub fn rewind_set_playing(&self, playing: bool) -> Result<ReplayStatusDto> {
+        if let Some(ctrl) = self
+            .rewind_ctrl
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            if ctrl.playing != playing {
+                ctrl.toggle_playing();
+            }
+            let status = self.replay_status();
+            self.events.emit_json(
+                EngineEventKind::ReplayStatusUpdated,
+                self.session_id,
+                &status,
+            );
+            return Ok(status);
+        }
         let status = self.replay.set_rewind_playing(playing)?;
         self.events.emit_json(
             EngineEventKind::ReplayStatusUpdated,
@@ -608,6 +1270,14 @@ impl ViewerSessionSlot {
 
     pub fn coherence_set_enabled(&self, enabled: bool) -> CoherenceSnapshotDto {
         let snap = self.coherence.set_enabled(enabled);
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.send_coherence_command(CoherenceViewerCommand::SetMode { enabled });
+        }
         self.events.emit_json(
             EngineEventKind::CoherenceModeChanged,
             self.session_id,
@@ -622,6 +1292,14 @@ impl ViewerSessionSlot {
     }
 
     pub fn coherence_list_apps(&self) {
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.send_coherence_command(CoherenceViewerCommand::ListApps);
+        }
         let apps = self.coherence.snapshot().apps;
         self.events.emit_json(
             EngineEventKind::CoherenceAppsListUpdated,
@@ -634,12 +1312,29 @@ impl ViewerSessionSlot {
         self.coherence.validate_command(&cmd)?;
         if let CoherenceViewerCommand::SetMode { enabled } = cmd {
             self.coherence_set_enabled(enabled);
+            return Ok(());
+        }
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.send_coherence_command(cmd);
         }
         Ok(())
     }
 
     pub fn sidecar_request(&self, spec: SidecarDisplaySpec) -> Result<SidecarPhaseDto> {
         spec.validate()?;
+        if let Some(conn) = self
+            .connection
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            conn.send_kvm(KvmControlMessage::SidecarRequest(spec));
+        }
         let phase = SidecarPhaseDto::Requesting { spec };
         {
             let mut meta = self.meta.lock().unwrap_or_else(|p| p.into_inner());
@@ -677,8 +1372,15 @@ impl ViewerSessionSlot {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        *self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.connection.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.video_mailbox.clear();
         self.rewind_mailbox.clear();
+        let _ = self
+            .static_state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear_active();
         self.static_overlay.clear();
         let _ = self.replay.set_preset_secs(0);
         let _ = self.coherence.set_enabled(false);
@@ -705,14 +1407,18 @@ pub struct SessionManager {
     next_id: AtomicU64,
     sessions: RwLock<HashMap<u64, Arc<ViewerSessionSlot>>>,
     events: Arc<EventBus>,
+    gpu: Arc<EngineGpuContext>,
+    runtime: Handle,
 }
 
 impl SessionManager {
-    pub fn new(events: Arc<EventBus>) -> Self {
+    pub fn new(events: Arc<EventBus>, gpu: Arc<EngineGpuContext>, runtime: Handle) -> Self {
         Self {
             next_id: AtomicU64::new(1),
             sessions: RwLock::new(HashMap::new()),
             events,
+            gpu,
+            runtime,
         }
     }
 
@@ -732,7 +1438,10 @@ impl SessionManager {
             session_id,
             &params,
             Arc::clone(&self.events),
+            Arc::clone(&self.gpu),
+            self.runtime.clone(),
         ));
+        slot.start_live_connection()?;
         self.sessions
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -765,13 +1474,14 @@ impl SessionManager {
 
     pub fn reconnect(&self, session_id: u64) -> Result<()> {
         let slot = self.get(session_id)?;
+        *slot.connection.lock().unwrap_or_else(|p| p.into_inner()) = None;
         {
             let mut meta = slot.meta.lock().unwrap_or_else(|p| p.into_inner());
             meta.status = SessionStatus::Reconnecting;
             meta.error = None;
         }
         slot.emit_state();
-        Ok(())
+        slot.start_live_connection()
     }
 
     pub fn list(&self) -> Vec<SessionStateDto> {
@@ -797,6 +1507,49 @@ impl SessionManager {
         for slot in drained {
             slot.close();
         }
+    }
+}
+
+fn build_stream_preference(params: &ConnectParams) -> StreamPreference {
+    let codec_preference = match params.codec_preference {
+        CodecPref::Auto => CodecPreference::Auto,
+        CodecPref::Av1 => CodecPreference::Av1,
+        CodecPref::Hevc => CodecPreference::Hevc,
+        CodecPref::H264 => CodecPreference::H264,
+    };
+    let display = match params.resolution.mode.trim().to_ascii_lowercase().as_str() {
+        "custom" => params
+            .resolution
+            .width
+            .zip(params.resolution.height)
+            .map(|(w, h)| DisplayPreference {
+                width: w,
+                height: h,
+                frames_per_second: params.fps_cap.unwrap_or(60),
+            }),
+        "native" | "host_default" => None,
+        _ => crate::platform::display::local_display_preference().map(|mut p| {
+            if let Some(cap) = params.fps_cap {
+                p.frames_per_second = p.frames_per_second.min(cap);
+            }
+            p
+        }),
+    };
+    StreamPreference {
+        display,
+        codec: codec_preference,
+        max_fps: params.fps_cap,
+        target_bitrate_mbps: params.bitrate_mbps,
+        supported_codecs: crate::codec::viewer_supported_codec_mask(),
+        hdr: params.hdr,
+        input_only: false,
+    }
+}
+
+fn to_session_pacing(mode: FramePacingMode) -> SessionPacingMode {
+    match mode {
+        FramePacingMode::LowLatency => SessionPacingMode::LowestLatency,
+        FramePacingMode::Balanced => SessionPacingMode::Balanced,
     }
 }
 

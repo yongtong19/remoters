@@ -400,4 +400,140 @@ impl EngineGpuContext {
             *self.d3d11_device.lock().unwrap_or_else(|p| p.into_inner()) = None;
         }
     }
+
+    /// Returns the bound `ID3D11Device` or lazily creates a multithread-protected hardware
+    /// `ID3D11Device` (`VIDEO_SUPPORT | BGRA_SUPPORT`) for Windows MFT/D3D11 hardware decoding.
+    #[cfg(target_os = "windows")]
+    pub fn ensure_d3d11_device(
+        &self,
+    ) -> Result<windows::Win32::Graphics::Direct3D11::ID3D11Device> {
+        use windows::Win32::Graphics::{
+            Direct3D::D3D_DRIVER_TYPE_HARDWARE,
+            Direct3D10::ID3D10Multithread,
+            Direct3D11::{
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device,
+            },
+        };
+        use windows_core::Interface;
+
+        let mut guard = self.d3d11_device.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(dev) = guard.as_ref() {
+            return Ok(dev.clone());
+        }
+        let mut device: Option<ID3D11Device> = None;
+        unsafe {
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                windows::Win32::Foundation::HMODULE::default(),
+                D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )?;
+        }
+        let dev = device.ok_or_else(|| anyhow::anyhow!("D3D11CreateDevice returned null."))?;
+        if let Ok(mt) = dev.cast::<ID3D10Multithread>() {
+            unsafe {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+        }
+        *guard = Some(dev.clone());
+        Ok(dev)
+    }
+}
+
+impl VideoFrameSnapshot {
+    /// Zero-copy conversion from a decoded hardware [`crate::platform::VideoFrame`] into a
+    /// refcounted [`VideoFrameSnapshot`] ready for `VideoMailbox` / C-ABI handoff.
+    pub fn from_platform_frame(
+        session_id: u64,
+        frame_seq: u64,
+        frame_source: FrameSource,
+        timestamp_us: u64,
+        is_hdr: bool,
+        frame: &crate::platform::VideoFrame,
+    ) -> Option<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            #[link(name = "CoreVideo", kind = "framework")]
+            unsafe extern "C" {
+                fn CVPixelBufferGetPixelFormatType(pixel_buffer: *const c_void) -> u32;
+            }
+            let raw_ptr = frame.surface.as_ptr().cast::<c_void>();
+            let retained = unsafe { RetainedCvPixelBuffer::retain(raw_ptr)? };
+            let fourcc = unsafe { CVPixelBufferGetPixelFormatType(raw_ptr.cast()) };
+            let sdr_8bit = is_macos_sdr_8bit_fourcc(fourcc);
+            let hdr = is_hdr && !sdr_8bit;
+            Some(Self {
+                session_id,
+                frame_seq,
+                width: frame.width,
+                height: frame.height,
+                frame_source,
+                color_space: if hdr {
+                    ColorSpace::Hdr10Bt2020Pq
+                } else {
+                    ColorSpace::SdrSrgbBt709
+                },
+                pixel_format: fourcc,
+                is_hdr: hdr,
+                is_sdr_8bit: sdr_8bit,
+                timestamp_us,
+                payload: VideoSurfacePayload::MacosCvPixelBuffer(retained),
+            })
+        }
+        #[cfg(target_os = "windows")]
+        {
+            use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                frame.surface.GetDesc(&mut desc);
+            }
+            let dxgi_fmt = desc.Format.0 as u32;
+            Some(Self {
+                session_id,
+                frame_seq,
+                width: frame.width,
+                height: frame.height,
+                frame_source,
+                color_space: if is_hdr {
+                    ColorSpace::Hdr10Bt2020Pq
+                } else {
+                    ColorSpace::SdrSrgbBt709
+                },
+                pixel_format: dxgi_fmt,
+                is_hdr,
+                is_sdr_8bit: !is_hdr,
+                timestamp_us,
+                payload: VideoSurfacePayload::WindowsD3d11Texture {
+                    texture: frame.surface.clone(),
+                    shared_handle: None,
+                },
+            })
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let stride = frame.width.saturating_mul(4);
+            Some(Self {
+                session_id,
+                frame_seq,
+                width: frame.width,
+                height: frame.height,
+                frame_source,
+                color_space: ColorSpace::SdrSrgbBt709,
+                pixel_format: 0,
+                is_hdr: false,
+                is_sdr_8bit: true,
+                timestamp_us,
+                payload: VideoSurfacePayload::CpuBgra8 {
+                    data: Arc::clone(&frame.surface.0),
+                    stride,
+                },
+            })
+        }
+    }
 }

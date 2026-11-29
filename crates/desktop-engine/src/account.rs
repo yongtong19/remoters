@@ -19,7 +19,10 @@ use remoters_core::{
 use serde::{Deserialize, Serialize};
 use tokio::runtime::Handle;
 
-use crate::events::{EngineEventKind, EventBus};
+use crate::{
+    events::{EngineEventKind, EventBus},
+    host::HostController,
+};
 
 #[derive(Clone, Debug, Serialize)]
 pub struct DeviceRecordDto {
@@ -146,6 +149,7 @@ struct AccountInner {
 pub struct AccountService {
     inner: Arc<Mutex<AccountInner>>,
     events: Arc<EventBus>,
+    host: Arc<HostController>,
     runtime: Handle,
     next_req_id: AtomicU64,
 }
@@ -155,6 +159,7 @@ impl AccountService {
         config_dir: PathBuf,
         server_override: Option<String>,
         events: Arc<EventBus>,
+        host: Arc<HostController>,
         runtime: Handle,
     ) -> Self {
         let storage_path = config_dir.join("account.json");
@@ -181,6 +186,7 @@ impl AccountService {
                 relay_info: RelayInfoResponse::default(),
             })),
             events,
+            host,
             runtime,
             next_req_id: AtomicU64::new(1),
         }
@@ -566,21 +572,35 @@ impl AccountService {
             let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             guard.storage.device_id.clone()
         };
+        let host_state = self.host.state_dto();
         let platform = host_platform().to_owned();
         let name = local_hostname();
+        let peer_count = u32::try_from(host_state.peers.len()).unwrap_or(u32::MAX);
+        let service_mode = host_state.managed_by_service.then_some("service");
         self.runtime.spawn(async move {
+            let metrics = tokio::task::spawn_blocking(move || {
+                crate::account_runtime::collect_device_metrics(peer_count, service_mode, None)
+            })
+            .await
+            .ok();
+            let parsed_addr = host_state
+                .bind_addr
+                .as_deref()
+                .and_then(|raw| raw.parse::<std::net::SocketAddrV4>().ok());
+            let host_address = crate::account_runtime::resolve_heartbeat_address(parsed_addr)
+                .or(host_state.bind_addr);
             if let Ok(client) = AccountClient::new(&url) {
                 let hb = DeviceHeartbeat {
                     device_id,
                     name,
                     platform,
-                    host_address: None,
-                    pairing_code: None,
-                    sharing: false,
-                    view_only: false,
-                    display_label: String::new(),
+                    host_address,
+                    pairing_code: host_state.pairing_code,
+                    sharing: host_state.sharing,
+                    view_only: host_state.view_only,
+                    display_label: host_state.display_target.unwrap_or_default(),
                     mac_address: None,
-                    metrics: None,
+                    metrics,
                     group_name: None,
                     tags: None,
                     require_approval: None,

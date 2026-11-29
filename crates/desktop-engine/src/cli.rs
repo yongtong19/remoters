@@ -1,6 +1,313 @@
+use std::net::{Ipv4Addr, SocketAddrV4};
+
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{FramePacingMode, ThemePreference};
+use crate::{
+    platform::display::DisplaySource,
+    settings::{FramePacingMode, ThemePreference},
+    sharing::HostControlMode,
+    viewer_session::FramePacingMode as SessionFramePacingMode,
+};
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum EarlyCliAction {
+    Version,
+    Help,
+}
+
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct StartupOptions {
+    pub early_action: Option<EarlyCliAction>,
+    pub share: bool,
+    pub headless: bool,
+    pub mcp_stdio: bool,
+    pub mcp_readonly: bool,
+    pub mcp_audit_log: Option<std::path::PathBuf>,
+    pub view_only: bool,
+    pub config_dir: Option<std::path::PathBuf>,
+    pub ipc_endpoint: Option<String>,
+    pub macos_daemon: bool,
+    pub macos_agent: bool,
+    pub macos_install_service: bool,
+    pub macos_uninstall_service: bool,
+    pub windows_service: bool,
+    pub windows_service_worker: bool,
+    pub windows_install_service: bool,
+    pub windows_uninstall_service: bool,
+    pub linux_service: bool,
+    pub linux_install_service: bool,
+    pub linux_uninstall_service: bool,
+    pub service_socket: Option<std::path::PathBuf>,
+    pub service_config: Option<std::path::PathBuf>,
+    pub source_app: Option<std::path::PathBuf>,
+    pub service_user: Option<String>,
+    pub bind_ip: Option<Ipv4Addr>,
+    pub bind_port: Option<u16>,
+    pub display: Option<DisplaySource>,
+    pub control_mode: HostControlMode,
+    pub privacy_screen: bool,
+    pub invite_file: Option<std::path::PathBuf>,
+    pub account_server: Option<String>,
+    pub debug_log: Option<std::path::PathBuf>,
+    pub connect: Option<SocketAddrV4>,
+    pub connect_code: Option<String>,
+    pub pacing: Option<SessionFramePacingMode>,
+    pub bitrate_mbps: Option<u16>,
+    pub fps_cap: Option<u16>,
+    pub ui_fixture: Option<String>,
+    pub theme_override: Option<ThemePreference>,
+}
+
+impl StartupOptions {
+    pub fn early_cli_action(&self) -> Option<EarlyCliAction> {
+        self.early_action
+    }
+
+    pub fn from_args() -> Self {
+        Self::from_iter(std::env::args().skip(1))
+    }
+
+    pub fn from_iter<I, S>(iter: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut options = Self::default();
+        let mut args = iter.into_iter();
+        while let Some(arg) = args.next() {
+            let arg = arg.as_ref();
+            match arg {
+                "--version" | "-V" => {
+                    options.early_action.get_or_insert(EarlyCliAction::Version);
+                }
+                "--help" | "-h" => {
+                    options.early_action.get_or_insert(EarlyCliAction::Help);
+                }
+                "--share" => options.share = true,
+                "--headless" => options.headless = true,
+                "--mcp-stdio" => options.mcp_stdio = true,
+                "--mcp-readonly" => options.mcp_readonly = true,
+                "--mcp-audit-log" => {
+                    options.mcp_audit_log = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                _ if arg.starts_with("--mcp-audit-log=") => {
+                    options.mcp_audit_log = arg
+                        .strip_prefix("--mcp-audit-log=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                "--view-only" => options.view_only = true,
+                "--macos-daemon" => options.macos_daemon = true,
+                "--macos-agent" => options.macos_agent = true,
+                "--macos-install-service" => options.macos_install_service = true,
+                "--macos-uninstall-service" => options.macos_uninstall_service = true,
+                "--windows-service" => options.windows_service = true,
+                "--windows-service-worker" => options.windows_service_worker = true,
+                "--windows-install-service" => options.windows_install_service = true,
+                "--windows-uninstall-service" => options.windows_uninstall_service = true,
+                "--linux-service" => options.linux_service = true,
+                "--linux-install-service" => options.linux_install_service = true,
+                "--linux-uninstall-service" => options.linux_uninstall_service = true,
+                "--privacy-screen" => options.privacy_screen = true,
+                "--ipc-endpoint" => {
+                    options.ipc_endpoint = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                }
+                _ if arg.starts_with("--ipc-endpoint=") => {
+                    options.ipc_endpoint = arg
+                        .strip_prefix("--ipc-endpoint=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                "--config-dir" => {
+                    options.config_dir = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                _ if arg.starts_with("--config-dir=") => {
+                    options.config_dir = arg
+                        .strip_prefix("--config-dir=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                "--service-socket" => {
+                    options.service_socket = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                _ if arg.starts_with("--service-socket=") => {
+                    options.service_socket = arg
+                        .strip_prefix("--service-socket=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                "--service-config" => {
+                    options.service_config = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                _ if arg.starts_with("--service-config=") => {
+                    options.service_config = arg
+                        .strip_prefix("--service-config=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                "--source-app" => {
+                    options.source_app = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                _ if arg.starts_with("--source-app=") => {
+                    options.source_app = arg
+                        .strip_prefix("--source-app=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                "--user" => {
+                    options.service_user = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                }
+                _ if arg.starts_with("--user=") => {
+                    options.service_user = arg
+                        .strip_prefix("--user=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                "--bind" => {
+                    if let Some(value) = args.next() {
+                        let value = value.as_ref();
+                        if let Ok(addr) = value.parse::<SocketAddrV4>() {
+                            options.bind_ip = Some(*addr.ip());
+                            options.bind_port = Some(addr.port());
+                        } else if let Ok(ip) = value.parse::<Ipv4Addr>() {
+                            options.bind_ip = Some(ip);
+                        }
+                    }
+                }
+                "--display" => {
+                    if let Some(value) = args.next() {
+                        options.display = match value.as_ref() {
+                            "primary" => Some(DisplaySource::Primary),
+                            "virtual" => Some(DisplaySource::Virtual),
+                            _ => None,
+                        };
+                    }
+                }
+                "--control-mode" => {
+                    if let Some(value) = args.next() {
+                        options.control_mode = match value.as_ref() {
+                            "single" | "single-controller" => HostControlMode::SingleController,
+                            "collaborative" | "simultaneous" => HostControlMode::Collaborative,
+                            _ => options.control_mode,
+                        };
+                    }
+                }
+                "--invite-file" => {
+                    options.invite_file = args.next().map(|v| std::path::PathBuf::from(v.as_ref()));
+                }
+                "--account-server" => {
+                    options.account_server = args.next().map(|v| v.as_ref().to_owned());
+                }
+                _ if arg.starts_with("--account-server=") => {
+                    options.account_server =
+                        arg.strip_prefix("--account-server=").map(ToOwned::to_owned);
+                }
+                "--debug-log" => {
+                    options.debug_log = args.next().map(|v| std::path::PathBuf::from(v.as_ref()));
+                }
+                _ if arg.starts_with("--debug-log=") => {
+                    options.debug_log = arg
+                        .strip_prefix("--debug-log=")
+                        .map(std::path::PathBuf::from);
+                }
+                "--connect" => {
+                    if let Some(value) = args.next() {
+                        options.connect = remoters_core::network::endpoint(value.as_ref()).ok();
+                    }
+                }
+                "--code" => {
+                    options.connect_code = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                }
+                "--pacing" => {
+                    if let Some(value) = args.next() {
+                        options.pacing = match value.as_ref().to_ascii_lowercase().as_str() {
+                            "low-latency" | "low_latency" | "lowest-latency" | "low" => {
+                                Some(SessionFramePacingMode::LowestLatency)
+                            }
+                            "balanced" => Some(SessionFramePacingMode::Balanced),
+                            _ => options.pacing,
+                        };
+                    }
+                }
+                "--bitrate" => {
+                    if let Some(value) = args.next()
+                        && let Ok(mbps) = value.as_ref().parse::<u16>()
+                    {
+                        options.bitrate_mbps = Some(mbps.clamp(5, 150));
+                    }
+                }
+                "--fps" => {
+                    if let Some(value) = args.next()
+                        && let Ok(fps) = value.as_ref().parse::<u16>()
+                    {
+                        options.fps_cap = Some(fps.clamp(30, remoters_core::video::MAX_FPS));
+                    }
+                }
+                "--ui-fixture" => {
+                    options.ui_fixture = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                }
+                _ if arg.starts_with("--ui-fixture=") => {
+                    options.ui_fixture = arg
+                        .strip_prefix("--ui-fixture=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                "--theme" => {
+                    if let Some(value) = args.next() {
+                        options.theme_override = ThemePreference::parse(value.as_ref());
+                    }
+                }
+                _ if arg.starts_with("--theme=") => {
+                    if let Some(value) = arg.strip_prefix("--theme=") {
+                        options.theme_override = ThemePreference::parse(value);
+                    }
+                }
+                _ => {}
+            }
+        }
+        options
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -252,29 +559,99 @@ fn parse_pacing(raw: &str) -> Option<FramePacingMode> {
     }
 }
 
-/// Runs early non-GUI CLI modes (`--version`, `--help`, daemons/services).
-/// Returns `(handled, exit_code)`.
-pub fn run_cli_mode(args: &[String]) -> (bool, i32) {
-    let parsed = parse_cli_args(args.iter().skip(1));
-    match parsed.action {
-        CliAction::None => (false, 0),
-        CliAction::Version => {
-            println!("{}", version_text());
-            (true, 0)
-        }
-        CliAction::Help => {
-            print!("{}", help_text());
-            (true, 0)
-        }
-        // Phase 2 extracts full daemon/service/headless/MCP loops from `crates/desktop` directly
-        // into `crates/desktop-engine`. Returning a clean diagnostic exit code keeps the CLI
-        // contract wired and testable now while `crates/desktop` remains unbroken.
-        other => {
-            eprintln!(
-                "remoters-desktop-engine: CLI mode {:?} is delegated to the background daemon binary until Phase 2 extraction completes.",
-                other
-            );
-            (true, 2)
+fn exit_result(result: anyhow::Result<()>) -> (bool, i32) {
+    match result {
+        Ok(()) => (true, 0),
+        Err(error) => {
+            eprintln!("{error:#}");
+            (true, 1)
         }
     }
+}
+
+/// Runs real non-GUI CLI modes (`--version`, `--help`, `--virtual-display-worker`,
+/// `--macos-daemon`, `--macos-agent`, `--macos-install-service`, `--macos-uninstall-service`,
+/// `--windows-service`, `--windows-service-worker`, `--windows-install-service`,
+/// `--windows-uninstall-service`, `--linux-service`, `--headless`, `--mcp-stdio`).
+/// Returns `(handled, exit_code)`.
+pub fn run_cli_mode(args: &[String]) -> (bool, i32) {
+    #[cfg(target_os = "macos")]
+    if args.get(1).map(String::as_str) == Some("--virtual-display-worker") {
+        return exit_result(crate::platform::display::virtual_display_worker());
+    }
+
+    let startup = StartupOptions::from_iter(args.iter().skip(1));
+    if let Some(action) = startup.early_cli_action() {
+        match action {
+            EarlyCliAction::Version => println!("{}", version_text()),
+            EarlyCliAction::Help => print!("{}", help_text()),
+        }
+        return (true, 0);
+    }
+
+    if let Some(config_dir) = startup.config_dir.as_deref() {
+        // SAFETY: Applied early in process startup before spawning background threads.
+        unsafe {
+            std::env::set_var(remoters_core::account::CONFIG_DIR_ENV, config_dir);
+        }
+    }
+    crate::debug::init_logging(startup.debug_log.as_deref());
+
+    #[cfg(target_os = "macos")]
+    {
+        if startup.macos_daemon {
+            return exit_result(crate::macos_service::run_macos_daemon(&startup));
+        }
+        if startup.macos_agent {
+            return exit_result(crate::macos_service::run_macos_agent(&startup));
+        }
+        if startup.macos_install_service {
+            return exit_result(crate::macos_service::run_macos_install_service(&startup));
+        }
+        if startup.macos_uninstall_service {
+            return exit_result(crate::macos_service::run_macos_uninstall_service(&startup));
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        if startup.windows_service {
+            return exit_result(crate::windows_service::run_windows_service(&startup));
+        }
+        if startup.windows_service_worker {
+            return exit_result(crate::windows_service::run_windows_service_worker(&startup));
+        }
+        if startup.windows_install_service {
+            return exit_result(crate::windows_service::run_windows_install_service(
+                &startup,
+            ));
+        }
+        if startup.windows_uninstall_service {
+            return exit_result(crate::windows_service::run_windows_uninstall_service(
+                &startup,
+            ));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        if startup.linux_service {
+            return exit_result(crate::linux_service::run_linux_service(&startup));
+        }
+        if startup.linux_install_service {
+            return exit_result(crate::linux_service::run_linux_install_service(&startup));
+        }
+        if startup.linux_uninstall_service {
+            return exit_result(crate::linux_service::run_linux_uninstall_service(&startup));
+        }
+    }
+
+    if startup.mcp_stdio {
+        return exit_result(crate::mcp::run_mcp_stdio(&startup));
+    }
+    if startup.headless {
+        return exit_result(crate::headless::run_headless_host(&startup));
+    }
+
+    (false, 0)
 }

@@ -6,18 +6,43 @@
 //! optional features (Replay DVR, Coherence, Static-RGB, Soft KVM, Sidecar) are off.
 
 pub mod account;
+pub mod account_runtime;
+pub mod audio;
 pub mod cli;
+pub mod clipboard;
+pub mod codec;
 pub mod coherence;
+pub mod coherence_runtime;
+pub mod debug;
 pub mod discovery;
 pub mod events;
+pub mod gamepad;
+pub mod headless;
 pub mod host;
+pub mod host_service;
+pub mod i18n;
 pub mod input_worker;
 pub mod kvm_sidecar;
+pub mod linux_service;
+pub mod macos_service;
+pub mod mcp;
+pub mod metrics;
 pub mod pacing;
+pub mod platform;
+pub mod preview_capture;
+pub mod privacy;
 pub mod replay;
+pub mod replay_dvr;
 pub mod settings;
+pub mod sharing;
+pub mod sidecar;
+pub mod soft_kvm;
+pub mod static_overlay;
 pub mod video;
 pub mod viewer;
+pub mod viewer_session;
+pub mod webrtc_http;
+pub mod windows_service;
 
 use std::{
     ffi::c_void,
@@ -75,10 +100,10 @@ pub struct DesktopEngine {
     runtime: Mutex<Option<Runtime>>,
     events: Arc<EventBus>,
     settings: SettingsStore,
-    gpu: EngineGpuContext,
+    gpu: Arc<EngineGpuContext>,
     account: AccountService,
     discovery: DiscoveryController,
-    host: HostController,
+    host: Arc<HostController>,
     sessions: SessionManager,
     kvm: KvmController,
     shut_down: AtomicBool,
@@ -100,7 +125,7 @@ impl DesktopEngine {
             config.video_wake_callback,
             config.video_wake_user_data,
         ));
-        let gpu = EngineGpuContext::new();
+        let gpu = Arc::new(EngineGpuContext::new());
         if !config.d3d11_device.is_null() {
             // SAFETY: Caller passes a valid `ID3D11Device*` (or null) per C-ABI contract.
             unsafe {
@@ -109,15 +134,16 @@ impl DesktopEngine {
         }
 
         let handle = runtime.handle().clone();
+        let host = Arc::new(HostController::new(Arc::clone(&events), handle.clone()));
         let account = AccountService::new(
             settings.config_dir().to_path_buf(),
             config.account_server_url,
             Arc::clone(&events),
+            Arc::clone(&host),
             handle.clone(),
         );
         let discovery = DiscoveryController::new(Arc::clone(&events));
-        let host = HostController::new(Arc::clone(&events), handle);
-        let sessions = SessionManager::new(Arc::clone(&events));
+        let sessions = SessionManager::new(Arc::clone(&events), Arc::clone(&gpu), handle);
         let kvm = KvmController::new(settings.config_dir(), Arc::clone(&events));
 
         Ok(Self {
