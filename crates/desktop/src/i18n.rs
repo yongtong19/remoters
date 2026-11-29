@@ -420,6 +420,19 @@ pub struct Strings {
     pub replay_no_frames: &'static str,
     pub replay_buffer_off_notice: &'static str,
     pub replay_saving: &'static str,
+
+    // v0.4.0: Coherence Mode (multi-window desktop fusion)
+    pub coherence_mode: &'static str,
+    pub coherence_on: &'static str,
+    pub coherence_full_desktop: &'static str,
+    pub coherence_apps: &'static str,
+    pub coherence_remote_apps: &'static str,
+    pub coherence_loading_apps: &'static str,
+    pub coherence_no_apps: &'static str,
+    pub coherence_no_windows: &'static str,
+    pub coherence_no_windows_hint: &'static str,
+    pub coherence_focus: &'static str,
+    pub coherence_restore: &'static str,
 }
 
 pub fn locale() -> Locale {
@@ -1121,6 +1134,35 @@ fn os_system_locale() -> Option<String> {
     None
 }
 
+pub fn fmt_coherence_windows_active(count: usize) -> String {
+    match locale() {
+        Locale::En => {
+            if count == 1 {
+                "1 window projected".into()
+            } else {
+                format!("{count} windows projected")
+            }
+        }
+        Locale::ZhCn => format!("已投射 {count} 个窗口"),
+        Locale::Es => {
+            if count == 1 {
+                "1 ventana proyectada".into()
+            } else {
+                format!("{count} ventanas proyectadas")
+            }
+        }
+        Locale::Fr => {
+            if count == 1 {
+                "1 fenêtre projetée".into()
+            } else {
+                format!("{count} fenêtres projetées")
+            }
+        }
+        Locale::Ja => format!("{count} 個のウィンドウを表示中"),
+        Locale::Ko => format!("창 {count}개 투영 중"),
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn with_locale_for_test<R>(loc: Locale, f: impl FnOnce() -> R) -> R {
     use std::sync::Mutex;
@@ -1432,6 +1474,17 @@ mod tests {
             replay_no_frames,
             replay_buffer_off_notice,
             replay_saving,
+            coherence_mode,
+            coherence_on,
+            coherence_full_desktop,
+            coherence_apps,
+            coherence_remote_apps,
+            coherence_loading_apps,
+            coherence_no_apps,
+            coherence_no_windows,
+            coherence_no_windows_hint,
+            coherence_focus,
+            coherence_restore,
         } = *s;
 
         vec![
@@ -1720,6 +1773,17 @@ mod tests {
             replay_no_frames,
             replay_buffer_off_notice,
             replay_saving,
+            coherence_mode,
+            coherence_on,
+            coherence_full_desktop,
+            coherence_apps,
+            coherence_remote_apps,
+            coherence_loading_apps,
+            coherence_no_apps,
+            coherence_no_windows,
+            coherence_no_windows_hint,
+            coherence_focus,
+            coherence_restore,
         ]
     }
 
@@ -2028,6 +2092,9 @@ mod tests {
                 assert!(!tr().wake_device.is_empty());
                 assert!(!tr().update_download_install.is_empty());
                 assert!(!tr().update_sha256_verified.is_empty());
+                assert!(!tr().coherence_mode.is_empty());
+                assert!(!super::fmt_coherence_windows_active(1).is_empty());
+                assert!(!super::fmt_coherence_windows_active(3).is_empty());
             });
         }
     }

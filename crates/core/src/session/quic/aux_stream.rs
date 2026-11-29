@@ -31,6 +31,7 @@ use super::{
 };
 
 use crate::{
+    coherence::{CoherenceHostEvent, CoherenceViewerCommand, MAX_COHERENCE_MSG_BYTES},
     protocol::{Control, HostDisplayDescriptor, MAX_CONTROL_JSON_BYTES},
     static_frame::{MAX_STATIC_FRAME_BYTES, StaticFrameBatch},
     ui_tree::{
@@ -54,6 +55,9 @@ pub(super) const AUX_MIC_STATE: u8 = 8;
 pub(super) const AUX_FILE_BATCH: u8 = 9;
 pub(super) const AUX_STATIC_FRAME: u8 = 10;
 pub(super) const AUX_UI_TREE: u8 = 11;
+pub(super) const AUX_COHERENCE: u8 = 12;
+pub(super) const COHERENCE_DIR_VIEWER_CMD: u8 = 0;
+pub(super) const COHERENCE_DIR_HOST_EVENT: u8 = 1;
 pub(super) const AUX_CLIPBOARD_LZ4: u8 = 14;
 pub(super) const AUX_FILE_BATCH_LZ4: u8 = 15;
 pub(super) const AUX_CAPABILITIES: u8 = 16;
@@ -369,6 +373,40 @@ impl AuxSender {
     pub async fn send_switch_display(&self, display_id: String) -> Result<()> {
         self.send_control(&Control::SwitchDisplay { display_id })
             .await
+    }
+
+    pub async fn send_coherence_command(&self, command: &CoherenceViewerCommand) -> Result<()> {
+        let payload = command.encode_json()?;
+        let (mut send, mut recv) = self.connection.open_bi().await?;
+        send.set_priority(4)?;
+        let mut header = [0u8; 6];
+        header[0] = AUX_COHERENCE;
+        header[1] = COHERENCE_DIR_VIEWER_CMD;
+        header[2..6].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        send.write_all(&header).await?;
+        send.write_all(&payload).await?;
+        send.finish()?;
+        let mut ack = [0u8; 1];
+        timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
+        ensure!(ack[0] == 0, "Remote host rejected coherence command.");
+        Ok(())
+    }
+
+    pub async fn send_coherence_event(&self, event: &CoherenceHostEvent) -> Result<()> {
+        let payload = event.encode_json()?;
+        let (mut send, mut recv) = self.connection.open_bi().await?;
+        send.set_priority(3)?;
+        let mut header = [0u8; 6];
+        header[0] = AUX_COHERENCE;
+        header[1] = COHERENCE_DIR_HOST_EVENT;
+        header[2..6].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        send.write_all(&header).await?;
+        send.write_all(&payload).await?;
+        send.finish()?;
+        let mut ack = [0u8; 1];
+        timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
+        ensure!(ack[0] == 0, "Remote viewer rejected coherence event.");
+        Ok(())
     }
 
     pub async fn request_ui_tree(&self, req: &UiTreeRequest) -> Result<UiTreeSnapshot> {
@@ -1678,6 +1716,45 @@ async fn handle_aux_stream(
                     .context("Auxiliary receiver closed.")?;
                 Ok(())
             }
+        }
+        AUX_COHERENCE => {
+            async {
+                let mut sub = [0u8; 5];
+                recv.read_exact(&mut sub).await?;
+                let dir = sub[0];
+                let len = u32::from_be_bytes([sub[1], sub[2], sub[3], sub[4]]) as usize;
+                ensure!(
+                    (1..=MAX_COHERENCE_MSG_BYTES).contains(&len),
+                    "Coherence message length ({len}) out of range."
+                );
+                let mut payload = vec![0u8; len];
+                recv.read_exact(&mut payload).await?;
+                match dir {
+                    COHERENCE_DIR_VIEWER_CMD => {
+                        ensure!(!allow_cursor, "Coherence viewer commands are host-only.");
+                        let cmd = CoherenceViewerCommand::decode_json(&payload)?;
+                        if !allow_incoming && cmd.is_mutating() {
+                            bail!(
+                                "Mutating coherence commands are disabled for view-only sessions."
+                            );
+                        }
+                        tx.send(SessionAuxiliary::CoherenceCommand(cmd))
+                            .await
+                            .context("Auxiliary receiver closed.")?;
+                        Ok(())
+                    }
+                    COHERENCE_DIR_HOST_EVENT => {
+                        ensure!(allow_cursor, "Coherence host events are viewer-only.");
+                        let event = CoherenceHostEvent::decode_json(&payload)?;
+                        tx.send(SessionAuxiliary::CoherenceEvent(event))
+                            .await
+                            .context("Auxiliary receiver closed.")?;
+                        Ok(())
+                    }
+                    other => bail!("Invalid coherence message direction: {other}."),
+                }
+            }
+            .await
         }
         _ => Err(anyhow::anyhow!("Unknown auxiliary stream type.")),
     };

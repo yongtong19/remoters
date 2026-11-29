@@ -144,6 +144,12 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
+        if down && is_coherence_hotkey(key) {
+            self.toggle_coherence_mode(window, cx);
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if down && self.handle_replay_hotkey(key, window, cx) {
             window.prevent_default();
             cx.stop_propagation();
@@ -317,6 +323,14 @@ impl Desktop {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if is_coherence_hotkey(key)
+            && self
+                .active_session()
+                .is_some_and(|tab| tab.closed_notice.is_none() && tab.reconnecting.is_none())
+        {
+            self.toggle_coherence_mode(window, cx);
+            return true;
+        }
         if self.handle_replay_hotkey(key, window, cx) {
             return true;
         }
@@ -349,6 +363,123 @@ impl Desktop {
         }
         false
     }
+    pub(crate) fn coherence_send_input(&mut self, tab_id: u64, input: Input) {
+        if let Input::Move(at) = input {
+            if self.last_sent_move == Some(at) {
+                return;
+            }
+            self.last_sent_move = Some(at);
+        } else {
+            self.last_sent_move = None;
+        }
+        if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id)
+            && tab.closed_notice.is_none()
+            && tab.viewer.can_control
+        {
+            let _ = tab.viewer.connection.input(input);
+        }
+    }
+
+    pub(crate) fn coherence_forward_modifiers(
+        &mut self,
+        tab_id: u64,
+        modifiers: Modifiers,
+        host_os: crate::coherence::RemoteHostOs,
+    ) {
+        let translated = crate::coherence::translate_coherence_modifiers(
+            modifiers,
+            cfg!(target_os = "macos"),
+            host_os,
+        );
+        let inputs = collect_modifier_inputs(
+            &mut self.modifiers,
+            &mut self.platform_chord_keys,
+            translated,
+        );
+        for input in inputs {
+            self.coherence_send_input(tab_id, input);
+        }
+    }
+
+    pub(crate) fn coherence_forward_key(
+        &mut self,
+        tab_id: u64,
+        key: &Keystroke,
+        down: bool,
+        host_os: crate::coherence::RemoteHostOs,
+    ) {
+        let Some(mapped) = wire_key_info(&key.key) else {
+            return;
+        };
+        let translated_mods = crate::coherence::translate_coherence_modifiers(
+            resolve_key_modifiers(key.modifiers, mapped),
+            cfg!(target_os = "macos"),
+            host_os,
+        );
+        let mod_inputs = collect_modifier_inputs(
+            &mut self.modifiers,
+            &mut self.platform_chord_keys,
+            translated_mods,
+        );
+        for input in mod_inputs {
+            self.coherence_send_input(tab_id, input);
+        }
+        let code = mapped.code;
+        let needs_release_before_press = track_platform_chord_key(
+            &mut self.platform_chord_keys,
+            code,
+            down,
+            translated_mods.platform || self.modifiers[3],
+        );
+        if needs_release_before_press {
+            self.coherence_send_input(tab_id, Input::Key { code, down: false });
+        }
+        self.coherence_send_input(tab_id, Input::Key { code, down });
+    }
+
+    pub(crate) fn coherence_forward_mouse_button(
+        &mut self,
+        tab_id: u64,
+        button: Button,
+        down: bool,
+        at: Point,
+        modifiers: Modifiers,
+        host_os: crate::coherence::RemoteHostOs,
+    ) {
+        let translated = crate::coherence::translate_coherence_modifiers(
+            modifiers,
+            cfg!(target_os = "macos"),
+            host_os,
+        );
+        let inputs = collect_mouse_button_inputs(
+            &mut self.pressed_buttons,
+            &mut self.modifiers,
+            &mut self.platform_chord_keys,
+            button,
+            down,
+            at,
+            translated,
+        );
+        for input in inputs {
+            self.coherence_send_input(tab_id, input);
+        }
+    }
+}
+
+pub(crate) fn is_coherence_hotkey(key: &Keystroke) -> bool {
+    if !key.key.eq_ignore_ascii_case("c") {
+        return false;
+    }
+    let ctrl_alt = key.modifiers.control
+        && key.modifiers.alt
+        && !key.modifiers.shift
+        && !key.modifiers.platform;
+    let cmd_shift = cfg!(target_os = "macos")
+        && key.modifiers.platform
+        && key.modifiers.shift
+        && !key.modifiers.control
+        && !key.modifiers.alt;
+    ctrl_alt || cmd_shift
 }
 
 pub(crate) fn is_save_replay_hotkey(key: &Keystroke) -> bool {
@@ -468,7 +599,7 @@ fn collect_mouse_button_inputs(
     inputs
 }
 
-fn scroll_units(amount: f32) -> i16 {
+pub(crate) fn scroll_units(amount: f32) -> i16 {
     amount.clamp(-1200.0, 1200.0).round() as i16
 }
 

@@ -190,6 +190,7 @@ impl Desktop {
             replay_save_job: None,
             replay_saved_toast: None,
             replay_scrub_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
+            coherence: None,
         })
     }
 
@@ -1313,6 +1314,7 @@ impl Desktop {
         }
         let ids: Vec<u64> = self.sessions.iter().map(|tab| tab.id).collect();
         let next_tab = next_active_tab_after_close(&ids, index, self.active_tab);
+        self.close_coherence_windows_for_tab(id, cx);
         let mut removed = self.sessions.remove(index);
         if let Some(old_cursor) = removed.viewer.remote_cursor_image.take() {
             release_custom_cursor(old_cursor, window, cx);
@@ -2485,6 +2487,7 @@ impl Desktop {
         let mut changed = false;
         let mut focus_remote = false;
         let mut any_keep_armed = false;
+        let mut coherence_refresh_tabs: Vec<u64> = Vec::new();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         let native_layer_attached = self.native_video_layer.is_some();
         #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -2528,6 +2531,14 @@ impl Desktop {
                 let frame_h = frame.height;
                 tab.viewer.frame = Some(frame);
                 tab.viewer.frame_seq = tab.viewer.frame_seq.wrapping_add(1).max(1);
+                if let Some(coherence) = tab.viewer.coherence.as_ref()
+                    && let Some(latest_frame) = tab.viewer.frame.as_ref()
+                {
+                    coherence.update_frame(latest_frame, tab.viewer.frame_seq);
+                    if !coherence.projected_windows.is_empty() {
+                        coherence_refresh_tabs.push(tab.id);
+                    }
+                }
                 let encoded_bytes = tab.viewer.connection.last_presented_encoded_bytes();
                 let overlay_cleared = tab
                     .viewer
@@ -2550,7 +2561,7 @@ impl Desktop {
                 }
                 if is_active {
                     #[cfg(any(target_os = "macos", target_os = "windows"))]
-                    if native_layer_attached {
+                    if native_layer_attached && tab.viewer.coherence.is_none() {
                         active_native_present = true;
                         if first_frame
                             || resolution_changed
@@ -2583,6 +2594,9 @@ impl Desktop {
 
         if focus_remote {
             window.focus(&self.remote_focus);
+        }
+        for tab_id in coherence_refresh_tabs {
+            self.refresh_coherence_windows_for_tab(tab_id, cx);
         }
         if changed {
             cx.notify();
@@ -2658,6 +2672,10 @@ impl Desktop {
                     self.release_active_input();
                     self.local_webrtc_offer_slot.set(None);
                     self.sharing = None;
+                    let tab_ids: Vec<u64> = self.sessions.iter().map(|t| t.id).collect();
+                    for tid in tab_ids {
+                        self.close_coherence_windows_for_tab(tid, cx);
+                    }
                     self.sessions.clear();
                     self.tray = None;
                     cx.quit();
@@ -2668,6 +2686,8 @@ impl Desktop {
 
         let mut reconnect_wakes: Vec<Duration> = Vec::new();
         let mut privacy_sync_targets: Vec<(u64, String)> = Vec::new();
+        let mut coherence_sync_tabs: Vec<u64> = Vec::new();
+        let mut coherence_close_tabs: Vec<u64> = Vec::new();
         let mut active_rewind_frame_updated = false;
         for tab in &mut self.sessions {
             let is_active = self.active_tab == ActiveTab::Session(tab.id);
@@ -2879,6 +2899,63 @@ impl Desktop {
                             changed = true;
                         }
                     }
+                    viewer::Event::Coherence(coherence_event) => {
+                        use remoters_core::CoherenceHostEvent;
+                        match coherence_event {
+                            CoherenceHostEvent::ModeChanged { enabled: true } => {
+                                if tab.viewer.coherence.is_none() {
+                                    let state = crate::coherence::CoherenceClientState::new(
+                                        tab.title.clone(),
+                                        tab.viewer.can_control,
+                                        crate::coherence::RemoteHostOs::Unknown,
+                                    );
+                                    if let Some(frame) = tab.viewer.frame.as_ref() {
+                                        state.update_frame(frame, tab.viewer.frame_seq);
+                                    }
+                                    tab.viewer.coherence = Some(state);
+                                }
+                                if is_active {
+                                    changed = true;
+                                }
+                            }
+                            CoherenceHostEvent::ModeChanged { enabled: false } => {
+                                if tab.viewer.coherence.is_some() {
+                                    coherence_close_tabs.push(tab.id);
+                                    if is_active {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            CoherenceHostEvent::Snapshot {
+                                generation,
+                                screen_width,
+                                screen_height,
+                                windows,
+                            } => {
+                                if let Some(coherence) = tab.viewer.coherence.as_mut()
+                                    && coherence.apply_snapshot(
+                                        generation,
+                                        screen_width,
+                                        screen_height,
+                                        windows,
+                                    )
+                                {
+                                    coherence_sync_tabs.push(tab.id);
+                                    if is_active {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            CoherenceHostEvent::AppsList { apps } => {
+                                if let Some(coherence) = tab.viewer.coherence.as_mut() {
+                                    coherence.apply_apps_list(apps);
+                                    if is_active {
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     viewer::Event::Transfer {
                         message,
                         error,
@@ -2933,6 +3010,9 @@ impl Desktop {
                 tab.viewer.large_clipboard_prompt = None;
                 if let Some(old_overlay) = tab.viewer.static_overlay.clear_active() {
                     let _ = window.drop_image(old_overlay);
+                }
+                if tab.viewer.coherence.is_some() {
+                    coherence_close_tabs.push(tab.id);
                 }
                 tab.viewer.rewind = None;
                 tab.viewer
@@ -3011,6 +3091,15 @@ impl Desktop {
         }
         for delay in reconnect_wakes {
             self.schedule_reconnect_wake(delay, cx);
+        }
+        for tab_id in coherence_close_tabs {
+            self.close_coherence_windows_for_tab(tab_id, cx);
+            if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
+                tab.viewer.coherence = None;
+            }
+        }
+        for tab_id in coherence_sync_tabs {
+            self.sync_coherence_windows(tab_id, cx);
         }
         for (tab_id, device_id) in privacy_sync_targets {
             if let Some(rx) = self.fetch_remote_privacy_screen(device_id)

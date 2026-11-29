@@ -313,4 +313,17 @@ pub(super) const STRINGS: Strings = Strings {
     replay_no_frames: "リプレイ用のフレームがまだありません。",
     replay_buffer_off_notice: "保存・巻き戻しを行うにはリプレイバッファを有効にしてください。",
     replay_saving: "リプレイクリップを保存中…",
+
+    // v0.4.0: コヒーレンスモード
+    coherence_mode: "コヒーレンスモード",
+    coherence_on: "オン",
+    coherence_full_desktop: "フルデスクトップ",
+    coherence_apps: "アプリ",
+    coherence_remote_apps: "リモートアプリ",
+    coherence_loading_apps: "リモートアプリを読み込み中…",
+    coherence_no_apps: "起動可能なアプリが見つかりません。",
+    coherence_no_windows: "開いているリモートウィンドウがありません",
+    coherence_no_windows_hint: "下の「アプリ」からアプリを起動するか、リモートデスクトップ上でウィンドウを開いてください。",
+    coherence_focus: "前面へ",
+    coherence_restore: "元に戻す",
 };

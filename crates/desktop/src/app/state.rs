@@ -205,6 +205,7 @@ pub(crate) struct Viewer {
     pub(crate) replay_save_job: Option<crate::replay_dvr::ReplaySaveJob>,
     pub(crate) replay_saved_toast: Option<crate::replay_dvr::SavedClipToast>,
     pub(crate) replay_scrub_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+    pub(crate) coherence: Option<crate::coherence::CoherenceClientState>,
 }
 
 impl Viewer {
@@ -1193,6 +1194,7 @@ impl Desktop {
                 replay_save_job: None,
                 replay_saved_toast: None,
                 replay_scrub_bounds: Rc::new(Cell::new(None)),
+                coherence: None,
             };
             SessionTab {
                 id,
@@ -1263,6 +1265,14 @@ impl Desktop {
                     created_at: Instant::now(),
                     persist_for_fixture: true,
                 });
+                self.sessions.push(tab);
+                self.active_tab = ActiveTab::Session(1);
+            }
+            "session-coherence" => {
+                let mut tab = make_fixture_tab(1, "Lab Workstation", self.wake.clone());
+                tab.viewer.coherence = Some(crate::coherence::CoherenceClientState::fixture(
+                    tab.title.clone(),
+                ));
                 self.sessions.push(tab);
                 self.active_tab = ActiveTab::Session(1);
             }
@@ -1340,6 +1350,7 @@ impl Desktop {
                 && self.active_session().is_some_and(|tab| {
                     tab.closed_notice.is_none()
                         && tab.reconnecting.is_none()
+                        && tab.viewer.coherence.is_none()
                         && tab.viewer.display_frame().is_some()
                 })
         }
@@ -1360,6 +1371,442 @@ impl Desktop {
             viewer.connection.set_bitrate_mbps(mbps);
             if viewer.controlling {
                 window.focus(&self.remote_focus);
+            }
+        }
+        cx.notify();
+    }
+
+    fn infer_tab_host_os(&self, tab: &SessionTab) -> crate::coherence::RemoteHostOs {
+        let platform_hint = tab
+            .reconnect
+            .remote_control_device_id
+            .as_deref()
+            .and_then(|dev_id| {
+                self.account
+                    .devices
+                    .iter()
+                    .find(|d| d.device_id == dev_id)
+                    .map(|d| d.platform.as_str())
+            });
+        crate::coherence::infer_remote_host_os(platform_hint, &[])
+    }
+
+    pub(crate) fn toggle_coherence_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_session().map(|tab| tab.id) else {
+            return;
+        };
+        let currently_on = self
+            .active_viewer()
+            .is_some_and(|viewer| viewer.coherence.is_some());
+        if currently_on {
+            self.exit_coherence_mode(window, cx);
+        } else {
+            self.enter_coherence_mode_for_tab(tab_id, window, cx);
+        }
+    }
+
+    pub(crate) fn enter_coherence_mode_for_tab(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let host_os = self
+            .sessions
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| self.infer_tab_host_os(t))
+            .unwrap_or_default();
+        let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.closed_notice.is_some() || tab.reconnecting.is_some() {
+            return;
+        }
+        tab.viewer.session_menu_open = false;
+        tab.viewer.controlling = false;
+        if tab.viewer.coherence.is_none() {
+            let state = crate::coherence::CoherenceClientState::new(
+                tab.title.clone(),
+                tab.viewer.can_control,
+                host_os,
+            );
+            if let Some(frame) = tab.viewer.frame.as_ref() {
+                state.update_frame(frame, tab.viewer.frame_seq);
+            }
+            tab.viewer.coherence = Some(state);
+        }
+        tab.viewer.connection.send_coherence_command(
+            remoters_core::CoherenceViewerCommand::SetMode { enabled: true },
+        );
+        tab.viewer
+            .connection
+            .send_coherence_command(remoters_core::CoherenceViewerCommand::ListApps);
+        self.sync_native_video_layer(window, cx);
+        cx.notify();
+    }
+
+    pub(crate) fn exit_coherence_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab_id) = self.active_session().map(|tab| tab.id) else {
+            return;
+        };
+        self.exit_coherence_mode_for_tab(tab_id, cx);
+        self.sync_native_video_layer(window, cx);
+        if let Some(viewer) = self.active_viewer_mut()
+            && viewer.can_control
+            && !viewer.paused_by_user
+        {
+            viewer.controlling = true;
+            window.focus(&self.remote_focus);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn exit_coherence_mode_for_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        self.close_coherence_windows_for_tab(tab_id, cx);
+        if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
+            let was_fixture = tab
+                .viewer
+                .coherence
+                .as_ref()
+                .is_some_and(|c| c.fixture_mode);
+            tab.viewer.coherence = None;
+            if !was_fixture {
+                tab.viewer.connection.send_coherence_command(
+                    remoters_core::CoherenceViewerCommand::SetMode { enabled: false },
+                );
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn close_coherence_windows_for_tab(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let handles: Vec<_> = self
+            .sessions
+            .iter_mut()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.viewer.coherence.as_mut())
+            .map(|c| c.projected_windows.drain().map(|(_, h)| h).collect())
+            .unwrap_or_default();
+        for handle in handles {
+            let _ = handle.update(cx, |_, win, _| {
+                win.remove_window();
+            });
+        }
+    }
+
+    pub(crate) fn refresh_coherence_windows_for_tab(
+        &mut self,
+        tab_id: u64,
+        cx: &mut Context<Self>,
+    ) {
+        let handles: Vec<_> = self
+            .sessions
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.viewer.coherence.as_ref())
+            .map(|c| c.projected_windows.values().copied().collect())
+            .unwrap_or_default();
+        for handle in handles {
+            let _ = handle.update(cx, |_, win, cx| {
+                win.refresh();
+                cx.notify();
+            });
+        }
+    }
+
+    pub(crate) fn sync_coherence_windows(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        let Some((plan, shared)) = self
+            .sessions
+            .iter()
+            .find(|t| t.id == tab_id)
+            .and_then(|t| t.viewer.coherence.as_ref())
+            .filter(|c| !c.fixture_mode)
+            .map(|c| {
+                let open_ids: HashSet<u64> = c.projected_windows.keys().copied().collect();
+                let plan = crate::coherence::reconcile_projected_windows(&c.windows, &open_ids);
+                (plan, c.shared.clone())
+            })
+        else {
+            return;
+        };
+
+        // 1. Close windows that were closed or minimized remotely.
+        for close_id in plan.to_close {
+            let removed = self
+                .sessions
+                .iter_mut()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| t.viewer.coherence.as_mut())
+                .and_then(|c| c.projected_windows.remove(&close_id));
+            if let Some(handle) = removed {
+                let _ = handle.update(cx, |_, win, _| {
+                    win.remove_window();
+                });
+            }
+        }
+
+        // 2. Open independent native borderless GPUI windows for newly visible remote windows & popups.
+        let desktop_handle = cx.entity().downgrade();
+        for spec in plan.to_open {
+            let wid = spec.descriptor.window_id;
+            let origin = gpui::point(
+                gpui::px(spec.descriptor.bounds.x.max(0) as f32),
+                gpui::px(spec.descriptor.bounds.y.max(0) as f32),
+            );
+            let min_w = if spec.descriptor.is_popup { 24 } else { 140 };
+            let min_h = if spec.descriptor.is_popup { 20 } else { 90 };
+            let win_size = gpui::size(
+                gpui::px(spec.descriptor.bounds.width.max(min_w) as f32),
+                gpui::px((spec.descriptor.bounds.height.max(min_h) + spec.chrome_height) as f32),
+            );
+            let kind = if spec.descriptor.is_popup {
+                gpui::WindowKind::PopUp
+            } else {
+                gpui::WindowKind::Normal
+            };
+            let shared_clone = shared.clone();
+            let desktop_clone = desktop_handle.clone();
+            let close_desktop = desktop_handle.clone();
+            let opened = cx.open_window(
+                gpui::WindowOptions {
+                    window_bounds: Some(gpui::WindowBounds::Windowed(gpui::Bounds::new(
+                        origin, win_size,
+                    ))),
+                    titlebar: None,
+                    window_decorations: Some(gpui::WindowDecorations::Client),
+                    kind,
+                    focus: spec.descriptor.is_focused && !spec.descriptor.is_popup,
+                    ..Default::default()
+                },
+                move |win, app| {
+                    crate::ui::sync_theme(Some(win), app);
+                    win.on_window_should_close(app, move |_, cx| {
+                        let _ = close_desktop.update(cx, |desktop, _| {
+                            desktop.coherence_on_local_window_closed(tab_id, wid);
+                        });
+                        true
+                    });
+                    app.new(|cx| {
+                        crate::ui::coherence_window::CoherenceWindowView::new(
+                            tab_id,
+                            wid,
+                            desktop_clone,
+                            shared_clone,
+                            cx,
+                        )
+                    })
+                },
+            );
+            if let Ok(handle) = opened
+                && let Some(coherence) = self
+                    .sessions
+                    .iter_mut()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.viewer.coherence.as_mut())
+            {
+                coherence.projected_windows.insert(wid, handle);
+            }
+        }
+
+        // 3. Refresh existing projected windows (and resize when remote bounds changed externally).
+        for spec in plan.to_update {
+            let wid = spec.descriptor.window_id;
+            let handle = self
+                .sessions
+                .iter()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| t.viewer.coherence.as_ref())
+                .and_then(|c| c.projected_windows.get(&wid).copied());
+            if let Some(handle) = handle {
+                let target_w = spec.descriptor.bounds.width.max(24) as f32;
+                let target_h = (spec.descriptor.bounds.height.max(20) + spec.chrome_height) as f32;
+                let suppressed = shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .suppress_host_bounds_until
+                    .get(&wid)
+                    .is_some_and(|until| *until > Instant::now());
+                let _ = handle.update(cx, |_, win, cx| {
+                    if !suppressed {
+                        let cur = win.bounds().size;
+                        if (f32::from(cur.width) - target_w).abs() > 2.0
+                            || (f32::from(cur.height) - target_h).abs() > 2.0
+                        {
+                            win.resize(gpui::size(gpui::px(target_w), gpui::px(target_h)));
+                        }
+                    }
+                    win.refresh();
+                    cx.notify();
+                });
+            }
+        }
+    }
+
+    fn coherence_on_local_window_closed(&mut self, tab_id: u64, window_id: u64) {
+        if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id)
+            && let Some(coherence) = tab.viewer.coherence.as_mut()
+        {
+            coherence.projected_windows.remove(&window_id);
+        }
+    }
+
+    pub(crate) fn toggle_coherence_launcher(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id)
+            && let Some(coherence) = tab.viewer.coherence.as_mut()
+        {
+            coherence.launcher_open = !coherence.launcher_open;
+            if coherence.launcher_open && !coherence.fixture_mode && coherence.apps.is_empty() {
+                coherence.apps_loading = true;
+                tab.viewer
+                    .connection
+                    .send_coherence_command(remoters_core::CoherenceViewerCommand::ListApps);
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn coherence_refresh_apps(&mut self, tab_id: u64, cx: &mut Context<Self>) {
+        if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id)
+            && let Some(coherence) = tab.viewer.coherence.as_mut()
+        {
+            if coherence.fixture_mode {
+                return;
+            }
+            coherence.apps_loading = true;
+            tab.viewer
+                .connection
+                .send_coherence_command(remoters_core::CoherenceViewerCommand::ListApps);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn coherence_launch_app(
+        &mut self,
+        tab_id: u64,
+        app_id: String,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id)
+            && tab.viewer.can_control
+            && let Some(coherence) = tab.viewer.coherence.as_mut()
+        {
+            coherence.launcher_open = false;
+            if !coherence.fixture_mode {
+                tab.viewer.connection.send_coherence_command(
+                    remoters_core::CoherenceViewerCommand::LaunchApp { app_id },
+                );
+            }
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn coherence_focus_window(&mut self, tab_id: u64, window_id: u64) {
+        if let Some(tab) = self.sessions.iter().find(|t| t.id == tab_id)
+            && tab.viewer.can_control
+            && !tab
+                .viewer
+                .coherence
+                .as_ref()
+                .is_some_and(|c| c.fixture_mode)
+        {
+            tab.viewer.connection.send_coherence_command(
+                remoters_core::CoherenceViewerCommand::FocusWindow { window_id },
+            );
+        }
+    }
+
+    pub(crate) fn coherence_move_resize_window(
+        &mut self,
+        tab_id: u64,
+        window_id: u64,
+        bounds: remoters_core::CoherenceWindowRect,
+    ) {
+        if let Some(tab) = self.sessions.iter().find(|t| t.id == tab_id)
+            && tab.viewer.can_control
+            && !tab
+                .viewer
+                .coherence
+                .as_ref()
+                .is_some_and(|c| c.fixture_mode)
+        {
+            tab.viewer.connection.send_coherence_command(
+                remoters_core::CoherenceViewerCommand::MoveResizeWindow { window_id, bounds },
+            );
+        }
+    }
+
+    pub(crate) fn coherence_set_window_state(
+        &mut self,
+        tab_id: u64,
+        window_id: u64,
+        state: remoters_core::CoherenceWindowState,
+    ) {
+        if let Some(tab) = self.sessions.iter().find(|t| t.id == tab_id)
+            && tab.viewer.can_control
+            && !tab
+                .viewer
+                .coherence
+                .as_ref()
+                .is_some_and(|c| c.fixture_mode)
+        {
+            tab.viewer.connection.send_coherence_command(
+                remoters_core::CoherenceViewerCommand::SetWindowState { window_id, state },
+            );
+        }
+    }
+
+    pub(crate) fn coherence_close_window(&mut self, tab_id: u64, window_id: u64) {
+        if let Some(tab) = self.sessions.iter().find(|t| t.id == tab_id)
+            && tab.viewer.can_control
+            && !tab
+                .viewer
+                .coherence
+                .as_ref()
+                .is_some_and(|c| c.fixture_mode)
+        {
+            tab.viewer.connection.send_coherence_command(
+                remoters_core::CoherenceViewerCommand::CloseWindow { window_id },
+            );
+        }
+    }
+
+    pub(crate) fn coherence_drop_files(
+        &mut self,
+        tab_id: u64,
+        window_id: u64,
+        paths: &gpui::ExternalPaths,
+        drop_point: Option<(f32, f32)>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        if tab.closed_notice.is_some() || tab.reconnecting.is_some() {
+            return;
+        }
+        if !tab.viewer.can_control {
+            tab.viewer.transfer_notice = Some((
+                i18n::tr().view_only_file_drop_disabled.into(),
+                true,
+                false,
+                Instant::now(),
+            ));
+            cx.notify();
+            return;
+        }
+        tab.viewer.connection.send_coherence_command(
+            remoters_core::CoherenceViewerCommand::FocusWindow { window_id },
+        );
+        tab.viewer.large_clipboard_prompt = None;
+        match crate::clipboard::collect_drop_entries(paths.paths()) {
+            Ok(entries) => {
+                tab.viewer.transfer_notice = None;
+                let _ = tab.viewer.connection.send_files(entries, drop_point);
+            }
+            Err(error) => {
+                tab.viewer.transfer_notice =
+                    Some((format!("{error:#}"), true, false, Instant::now()));
             }
         }
         cx.notify();

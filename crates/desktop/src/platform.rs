@@ -9,6 +9,7 @@ use enigo::Coordinate;
 #[cfg(not(target_os = "linux"))]
 use enigo::Keyboard;
 use enigo::{Axis, Direction, Enigo, Mouse, Settings};
+pub mod coherence;
 pub mod display;
 pub mod file_drop;
 pub mod linux;

@@ -340,6 +340,11 @@ impl Desktop {
         } else {
             "Ctrl+Alt+R"
         };
+        let coherence_shortcut = if cfg!(target_os = "macos") {
+            "⌘⇧C"
+        } else {
+            "Ctrl+Alt+C"
+        };
         let show_session_switcher = self.sessions.len() > 1 || fullscreen;
         let show_display_switcher = viewer.host_displays.len() >= 2;
         let active_display_label = crate::app::active_host_display(
@@ -813,6 +818,52 @@ impl Desktop {
             })
             .when(ready && viewer.quality_expanded, |menu| {
                 menu.child(quality_inset(viewer, hud, cx))
+            })
+            .when(ready, |menu| {
+                let coherence_on = viewer.coherence.is_some();
+                let trailing = if coherence_on {
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgba(hud.badge_active_bg))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(hud.online)))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(hud.online))
+                                .child(t.coherence_on),
+                        )
+                } else {
+                    div()
+                        .text_size(px(11.))
+                        .font_family("monospace")
+                        .text_color(rgba(hud.shortcut))
+                        .child(coherence_shortcut)
+                };
+                menu.child(
+                    menu_row_with_icon(
+                        "session-coherence-toggle",
+                        Icon::new(IconName::LayoutDashboard),
+                        if coherence_on {
+                            t.coherence_full_desktop
+                        } else {
+                            t.coherence_mode
+                        },
+                        if coherence_on { hud.online } else { hud.ink },
+                        false,
+                        false,
+                        trailing,
+                        hud,
+                    )
+                    .on_click(cx.listener(|desktop, _, window, cx| {
+                        desktop.toggle_coherence_mode(window, cx);
+                    })),
+                )
             })
             .when(ready, |menu| {
                 let host_native = viewer.host_cursor_mode;

@@ -313,4 +313,17 @@ pub(super) const STRINGS: Strings = Strings {
     replay_no_frames: "Aún no hay fotogramas en el búfer.",
     replay_buffer_off_notice: "Activa el búfer de repetición para guardar o rebobinar clips.",
     replay_saving: "Guardando clip de repetición…",
+
+    // v0.4.0: Modo Coherencia
+    coherence_mode: "Modo Coherencia",
+    coherence_on: "Activo",
+    coherence_full_desktop: "Escritorio completo",
+    coherence_apps: "Aplicaciones",
+    coherence_remote_apps: "Aplicaciones remotas",
+    coherence_loading_apps: "Cargando aplicaciones remotas…",
+    coherence_no_apps: "El host no informó aplicaciones disponibles.",
+    coherence_no_windows: "Aún no hay ventanas remotas abiertas",
+    coherence_no_windows_hint: "Inicia una aplicación desde Aplicaciones o abre una ventana en el escritorio remoto.",
+    coherence_focus: "Enfocar",
+    coherence_restore: "Restaurar",
 };

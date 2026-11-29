@@ -313,4 +313,17 @@ pub(super) const STRINGS: Strings = Strings {
     replay_no_frames: "Aucune image tamponnée pour le moment.",
     replay_buffer_off_notice: "Activez le tampon pour enregistrer ou rembobiner des clips.",
     replay_saving: "Enregistrement du clip…",
+
+    // v0.4.0 : Mode Cohérence
+    coherence_mode: "Mode Cohérence",
+    coherence_on: "Activé",
+    coherence_full_desktop: "Bureau complet",
+    coherence_apps: "Applications",
+    coherence_remote_apps: "Applications distantes",
+    coherence_loading_apps: "Chargement des applications…",
+    coherence_no_apps: "Aucune application disponible sur l’hôte.",
+    coherence_no_windows: "Aucune fenêtre distante ouverte",
+    coherence_no_windows_hint: "Lancez une application ci-dessous ou ouvrez une fenêtre sur le bureau distant.",
+    coherence_focus: "Afficher",
+    coherence_restore: "Restaurer",
 };

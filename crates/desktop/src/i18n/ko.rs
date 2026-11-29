@@ -313,4 +313,17 @@ pub(super) const STRINGS: Strings = Strings {
     replay_no_frames: "버퍼된 리플레이 프레임이 아직 없습니다.",
     replay_buffer_off_notice: "클립을 저장하거나 되감으려면 리플레이 버퍼를 켜세요.",
     replay_saving: "리플레이 클립 저장 중…",
+
+    // v0.4.0: 코히런스 모드
+    coherence_mode: "코히런스 모드",
+    coherence_on: "켜짐",
+    coherence_full_desktop: "전체 데스크톱",
+    coherence_apps: "앱",
+    coherence_remote_apps: "원격 앱",
+    coherence_loading_apps: "원격 앱 불러오는 중…",
+    coherence_no_apps: "호스트에서 실행 가능한 앱이 없습니다.",
+    coherence_no_windows: "열린 원격 창이 아직 없습니다",
+    coherence_no_windows_hint: "아래 앱 메뉴에서 원격 앱을 실행하거나 원격 데스크톱에서 창을 여세요.",
+    coherence_focus: "전면",
+    coherence_restore: "복원",
 };

@@ -3450,3 +3450,200 @@ async fn quic_aux_lz4_legacy_v03_peer_fallback() -> Result<()> {
     let _ = std::fs::remove_dir_all(&root);
     result
 }
+
+#[tokio::test]
+async fn quic_aux_coherence_roundtrip_and_view_only_enforcement() -> Result<()> {
+    use super::aux_stream::{AUX_COHERENCE, COHERENCE_DIR_VIEWER_CMD};
+    use crate::coherence::{
+        CoherenceAppEntry, CoherenceHostEvent, CoherenceViewerCommand, CoherenceWindowDescriptor,
+        CoherenceWindowRect, CoherenceWindowState, MAX_COHERENCE_MSG_BYTES,
+    };
+
+    timeout(Duration::from_secs(10), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+
+        // 1. Full-control session: bidirectional viewer commands + host events round-trip cleanly.
+        let host = SessionHost::bind(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            format,
+            false,
+        )?;
+        let addr = host.address()?;
+        let pairing = Pairing::parse(&host.pairing_code())?;
+        let (host_res, viewer_res) =
+            tokio::join!(host.accept(), ViewerSession::connect(addr, pairing));
+        let mut host_session = host_res?;
+        let mut viewer = viewer_res?;
+
+        let commands = vec![
+            CoherenceViewerCommand::SetMode { enabled: true },
+            CoherenceViewerCommand::ListApps,
+            CoherenceViewerCommand::FocusWindow { window_id: 101 },
+            CoherenceViewerCommand::MoveResizeWindow {
+                window_id: 101,
+                bounds: CoherenceWindowRect {
+                    x: 100,
+                    y: 60,
+                    width: 1200,
+                    height: 800,
+                },
+            },
+            CoherenceViewerCommand::SetWindowState {
+                window_id: 101,
+                state: CoherenceWindowState::Maximized,
+            },
+            CoherenceViewerCommand::CloseWindow { window_id: 101 },
+            CoherenceViewerCommand::LaunchApp {
+                app_id: "app:terminal".into(),
+            },
+        ];
+
+        for expected in commands {
+            viewer.send_coherence_command(&expected).await?;
+            let got = timeout(Duration::from_secs(2), host_session.next_input())
+                .await??
+                .expect("host input");
+            match got {
+                HostInput::Coherence(cmd) => assert_eq!(cmd, expected),
+                other => panic!("expected HostInput::Coherence, got {other:?}"),
+            }
+        }
+
+        let host_events = vec![
+            CoherenceHostEvent::ModeChanged { enabled: true },
+            CoherenceHostEvent::Snapshot {
+                generation: 1,
+                screen_width: 1920,
+                screen_height: 1080,
+                windows: vec![CoherenceWindowDescriptor {
+                    window_id: 101,
+                    owner_id: None,
+                    pid: 4242,
+                    title: "Editor".into(),
+                    app_name: "Code".into(),
+                    bounds: CoherenceWindowRect {
+                        x: 100,
+                        y: 60,
+                        width: 1200,
+                        height: 800,
+                    },
+                    z_order: 0,
+                    state: CoherenceWindowState::Normal,
+                    is_popup: false,
+                    is_focused: true,
+                }],
+            },
+            CoherenceHostEvent::AppsList {
+                apps: vec![CoherenceAppEntry {
+                    id: "app:terminal".into(),
+                    name: "Terminal".into(),
+                    exec_hint: "wt.exe".into(),
+                }],
+            },
+        ];
+
+        for expected in host_events {
+            host_session.send_coherence_event(&expected).await?;
+            let got = timeout(Duration::from_secs(2), viewer.recv_aux())
+                .await?
+                .expect("viewer aux");
+            match got {
+                SessionAuxiliary::CoherenceEvent(ev) => assert_eq!(ev, expected),
+                other => panic!("expected SessionAuxiliary::CoherenceEvent, got {other:?}"),
+            }
+        }
+
+        // Oversized payload length on AUX_COHERENCE = 12 must be rejected cleanly with ack=1.
+        {
+            let (mut send, mut recv) = viewer.connection.open_bi().await?;
+            let mut hdr = [0u8; 6];
+            hdr[0] = AUX_COHERENCE;
+            hdr[1] = COHERENCE_DIR_VIEWER_CMD;
+            hdr[2..6].copy_from_slice(&((MAX_COHERENCE_MSG_BYTES + 1) as u32).to_be_bytes());
+            send.write_all(&hdr).await?;
+            send.finish()?;
+            let mut ack = [0u8; 1];
+            timeout(Duration::from_secs(2), recv.read_exact(&mut ack)).await??;
+            assert_eq!(ack[0], 1, "oversized coherence message must return ack=1");
+        }
+
+        viewer.disconnect().await;
+
+        // 2. View-only session: non-mutating SetMode/ListApps allowed; all 5 mutating commands rejected!
+        let vo_host = SessionHost::bind(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            format,
+            true,
+        )?;
+        let vo_addr = vo_host.address()?;
+        let vo_pairing = Pairing::parse(&vo_host.pairing_code())?;
+        let (vo_host_res, vo_viewer_res) = tokio::join!(
+            vo_host.accept(),
+            ViewerSession::connect(vo_addr, vo_pairing)
+        );
+        let mut vo_host_session = vo_host_res?;
+        let vo_viewer = vo_viewer_res?;
+        assert!(!vo_viewer.can_control());
+
+        // Non-mutating commands succeed on view-only session.
+        vo_viewer
+            .send_coherence_command(&CoherenceViewerCommand::SetMode { enabled: true })
+            .await?;
+        let got_mode = timeout(Duration::from_secs(2), vo_host_session.next_input())
+            .await??
+            .expect("SetMode in view-only");
+        assert!(matches!(
+            got_mode,
+            HostInput::Coherence(CoherenceViewerCommand::SetMode { enabled: true })
+        ));
+
+        vo_viewer
+            .send_coherence_command(&CoherenceViewerCommand::ListApps)
+            .await?;
+        let got_apps = timeout(Duration::from_secs(2), vo_host_session.next_input())
+            .await??
+            .expect("ListApps in view-only");
+        assert!(matches!(
+            got_apps,
+            HostInput::Coherence(CoherenceViewerCommand::ListApps)
+        ));
+
+        // All 5 mutating commands must be rejected over AUX_COHERENCE = 12.
+        let forbidden = [
+            CoherenceViewerCommand::FocusWindow { window_id: 1 },
+            CoherenceViewerCommand::MoveResizeWindow {
+                window_id: 1,
+                bounds: CoherenceWindowRect {
+                    x: 10,
+                    y: 20,
+                    width: 640,
+                    height: 480,
+                },
+            },
+            CoherenceViewerCommand::SetWindowState {
+                window_id: 1,
+                state: CoherenceWindowState::Minimized,
+            },
+            CoherenceViewerCommand::CloseWindow { window_id: 1 },
+            CoherenceViewerCommand::LaunchApp {
+                app_id: "app:calc".into(),
+            },
+        ];
+        for cmd in &forbidden {
+            assert!(
+                vo_viewer.send_coherence_command(cmd).await.is_err(),
+                "view-only peer must be rejected for {cmd:?}"
+            );
+        }
+
+        vo_viewer.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

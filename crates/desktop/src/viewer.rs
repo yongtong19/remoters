@@ -13,7 +13,8 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use remoters_core::{
-    Control, GamepadState, HostDisplayDescriptor, Input, Point,
+    CoherenceHostEvent, CoherenceViewerCommand, Control, GamepadState, HostDisplayDescriptor,
+    Input, Point,
     account::{AccountClient, RelayTicketRequest, RelayTicketResponse},
     network::{
         Pairing,
@@ -129,6 +130,7 @@ pub enum Event {
         enabled: bool,
         error: Option<MicStatusError>,
     },
+    Coherence(CoherenceHostEvent),
     Transfer {
         message: String,
         error: bool,
@@ -150,6 +152,7 @@ enum Command {
     SetHostCursorEmbedded(bool),
     SwitchDisplay(String),
     SetMicEnabled(bool),
+    Coherence(CoherenceViewerCommand),
     Clipboard(ClipboardData),
     SendClipboardFiles {
         transfer_id: u64,
@@ -1379,6 +1382,10 @@ impl Connection {
     pub fn set_mic_enabled(&self, enabled: bool) {
         let _ = self.sink.send(Command::SetMicEnabled(enabled));
     }
+
+    pub fn send_coherence_command(&self, command: CoherenceViewerCommand) {
+        let _ = self.sink.send(Command::Coherence(command));
+    }
 }
 
 struct ViewerDebugClearGuard;
@@ -1795,6 +1802,12 @@ async fn run(
                             let _ = aux.send_clipboard(&data).await;
                         });
                     }
+                    Some(Command::Coherence(cmd)) => {
+                        let aux = aux_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = aux.send_coherence_command(&cmd).await;
+                        });
+                    }
                     Some(Command::SendClipboardFiles {
                         transfer_id,
                         files,
@@ -1890,10 +1903,15 @@ async fn run(
                     Some(SessionAuxiliary::Control(
                         Control::SwitchDisplay { .. } | Control::ControlStatus { .. },
                     )) => {}
+                    Some(SessionAuxiliary::CoherenceEvent(coherence_event)) => {
+                        let _ = events.send(Event::Coherence(coherence_event));
+                        wake.notify_one();
+                    }
                     Some(
                         SessionAuxiliary::FileReceived(_)
                         | SessionAuxiliary::HostCursorEmbedded(_)
-                        | SessionAuxiliary::MicState(_),
+                        | SessionAuxiliary::MicState(_)
+                        | SessionAuxiliary::CoherenceCommand(_),
                     ) => {}
                     None => aux_open = false,
                 }

@@ -44,6 +44,7 @@ use super::{
 };
 use crate::{
     Input,
+    coherence::CoherenceViewerCommand,
     network::{
         self, Pairing,
         nat_relay::{IROH_ALPN, IrohConnectConfig, TransportPath, build_iroh_endpoint},
@@ -454,6 +455,10 @@ impl ViewerSession {
 
     pub async fn request_ui_tree(&self, req: UiTreeRequest) -> Result<UiTreeSnapshot> {
         self.aux_sender().request_ui_tree(&req).await
+    }
+
+    pub async fn send_coherence_command(&self, cmd: &CoherenceViewerCommand) -> Result<()> {
+        self.aux_sender().send_coherence_command(cmd).await
     }
 
     pub fn take_aux_receiver(&mut self) -> Option<mpsc::Receiver<SessionAuxiliary>> {

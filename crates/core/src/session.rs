@@ -6,6 +6,11 @@ mod quic;
 pub(crate) mod udp_video;
 pub mod webrtc;
 
+pub use crate::coherence::{
+    CoherenceAppEntry, CoherenceHostEvent, CoherenceViewerCommand, CoherenceWindowDescriptor,
+    CoherenceWindowRect, CoherenceWindowState, MAX_COHERENCE_APPS, MAX_COHERENCE_MSG_BYTES,
+    MAX_COHERENCE_WINDOWS,
+};
 pub use crate::protocol::{Control, HostDisplayDescriptor};
 pub use crate::ui_tree::{
     UiNode, UiRect, UiTreeHandler, UiTreeRequest, UiTreeScope, UiTreeSnapshot,

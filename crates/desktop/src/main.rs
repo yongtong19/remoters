@@ -10,6 +10,7 @@ mod app;
 mod audio;
 mod clipboard;
 mod codec;
+mod coherence;
 mod debug;
 mod gamepad;
 mod headless;

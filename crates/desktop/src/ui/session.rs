@@ -257,6 +257,8 @@ impl Desktop {
                             ),
                     )
                     .into_any_element()
+            } else if let Some(coherence) = viewer.coherence.as_ref() {
+                self.coherence_workspace(tab, viewer, coherence, hud, p, cx)
             } else if let Some(frame) = viewer.display_frame() {
                 self.video(frame, viewer, cx)
             } else if viewer.synthetic_backdrop {

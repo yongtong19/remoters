@@ -313,4 +313,17 @@ pub(super) const STRINGS: Strings = Strings {
     replay_no_frames: "暂无可保存的回放画面。",
     replay_buffer_off_notice: "请先开启回放缓冲以保存或回看片段。",
     replay_saving: "正在保存回放片段…",
+
+    // v0.4.0: 融合模式
+    coherence_mode: "融合模式",
+    coherence_on: "已开启",
+    coherence_full_desktop: "完整桌面",
+    coherence_apps: "应用",
+    coherence_remote_apps: "远程应用",
+    coherence_loading_apps: "正在加载远程应用…",
+    coherence_no_apps: "主机未返回可启动的应用。",
+    coherence_no_windows: "暂无打开的远程窗口",
+    coherence_no_windows_hint: "请点击下方“应用”启动远程程序，或在远程桌面上打开窗口。",
+    coherence_focus: "前置",
+    coherence_restore: "还原",
 };

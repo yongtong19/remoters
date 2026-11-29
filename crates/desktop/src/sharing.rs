@@ -800,6 +800,11 @@ impl Host {
                                                                 .unwrap_or_else(|e| e.into_inner()) =
                                                                 Some(bounds);
                                                         }
+                                                        if let Some(ctrl) =
+                                                            broadcast.coherence.as_ref()
+                                                        {
+                                                            ctrl.refresh_now();
+                                                        }
                                                     }
                                                 }
                                                 HostInput::Control(
@@ -811,6 +816,14 @@ impl Host {
                                                         broadcast
                                                             .set_peer_mic_enabled(peer_id, enabled);
                                                     }
+                                                }
+                                                HostInput::Coherence(cmd) => {
+                                                    broadcast.handle_coherence_command(
+                                                        peer_id,
+                                                        allow_control,
+                                                        cmd,
+                                                        Arc::clone(&active_monitor_bounds),
+                                                    );
                                                 }
                                             }
                                         }
@@ -1206,6 +1219,13 @@ impl PeerAux {
     async fn send_control(&self, control: &Control) {
         if let Self::Quic(aux) = self {
             let _ = aux.send_control(control).await;
+        }
+    }
+
+    fn quic_aux(&self) -> Option<AuxSender> {
+        match self {
+            Self::Quic(aux) => Some(aux.clone()),
+            Self::WebRtc(_) => None,
         }
     }
 }
@@ -1631,6 +1651,7 @@ struct ActiveBroadcast {
     mic_sink: Arc<StdMutex<Option<MicSink>>>,
     mic_peers: HashSet<u64>,
     mic_access: Arc<MicAccessState>,
+    coherence: Option<crate::coherence::HostCoherenceController>,
     peer_events_tx: mpsc::Sender<PeerEvent>,
     peer_events_rx: mpsc::Receiver<PeerEvent>,
     peer_order: Vec<u64>,
@@ -1668,6 +1689,64 @@ impl ActiveBroadcast {
                     .mic_sink
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
+        }
+    }
+
+    fn handle_coherence_command(
+        &mut self,
+        peer_id: u64,
+        allow_control: bool,
+        cmd: remoters_core::CoherenceViewerCommand,
+        monitor_bounds: Arc<StdMutex<Option<(i32, i32, u32, u32)>>>,
+    ) {
+        use remoters_core::CoherenceViewerCommand;
+
+        match cmd {
+            CoherenceViewerCommand::SetMode { enabled: true } => {
+                let Some(aux) = self.peers.get(&peer_id).and_then(|p| p.aux.quic_aux()) else {
+                    return;
+                };
+                let ctrl = self.coherence.get_or_insert_with(|| {
+                    crate::coherence::HostCoherenceController::new(
+                        crate::platform::coherence::native_backend(),
+                        monitor_bounds,
+                    )
+                });
+                ctrl.enable_peer(peer_id, aux);
+            }
+            CoherenceViewerCommand::SetMode { enabled: false } => {
+                let should_drop = self
+                    .coherence
+                    .as_mut()
+                    .is_some_and(|ctrl| ctrl.disable_peer(peer_id, true));
+                if should_drop {
+                    self.coherence = None;
+                }
+            }
+            CoherenceViewerCommand::ListApps => {
+                let Some(aux) = self.peers.get(&peer_id).and_then(|p| p.aux.quic_aux()) else {
+                    return;
+                };
+                let ctrl = self.coherence.get_or_insert_with(|| {
+                    crate::coherence::HostCoherenceController::new(
+                        crate::platform::coherence::native_backend(),
+                        monitor_bounds,
+                    )
+                });
+                ctrl.list_apps_for_peer(aux);
+            }
+            mutating => {
+                if !allow_control {
+                    return;
+                }
+                let ctrl = self.coherence.get_or_insert_with(|| {
+                    crate::coherence::HostCoherenceController::new(
+                        crate::platform::coherence::native_backend(),
+                        monitor_bounds,
+                    )
+                });
+                ctrl.execute_mutating_command(mutating);
             }
         }
     }
@@ -2439,6 +2518,13 @@ impl ActiveBroadcast {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
+        if self
+            .coherence
+            .as_mut()
+            .is_some_and(|ctrl| ctrl.disable_peer(peer_id, false))
+        {
+            self.coherence = None;
+        }
         self.sync_aux_peers();
         crate::debug::record_event(
             "peer_leave",
@@ -3084,6 +3170,7 @@ fn finalize_broadcast(
         mic_sink: Arc::new(StdMutex::new(None)),
         mic_peers: HashSet::new(),
         mic_access,
+        coherence: None,
         peer_events_tx,
         peer_events_rx,
         peer_order: Vec::new(),

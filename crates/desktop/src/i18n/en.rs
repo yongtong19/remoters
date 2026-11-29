@@ -313,4 +313,17 @@ pub(super) const STRINGS: Strings = Strings {
     replay_no_frames: "No buffered replay frames yet.",
     replay_buffer_off_notice: "Enable the replay buffer to save or rewind clips.",
     replay_saving: "Saving replay clip…",
+
+    // v0.4.0: Coherence Mode
+    coherence_mode: "Coherence Mode",
+    coherence_on: "On",
+    coherence_full_desktop: "Full Desktop",
+    coherence_apps: "Apps",
+    coherence_remote_apps: "Remote Apps",
+    coherence_loading_apps: "Loading remote apps…",
+    coherence_no_apps: "No launchable apps reported by host.",
+    coherence_no_windows: "No open remote windows yet",
+    coherence_no_windows_hint: "Launch an application from Apps below or open a window on the remote desktop.",
+    coherence_focus: "Focus",
+    coherence_restore: "Restore",
 };

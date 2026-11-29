@@ -53,6 +53,7 @@ use super::{
 };
 use crate::{
     Input,
+    coherence::{CoherenceHostEvent, CoherenceViewerCommand},
     network::{
         self, Pairing,
         nat_relay::{IROH_ALPN, IrohHostConfig, TransportPath, build_iroh_endpoint},
@@ -758,6 +759,7 @@ pub enum HostInput {
     HostCursorEmbedded(bool),
     Control(crate::Control),
     MicState(bool),
+    Coherence(CoherenceViewerCommand),
 }
 
 enum ControlInput {
@@ -1386,7 +1388,12 @@ impl HostInputReceiver {
                             SessionAuxiliary::MicState(enabled) => {
                                 return Ok(Some(HostInput::MicState(enabled)));
                             }
-                            SessionAuxiliary::Cursor(_) | SessionAuxiliary::StaticFrame(_) => {
+                            SessionAuxiliary::CoherenceCommand(cmd) => {
+                                return Ok(Some(HostInput::Coherence(cmd)));
+                            }
+                            SessionAuxiliary::Cursor(_)
+                            | SessionAuxiliary::StaticFrame(_)
+                            | SessionAuxiliary::CoherenceEvent(_) => {
                                 continue;
                             }
                         }
@@ -1444,6 +1451,10 @@ impl HostSession {
 
     pub fn send_audio(&self, frame: AudioFrame) -> Result<()> {
         self.video.send_audio(frame)
+    }
+
+    pub async fn send_coherence_event(&self, event: &CoherenceHostEvent) -> Result<()> {
+        self.aux_sender().send_coherence_event(event).await
     }
 
     pub fn take_mic_receiver(&mut self) -> Option<MicFrameReceiver> {

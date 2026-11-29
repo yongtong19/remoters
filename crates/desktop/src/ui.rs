@@ -1,4 +1,5 @@
 mod approval_modal;
+pub(crate) mod coherence_window;
 mod connect;
 mod replay_overlay;
 mod session;

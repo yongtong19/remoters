@@ -678,7 +678,11 @@ impl Drop for AudioQueueGuard {
     }
 }
 
-use crate::{protocol::Control, static_frame::StaticFrameBatch};
+use crate::{
+    coherence::{CoherenceHostEvent, CoherenceViewerCommand},
+    protocol::Control,
+    static_frame::StaticFrameBatch,
+};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MicFrame {
@@ -947,6 +951,8 @@ pub enum SessionAuxiliary {
     Control(Control),
     MicState(bool),
     StaticFrame(StaticFrameBatch),
+    CoherenceCommand(CoherenceViewerCommand),
+    CoherenceEvent(CoherenceHostEvent),
 }
 
 pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
