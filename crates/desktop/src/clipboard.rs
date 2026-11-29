@@ -33,6 +33,13 @@ pub enum LocalClipboard {
     SkippedFiles,
 }
 
+#[derive(Debug)]
+pub enum ClipboardPoll {
+    Empty,
+    Unchanged,
+    Changed { hash: u64, content: LocalClipboard },
+}
+
 pub fn clipboard_fingerprint(data: &ClipboardData) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     let mut feed = |bytes: &[u8]| {
@@ -100,31 +107,46 @@ pub fn clipboard_files_fingerprint(paths: &[PathBuf]) -> u64 {
     hash
 }
 
-/// Reads the local OS clipboard, prioritizing native file selections BEFORE text/images
+/// Returns the fingerprint of the current local clipboard without walking directory trees.
+pub fn read_local_clipboard_hash(cx: &App) -> Option<u64> {
+    if let Some(paths) = read_system_clipboard_files() {
+        return Some(clipboard_files_fingerprint(&paths));
+    }
+    read_clipboard(cx).map(|(hash, _)| hash)
+}
+
+/// Polls the local OS clipboard, prioritizing native file selections BEFORE text/images
 /// (Finder and Explorer place both file URLs and filename text on the clipboard).
-pub fn read_local_clipboard(cx: &App) -> Option<(u64, LocalClipboard)> {
+///
+/// Short-circuits immediately when the top-level file fingerprint matches `last_hash` so
+/// periodic UI-thread polling never re-walks copied folders when nothing changed.
+pub fn read_local_clipboard_if_changed(cx: &App, last_hash: Option<u64>) -> ClipboardPoll {
     if let Some(paths) = read_system_clipboard_files() {
         let hash = clipboard_files_fingerprint(&paths);
-        match collect_clipboard_file_entries(
+        if last_hash == Some(hash) {
+            return ClipboardPoll::Unchanged;
+        }
+        let content = match collect_clipboard_file_entries(
             &paths,
             MAX_CLIPBOARD_FILES_COUNT,
             MAX_CLIPBOARD_FILES_TOTAL_BYTES,
         ) {
-            Some((entries, total_bytes)) if !entries.is_empty() => {
-                return Some((
-                    hash,
-                    LocalClipboard::Files {
-                        entries,
-                        total_bytes,
-                    },
-                ));
-            }
-            _ => {
-                return Some((hash, LocalClipboard::SkippedFiles));
-            }
-        }
+            Some((entries, total_bytes)) if !entries.is_empty() => LocalClipboard::Files {
+                entries,
+                total_bytes,
+            },
+            _ => LocalClipboard::SkippedFiles,
+        };
+        return ClipboardPoll::Changed { hash, content };
     }
-    read_clipboard(cx).map(|(hash, data)| (hash, LocalClipboard::Data(data)))
+    match read_clipboard(cx) {
+        Some((hash, _)) if last_hash == Some(hash) => ClipboardPoll::Unchanged,
+        Some((hash, data)) => ClipboardPoll::Changed {
+            hash,
+            content: LocalClipboard::Data(data),
+        },
+        None => ClipboardPoll::Empty,
+    }
 }
 
 pub fn read_clipboard(cx: &App) -> Option<(u64, ClipboardData)> {

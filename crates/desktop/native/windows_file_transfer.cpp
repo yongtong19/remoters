@@ -4,21 +4,22 @@
 #ifndef _UNICODE
 #define _UNICODE
 #endif
-#define WIN32_LEAN_AND_MEAN
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 
 #include <windows.h>
-#include <exdisp.h>
-#include <knownfolders.h>
 #include <objbase.h>
 #include <ole2.h>
 #include <oleauto.h>
 #include <oleidl.h>
 #include <servprov.h>
 #include <shellapi.h>
-#include <shldisp.h>
-#include <shlguid.h>
 #include <shlobj.h>
+#include <shlguid.h>
+#include <knownfolders.h>
+#include <exdisp.h>
+#include <shldisp.h>
 
 #include <atomic>
 #include <cstdint>

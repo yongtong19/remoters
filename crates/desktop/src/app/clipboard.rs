@@ -3,7 +3,7 @@ use std::time::Instant;
 use gpui::{App, Context};
 
 use crate::{
-    clipboard::{self, LocalClipboard},
+    clipboard::{self, ClipboardPoll, LocalClipboard},
     i18n,
 };
 
@@ -22,13 +22,15 @@ impl Desktop {
         if !can_send_viewer && !can_send_host {
             return;
         }
-        let Some((hash, local)) = clipboard::read_local_clipboard(cx) else {
-            self.last_clipboard_hash = None;
-            return;
-        };
-        if self.last_clipboard_hash == Some(hash) {
-            return;
-        }
+        let (hash, local) =
+            match clipboard::read_local_clipboard_if_changed(cx, self.last_clipboard_hash) {
+                ClipboardPoll::Empty => {
+                    self.last_clipboard_hash = None;
+                    return;
+                }
+                ClipboardPoll::Unchanged => return,
+                ClipboardPoll::Changed { hash, content } => (hash, content),
+            };
         self.last_clipboard_hash = Some(hash);
         match local {
             LocalClipboard::Data(data) => {

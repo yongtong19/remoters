@@ -2316,7 +2316,7 @@ impl Desktop {
             }
             changed = true;
         } else if seed_host_clipboard {
-            self.last_clipboard_hash = clipboard::read_local_clipboard(cx).map(|(hash, _)| hash);
+            self.last_clipboard_hash = clipboard::read_local_clipboard_hash(cx);
         }
 
         // Decouple chrome/account/discovery/clipboard housekeeping from 60-120 fps video
