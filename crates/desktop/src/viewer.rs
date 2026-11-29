@@ -81,6 +81,15 @@ impl FramePacingMode {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MicStatusError {
+    ViewOnly,
+    PermissionDenied,
+    NoDevice,
+    Rejected,
+    Unavailable(String),
+}
+
 pub enum Event {
     Ready(bool),
     Cursor(CursorUpdate),
@@ -88,6 +97,10 @@ pub enum Event {
     HostDisplays {
         displays: Vec<HostDisplayDescriptor>,
         active_id: String,
+    },
+    MicStatus {
+        enabled: bool,
+        error: Option<MicStatusError>,
     },
     Transfer {
         message: String,
@@ -103,6 +116,7 @@ enum Command {
     SetBitrate(Option<u16>),
     SetHostCursorEmbedded(bool),
     SwitchDisplay(String),
+    SetMicEnabled(bool),
     Clipboard(ClipboardData),
     SendFiles(Vec<(String, PathBuf)>),
 }
@@ -1201,6 +1215,10 @@ impl Connection {
     pub fn switch_display(&self, display_id: String) {
         let _ = self.sink.send(Command::SwitchDisplay(display_id));
     }
+
+    pub fn set_mic_enabled(&self, enabled: bool) {
+        let _ = self.sink.send(Command::SetMicEnabled(enabled));
+    }
 }
 
 struct ViewerDebugClearGuard;
@@ -1472,10 +1490,46 @@ async fn run(
     let mut stats_tick = tokio::time::interval(Duration::from_millis(250));
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_cursor: Option<CursorUpdate> = None;
+    let mut mic_capture: Option<crate::audio::MicCapture> = None;
+    let mut mic_generation: u64 = 0;
+    let (mic_init_tx, mut mic_init_rx) =
+        tokio::sync::mpsc::channel::<(u64, std::result::Result<crate::audio::MicCapture, MicStatusError>)>(4);
     let loop_result: Result<()> = loop {
         let can_recv_video = decode_queue.has_space();
         tokio::select! {
             biased;
+            mic_ready = mic_init_rx.recv() => {
+                if let Some((generation, outcome)) = mic_ready {
+                    match outcome {
+                        Ok(capture) => {
+                            if generation == mic_generation {
+                                mic_capture = Some(capture);
+                                let _ = events.send(Event::MicStatus {
+                                    enabled: true,
+                                    error: None,
+                                });
+                                wake.notify_one();
+                            } else {
+                                drop(capture);
+                                let aux = aux_tx.clone();
+                                tokio::spawn(async move {
+                                    let _ = aux.send_mic_state(false).await;
+                                });
+                            }
+                        }
+                        Err(error) => {
+                            if generation == mic_generation {
+                                mic_capture = None;
+                                let _ = events.send(Event::MicStatus {
+                                    enabled: false,
+                                    error: Some(error),
+                                });
+                                wake.notify_one();
+                            }
+                        }
+                    }
+                }
+            }
             command = commands.recv() => {
                 match command {
                     Some(Command::Input(input)) => {
@@ -1499,6 +1553,67 @@ async fn run(
                         tokio::spawn(async move {
                             let _ = aux.send_switch_display(display_id).await;
                         });
+                    }
+                    Some(Command::SetMicEnabled(enabled)) => {
+                        mic_generation = mic_generation.wrapping_add(1);
+                        let generation = mic_generation;
+                        if !enabled {
+                            drop(mic_capture.take());
+                            aux_tx.clear_mic_queue();
+                            let aux = aux_tx.clone();
+                            tokio::spawn(async move {
+                                let _ = aux.send_mic_state(false).await;
+                            });
+                            let _ = events.send(Event::MicStatus {
+                                enabled: false,
+                                error: None,
+                            });
+                            wake.notify_one();
+                        } else if !session.can_control() {
+                            drop(mic_capture.take());
+                            let _ = events.send(Event::MicStatus {
+                                enabled: false,
+                                error: Some(MicStatusError::ViewOnly),
+                            });
+                            wake.notify_one();
+                        } else {
+                            drop(mic_capture.take());
+                            let aux = aux_tx.clone();
+                            let tx = mic_init_tx.clone();
+                            tokio::spawn(async move {
+                                let send_aux = aux.clone();
+                                let sink: crate::audio::MicFrameSink = Arc::new(move |frame| {
+                                    let _ = send_aux.send_mic_audio(frame);
+                                });
+                                let started = tokio::task::spawn_blocking(move || {
+                                    crate::audio::MicCapture::start(sink)
+                                })
+                                .await;
+                                let outcome = match started {
+                                    Ok(Ok(capture)) => match aux.send_mic_state(true).await {
+                                        Ok(()) => Ok(capture),
+                                        Err(_) => {
+                                            drop(capture);
+                                            aux.clear_mic_queue();
+                                            Err(MicStatusError::Rejected)
+                                        }
+                                    },
+                                    Ok(Err(crate::audio::MicError::PermissionDenied)) => {
+                                        Err(MicStatusError::PermissionDenied)
+                                    }
+                                    Ok(Err(crate::audio::MicError::NoDevice)) => {
+                                        Err(MicStatusError::NoDevice)
+                                    }
+                                    Ok(Err(crate::audio::MicError::Unavailable(detail))) => {
+                                        Err(MicStatusError::Unavailable(detail))
+                                    }
+                                    Err(err) => Err(MicStatusError::Unavailable(format!(
+                                        "Microphone initialization failed: {err}"
+                                    ))),
+                                };
+                                let _ = tx.send((generation, outcome)).await;
+                            });
+                        }
                     }
                     Some(Command::Clipboard(data)) => {
                         let aux = aux_tx.clone();
@@ -1594,7 +1709,11 @@ async fn run(
                         wake.notify_one();
                     }
                     Some(SessionAuxiliary::Control(Control::SwitchDisplay { .. })) => {}
-                    Some(SessionAuxiliary::FileReceived(_) | SessionAuxiliary::HostCursorEmbedded(_)) => {}
+                    Some(
+                        SessionAuxiliary::FileReceived(_)
+                        | SessionAuxiliary::HostCursorEmbedded(_)
+                        | SessionAuxiliary::MicState(_),
+                    ) => {}
                     None => aux_open = false,
                 }
             }
@@ -1670,6 +1789,7 @@ async fn run(
             }
         }
     };
+    drop(mic_capture.take());
     decode_queue.close();
     if let Some(task) = audio_task {
         task.abort();

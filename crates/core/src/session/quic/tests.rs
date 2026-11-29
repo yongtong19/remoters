@@ -8,8 +8,8 @@ use socket2::Socket;
 use tokio::time::timeout;
 
 use super::{
-    aux::AUX_AUDIO,
-    aux_types::AudioSendQueue,
+    aux::{AUX_AUDIO, AUX_MIC_AUDIO, AUX_MIC_STATE},
+    aux_types::{AudioSendQueue, MicFrameQueue},
     protocol::{
         BITRATE_REQUEST, FecFeedbackReport, decode_bitrate_mbps, decode_fec_feedback,
         encode_bitrate_mbps, encode_fec_feedback, format_packet, parse_format,
@@ -247,6 +247,182 @@ async fn host_rejects_incoming_aux_audio_stream_from_viewer() -> Result<()> {
     assert_eq!(ack[0], 1);
 
     receiver.disconnect().await;
+    Ok(())
+}
+
+#[test]
+fn mic_frame_codec_validation_and_roundtrip() {
+    let mono = MicFrame::new(
+        7,
+        140,
+        MIC_SAMPLE_RATE,
+        MIC_CHANNELS,
+        vec![i16::MIN, -123, 0, 456, i16::MAX],
+    )
+    .unwrap();
+    let encoded = mono.encode().unwrap();
+    assert_eq!(encoded.len(), MIC_FRAME_HEADER_BYTES + 10);
+    assert_eq!(&encoded[0..4], &7u32.to_be_bytes());
+    assert_eq!(&encoded[4..8], &140u32.to_be_bytes());
+    assert_eq!(&encoded[8..12], &48_000u32.to_be_bytes());
+    assert_eq!(encoded[12], 1);
+    assert_eq!(encoded[13], 0);
+    assert_eq!(&encoded[14..16], &5u16.to_be_bytes());
+    let decoded = MicFrame::decode(&encoded).unwrap();
+    assert_eq!(decoded, mono);
+
+    let stereo = MicFrame::new(99, 1_980, 48_000, 2, vec![100, -100, 200, -200]).unwrap();
+    let decoded_stereo = MicFrame::decode(&stereo.encode().unwrap()).unwrap();
+    assert_eq!(decoded_stereo, stereo);
+
+    // Reject invalid params, truncated buffers, and trailing bytes.
+    assert!(MicFrame::new(0, 0, 7_999, 1, vec![1]).is_err());
+    assert!(MicFrame::new(0, 0, 48_000, 0, vec![1]).is_err());
+    assert!(MicFrame::new(0, 0, 48_000, 3, vec![1, 2, 3]).is_err());
+    assert!(MicFrame::new(0, 0, 48_000, 1, vec![]).is_err());
+    assert!(MicFrame::new(0, 0, 48_000, 2, vec![1, 2, 3]).is_err());
+    assert!(MicFrame::new(0, 0, 48_000, 1, vec![0; MAX_MIC_SAMPLES + 1]).is_err());
+    assert!(MicFrame::decode(&encoded[..MIC_FRAME_HEADER_BYTES - 1]).is_err());
+    assert!(MicFrame::decode(&encoded[..encoded.len() - 2]).is_err());
+    let mut with_extra = encoded.clone();
+    with_extra.push(0);
+    assert!(MicFrame::decode(&with_extra).is_err());
+}
+
+#[test]
+fn mic_jitter_queue_drops_oldest_and_tracks_drops() {
+    let mut jitter = MicJitterQueue::new(3);
+    for seq in 0..6u32 {
+        let frame = MicFrame::new(seq, seq * 20, MIC_SAMPLE_RATE, MIC_CHANNELS, vec![seq as i16])
+            .unwrap();
+        let dropped = jitter.push(frame).unwrap();
+        assert_eq!(dropped, usize::from(seq >= 3));
+    }
+    assert_eq!(jitter.len(), 3);
+    assert_eq!(jitter.dropped_frames(), 3);
+
+    let mut seqs = Vec::new();
+    while let Some(frame) = jitter.pop() {
+        seqs.push(frame.sequence);
+    }
+    assert_eq!(seqs, vec![3, 4, 5]);
+    assert!(jitter.is_empty());
+
+    let async_queue = MicFrameQueue::new(2);
+    for seq in 0..4u32 {
+        async_queue
+            .push(MicFrame::new(seq, seq * 20, MIC_SAMPLE_RATE, MIC_CHANNELS, vec![seq as i16]).unwrap())
+            .unwrap();
+    }
+    assert_eq!(async_queue.dropped_frames(), 2);
+    assert_eq!(async_queue.pop().unwrap().sequence, 2);
+    async_queue.clear();
+    assert!(async_queue.pop().is_none());
+    async_queue.close();
+    assert!(
+        async_queue
+            .push(MicFrame::new(10, 200, MIC_SAMPLE_RATE, MIC_CHANNELS, vec![1]).unwrap())
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn viewer_to_host_mic_audio_and_state_roundtrip() -> Result<()> {
+    let format = Format {
+        codec: Codec::H264,
+        width: 1920,
+        height: 1080,
+        frames_per_second: 60,
+        hdr: false,
+    };
+    let host = SessionHost::bind_dynamic("127.0.0.1:0".parse()?, false)?;
+    let address = host.address()?;
+    let ticket = Pairing::parse(&host.pairing_code())?;
+    let (mut host_session, viewer) = tokio::try_join!(
+        async {
+            let pending = host.accept_pending().await?;
+            pending.start(format).await
+        },
+        ViewerSession::connect(address, ticket)
+    )?;
+
+    let mut mic_rx = host_session
+        .take_mic_receiver()
+        .expect("interactive host should expose mic receiver");
+
+    viewer.send_mic_state(true).await?;
+    let state_on = timeout(Duration::from_secs(2), host_session.next_input()).await??;
+    assert!(matches!(state_on, Some(HostInput::MicState(true))));
+
+    let expected = MicFrame::new(
+        1,
+        20,
+        MIC_SAMPLE_RATE,
+        MIC_CHANNELS,
+        vec![120, -240, 360, -480],
+    )?;
+    viewer.send_mic_audio(expected.clone())?;
+
+    let received = timeout(Duration::from_secs(2), mic_rx.recv())
+        .await?
+        .expect("host should receive mic frame");
+    assert_eq!(received, expected);
+
+    viewer.send_mic_state(false).await?;
+    let state_off = timeout(Duration::from_secs(2), host_session.next_input()).await??;
+    assert!(matches!(state_off, Some(HostInput::MicState(false))));
+
+    viewer.disconnect().await;
+    // Host mic receiver terminates cleanly on viewer disconnect.
+    let closed = timeout(Duration::from_secs(2), mic_rx.recv()).await?;
+    assert!(closed.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn view_only_host_rejects_viewer_mic_audio_and_state() -> Result<()> {
+    let format = Format {
+        codec: Codec::H264,
+        width: 1920,
+        height: 1080,
+        frames_per_second: 60,
+        hdr: false,
+    };
+    let host = SessionHost::bind_dynamic("127.0.0.1:0".parse()?, true)?;
+    let address = host.address()?;
+    let ticket = Pairing::parse(&host.pairing_code())?;
+    let (mut host_session, viewer) = tokio::try_join!(
+        async {
+            let pending = host.accept_pending().await?;
+            pending.start(format).await
+        },
+        ViewerSession::connect(address, ticket)
+    )?;
+
+    assert!(!viewer.can_control());
+    assert!(host_session.take_mic_receiver().is_none());
+    let sample = MicFrame::new(0, 0, MIC_SAMPLE_RATE, MIC_CHANNELS, vec![10, -10])?;
+    assert!(viewer.send_mic_audio(sample.clone()).is_err());
+    assert!(viewer.send_mic_state(true).await.is_err());
+
+    // Even if a peer injects raw AUX_MIC_AUDIO or AUX_MIC_STATE directly over QUIC,
+    // the view-only host must reject both streams with NACK [1].
+    let (mut send_audio, mut recv_audio) = viewer.connection.open_bi().await?;
+    send_audio.write_all(&[AUX_MIC_AUDIO]).await?;
+    send_audio.write_all(&sample.encode()?).await?;
+    send_audio.finish()?;
+    let mut ack = [0u8; 1];
+    timeout(Duration::from_secs(2), recv_audio.read_exact(&mut ack)).await??;
+    assert_eq!(ack[0], 1);
+
+    let (mut send_state, mut recv_state) = viewer.connection.open_bi().await?;
+    send_state.write_all(&[AUX_MIC_STATE, 1]).await?;
+    send_state.finish()?;
+    let mut state_ack = [0u8; 1];
+    timeout(Duration::from_secs(2), recv_state.read_exact(&mut state_ack)).await??;
+    assert_eq!(state_ack[0], 1);
+
+    viewer.disconnect().await;
     Ok(())
 }
 

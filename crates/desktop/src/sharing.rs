@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::{
         Arc, Mutex as StdMutex,
@@ -34,7 +34,7 @@ use tokio::{
 use xcap::Monitor;
 
 use crate::{
-    audio::{AudioSink, HostAudioCapture},
+    audio::{AudioSink, HostAudioCapture, MicSink},
     codec::{self, ABR_POLL_INTERVAL, AbrController, AbrSignal, Encoder, PeerRttBaseline},
     metrics::HostStats,
     platform::{
@@ -515,7 +515,7 @@ impl Host {
                                             let peer_id = next_peer_id;
                                             next_peer_id += 1;
                                             if becomes_controller {
-                                                broadcast.controller_id = Some(peer_id);
+                                                broadcast.set_controller_id(Some(peer_id));
                                             }
                                             let format = broadcast.format;
                                             let supports_rfi = broadcast.supports_rfi();
@@ -678,6 +678,12 @@ impl Host {
                                                 HostInput::Control(Control::HostDisplays {
                                                     ..
                                                 }) => {}
+                                                HostInput::MicState(enabled) => {
+                                                    if allow_control {
+                                                        broadcast
+                                                            .set_peer_mic_enabled(peer_id, enabled);
+                                                    }
+                                                }
                                             }
                                         }
                                         PeerEvent::Recovery(peer_id, req) => {
@@ -808,8 +814,9 @@ impl Host {
                                         pending,
                                         peer_id,
                                         target,
-                                        worker_view_only.load(Ordering::Acquire),
+                                        worker_view_only.clone(),
                                         mode,
+                                        worker_control_mode.clone(),
                                         privacy_enabled,
                                         #[cfg(target_os = "linux")]
                                         &mut wayland_portal,
@@ -858,8 +865,9 @@ impl Host {
                                         &webrtc_candidates,
                                         peer_id,
                                         target,
-                                        worker_view_only.load(Ordering::Acquire),
+                                        worker_view_only.clone(),
                                         mode,
+                                        worker_control_mode.clone(),
                                         privacy_enabled,
                                         #[cfg(target_os = "linux")]
                                         &mut wayland_portal,
@@ -966,7 +974,7 @@ async fn handle_active_webrtc_offer(
             let peer_id = *next_peer_id;
             *next_peer_id += 1;
             if becomes_controller {
-                broadcast.controller_id = Some(peer_id);
+                broadcast.set_controller_id(Some(peer_id));
             }
             broadcast.add_peer(PeerAttached {
                 peer_id,
@@ -1371,6 +1379,44 @@ impl PeerTransportAbrState {
     }
 }
 
+struct MicAccessState {
+    host_view_only: Arc<AtomicBool>,
+    control_mode: Arc<AtomicU8>,
+    controller_id: AtomicU64,
+}
+
+impl MicAccessState {
+    fn new(
+        host_view_only: Arc<AtomicBool>,
+        control_mode: Arc<AtomicU8>,
+        controller_id: Option<u64>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            host_view_only,
+            control_mode,
+            controller_id: AtomicU64::new(controller_id.unwrap_or(0)),
+        })
+    }
+
+    fn set_controller_id(&self, controller_id: Option<u64>) {
+        self.controller_id
+            .store(controller_id.unwrap_or(0), Ordering::Release);
+    }
+
+    fn allows(&self, peer_id: u64, peer_can_control: bool) -> bool {
+        let mode = HostControlMode::from_u8(self.control_mode.load(Ordering::Acquire));
+        let raw_ctrl = self.controller_id.load(Ordering::Acquire);
+        let controller_id = (raw_ctrl != 0).then_some(raw_ctrl);
+        allows_peer_input(
+            self.host_view_only.load(Ordering::Acquire),
+            mode,
+            controller_id,
+            peer_id,
+            peer_can_control,
+        )
+    }
+}
+
 struct PeerHandle {
     addr: SocketAddr,
     can_control: bool,
@@ -1378,6 +1424,7 @@ struct PeerHandle {
     video_tx: mpsc::Sender<AccessUnit>,
     video_task: TokioJoinHandle<()>,
     input_task: TokioJoinHandle<()>,
+    mic_task: Option<TokioJoinHandle<()>>,
     transport_stats: Option<watch::Receiver<Option<PeerTransportSnapshot>>>,
     transport_abr: PeerTransportAbrState,
     transport_drops: Arc<AtomicU64>,
@@ -1393,6 +1440,9 @@ impl Drop for PeerHandle {
     fn drop(&mut self) {
         self.video_task.abort();
         self.input_task.abort();
+        if let Some(mic_task) = &self.mic_task {
+            mic_task.abort();
+        }
     }
 }
 
@@ -1419,6 +1469,9 @@ struct ActiveBroadcast {
     #[cfg(target_os = "macos")]
     _display_awake: Option<crate::platform::macos_power::ActiveDisplayAwakeGuard>,
     aux_peers: Arc<StdMutex<Vec<PeerAux>>>,
+    mic_sink: Arc<StdMutex<Option<MicSink>>>,
+    mic_peers: HashSet<u64>,
+    mic_access: Arc<MicAccessState>,
     peer_events_tx: mpsc::Sender<PeerEvent>,
     peer_events_rx: mpsc::Receiver<PeerEvent>,
     peer_order: Vec<u64>,
@@ -1434,6 +1487,31 @@ struct ActiveBroadcast {
 }
 
 impl ActiveBroadcast {
+    fn set_controller_id(&mut self, controller_id: Option<u64>) {
+        self.controller_id = controller_id;
+        self.mic_access.set_controller_id(controller_id);
+    }
+
+    fn set_peer_mic_enabled(&mut self, peer_id: u64, enabled: bool) {
+        if enabled {
+            self.mic_peers.insert(peer_id);
+            let mut guard = self
+                .mic_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.is_none() {
+                *guard = Some(MicSink::new());
+            }
+        } else {
+            self.mic_peers.remove(&peer_id);
+            if self.mic_peers.is_empty() {
+                *self
+                    .mic_sink
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+            }
+        }
+    }
     fn apply_target_bitrate(&self, next_bps: u32) {
         if let Some(media) = self.media.as_ref() {
             media.encoder.bitrate_control().set_bps(Some(next_bps));
@@ -1725,13 +1803,29 @@ impl ActiveBroadcast {
         let input_tx = self.peer_events_tx.clone();
         let transport_drops = Arc::new(AtomicU64::new(0));
         let video_drops = transport_drops.clone();
-        let (aux, transport_stats, transport_abr, video_task, input_task) = match session {
+        let (aux, transport_stats, transport_abr, video_task, input_task, mic_task) = match session {
             PeerSession::Quic(session) => {
                 let aux = PeerAux::Quic(session.aux_sender());
                 if let Some(update) = self.media().cursor_watcher.latest_cursor() {
                     aux.send_cursor(update);
                 }
                 let (mut video, mut inputs) = session.split();
+                let mic_task = inputs.take_mic_receiver().map(|mut mic_rx| {
+                    let mic_sink = self.mic_sink.clone();
+                    let mic_access = self.mic_access.clone();
+                    tokio::spawn(async move {
+                        while let Some(frame) = mic_rx.recv().await {
+                            if !mic_access.allows(peer_id, can_control) {
+                                continue;
+                            }
+                            let mut guard = mic_sink
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            let sink = guard.get_or_insert_with(MicSink::new);
+                            sink.push_frame(&frame);
+                        }
+                    })
+                });
                 let mut bitrate_rx = self.pacer_bitrate_tx.subscribe();
                 let mut format_rx = self.format_tx.subscribe();
                 let initial_pacer_bps = *bitrate_rx.borrow_and_update();
@@ -1823,7 +1917,7 @@ impl ActiveBroadcast {
                     };
                     let _ = input_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
                 });
-                (aux, Some(stats_rx), transport_abr, video_task, input_task)
+                (aux, Some(stats_rx), transport_abr, video_task, input_task, mic_task)
             }
             PeerSession::WebRtc(session) => {
                 let aux = PeerAux::WebRtc(session.aux_sender());
@@ -1868,6 +1962,7 @@ impl ActiveBroadcast {
                     PeerTransportAbrState::default(),
                     video_task,
                     input_task,
+                    None,
                 )
             }
         };
@@ -1882,6 +1977,7 @@ impl ActiveBroadcast {
                 video_tx,
                 video_task,
                 input_task,
+                mic_task,
                 transport_stats,
                 transport_abr,
                 transport_drops,
@@ -2142,11 +2238,18 @@ impl ActiveBroadcast {
         let removed = self.peers.remove(&peer_id)?;
         self.peer_order.retain(|&id| id != peer_id);
         let was_controller = if self.controller_id == Some(peer_id) {
-            self.controller_id = None;
+            self.set_controller_id(None);
             true
         } else {
             false
         };
+        self.mic_peers.remove(&peer_id);
+        if self.mic_peers.is_empty() {
+            *self
+                .mic_sink
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        }
         self.sync_aux_peers();
         crate::debug::record_event(
             "peer_leave",
@@ -2302,6 +2405,11 @@ async fn teardown_broadcast(
     drop(broadcast.privacy_screen.take());
     broadcast.peers.clear();
     broadcast.peer_order.clear();
+    broadcast.mic_peers.clear();
+    *broadcast
+        .mic_sink
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     drop(broadcast.media.take());
     #[cfg(target_os = "linux")]
     if had_virtual_display && crate::platform::wayland_portal::is_wayland_session() {
@@ -2621,9 +2729,11 @@ fn finalize_broadcast(
     can_control: bool,
     becomes_controller: bool,
     session: PeerSession,
-    view_only: bool,
+    view_only_state: Arc<AtomicBool>,
+    control_mode_state: Arc<AtomicU8>,
     privacy_screen: bool,
 ) -> Result<ActiveBroadcast> {
+    let view_only = view_only_state.load(Ordering::Acquire);
     let PreparedBroadcastMedia {
         format,
         stream_pref,
@@ -2697,6 +2807,8 @@ fn finalize_broadcast(
         abr.floor_bps(),
         initial_bitrate_mbps,
     );
+    let controller_id = becomes_controller.then_some(peer_id);
+    let mic_access = MicAccessState::new(view_only_state, control_mode_state, controller_id);
     let mut broadcast = ActiveBroadcast {
         format,
         view_only,
@@ -2718,11 +2830,14 @@ fn finalize_broadcast(
         #[cfg(target_os = "macos")]
         _display_awake: crate::platform::macos_power::ActiveDisplayAwakeGuard::acquire(),
         aux_peers,
+        mic_sink: Arc::new(StdMutex::new(None)),
+        mic_peers: HashSet::new(),
+        mic_access,
         peer_events_tx,
         peer_events_rx,
         peer_order: Vec::new(),
         peers: HashMap::new(),
-        controller_id: becomes_controller.then_some(peer_id),
+        controller_id,
         abr,
         abr_tick,
         pacer_bitrate_tx,
@@ -2740,17 +2855,20 @@ fn finalize_broadcast(
     Ok(broadcast)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_first_broadcast(
     pending: PendingHostSession,
     peer_id: u64,
     target: HostDisplayTarget,
-    view_only: bool,
+    view_only_state: Arc<AtomicBool>,
     control_mode: HostControlMode,
+    control_mode_state: Arc<AtomicU8>,
     privacy_screen: bool,
     #[cfg(target_os = "linux")] wayland_portal: &mut Option<
         Arc<crate::platform::wayland_portal::WaylandPortalSession>,
     >,
 ) -> Result<ActiveBroadcast> {
+    let view_only = view_only_state.load(Ordering::Acquire);
     #[cfg(target_os = "macos")]
     crate::platform::macos_power::wake_display_once();
     let pref = pending.stream_preference();
@@ -2789,7 +2907,8 @@ async fn start_first_broadcast(
         can_control,
         becomes_controller,
         PeerSession::Quic(session),
-        view_only,
+        view_only_state,
+        control_mode_state,
         privacy_screen,
     )
 }
@@ -2801,13 +2920,15 @@ async fn start_first_webrtc_broadcast(
     candidates: &[Ipv4Addr],
     peer_id: u64,
     target: HostDisplayTarget,
-    view_only: bool,
+    view_only_state: Arc<AtomicBool>,
     control_mode: HostControlMode,
+    control_mode_state: Arc<AtomicU8>,
     privacy_screen: bool,
     #[cfg(target_os = "linux")] wayland_portal: &mut Option<
         Arc<crate::platform::wayland_portal::WaylandPortalSession>,
     >,
 ) -> Result<(String, Format, bool, ActiveBroadcast)> {
+    let view_only = view_only_state.load(Ordering::Acquire);
     #[cfg(target_os = "macos")]
     crate::platform::macos_power::wake_display_once();
     let pref = pending.stream_preference();
@@ -2841,7 +2962,8 @@ async fn start_first_webrtc_broadcast(
         can_control,
         becomes_controller,
         PeerSession::WebRtc(session),
-        view_only,
+        view_only_state,
+        control_mode_state,
         privacy_screen,
     )?;
     Ok((answer_sdp, format, can_control, broadcast))
@@ -3903,5 +4025,37 @@ mod tests {
             plan_display_switch(&displays, "1", ""),
             DisplaySwitchPlan::NotFound
         );
+    }
+
+    #[test]
+    fn mic_access_state_enforces_view_only_and_single_controller() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicU8, Ordering},
+        };
+
+        let host_view_only = Arc::new(AtomicBool::new(false));
+        let mode = Arc::new(AtomicU8::new(HostControlMode::Collaborative as u8));
+        let collab =
+            super::MicAccessState::new(host_view_only.clone(), mode.clone(), Some(1));
+        assert!(collab.allows(1, true));
+        assert!(collab.allows(2, true));
+        assert!(!collab.allows(2, false));
+
+        // Switching to SingleController immediately blocks non-controller peers.
+        mode.store(HostControlMode::SingleController as u8, Ordering::Release);
+        assert!(collab.allows(1, true));
+        assert!(!collab.allows(2, true));
+
+        // Removing the controller blocks everyone until a new controller is assigned.
+        collab.set_controller_id(None);
+        assert!(!collab.allows(1, true));
+        collab.set_controller_id(Some(2));
+        assert!(collab.allows(2, true));
+        assert!(!collab.allows(1, true));
+
+        // Live host view_only downgrade always rejects mic regardless of peer flag or controller ID.
+        host_view_only.store(true, Ordering::Release);
+        assert!(!collab.allows(2, true));
     }
 }

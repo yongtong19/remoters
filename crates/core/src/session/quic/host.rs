@@ -25,7 +25,8 @@ use tokio::{
 use super::{
     aux::{AuxSender, accept_aux_loop, audio_send_loop, cursor_send_loop, recv_optional_aux},
     aux_types::{
-        AudioFrame, AudioSendQueue, ClipboardData, CursorUpdate, ReceivedFile, SessionAuxiliary,
+        AudioFrame, AudioSendQueue, ClipboardData, CursorUpdate, HOST_MIC_QUEUE_CAPACITY,
+        MicFrameQueue, MicFrameReceiver, ReceivedFile, SessionAuxiliary,
     },
     conn::{
         QuicConnection, QuicEndpoint, QuicRecvStream, QuicSendDatagramError, QuicSendStream,
@@ -599,6 +600,8 @@ impl PendingHostSession {
         let (aux_tx, aux_rx) = mpsc::channel(64);
         let (cursor_tx, cursor_rx) = watch::channel(None);
         let audio_queue = AudioSendQueue::new();
+        let mic_queue =
+            (!effective_view_only).then(|| MicFrameQueue::new(HOST_MIC_QUEUE_CAPACITY));
         let worker = tokio::spawn(read_input(
             self.connection.clone(),
             control,
@@ -614,6 +617,7 @@ impl PendingHostSession {
             receive_dir,
             aux_tx,
             None,
+            mic_queue.clone(),
         ));
         let cursor_worker = tokio::spawn(cursor_send_loop(self.connection.clone(), cursor_rx));
         let audio_worker = tokio::spawn(audio_send_loop(
@@ -648,6 +652,7 @@ impl PendingHostSession {
                 input,
                 feedback,
                 aux: Some(aux_rx),
+                mic: mic_queue.map(MicFrameReceiver::new),
             },
         })
     }
@@ -675,6 +680,7 @@ pub enum HostInput {
     FileReceived(ReceivedFile),
     HostCursorEmbedded(bool),
     Control(crate::Control),
+    MicState(bool),
 }
 
 enum ControlInput {
@@ -806,6 +812,7 @@ impl HostVideoSender {
             connection: self.connection.clone(),
             cursor: Some(self.cursor.clone()),
             audio: Some(self.audio.clone()),
+            mic: None,
         }
     }
 
@@ -1252,9 +1259,14 @@ pub struct HostInputReceiver {
     input: mpsc::Receiver<ControlInput>,
     feedback: mpsc::Receiver<()>,
     aux: Option<mpsc::Receiver<SessionAuxiliary>>,
+    mic: Option<MicFrameReceiver>,
 }
 
 impl HostInputReceiver {
+    pub fn take_mic_receiver(&mut self) -> Option<MicFrameReceiver> {
+        self.mic.take()
+    }
+
     pub async fn next_input(&mut self) -> Result<Option<HostInput>> {
         loop {
             tokio::select! {
@@ -1274,6 +1286,9 @@ impl HostInputReceiver {
                             }
                             SessionAuxiliary::Control(control) => {
                                 return Ok(Some(HostInput::Control(control)));
+                            }
+                            SessionAuxiliary::MicState(enabled) => {
+                                return Ok(Some(HostInput::MicState(enabled)));
                             }
                             SessionAuxiliary::Cursor(_) => continue,
                         }
@@ -1322,6 +1337,10 @@ impl HostSession {
 
     pub fn send_audio(&self, frame: AudioFrame) -> Result<()> {
         self.video.send_audio(frame)
+    }
+
+    pub fn take_mic_receiver(&mut self) -> Option<MicFrameReceiver> {
+        self.inputs.take_mic_receiver()
     }
 
     pub fn peer_address(&self) -> SocketAddr {

@@ -10,6 +10,8 @@ use tokio::sync::Notify;
 pub(super) const MAX_RELATIVE_PATH_BYTES: usize = 1024;
 pub(super) const HOST_AUDIO_QUEUE_CAPACITY: usize = 4;
 pub(super) const VIEWER_AUDIO_CHANNEL_CAPACITY: usize = 8;
+pub(super) const VIEWER_MIC_QUEUE_CAPACITY: usize = 4;
+pub(super) const HOST_MIC_QUEUE_CAPACITY: usize = 6;
 
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -18,6 +20,10 @@ pub const MAX_CURSOR_DIMENSION: u16 = 128;
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
 pub const AUDIO_CHANNELS: u8 = 2;
 pub const MAX_AUDIO_SAMPLES: usize = 9_600;
+pub const MIC_SAMPLE_RATE: u32 = AUDIO_SAMPLE_RATE;
+pub const MIC_CHANNELS: u8 = 1;
+pub const MAX_MIC_SAMPLES: usize = MAX_AUDIO_SAMPLES;
+pub const MIC_FRAME_HEADER_BYTES: usize = 16;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
@@ -367,6 +373,263 @@ impl Drop for AudioQueueGuard {
 
 use crate::protocol::Control;
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MicFrame {
+    pub sequence: u32,
+    pub timestamp_ms: u32,
+    pub sample_rate: u32,
+    pub channels: u8,
+    pub pcm: Vec<i16>,
+}
+
+impl MicFrame {
+    pub fn new(
+        sequence: u32,
+        timestamp_ms: u32,
+        sample_rate: u32,
+        channels: u8,
+        pcm: Vec<i16>,
+    ) -> Result<Self> {
+        let frame = Self {
+            sequence,
+            timestamp_ms,
+            sample_rate,
+            channels,
+            pcm,
+        };
+        frame.validate()?;
+        Ok(frame)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        validate_audio_params(self.sample_rate, self.channels, self.pcm.len())
+    }
+
+    pub fn encode(&self) -> Result<Vec<u8>> {
+        self.validate()?;
+        let sample_count = u16::try_from(self.pcm.len())
+            .context("Mic frame sample count exceeds wire limit.")?;
+        let mut out = Vec::with_capacity(MIC_FRAME_HEADER_BYTES + self.pcm.len() * 2);
+        out.extend_from_slice(&self.sequence.to_be_bytes());
+        out.extend_from_slice(&self.timestamp_ms.to_be_bytes());
+        out.extend_from_slice(&self.sample_rate.to_be_bytes());
+        out.push(self.channels);
+        out.push(0);
+        out.extend_from_slice(&sample_count.to_be_bytes());
+        for &sample in &self.pcm {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        Ok(out)
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        ensure!(
+            bytes.len() >= MIC_FRAME_HEADER_BYTES,
+            "Mic frame header is truncated."
+        );
+        let sequence = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let timestamp_ms = u32::from_be_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        let sample_rate = u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        let channels = bytes[12];
+        let _flags = bytes[13];
+        let sample_count = usize::from(u16::from_be_bytes([bytes[14], bytes[15]]));
+        validate_audio_params(sample_rate, channels, sample_count)?;
+        let expected_len = MIC_FRAME_HEADER_BYTES + sample_count * 2;
+        ensure!(
+            bytes.len() == expected_len,
+            "Mic frame length ({}) does not match expected ({expected_len}).",
+            bytes.len()
+        );
+        let pcm = bytes[MIC_FRAME_HEADER_BYTES..]
+            .chunks_exact(2)
+            .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        Ok(Self {
+            sequence,
+            timestamp_ms,
+            sample_rate,
+            channels,
+            pcm,
+        })
+    }
+}
+
+/// Bounded drop-oldest jitter queue for reverse microphone frames.
+/// Never blocks callers and always retains the newest frames so mic audio
+/// cannot build unbounded latency or stall video/input paths.
+pub struct MicJitterQueue {
+    frames: VecDeque<MicFrame>,
+    capacity: usize,
+    dropped_frames: u64,
+}
+
+impl MicJitterQueue {
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            frames: VecDeque::with_capacity(capacity),
+            capacity,
+            dropped_frames: 0,
+        }
+    }
+
+    pub fn push(&mut self, frame: MicFrame) -> Result<usize> {
+        frame.validate()?;
+        let mut dropped = 0usize;
+        while self.frames.len() >= self.capacity {
+            if self.frames.pop_front().is_some() {
+                dropped += 1;
+                self.dropped_frames = self.dropped_frames.saturating_add(1);
+            }
+        }
+        self.frames.push_back(frame);
+        Ok(dropped)
+    }
+
+    pub fn pop(&mut self) -> Option<MicFrame> {
+        self.frames.pop_front()
+    }
+
+    pub fn clear(&mut self) {
+        self.frames.clear();
+    }
+
+    pub fn len(&self) -> usize {
+        self.frames.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.frames.is_empty()
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames
+    }
+}
+
+struct MicFrameQueueState {
+    jitter: MicJitterQueue,
+    closed: bool,
+}
+
+pub(super) struct MicFrameQueue {
+    state: std::sync::Mutex<MicFrameQueueState>,
+    pub(super) notify: Notify,
+}
+
+impl MicFrameQueue {
+    pub(super) fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(MicFrameQueueState {
+                jitter: MicJitterQueue::new(capacity),
+                closed: false,
+            }),
+            notify: Notify::new(),
+        })
+    }
+
+    pub(super) fn push(&self, frame: MicFrame) -> Result<usize> {
+        frame.validate()?;
+        let dropped = {
+            let mut state = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.closed {
+                bail!("Microphone audio channel closed.");
+            }
+            state.jitter.push(frame)?
+        };
+        self.notify.notify_one();
+        Ok(dropped)
+    }
+
+    pub(super) fn pop(&self) -> Option<MicFrame> {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.jitter.pop()
+    }
+
+    pub(super) fn clear(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.jitter.clear();
+    }
+
+    pub(super) fn close(&self) {
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        state.jitter.clear();
+        drop(state);
+        self.notify.notify_waiters();
+    }
+
+    pub(super) fn is_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .closed
+    }
+
+    pub(super) fn dropped_frames(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .jitter
+            .dropped_frames()
+    }
+}
+
+pub(super) struct MicQueueGuard(pub(super) Arc<MicFrameQueue>);
+
+impl Drop for MicQueueGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+pub struct MicFrameReceiver {
+    queue: Arc<MicFrameQueue>,
+}
+
+impl MicFrameReceiver {
+    pub(super) fn new(queue: Arc<MicFrameQueue>) -> Self {
+        Self { queue }
+    }
+
+    pub async fn recv(&mut self) -> Option<MicFrame> {
+        loop {
+            let notified = self.queue.notify.notified();
+            if let Some(frame) = self.queue.pop() {
+                return Some(frame);
+            }
+            if self.queue.is_closed() {
+                return None;
+            }
+            notified.await;
+        }
+    }
+
+    pub fn try_recv(&mut self) -> Option<MicFrame> {
+        self.queue.pop()
+    }
+
+    pub fn clear(&self) {
+        self.queue.clear();
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.queue.dropped_frames()
+    }
+}
+
 #[derive(Debug)]
 pub enum SessionAuxiliary {
     Clipboard(ClipboardData),
@@ -374,6 +637,7 @@ pub enum SessionAuxiliary {
     Cursor(CursorUpdate),
     HostCursorEmbedded(bool),
     Control(Control),
+    MicState(bool),
 }
 
 pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {

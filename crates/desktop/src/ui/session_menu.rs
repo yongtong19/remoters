@@ -10,6 +10,7 @@ use super::{
     session_overlays::{quality_inset, stats_inset},
     theme::{
         CONTROL_MARGIN, PILL_DOCKED_W, PILL_H, PILL_W, SessionHudPalette, brand_dual_screen_icon,
+        mic_icon, mic_off_icon,
     },
     widgets::quality_summary_label,
 };
@@ -112,6 +113,7 @@ impl Desktop {
         let dragging_moved = viewer.menu_drag.is_some_and(|drag| drag.moved);
         let tucked = !open
             && !viewer.pill_hovered
+            && !viewer.mic_enabled
             && viewer.menu_drag.is_none()
             && (viewer.pill_dimmed
                 || viewer.pill_active_at.elapsed() >= std::time::Duration::from_millis(2500));
@@ -158,18 +160,16 @@ impl Desktop {
                 )
         };
 
+        let show_pill_mic = ready && !tucked && !dragging_moved;
+        let mic_active = viewer.mic_enabled;
+        let mic_allowed = viewer.can_control;
+
         let toggle = div()
             .id("session-menu-toggle")
             .occlude()
             .cursor_pointer()
             .flex()
             .items_center()
-            .when(!tucked && !dragging_moved && layout.align_right, |el| {
-                el.pr(px(CONTROL_MARGIN)).justify_end()
-            })
-            .when(!tucked && !dragging_moved && !layout.align_right, |el| {
-                el.pl(px(CONTROL_MARGIN)).justify_start()
-            })
             .on_hover(cx.listener(|desktop, is_hovered, _, cx| {
                 if let Some(viewer) = desktop.active_viewer_mut() {
                     viewer.pill_hovered = *is_hovered;
@@ -199,6 +199,87 @@ impl Desktop {
             )
             .child(pill_button);
 
+        let pill_bar = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .when(!tucked && !dragging_moved && layout.align_right, |el| {
+                el.pr(px(CONTROL_MARGIN)).justify_end()
+            })
+            .when(!tucked && !dragging_moved && !layout.align_right, |el| {
+                el.pl(px(CONTROL_MARGIN)).flex_row_reverse().justify_end()
+            })
+            .when(show_pill_mic, |bar| {
+                let mic_btn = div()
+                    .id("session-pill-mic-toggle")
+                    .occlude()
+                    .relative()
+                    .w(px(PILL_W))
+                    .h(px(PILL_H))
+                    .rounded_full()
+                    .border_1()
+                    .shadow_md()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(mic_allowed, |el| el.cursor_pointer())
+                    .when(!mic_allowed, |el| el.cursor_default().opacity(0.45))
+                    .bg(rgba(if mic_active {
+                        hud.pill_hover
+                    } else {
+                        hud.pill_bg
+                    }))
+                    .border_color(if mic_active {
+                        rgb(hud.online).into()
+                    } else {
+                        rgba(hud.border)
+                    })
+                    .when(mic_allowed, |el| {
+                        el.hover(move |style| style.bg(rgba(hud.pill_hover)))
+                    })
+                    .on_hover(cx.listener(|desktop, is_hovered, _, cx| {
+                        if let Some(viewer) = desktop.active_viewer_mut() {
+                            viewer.pill_hovered = *is_hovered;
+                            viewer.pill_active_at = Instant::now();
+                            viewer.pill_dimmed = false;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|desktop, _, window, cx| {
+                        desktop.toggle_active_mic(window, cx);
+                        cx.stop_propagation();
+                    }))
+                    .child(
+                        (if mic_active {
+                            mic_icon()
+                        } else {
+                            mic_off_icon()
+                        })
+                        .size(px(14.))
+                        .text_color(if mic_active {
+                            rgb(hud.online)
+                        } else {
+                            rgb(hud.ink)
+                        }),
+                    )
+                    .when(mic_active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(3.))
+                                .right(px(3.))
+                                .size(px(6.))
+                                .rounded_full()
+                                .bg(rgb(hud.online)),
+                        )
+                    });
+                bar.child(mic_btn)
+            })
+            .child(toggle);
+
         let container = div()
             .absolute()
             .cursor(CursorStyle::Arrow)
@@ -223,7 +304,7 @@ impl Desktop {
             });
 
         if !open {
-            return container.child(toggle);
+            return container.child(pill_bar);
         }
 
         let shortcut = if cfg!(target_os = "macos") {
@@ -487,10 +568,10 @@ impl Desktop {
                 menu.child(
                     menu_row_with_icon(
                         "session-display-toggle",
-                        brand_dual_screen_icon()
-                            .size(px(13.))
-                            .text_color(rgb(hud.ink)),
+                        brand_dual_screen_icon(),
                         t.switch_display,
+                        hud.ink,
+                        false,
                         false,
                         div()
                             .flex()
@@ -830,6 +911,61 @@ impl Desktop {
                         cx.notify();
                     })),
                 )
+                .child({
+                    let trailing = if !mic_allowed {
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgba(hud.subtle))
+                            .child(t.view_only)
+                    } else if mic_active {
+                        div()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(rgba(hud.badge_active_bg))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(div().size(px(6.)).rounded_full().bg(rgb(hud.online)))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(hud.online))
+                                    .child(t.mic_live),
+                            )
+                    } else {
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgba(hud.subtle))
+                            .child(t.mic_off)
+                    };
+                    menu_row_with_icon(
+                        "session-mic-toggle",
+                        if mic_active {
+                            mic_icon()
+                        } else {
+                            mic_off_icon()
+                        },
+                        if mic_active {
+                            t.mic_mute
+                        } else {
+                            t.mic_unmute
+                        },
+                        if mic_active {
+                            hud.online
+                        } else {
+                            hud.ink
+                        },
+                        false,
+                        !mic_allowed,
+                        trailing,
+                        hud,
+                    )
+                    .on_click(cx.listener(|desktop, _, window, cx| {
+                        desktop.toggle_active_mic(window, cx);
+                    }))
+                })
             })
             .when(ready, |menu| {
                 menu.child(menu_divider(hud)).child(
@@ -925,7 +1061,7 @@ impl Desktop {
                 }
                 cx.notify();
             }))
-            .child(toggle)
+            .child(pill_bar)
             .child(menu)
     }
 }
@@ -982,23 +1118,28 @@ fn menu_row(
     let tint = if destructive { hud.danger } else { hud.ink };
     menu_row_with_icon(
         id,
-        Icon::new(icon).size(px(13.)).text_color(rgb(tint)),
+        Icon::new(icon),
         label,
+        tint,
         destructive,
+        false,
         trailing,
         hud,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn menu_row_with_icon(
     id: &'static str,
-    icon: impl IntoElement,
+    icon: Icon,
     label: &str,
+    icon_tint: u32,
     destructive: bool,
+    disabled: bool,
     trailing: impl IntoElement,
     hud: SessionHudPalette,
 ) -> gpui::Stateful<Div> {
-    let tint = if destructive { hud.danger } else { hud.ink };
+    let label_tint = if destructive { hud.danger } else { hud.ink };
     let hover_bg = if destructive {
         hud.danger_hover
     } else {
@@ -1009,8 +1150,11 @@ fn menu_row_with_icon(
         .h(px(28.))
         .px(px(8.))
         .rounded(px(6.))
-        .cursor_pointer()
-        .hover(move |style| style.bg(rgba(hover_bg)))
+        .when(!disabled, |el| {
+            el.cursor_pointer()
+                .hover(move |style| style.bg(rgba(hover_bg)))
+        })
+        .when(disabled, |el| el.cursor_default().opacity(0.45))
         .flex()
         .items_center()
         .justify_between()
@@ -1020,12 +1164,12 @@ fn menu_row_with_icon(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(icon)
+                .child(icon.size(px(13.)).text_color(rgb(icon_tint)))
                 .child(
                     div()
                         .text_size(px(12.))
                         .font_weight(FontWeight::NORMAL)
-                        .text_color(rgb(tint))
+                        .text_color(rgb(label_tint))
                         .child(label.to_string()),
                 ),
         )

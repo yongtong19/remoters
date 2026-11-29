@@ -5,6 +5,7 @@
 #include <mmdeviceapi.h>
 #include <mmreg.h>
 #include <objbase.h>
+#include <propsys.h>
 
 #include <algorithm>
 #include <atomic>
@@ -22,12 +23,23 @@ namespace {
 
 constexpr uint32_t kTargetSampleRate = 48000;
 constexpr uint16_t kTargetChannels = 2;
+constexpr uint16_t kMicChannels = 1;
 constexpr size_t kChunkFrames = 960;
 constexpr size_t kChunkSamples = kChunkFrames * kTargetChannels;
+constexpr size_t kMicChunkSamples = kChunkFrames * kMicChannels;
 constexpr size_t kSilentTailChunks = 5;
 constexpr size_t kRingCapacity = 24000; // 250 ms at 48 kHz stereo
 constexpr size_t kTargetDriftSamples = 3840; // 40 ms
 constexpr size_t kMaxDriftSamples = 9600;    // 100 ms
+
+constexpr int32_t kMicOk = 0;
+constexpr int32_t kMicErrFailed = -1;
+constexpr int32_t kMicErrPermissionDenied = -2;
+constexpr int32_t kMicErrNoDevice = -3;
+
+const PROPERTYKEY kPkeyDeviceFriendlyName = {
+    {0xa45c254e, 0xdf1c, 0x4efd, {0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0}},
+    14};
 
 #ifndef AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
 #define AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM 0x80000000
@@ -71,12 +83,19 @@ private:
 
 struct CoInitGuard {
     bool initialized = false;
+    bool should_uninit = false;
     CoInitGuard() {
         const HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-        initialized = SUCCEEDED(hr);
+        if (SUCCEEDED(hr)) {
+            initialized = true;
+            should_uninit = true;
+        } else if (hr == RPC_E_CHANGED_MODE) {
+            initialized = true;
+            should_uninit = false;
+        }
     }
     ~CoInitGuard() {
-        if (initialized) {
+        if (should_uninit) {
             CoUninitialize();
         }
     }
@@ -469,6 +488,7 @@ struct PlayerState {
     int16_t ring[kRingCapacity]{};
     size_t head = 0;
     size_t count = 0;
+    std::wstring target_device_id;
     std::atomic<bool> stop{false};
     std::thread worker;
 
@@ -617,10 +637,19 @@ void player_thread_main(PlayerState *state) {
         }
 
         ComPtr<IMMDevice> device;
-        hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.put());
-        if (FAILED(hr)) {
-            sleep_interruptible(state->stop, 1000);
-            continue;
+        bool using_pinned_device = false;
+        if (!state->target_device_id.empty()) {
+            hr = enumerator->GetDevice(state->target_device_id.c_str(), device.put());
+            if (SUCCEEDED(hr) && device) {
+                using_pinned_device = true;
+            }
+        }
+        if (!device) {
+            hr = enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.put());
+            if (FAILED(hr)) {
+                sleep_interruptible(state->stop, 1000);
+                continue;
+            }
         }
         std::wstring active_device_id;
         get_device_id(device.get(), active_device_id);
@@ -706,7 +735,7 @@ void player_thread_main(PlayerState *state) {
         ULONGLONG last_default_check = GetTickCount64();
         while (!state->stop.load(std::memory_order_acquire)) {
             const ULONGLONG now = GetTickCount64();
-            if (now - last_default_check >= 500) {
+            if (!using_pinned_device && now - last_default_check >= 500) {
                 last_default_check = now;
                 if (default_render_device_changed(enumerator.get(), active_device_id)) {
                     device_switched = true;
@@ -758,9 +787,498 @@ void player_thread_main(PlayerState *state) {
     }
 }
 
+std::string wide_to_utf8(const wchar_t *wide) {
+    if (!wide || wide[0] == L'\0') {
+        return {};
+    }
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) {
+        return {};
+    }
+    std::string out(static_cast<size_t>(needed - 1), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, wide, -1, out.data(), needed, nullptr, nullptr);
+    return out;
+}
+
+std::wstring utf8_to_wide(const char *utf8) {
+    if (!utf8 || utf8[0] == '\0') {
+        return {};
+    }
+    const int needed = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, nullptr, 0);
+    if (needed <= 1) {
+        return {};
+    }
+    std::wstring out(static_cast<size_t>(needed - 1), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, utf8, -1, out.data(), needed);
+    return out;
+}
+
+WAVEFORMATEX make_mic_target_format() {
+    WAVEFORMATEX wf{};
+    wf.wFormatTag = WAVE_FORMAT_PCM;
+    wf.nChannels = kMicChannels;
+    wf.nSamplesPerSec = kTargetSampleRate;
+    wf.wBitsPerSample = 16;
+    wf.nBlockAlign = static_cast<WORD>(kMicChannels * sizeof(int16_t));
+    wf.nAvgBytesPerSec = kTargetSampleRate * wf.nBlockAlign;
+    wf.cbSize = 0;
+    return wf;
+}
+
+inline float read_mono_frame(const uint8_t *data, const FormatInfo &fmt, size_t frame) {
+    if (fmt.channels <= 1) {
+        return read_frame_channel(data, fmt, frame, 0);
+    }
+    float sum = 0.0f;
+    for (uint16_t ch = 0; ch < fmt.channels; ++ch) {
+        sum += read_frame_channel(data, fmt, frame, ch);
+    }
+    return sum / static_cast<float>(fmt.channels);
+}
+
+void convert_to_target_mono_i16(
+    const uint8_t *data,
+    size_t in_frames,
+    const FormatInfo &fmt,
+    std::vector<int16_t> &accum
+) {
+    if (in_frames == 0 || !data) {
+        return;
+    }
+    if (fmt.sample_rate == kTargetSampleRate && fmt.channels == kMicChannels && fmt.is_int16) {
+        const auto *src = reinterpret_cast<const int16_t *>(data);
+        accum.insert(accum.end(), src, src + in_frames);
+        return;
+    }
+    if (fmt.sample_rate == kTargetSampleRate) {
+        const size_t base = accum.size();
+        accum.resize(base + in_frames);
+        for (size_t f = 0; f < in_frames; ++f) {
+            accum[base + f] = float_to_i16(read_mono_frame(data, fmt, f));
+        }
+        return;
+    }
+    const long long scaled = std::llround(
+        static_cast<double>(in_frames) * static_cast<double>(kTargetSampleRate) /
+        static_cast<double>(fmt.sample_rate));
+    const size_t out_frames = scaled > 0 ? static_cast<size_t>(scaled) : 1;
+    const size_t base = accum.size();
+    accum.resize(base + out_frames);
+    const double ratio = static_cast<double>(fmt.sample_rate) / static_cast<double>(kTargetSampleRate);
+    for (size_t f = 0; f < out_frames; ++f) {
+        const double pos = static_cast<double>(f) * ratio;
+        size_t idx0 = static_cast<size_t>(pos);
+        if (idx0 >= in_frames) {
+            idx0 = in_frames - 1;
+        }
+        const size_t idx1 = (idx0 + 1 < in_frames) ? (idx0 + 1) : idx0;
+        const float frac = static_cast<float>(pos - static_cast<double>(idx0));
+        const float s0 = read_mono_frame(data, fmt, idx0);
+        const float s1 = read_mono_frame(data, fmt, idx1);
+        accum[base + f] = float_to_i16(s0 + (s1 - s0) * frac);
+    }
+}
+
+HRESULT open_default_mic_endpoint(IMMDeviceEnumerator *enumerator, IMMDevice **out_device) {
+    HRESULT hr = enumerator->GetDefaultAudioEndpoint(eCapture, eCommunications, out_device);
+    if (FAILED(hr)) {
+        hr = enumerator->GetDefaultAudioEndpoint(eCapture, eConsole, out_device);
+    }
+    return hr;
+}
+
+bool default_capture_device_changed(IMMDeviceEnumerator *enumerator, const std::wstring &active_id) {
+    if (!enumerator || active_id.empty()) {
+        return false;
+    }
+    ComPtr<IMMDevice> current;
+    if (FAILED(open_default_mic_endpoint(enumerator, current.put()))) {
+        return true;
+    }
+    std::wstring current_id;
+    if (!get_device_id(current.get(), current_id)) {
+        return true;
+    }
+    return current_id != active_id;
+}
+
+int32_t probe_win_mic_availability() {
+    CoInitGuard co_init;
+    if (!co_init.initialized) {
+        return kMicErrFailed;
+    }
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    HRESULT hr = CoCreateInstance(
+        __uuidof(MMDeviceEnumerator),
+        nullptr,
+        CLSCTX_ALL,
+        __uuidof(IMMDeviceEnumerator),
+        reinterpret_cast<void **>(enumerator.put()));
+    if (FAILED(hr)) {
+        return kMicErrFailed;
+    }
+    ComPtr<IMMDevice> device;
+    hr = open_default_mic_endpoint(enumerator.get(), device.put());
+    if (hr == HRESULT_FROM_WIN32(ERROR_NOT_FOUND)) {
+        return kMicErrNoDevice;
+    }
+    if (FAILED(hr) || !device) {
+        return kMicErrNoDevice;
+    }
+    ComPtr<IAudioClient> client;
+    hr = device->Activate(
+        __uuidof(IAudioClient),
+        CLSCTX_ALL,
+        nullptr,
+        reinterpret_cast<void **>(client.put()));
+    if (hr == E_ACCESSDENIED) {
+        return kMicErrPermissionDenied;
+    }
+    if (FAILED(hr)) {
+        return kMicErrFailed;
+    }
+    WAVEFORMATEX target = make_mic_target_format();
+    hr = client->Initialize(
+        AUDCLNT_SHAREMODE_SHARED,
+        AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+        1000000,
+        0,
+        &target,
+        nullptr);
+    if (hr == E_ACCESSDENIED) {
+        return kMicErrPermissionDenied;
+    }
+    if (FAILED(hr)) {
+        hr = device->Activate(
+            __uuidof(IAudioClient),
+            CLSCTX_ALL,
+            nullptr,
+            reinterpret_cast<void **>(client.put()));
+        if (hr == E_ACCESSDENIED) {
+            return kMicErrPermissionDenied;
+        }
+        if (FAILED(hr)) {
+            return kMicErrFailed;
+        }
+        CoTaskMemGuard mix_guard;
+        FormatInfo fmt{};
+        hr = client->GetMixFormat(&mix_guard.ptr);
+        if (FAILED(hr) || !parse_wave_format(mix_guard.ptr, fmt)) {
+            return kMicErrFailed;
+        }
+        hr = client->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            0,
+            1000000,
+            0,
+            mix_guard.ptr,
+            nullptr);
+        if (hr == E_ACCESSDENIED) {
+            return kMicErrPermissionDenied;
+        }
+        if (FAILED(hr)) {
+            return kMicErrFailed;
+        }
+    }
+    return kMicOk;
+}
+
+void mic_capture_thread_main(CaptureState *state) {
+    CoInitGuard co_init;
+    if (!co_init.initialized) {
+        return;
+    }
+
+    std::vector<int16_t> accum;
+    accum.reserve(kMicChunkSamples * 4);
+
+    while (!state->stop.load(std::memory_order_acquire)) {
+        ComPtr<IMMDeviceEnumerator> enumerator;
+        HRESULT hr = CoCreateInstance(
+            __uuidof(MMDeviceEnumerator),
+            nullptr,
+            CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator),
+            reinterpret_cast<void **>(enumerator.put()));
+        if (FAILED(hr)) {
+            sleep_interruptible(state->stop, 1000);
+            continue;
+        }
+
+        ComPtr<IMMDevice> device;
+        hr = open_default_mic_endpoint(enumerator.get(), device.put());
+        if (FAILED(hr) || !device) {
+            sleep_interruptible(state->stop, 1000);
+            continue;
+        }
+        std::wstring active_device_id;
+        get_device_id(device.get(), active_device_id);
+
+        ComPtr<IAudioClient> client;
+        hr = device->Activate(
+            __uuidof(IAudioClient),
+            CLSCTX_ALL,
+            nullptr,
+            reinterpret_cast<void **>(client.put()));
+        if (FAILED(hr)) {
+            sleep_interruptible(state->stop, 1000);
+            continue;
+        }
+
+        FormatInfo fmt{};
+        WAVEFORMATEX target = make_mic_target_format();
+        hr = client->Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            1000000,
+            0,
+            &target,
+            nullptr);
+        if (SUCCEEDED(hr)) {
+            fmt.sample_rate = kTargetSampleRate;
+            fmt.channels = kMicChannels;
+            fmt.is_int16 = true;
+            fmt.is_float = false;
+        } else {
+            hr = device->Activate(
+                __uuidof(IAudioClient),
+                CLSCTX_ALL,
+                nullptr,
+                reinterpret_cast<void **>(client.put()));
+            if (FAILED(hr)) {
+                sleep_interruptible(state->stop, 1000);
+                continue;
+            }
+            CoTaskMemGuard mix_guard;
+            hr = client->GetMixFormat(&mix_guard.ptr);
+            if (FAILED(hr) || !parse_wave_format(mix_guard.ptr, fmt)) {
+                sleep_interruptible(state->stop, 1000);
+                continue;
+            }
+            hr = client->Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                0,
+                1000000,
+                0,
+                mix_guard.ptr,
+                nullptr);
+            if (FAILED(hr)) {
+                sleep_interruptible(state->stop, 1000);
+                continue;
+            }
+        }
+
+        ComPtr<IAudioCaptureClient> capture_client;
+        hr = client->GetService(
+            __uuidof(IAudioCaptureClient),
+            reinterpret_cast<void **>(capture_client.put()));
+        if (FAILED(hr)) {
+            sleep_interruptible(state->stop, 1000);
+            continue;
+        }
+
+        hr = client->Start();
+        if (FAILED(hr)) {
+            sleep_interruptible(state->stop, 1000);
+            continue;
+        }
+
+        accum.clear();
+        bool device_switched = false;
+        ULONGLONG last_default_check = GetTickCount64();
+
+        while (!state->stop.load(std::memory_order_acquire)) {
+            const ULONGLONG now = GetTickCount64();
+            if (now - last_default_check >= 500) {
+                last_default_check = now;
+                if (default_capture_device_changed(enumerator.get(), active_device_id)) {
+                    device_switched = true;
+                    break;
+                }
+            }
+            UINT32 packet_frames = 0;
+            hr = capture_client->GetNextPacketSize(&packet_frames);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED || hr == AUDCLNT_E_SERVICE_NOT_RUNNING ||
+                FAILED(hr)) {
+                break;
+            }
+            if (packet_frames == 0) {
+                Sleep(6);
+                continue;
+            }
+
+            while (packet_frames > 0 && !state->stop.load(std::memory_order_acquire)) {
+                BYTE *data = nullptr;
+                UINT32 num_frames = 0;
+                DWORD flags = 0;
+                hr = capture_client->GetBuffer(&data, &num_frames, &flags, nullptr, nullptr);
+                if (hr == AUDCLNT_E_DEVICE_INVALIDATED || FAILED(hr)) {
+                    packet_frames = 0;
+                    break;
+                }
+                if (num_frames > 0) {
+                    if ((flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0 || !data) {
+                        const size_t out_frames =
+                            (fmt.sample_rate == kTargetSampleRate)
+                                ? num_frames
+                                : static_cast<size_t>(std::max<long long>(
+                                      1,
+                                      std::llround(
+                                          static_cast<double>(num_frames) *
+                                          static_cast<double>(kTargetSampleRate) /
+                                          static_cast<double>(fmt.sample_rate))));
+                        accum.insert(accum.end(), out_frames, 0);
+                    } else {
+                        convert_to_target_mono_i16(data, num_frames, fmt, accum);
+                    }
+                }
+                capture_client->ReleaseBuffer(num_frames);
+
+                size_t offset = 0;
+                while (accum.size() - offset >= kMicChunkSamples) {
+                    const int16_t *chunk = accum.data() + offset;
+                    state->callback(state->ctx, chunk, kMicChunkSamples);
+                    offset += kMicChunkSamples;
+                }
+                if (offset > 0) {
+                    accum.erase(accum.begin(), accum.begin() + static_cast<ptrdiff_t>(offset));
+                }
+
+                hr = capture_client->GetNextPacketSize(&packet_frames);
+                if (hr == AUDCLNT_E_DEVICE_INVALIDATED || FAILED(hr)) {
+                    packet_frames = 0;
+                    break;
+                }
+            }
+            if (FAILED(hr)) {
+                break;
+            }
+        }
+
+        client->Stop();
+        if (!device_switched && FAILED(hr) && !state->stop.load(std::memory_order_acquire)) {
+            Sleep(100);
+        }
+    }
+}
+
+using AudioDeviceCallback = void (*)(void *ctx, const char *id, const char *name);
+
 } // namespace
 
 extern "C" {
+
+void remoters_win_list_output_devices(AudioDeviceCallback callback, void *ctx) {
+    if (!callback) {
+        return;
+    }
+    CoInitGuard co_init;
+    if (!co_init.initialized) {
+        return;
+    }
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(
+            __uuidof(MMDeviceEnumerator),
+            nullptr,
+            CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator),
+            reinterpret_cast<void **>(enumerator.put())))) {
+        return;
+    }
+    ComPtr<IMMDeviceCollection> collection;
+    if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, collection.put())) ||
+        !collection) {
+        return;
+    }
+    UINT count = 0;
+    if (FAILED(collection->GetCount(&count))) {
+        return;
+    }
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> device;
+        if (FAILED(collection->Item(i, device.put())) || !device) {
+            continue;
+        }
+        std::wstring id_wide;
+        if (!get_device_id(device.get(), id_wide)) {
+            continue;
+        }
+        std::string id_utf8 = wide_to_utf8(id_wide.c_str());
+        if (id_utf8.empty()) {
+            continue;
+        }
+        std::string name_utf8 = id_utf8;
+        ComPtr<IPropertyStore> props;
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, props.put())) && props) {
+            PROPVARIANT var;
+            PropVariantInit(&var);
+            if (SUCCEEDED(props->GetValue(kPkeyDeviceFriendlyName, &var)) &&
+                var.vt == VT_LPWSTR && var.pwszVal != nullptr) {
+                std::string friendly = wide_to_utf8(var.pwszVal);
+                if (!friendly.empty()) {
+                    name_utf8 = std::move(friendly);
+                }
+            }
+            PropVariantClear(&var);
+        }
+        callback(ctx, id_utf8.c_str(), name_utf8.c_str());
+    }
+}
+
+void *remoters_win_mic_capture_start(
+    AudioCaptureCallback callback,
+    void *ctx,
+    int32_t *out_error
+) {
+    if (out_error) {
+        *out_error = kMicErrFailed;
+    }
+    if (!callback) {
+        return nullptr;
+    }
+    const int32_t probe = probe_win_mic_availability();
+    if (probe != kMicOk) {
+        if (out_error) {
+            *out_error = probe;
+        }
+        return nullptr;
+    }
+    auto *state = new (std::nothrow) CaptureState();
+    if (!state) {
+        return nullptr;
+    }
+    state->callback = callback;
+    state->ctx = ctx;
+    state->worker = std::thread(mic_capture_thread_main, state);
+    if (out_error) {
+        *out_error = kMicOk;
+    }
+    return state;
+}
+
+void remoters_win_mic_capture_stop(void *ptr) {
+    if (!ptr) {
+        return;
+    }
+    auto *state = static_cast<CaptureState *>(ptr);
+    state->stop.store(true, std::memory_order_release);
+    if (state->worker.joinable()) {
+        state->worker.join();
+    }
+    delete state;
+}
+
+void *remoters_win_audio_player_create_for_device(const char *device_id_utf8) {
+    auto *state = new (std::nothrow) PlayerState();
+    if (!state) {
+        return nullptr;
+    }
+    if (device_id_utf8 && device_id_utf8[0] != '\0') {
+        state->target_device_id = utf8_to_wide(device_id_utf8);
+    }
+    state->worker = std::thread(player_thread_main, state);
+    return state;
+}
 
 void *remoters_win_audio_capture_start(AudioCaptureCallback callback, void *ctx) {
     if (!callback) {

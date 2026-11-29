@@ -153,6 +153,7 @@ impl Desktop {
             host_cursor_mode: false,
             local_cursor_pos: None,
             audio_muted,
+            mic_enabled: false,
             quality_expanded: false,
             sessions_expanded: false,
             displays_expanded: true,
@@ -536,6 +537,34 @@ impl Desktop {
             );
             tab.viewer.connection.set_audio_muted(muted);
         }
+    }
+
+    pub(crate) fn toggle_active_mic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut refocus = false;
+        if let Some(viewer) = self.active_viewer_mut() {
+            viewer.pill_active_at = Instant::now();
+            viewer.pill_dimmed = false;
+            refocus = viewer.controlling;
+            if !viewer.can_control {
+                viewer.mic_enabled = false;
+                viewer.transfer_notice = Some((
+                    i18n::tr().mic_view_only_disabled.into(),
+                    true,
+                    false,
+                    Instant::now(),
+                ));
+            } else {
+                let next = !viewer.mic_enabled;
+                if !next {
+                    viewer.mic_enabled = false;
+                }
+                viewer.connection.set_mic_enabled(next);
+            }
+        }
+        if refocus {
+            window.focus(&self.remote_focus);
+        }
+        cx.notify();
     }
 
     pub(crate) fn ensure_device_preview(
@@ -2038,6 +2067,31 @@ impl Desktop {
                             changed = true;
                         }
                     }
+                    viewer::Event::MicStatus { enabled, error } => {
+                        tab.viewer.mic_enabled = enabled;
+                        if let Some(err) = error {
+                            let s = i18n::tr();
+                            let message = match err {
+                                viewer::MicStatusError::ViewOnly => s.mic_view_only_disabled.into(),
+                                viewer::MicStatusError::PermissionDenied => {
+                                    s.mic_permission_denied.into()
+                                }
+                                viewer::MicStatusError::NoDevice => s.mic_no_device.into(),
+                                viewer::MicStatusError::Rejected => s.mic_rejected.into(),
+                                viewer::MicStatusError::Unavailable(detail) => {
+                                    if detail.trim().is_empty() {
+                                        s.mic_unavailable.into()
+                                    } else {
+                                        format!("{} ({})", s.mic_unavailable, detail.trim())
+                                    }
+                                }
+                            };
+                            tab.viewer.transfer_notice = Some((message, true, false, Instant::now()));
+                        }
+                        if is_active {
+                            changed = true;
+                        }
+                    }
                     viewer::Event::Transfer {
                         message,
                         error,
@@ -2056,6 +2110,7 @@ impl Desktop {
             }
             if let Some(result) = closed {
                 tab.viewer.controlling = false;
+                tab.viewer.mic_enabled = false;
                 tab.viewer.session_menu_open = false;
                 tab.viewer.menu_drag = None;
                 tab.closed_notice = Some(match result {

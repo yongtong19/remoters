@@ -14,7 +14,8 @@ pub use quic::{
     CursorUpdate, DisplayPreference, HostInput, HostInputReceiver, HostSession, HostVideoSender,
     IrohConnectConfig, IrohHostConfig, KeyframeRequestBreakdown, MAX_AUDIO_SAMPLES,
     MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES, MAX_CURSOR_DIMENSION,
-    MAX_FILE_TRANSFER_BYTES, PendingHostSession, ReceivedFile, RecoveryRequest, SessionAuxiliary,
-    SessionHost, StreamPreference, TransportPath, TransportStats, ViewerSession, negotiate_codec,
-    sanitize_relative_path, unique_destination,
+    MAX_FILE_TRANSFER_BYTES, MAX_MIC_SAMPLES, MIC_CHANNELS, MIC_FRAME_HEADER_BYTES,
+    MIC_SAMPLE_RATE, MicFrame, MicFrameReceiver, MicJitterQueue, PendingHostSession, ReceivedFile,
+    RecoveryRequest, SessionAuxiliary, SessionHost, StreamPreference, TransportPath,
+    TransportStats, ViewerSession, negotiate_codec, sanitize_relative_path, unique_destination,
 };

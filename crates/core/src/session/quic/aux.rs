@@ -17,8 +17,9 @@ use super::{
         AudioFrame, AudioQueueGuard, AudioSendQueue, ClipboardData, ClipboardImageFormat,
         CursorImage, CursorShape, CursorUpdate, MAX_CLIPBOARD_IMAGE_BYTES,
         MAX_CLIPBOARD_TEXT_BYTES, MAX_CURSOR_DIMENSION, MAX_FILE_TRANSFER_BYTES,
-        MAX_RELATIVE_PATH_BYTES, ReceivedFile, SessionAuxiliary, sanitize_relative_path,
-        unique_destination, validate_audio_params,
+        MAX_RELATIVE_PATH_BYTES, MIC_FRAME_HEADER_BYTES, MicFrame, MicFrameQueue, MicQueueGuard,
+        ReceivedFile, SessionAuxiliary, sanitize_relative_path, unique_destination,
+        validate_audio_params,
     },
     conn::{QuicConnection, QuicReadExactError, QuicRecvStream, QuicSendStream},
     transport::{normal_close, normal_read_close},
@@ -33,6 +34,8 @@ const AUX_CURSOR: u8 = 3;
 pub(super) const AUX_AUDIO: u8 = 4;
 const AUX_CURSOR_MODE: u8 = 5;
 const AUX_CONTROL: u8 = 6;
+pub(super) const AUX_MIC_AUDIO: u8 = 7;
+pub(super) const AUX_MIC_STATE: u8 = 8;
 const AUX_FILE_CHUNK_SIZE: usize = 128 * 1024;
 
 #[derive(Clone)]
@@ -40,6 +43,7 @@ pub struct AuxSender {
     pub(super) connection: QuicConnection,
     pub(super) cursor: Option<watch::Sender<Option<CursorUpdate>>>,
     pub(super) audio: Option<Arc<AudioSendQueue>>,
+    pub(super) mic: Option<Arc<MicFrameQueue>>,
 }
 
 impl AuxSender {
@@ -61,6 +65,42 @@ impl AuxSender {
             .as_ref()
             .context("Audio frames can only be sent from the host.")?;
         audio.push(frame)
+    }
+
+    pub fn send_mic_audio(&self, frame: MicFrame) -> Result<()> {
+        frame.validate()?;
+        let mic = self
+            .mic
+            .as_ref()
+            .context("Microphone audio is unavailable in view-only or host sessions.")?;
+        mic.push(frame).map(|_| ())
+    }
+
+    pub fn clear_mic_queue(&self) {
+        if let Some(mic) = &self.mic {
+            mic.clear();
+        }
+    }
+
+    pub async fn send_mic_state(&self, enabled: bool) -> Result<()> {
+        ensure!(
+            self.mic.is_some(),
+            "Microphone passthrough is unavailable in view-only or host sessions."
+        );
+        if !enabled {
+            self.clear_mic_queue();
+        }
+        let (mut send, mut recv) = self.connection.open_bi().await?;
+        send.set_priority(4)?;
+        send.write_all(&[AUX_MIC_STATE, u8::from(enabled)]).await?;
+        send.finish()?;
+        let mut ack = [0u8; 1];
+        timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
+        ensure!(
+            ack[0] == 0,
+            "Remote host rejected microphone passthrough."
+        );
+        Ok(())
     }
 
     pub async fn send_cursor_mode(&self, embedded: bool) -> Result<()> {
@@ -343,6 +383,73 @@ async fn read_audio_frame(recv: &mut QuicRecvStream) -> Result<Option<AudioFrame
     }))
 }
 
+pub(super) async fn mic_send_loop(
+    connection: QuicConnection,
+    queue: Arc<MicFrameQueue>,
+) -> Result<()> {
+    let _guard = MicQueueGuard(queue.clone());
+    let mut stream: Option<(QuicSendStream, QuicRecvStream)> = None;
+    loop {
+        let frame = loop {
+            let notified = queue.notify.notified();
+            if let Some(frame) = queue.pop() {
+                break frame;
+            }
+            if queue.is_closed() {
+                if let Some((mut send, _)) = stream.take() {
+                    let _ = send.finish();
+                }
+                return Ok(());
+            }
+            notified.await;
+        };
+        let encoded = frame.encode()?;
+        let send = match stream.as_mut() {
+            Some((send, _)) => send,
+            None => {
+                let (mut send, recv) = connection.open_bi().await?;
+                send.set_priority(5)?;
+                send.write_all(&[AUX_MIC_AUDIO]).await?;
+                &mut stream.insert((send, recv)).0
+            }
+        };
+        send.write_all(&encoded).await?;
+    }
+}
+
+async fn read_mic_frame(recv: &mut QuicRecvStream) -> Result<Option<MicFrame>> {
+    let mut header = [0u8; MIC_FRAME_HEADER_BYTES];
+    match recv.read_exact(&mut header).await {
+        Ok(()) => {}
+        Err(QuicReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(QuicReadExactError::ReadError(error)) if normal_read_close(&error) => {
+            return Ok(None);
+        }
+        Err(error) => return Err(error.into()),
+    }
+    let sequence = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
+    let timestamp_ms = u32::from_be_bytes([header[4], header[5], header[6], header[7]]);
+    let sample_rate = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
+    let channels = header[12];
+    let _flags = header[13];
+    let sample_count = usize::from(u16::from_be_bytes([header[14], header[15]]));
+    validate_audio_params(sample_rate, channels, sample_count)?;
+    let mut raw = vec![0u8; sample_count * 2];
+    recv.read_exact(&mut raw).await?;
+    let pcm = raw
+        .chunks_exact(2)
+        .map(|chunk| i16::from_le_bytes([chunk[0], chunk[1]]))
+        .collect();
+    Ok(Some(MicFrame {
+        sequence,
+        timestamp_ms,
+        sample_rate,
+        channels,
+        pcm,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn accept_aux_loop(
     connection: QuicConnection,
     allow_incoming: bool,
@@ -350,7 +457,9 @@ pub(super) async fn accept_aux_loop(
     receive_dir: Option<PathBuf>,
     tx: mpsc::Sender<SessionAuxiliary>,
     audio_tx: Option<mpsc::Sender<AudioFrame>>,
+    mic_tx: Option<Arc<MicFrameQueue>>,
 ) -> Result<()> {
+    let _mic_guard = mic_tx.clone().map(MicQueueGuard);
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -358,6 +467,7 @@ pub(super) async fn accept_aux_loop(
                 Ok((send, recv)) => {
                     let tx = tx.clone();
                     let audio_tx = audio_tx.clone();
+                    let mic_tx = mic_tx.clone();
                     let receive_dir = receive_dir.clone();
                     tasks.spawn(async move {
                         let _ = handle_aux_stream(
@@ -368,6 +478,7 @@ pub(super) async fn accept_aux_loop(
                             receive_dir,
                             tx,
                             audio_tx,
+                            mic_tx,
                         )
                         .await;
                     });
@@ -380,6 +491,7 @@ pub(super) async fn accept_aux_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_aux_stream(
     mut send: QuicSendStream,
     mut recv: QuicRecvStream,
@@ -388,6 +500,7 @@ async fn handle_aux_stream(
     receive_dir: Option<PathBuf>,
     tx: mpsc::Sender<SessionAuxiliary>,
     audio_tx: Option<mpsc::Sender<AudioFrame>>,
+    mic_tx: Option<Arc<MicFrameQueue>>,
 ) -> Result<()> {
     let mut kind = [0u8; 1];
     recv.read_exact(&mut kind).await?;
@@ -413,6 +526,18 @@ async fn handle_aux_stream(
         };
         while let Some(frame) = read_audio_frame(&mut recv).await? {
             let _ = audio_tx.try_send(frame);
+        }
+        let _ = send.finish();
+        return Ok(());
+    }
+    if kind[0] == AUX_MIC_AUDIO {
+        let Some(mic_tx) = (if allow_incoming { mic_tx } else { None }) else {
+            let _ = send.write_all(&[1u8]).await;
+            let _ = send.finish();
+            bail!("Incoming microphone audio streams are disabled.");
+        };
+        while let Some(frame) = read_mic_frame(&mut recv).await? {
+            let _ = mic_tx.push(frame);
         }
         let _ = send.finish();
         return Ok(());
@@ -570,6 +695,25 @@ async fn handle_aux_stream(
                 ))
             } else {
                 tx.send(SessionAuxiliary::Control(control))
+                    .await
+                    .context("Auxiliary receiver closed.")?;
+                Ok(())
+            }
+        }
+        AUX_MIC_STATE => {
+            if !allow_incoming || mic_tx.is_none() {
+                Err(anyhow::anyhow!("Incoming microphone state updates disabled."))
+            } else {
+                let mut flag = [0u8; 1];
+                recv.read_exact(&mut flag).await?;
+                ensure!(flag[0] <= 1, "Invalid microphone state flag: {}.", flag[0]);
+                let enabled = flag[0] == 1;
+                if !enabled
+                    && let Some(queue) = &mic_tx
+                {
+                    queue.clear();
+                }
+                tx.send(SessionAuxiliary::MicState(enabled))
                     .await
                     .context("Auxiliary receiver closed.")?;
                 Ok(())

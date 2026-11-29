@@ -143,6 +143,7 @@ pub(crate) struct Viewer {
     pub(crate) host_cursor_mode: bool,
     pub(crate) local_cursor_pos: Option<gpui::Point<gpui::Pixels>>,
     pub(crate) audio_muted: bool,
+    pub(crate) mic_enabled: bool,
     pub(crate) quality_expanded: bool,
     pub(crate) sessions_expanded: bool,
     pub(crate) displays_expanded: bool,

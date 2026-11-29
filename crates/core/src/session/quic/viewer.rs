@@ -18,8 +18,11 @@ use tokio::{
 };
 
 use super::{
-    aux::{AuxSender, accept_aux_loop},
-    aux_types::{AudioFrame, SessionAuxiliary, VIEWER_AUDIO_CHANNEL_CAPACITY},
+    aux::{AuxSender, accept_aux_loop, mic_send_loop},
+    aux_types::{
+        AudioFrame, MicFrame, MicFrameQueue, SessionAuxiliary, VIEWER_AUDIO_CHANNEL_CAPACITY,
+        VIEWER_MIC_QUEUE_CAPACITY,
+    },
     conn::{
         QuicConnection, QuicEndpoint, QuicReadExactError, QuicReadToEndError, QuicRecvStream,
         QuicSendStream,
@@ -105,9 +108,11 @@ pub struct ViewerSession {
     frames: mpsc::Receiver<ReceivedFrame>,
     aux: Option<mpsc::Receiver<SessionAuxiliary>>,
     audio: Option<mpsc::Receiver<AudioFrame>>,
+    mic: Option<Arc<MicFrameQueue>>,
     worker: Option<JoinHandle<Result<()>>>,
     feedback_worker: Option<JoinHandle<()>>,
     aux_worker: Option<JoinHandle<Result<()>>>,
+    mic_worker: Option<JoinHandle<Result<()>>>,
     format: Format,
     can_control: bool,
     supports_rfi: bool,
@@ -325,7 +330,12 @@ impl ViewerSession {
             None,
             aux_tx,
             Some(audio_tx),
+            None,
         ));
+        let mic = can_control.then(|| MicFrameQueue::new(VIEWER_MIC_QUEUE_CAPACITY));
+        let mic_worker = mic
+            .as_ref()
+            .map(|queue| tokio::spawn(mic_send_loop(connection.clone(), queue.clone())));
         Ok(Self {
             _endpoint: endpoint,
             connection,
@@ -334,9 +344,11 @@ impl ViewerSession {
             frames,
             aux: Some(aux_rx),
             audio: Some(audio_rx),
+            mic,
             worker: Some(worker),
             feedback_worker: Some(feedback_worker),
             aux_worker: Some(aux_worker),
+            mic_worker,
             format,
             can_control,
             supports_rfi,
@@ -350,7 +362,16 @@ impl ViewerSession {
             connection: self.connection.clone(),
             cursor: None,
             audio: None,
+            mic: self.mic.clone(),
         }
+    }
+
+    pub fn send_mic_audio(&self, frame: MicFrame) -> Result<()> {
+        self.aux_sender().send_mic_audio(frame)
+    }
+
+    pub async fn send_mic_state(&self, enabled: bool) -> Result<()> {
+        self.aux_sender().send_mic_state(enabled).await
     }
 
     pub fn take_aux_receiver(&mut self) -> Option<mpsc::Receiver<SessionAuxiliary>> {
@@ -491,6 +512,9 @@ impl ViewerSession {
 
 impl Drop for ViewerSession {
     fn drop(&mut self) {
+        if let Some(mic) = &self.mic {
+            mic.close();
+        }
         self.connection.close(CLOSE_NORMAL, b"viewer disconnected");
         if let Some(worker) = &self.worker {
             worker.abort();
@@ -500,6 +524,9 @@ impl Drop for ViewerSession {
         }
         if let Some(aux_worker) = &self.aux_worker {
             aux_worker.abort();
+        }
+        if let Some(mic_worker) = &self.mic_worker {
+            mic_worker.abort();
         }
     }
 }

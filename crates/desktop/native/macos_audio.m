@@ -1,6 +1,9 @@
+#import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/CoreAudio.h>
 #import <CoreMedia/CoreMedia.h>
 #import <Foundation/Foundation.h>
+#include <dispatch/dispatch.h>
 #include <math.h>
 #include <pthread.h>
 #include <stdbool.h>
@@ -17,6 +20,13 @@ enum {
     REMOTERS_AUDIO_RING_CAPACITY = 24000, // 250 ms at 48 kHz stereo
     REMOTERS_AUDIO_TARGET_SAMPLES = 3840, // 40 ms at 48 kHz stereo
     REMOTERS_AUDIO_MAX_SAMPLES = 9600,    // 100 ms max drift at 48 kHz stereo
+    REMOTERS_MIC_CHANNELS = 1,
+    REMOTERS_MIC_BUFFER_FRAMES = 960,
+    REMOTERS_MIC_NUM_BUFFERS = 4,
+    REMOTERS_MIC_OK = 0,
+    REMOTERS_MIC_ERR_FAILED = -1,
+    REMOTERS_MIC_ERR_PERMISSION_DENIED = -2,
+    REMOTERS_MIC_ERR_NO_DEVICE = -3,
 };
 
 typedef struct {
@@ -71,7 +81,7 @@ static void player_output_callback(
     AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
 }
 
-void *remoters_macos_audio_player_create(void) {
+void *remoters_macos_audio_player_create_for_device(const char *device_uid) {
     RemotersMacosAudioPlayer *player =
         (RemotersMacosAudioPlayer *)calloc(1, sizeof(RemotersMacosAudioPlayer));
     if (!player) {
@@ -108,6 +118,33 @@ void *remoters_macos_audio_player_create(void) {
         return NULL;
     }
 
+    if (device_uid && device_uid[0] != '\0') {
+        CFStringRef uid_ref = CFStringCreateWithCString(
+            kCFAllocatorDefault,
+            device_uid,
+            kCFStringEncodingUTF8
+        );
+        if (!uid_ref) {
+            AudioQueueDispose(player->queue, true);
+            pthread_mutex_destroy(&player->lock);
+            free(player);
+            return NULL;
+        }
+        status = AudioQueueSetProperty(
+            player->queue,
+            kAudioQueueProperty_CurrentDevice,
+            &uid_ref,
+            sizeof(uid_ref)
+        );
+        CFRelease(uid_ref);
+        if (status != noErr) {
+            AudioQueueDispose(player->queue, true);
+            pthread_mutex_destroy(&player->lock);
+            free(player);
+            return NULL;
+        }
+    }
+
     const UInt32 buffer_bytes = REMOTERS_AUDIO_BUFFER_SAMPLES * (UInt32)sizeof(int16_t);
     for (int i = 0; i < REMOTERS_AUDIO_NUM_BUFFERS; ++i) {
         status = AudioQueueAllocateBuffer(player->queue, buffer_bytes, &player->buffers[i]);
@@ -137,6 +174,10 @@ void *remoters_macos_audio_player_create(void) {
     }
 
     return player;
+}
+
+void *remoters_macos_audio_player_create(void) {
+    return remoters_macos_audio_player_create_for_device(NULL);
 }
 
 void remoters_macos_audio_player_push(void *ptr, const int16_t *samples, size_t sample_count) {
@@ -444,4 +485,302 @@ bool remoters_macos_extract_audio(
         free(abl);
     }
     return true;
+}
+
+typedef void (*RemotersMacosAudioDeviceCallback)(void *ctx, const char *uid, const char *name);
+
+static bool device_has_output_channels(AudioDeviceID device_id) {
+    AudioObjectPropertyAddress addr = {
+        kAudioDevicePropertyStreamConfiguration,
+        kAudioDevicePropertyScopeOutput,
+        kAudioObjectPropertyElementMain,
+    };
+    UInt32 data_size = 0;
+    if (AudioObjectGetPropertyDataSize(device_id, &addr, 0, NULL, &data_size) != noErr ||
+        data_size < sizeof(AudioBufferList)) {
+        return false;
+    }
+    AudioBufferList *list = (AudioBufferList *)malloc(data_size);
+    if (!list) {
+        return false;
+    }
+    UInt32 total_channels = 0;
+    if (AudioObjectGetPropertyData(device_id, &addr, 0, NULL, &data_size, list) == noErr) {
+        for (UInt32 i = 0; i < list->mNumberBuffers; ++i) {
+            total_channels += list->mBuffers[i].mNumberChannels;
+        }
+    }
+    free(list);
+    return total_channels > 0;
+}
+
+static bool copy_device_cfstring(
+    AudioDeviceID device_id,
+    AudioObjectPropertySelector selector,
+    char *buf,
+    size_t buf_len
+) {
+    if (!buf || buf_len == 0) {
+        return false;
+    }
+    buf[0] = '\0';
+    AudioObjectPropertyAddress addr = {
+        selector,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    CFStringRef str = NULL;
+    UInt32 size = sizeof(str);
+    if (AudioObjectGetPropertyData(device_id, &addr, 0, NULL, &size, &str) != noErr || !str) {
+        return false;
+    }
+    const bool ok = CFStringGetCString(str, buf, (CFIndex)buf_len, kCFStringEncodingUTF8);
+    CFRelease(str);
+    return ok && buf[0] != '\0';
+}
+
+void remoters_macos_list_output_devices(RemotersMacosAudioDeviceCallback callback, void *ctx) {
+    if (!callback) {
+        return;
+    }
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDevices,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    UInt32 data_size = 0;
+    if (AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &data_size) !=
+            noErr ||
+        data_size < sizeof(AudioDeviceID)) {
+        return;
+    }
+    const size_t count = data_size / sizeof(AudioDeviceID);
+    AudioDeviceID *devices = (AudioDeviceID *)malloc(data_size);
+    if (!devices) {
+        return;
+    }
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &data_size, devices) ==
+        noErr) {
+        char uid_buf[512];
+        char name_buf[512];
+        for (size_t i = 0; i < count; ++i) {
+            if (!device_has_output_channels(devices[i])) {
+                continue;
+            }
+            if (!copy_device_cfstring(
+                    devices[i], kAudioDevicePropertyDeviceUID, uid_buf, sizeof(uid_buf))) {
+                continue;
+            }
+            if (!copy_device_cfstring(
+                    devices[i], kAudioObjectPropertyName, name_buf, sizeof(name_buf))) {
+                strncpy(name_buf, uid_buf, sizeof(name_buf) - 1);
+                name_buf[sizeof(name_buf) - 1] = '\0';
+            }
+            callback(ctx, uid_buf, name_buf);
+        }
+    }
+    free(devices);
+}
+
+typedef struct {
+    AudioQueueRef queue;
+    AudioQueueBufferRef buffers[REMOTERS_MIC_NUM_BUFFERS];
+    pthread_mutex_t lock;
+    bool closing;
+    RemotersMacosAudioCallback callback;
+    void *ctx;
+} RemotersMacosMicCapture;
+
+static void mic_input_callback(
+    void *user_data,
+    AudioQueueRef queue,
+    AudioQueueBufferRef buffer,
+    const AudioTimeStamp *start_time,
+    UInt32 num_packet_desc,
+    const AudioStreamPacketDescription *packet_desc
+) {
+    (void)start_time;
+    (void)num_packet_desc;
+    (void)packet_desc;
+    RemotersMacosMicCapture *cap = (RemotersMacosMicCapture *)user_data;
+    if (!cap || !buffer) {
+        return;
+    }
+
+    pthread_mutex_lock(&cap->lock);
+    const bool closing = cap->closing;
+    RemotersMacosAudioCallback cb = cap->callback;
+    void *cb_ctx = cap->ctx;
+    pthread_mutex_unlock(&cap->lock);
+    if (closing) {
+        return;
+    }
+
+    const size_t sample_count = buffer->mAudioDataByteSize / sizeof(int16_t);
+    if (sample_count > 0 && buffer->mAudioData && cb) {
+        cb(cb_ctx, (const int16_t *)buffer->mAudioData, sample_count);
+    }
+
+    pthread_mutex_lock(&cap->lock);
+    const bool still_open = !cap->closing;
+    pthread_mutex_unlock(&cap->lock);
+    if (still_open) {
+        AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+    }
+}
+
+static bool has_default_input_device(void) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultInputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    AudioDeviceID device_id = kAudioObjectUnknown;
+    UInt32 size = sizeof(device_id);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &device_id) !=
+        noErr) {
+        return false;
+    }
+    return device_id != kAudioObjectUnknown;
+}
+
+static int32_t check_macos_mic_permission(void) {
+    @autoreleasepool {
+        AVAuthorizationStatus status =
+            [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+        if (status == AVAuthorizationStatusAuthorized) {
+            return REMOTERS_MIC_OK;
+        }
+        if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {
+            return REMOTERS_MIC_ERR_PERMISSION_DENIED;
+        }
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        __block BOOL granted = NO;
+        [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio
+                                 completionHandler:^(BOOL ok) {
+                                     granted = ok;
+                                     dispatch_semaphore_signal(sem);
+                                 }];
+        const dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_SEC);
+        const long waited = dispatch_semaphore_wait(sem, deadline);
+        if (waited != 0 || !granted) {
+            return REMOTERS_MIC_ERR_PERMISSION_DENIED;
+        }
+        return REMOTERS_MIC_OK;
+    }
+}
+
+void *remoters_macos_mic_capture_start(
+    RemotersMacosAudioCallback callback,
+    void *ctx,
+    int32_t *out_error
+) {
+    if (out_error) {
+        *out_error = REMOTERS_MIC_ERR_FAILED;
+    }
+    if (!callback) {
+        return NULL;
+    }
+
+    const int32_t perm = check_macos_mic_permission();
+    if (perm != REMOTERS_MIC_OK) {
+        if (out_error) {
+            *out_error = perm;
+        }
+        return NULL;
+    }
+    if (!has_default_input_device()) {
+        if (out_error) {
+            *out_error = REMOTERS_MIC_ERR_NO_DEVICE;
+        }
+        return NULL;
+    }
+
+    RemotersMacosMicCapture *cap =
+        (RemotersMacosMicCapture *)calloc(1, sizeof(RemotersMacosMicCapture));
+    if (!cap) {
+        return NULL;
+    }
+    if (pthread_mutex_init(&cap->lock, NULL) != 0) {
+        free(cap);
+        return NULL;
+    }
+    cap->callback = callback;
+    cap->ctx = ctx;
+
+    AudioStreamBasicDescription fmt;
+    memset(&fmt, 0, sizeof(fmt));
+    fmt.mSampleRate = (Float64)REMOTERS_AUDIO_SAMPLE_RATE;
+    fmt.mFormatID = kAudioFormatLinearPCM;
+    fmt.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    fmt.mBitsPerChannel = 16;
+    fmt.mChannelsPerFrame = REMOTERS_MIC_CHANNELS;
+    fmt.mBytesPerFrame = sizeof(int16_t) * REMOTERS_MIC_CHANNELS;
+    fmt.mFramesPerPacket = 1;
+    fmt.mBytesPerPacket = fmt.mBytesPerFrame;
+
+    OSStatus status = AudioQueueNewInput(
+        &fmt,
+        mic_input_callback,
+        cap,
+        NULL,
+        NULL,
+        0,
+        &cap->queue
+    );
+    if (status != noErr || !cap->queue) {
+        pthread_mutex_destroy(&cap->lock);
+        free(cap);
+        return NULL;
+    }
+
+    const UInt32 buffer_bytes =
+        REMOTERS_MIC_BUFFER_FRAMES * REMOTERS_MIC_CHANNELS * (UInt32)sizeof(int16_t);
+    for (int i = 0; i < REMOTERS_MIC_NUM_BUFFERS; ++i) {
+        status = AudioQueueAllocateBuffer(cap->queue, buffer_bytes, &cap->buffers[i]);
+        if (status != noErr || !cap->buffers[i]) {
+            AudioQueueDispose(cap->queue, true);
+            pthread_mutex_destroy(&cap->lock);
+            free(cap);
+            return NULL;
+        }
+        status = AudioQueueEnqueueBuffer(cap->queue, cap->buffers[i], 0, NULL);
+        if (status != noErr) {
+            AudioQueueDispose(cap->queue, true);
+            pthread_mutex_destroy(&cap->lock);
+            free(cap);
+            return NULL;
+        }
+    }
+
+    status = AudioQueueStart(cap->queue, NULL);
+    if (status != noErr) {
+        AudioQueueDispose(cap->queue, true);
+        pthread_mutex_destroy(&cap->lock);
+        free(cap);
+        return NULL;
+    }
+
+    if (out_error) {
+        *out_error = REMOTERS_MIC_OK;
+    }
+    return cap;
+}
+
+void remoters_macos_mic_capture_stop(void *ptr) {
+    if (!ptr) {
+        return;
+    }
+    RemotersMacosMicCapture *cap = (RemotersMacosMicCapture *)ptr;
+    pthread_mutex_lock(&cap->lock);
+    cap->closing = true;
+    pthread_mutex_unlock(&cap->lock);
+
+    if (cap->queue) {
+        AudioQueueStop(cap->queue, true);
+        AudioQueueDispose(cap->queue, true);
+        cap->queue = NULL;
+    }
+    pthread_mutex_destroy(&cap->lock);
+    free(cap);
 }
