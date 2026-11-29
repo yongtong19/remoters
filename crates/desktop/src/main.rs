@@ -25,6 +25,8 @@ mod preview;
 mod privacy;
 mod replay_dvr;
 mod sharing;
+mod sidecar;
+mod soft_kvm;
 mod static_overlay;
 mod tray;
 mod ui;

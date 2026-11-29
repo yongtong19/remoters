@@ -37,11 +37,11 @@ use super::{
     },
     protocol::{
         BITRATE_REQUEST, CAP_AUX_LZ4, DELAY_FEEDBACK, DELAY_FEEDBACK_SIZE, DisplayPreference,
-        FEC_FEEDBACK, FEC_FEEDBACK_SIZE, FRAME_HEADER, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE,
-        KEYFRAME_REQUEST, LOCAL_AUX_CAPABILITIES, RFI_REQUEST, RFI_REQUEST_SIZE,
-        RFI_STREAM_LATENCY_FLAG, RecoveryRequest, StreamPreference, decode_bitrate_mbps,
-        decode_delay_feedback, decode_fec_feedback, decode_rfi_request, encode_handshake_caps,
-        format_packet,
+        FEC_FEEDBACK, FEC_FEEDBACK_SIZE, FRAME_HEADER, HELLO_SIZE, INPUT_ONLY_PLACEHOLDER_FORMAT,
+        INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST, LOCAL_AUX_CAPABILITIES, RFI_REQUEST,
+        RFI_REQUEST_SIZE, RFI_STREAM_LATENCY_FLAG, RecoveryRequest, StreamPreference,
+        decode_bitrate_mbps, decode_delay_feedback, decode_fec_feedback, decode_rfi_request,
+        encode_handshake_caps, format_packet_with_mode,
     },
     transport::{
         ALPN, CLOSE_NORMAL, CLOSE_REJECTED, CONNECT_TIMEOUT, DATAGRAM_SEND_BUFFER_SIZE,
@@ -457,6 +457,12 @@ impl PendingHostSession {
         self.stream_preference
     }
 
+    /// Returns `true` when the connecting viewer requested zero-video (input + clipboard +
+    /// file + KVM control only) session mode.
+    pub fn is_input_only(&self) -> bool {
+        self.stream_preference.input_only
+    }
+
     pub fn with_rfi_support(mut self, supports_rfi: bool) -> Self {
         self.supports_rfi = supports_rfi;
         self
@@ -517,11 +523,39 @@ impl PendingHostSession {
             .await
     }
 
+    /// Starts a zero-video (input + clipboard + file + KVM control only) host session.
+    /// Does not bind any UDP video socket or spawn video/audio/cursor transmit loops.
+    pub async fn start_input_only(
+        self,
+        view_only_override: Option<bool>,
+        receive_dir: Option<PathBuf>,
+    ) -> Result<HostSession> {
+        self.start_with_options_internal(
+            INPUT_ONLY_PLACEHOLDER_FORMAT,
+            view_only_override,
+            receive_dir,
+            true,
+        )
+        .await
+    }
+
     pub async fn start_with_options(
+        self,
+        format: Format,
+        view_only_override: Option<bool>,
+        receive_dir: Option<PathBuf>,
+    ) -> Result<HostSession> {
+        let input_only = self.stream_preference.input_only;
+        self.start_with_options_internal(format, view_only_override, receive_dir, input_only)
+            .await
+    }
+
+    async fn start_with_options_internal(
         mut self,
         format: Format,
         view_only_override: Option<bool>,
         receive_dir: Option<PathBuf>,
+        input_only: bool,
     ) -> Result<HostSession> {
         format.validate()?;
         let effective_view_only = view_only_override.unwrap_or(self.view_only);
@@ -534,7 +568,8 @@ impl PendingHostSession {
             .take()
             .context("Pending session already started.")?;
 
-        let (udp_video, udp_offer) = if self.udp_video_enabled
+        let (udp_video, udp_offer) = if !input_only
+            && self.udp_video_enabled
             && let SocketAddr::V4(peer_v4) = self.connection.remote_address()
         {
             match HostUdpVideoChannel::bind(self.local_ip, *peer_v4.ip(), self.supports_rfi) {
@@ -603,9 +638,15 @@ impl PendingHostSession {
 
         reply.set_priority(10)?;
         reply
-            .write_all(&format_packet(format, !effective_view_only))
+            .write_all(&format_packet_with_mode(
+                format,
+                !effective_view_only,
+                input_only,
+            ))
             .await?;
-        reply.write_all(&udp_offer.encode()).await?;
+        if !input_only {
+            reply.write_all(&udp_offer.encode()).await?;
+        }
         #[cfg(test)]
         let send_caps = !self.skip_handshake_caps_for_test;
         #[cfg(not(test))]
@@ -648,7 +689,7 @@ impl PendingHostSession {
             quic_video_datagrams_sent: AtomicU64::new(0),
             delay_state: StdMutex::new(HostDelayState::default()),
             pending_recovery: StdMutex::new(None),
-            supports_rfi: self.supports_rfi,
+            supports_rfi: self.supports_rfi && !input_only,
         });
         let (incoming, input) = mpsc::channel(HOST_INPUT_CHANNEL_CAPACITY);
         let (requests, feedback) = mpsc::channel(1);
@@ -656,7 +697,8 @@ impl PendingHostSession {
         let (cursor_tx, cursor_rx) = watch::channel(None);
         let (static_frame_tx, static_frame_rx) = watch::channel(None);
         let audio_queue = AudioSendQueue::new();
-        let mic_queue = (!effective_view_only).then(|| MicFrameQueue::new(HOST_MIC_QUEUE_CAPACITY));
+        let mic_queue = (!effective_view_only && !input_only)
+            .then(|| MicFrameQueue::new(HOST_MIC_QUEUE_CAPACITY));
         let worker = tokio::spawn(read_input(
             self.connection.clone(),
             control,
@@ -689,15 +731,26 @@ impl PendingHostSession {
             ui_tree_handler,
             peer_aux_caps.clone(),
         ));
-        let cursor_worker = tokio::spawn(cursor_send_loop(self.connection.clone(), cursor_rx));
-        let static_frame_worker = tokio::spawn(static_frame_send_loop(
-            self.connection.clone(),
-            static_frame_rx,
-        ));
-        let audio_worker = tokio::spawn(audio_send_loop(
-            self.connection.clone(),
-            audio_queue.clone(),
-        ));
+        let (cursor_worker, static_frame_worker, audio_worker) = if input_only {
+            drop(cursor_rx);
+            drop(static_frame_rx);
+            (None, None, None)
+        } else {
+            (
+                Some(tokio::spawn(cursor_send_loop(
+                    self.connection.clone(),
+                    cursor_rx,
+                ))),
+                Some(tokio::spawn(static_frame_send_loop(
+                    self.connection.clone(),
+                    static_frame_rx,
+                ))),
+                Some(tokio::spawn(audio_send_loop(
+                    self.connection.clone(),
+                    audio_queue.clone(),
+                ))),
+            )
+        };
         let guard = Arc::new(HostConnectionGuard {
             connection: self.connection.clone(),
             _iroh_endpoint: self.iroh_endpoint.take(),
@@ -718,6 +771,7 @@ impl PendingHostSession {
                 pacing_timer: super::windows_runtime::PacingTimer::new(now),
                 previous: None,
                 format,
+                input_only,
             },
             inputs: HostInputReceiver {
                 _guard: guard,
@@ -760,6 +814,7 @@ pub enum HostInput {
     Control(crate::Control),
     MicState(bool),
     Coherence(CoherenceViewerCommand),
+    Kvm(crate::kvm::KvmControlMessage),
 }
 
 enum ControlInput {
@@ -885,6 +940,7 @@ pub struct HostVideoSender {
     pacing_timer: super::windows_runtime::PacingTimer,
     previous: Option<u64>,
     format: Format,
+    input_only: bool,
 }
 
 impl HostVideoSender {
@@ -892,15 +948,23 @@ impl HostVideoSender {
         (self.peer_aux_caps.load(Ordering::Acquire) & CAP_AUX_LZ4) != 0
     }
 
+    pub fn is_input_only(&self) -> bool {
+        self.input_only
+    }
+
     pub fn aux_sender(&self) -> AuxSender {
         AuxSender {
             connection: self.connection.clone(),
-            cursor: Some(self.cursor.clone()),
-            audio: Some(self.audio.clone()),
+            cursor: (!self.input_only).then(|| self.cursor.clone()),
+            audio: (!self.input_only).then(|| self.audio.clone()),
             mic: None,
-            static_frame: Some(self.static_frame.clone()),
+            static_frame: (!self.input_only).then(|| self.static_frame.clone()),
             peer_aux_caps: self.peer_aux_caps.clone(),
         }
+    }
+
+    pub async fn send_kvm(&self, message: &crate::kvm::KvmControlMessage) -> Result<()> {
+        self.aux_sender().send_kvm(message).await
     }
 
     pub fn send_cursor(&self, update: CursorUpdate) -> Result<()> {
@@ -1132,6 +1196,9 @@ impl HostVideoSender {
     }
 
     pub async fn send(&mut self, unit: &AccessUnit) -> Result<bool> {
+        if self.input_only {
+            return Ok(false);
+        }
         self.telemetry.sync_udp_recovery(&self.requests);
         ensure!(
             self.previous.is_none_or(|last| unit.sequence > last),
@@ -1348,9 +1415,9 @@ pub struct HostInputReceiver {
     _guard: Arc<HostConnectionGuard>,
     worker: JoinHandle<Result<()>>,
     aux_worker: JoinHandle<Result<()>>,
-    cursor_worker: JoinHandle<Result<()>>,
-    static_frame_worker: JoinHandle<Result<()>>,
-    audio_worker: JoinHandle<Result<()>>,
+    cursor_worker: Option<JoinHandle<Result<()>>>,
+    static_frame_worker: Option<JoinHandle<Result<()>>>,
+    audio_worker: Option<JoinHandle<Result<()>>>,
     input: mpsc::Receiver<ControlInput>,
     feedback: mpsc::Receiver<()>,
     aux: Option<mpsc::Receiver<SessionAuxiliary>>,
@@ -1391,6 +1458,9 @@ impl HostInputReceiver {
                             SessionAuxiliary::CoherenceCommand(cmd) => {
                                 return Ok(Some(HostInput::Coherence(cmd)));
                             }
+                            SessionAuxiliary::Kvm(message) => {
+                                return Ok(Some(HostInput::Kvm(message)));
+                            }
                             SessionAuxiliary::Cursor(_)
                             | SessionAuxiliary::StaticFrame(_)
                             | SessionAuxiliary::CoherenceEvent(_) => {
@@ -1417,9 +1487,15 @@ impl Drop for HostInputReceiver {
     fn drop(&mut self) {
         self.worker.abort();
         self.aux_worker.abort();
-        self.cursor_worker.abort();
-        self.static_frame_worker.abort();
-        self.audio_worker.abort();
+        if let Some(worker) = &self.cursor_worker {
+            worker.abort();
+        }
+        if let Some(worker) = &self.static_frame_worker {
+            worker.abort();
+        }
+        if let Some(worker) = &self.audio_worker {
+            worker.abort();
+        }
     }
 }
 
@@ -1433,12 +1509,20 @@ impl HostSession {
         (self.video, self.inputs)
     }
 
+    pub fn is_input_only(&self) -> bool {
+        self.video.is_input_only()
+    }
+
     pub fn aux_sender(&self) -> AuxSender {
         self.video.aux_sender()
     }
 
     pub fn peer_supports_aux_lz4(&self) -> bool {
         self.video.peer_supports_aux_lz4()
+    }
+
+    pub async fn send_kvm(&self, message: &crate::kvm::KvmControlMessage) -> Result<()> {
+        self.video.send_kvm(message).await
     }
 
     pub fn send_cursor(&self, update: CursorUpdate) -> Result<()> {

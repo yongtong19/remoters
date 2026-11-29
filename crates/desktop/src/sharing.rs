@@ -396,6 +396,15 @@ impl Host {
         }
         let (webrtc_offer_tx, unified_webrtc_rx) = mpsc::channel::<IncomingWebRtcOffer>(16);
         let http_forward_tx = webrtc_offer_tx.clone();
+        let event_arc: Arc<StdMutex<Box<dyn Fn(HostEvent) + Send>>> =
+            Arc::new(StdMutex::new(Box::new(event)));
+        let event = {
+            let e = Arc::clone(&event_arc);
+            move |ev: HostEvent| {
+                let guard = e.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard(ev);
+            }
+        };
         let (stop, mut stopped) = oneshot::channel();
         thread::Builder::new()
             .name("lan-host".into())
@@ -559,6 +568,15 @@ impl Host {
                                     };
                                     match accepted {
                                         Ok(pending) => {
+                                            if pending.is_input_only() {
+                                                spawn_input_only_kvm_peer(
+                                                    pending,
+                                                    worker_view_only.clone(),
+                                                    Arc::clone(&event_arc),
+                                                    drop_outcome_tx.clone(),
+                                                );
+                                                continue;
+                                            }
                                             let pref = pending.stream_preference();
                                             if !viewer_supports_active_format(broadcast.format, pref) {
                                                 pending.reject(b"active stream format unsupported");
@@ -825,6 +843,26 @@ impl Host {
                                                         Arc::clone(&active_monitor_bounds),
                                                     );
                                                 }
+                                                HostInput::Kvm(message) => {
+                                                    let privacy_enabled = worker_privacy_screen
+                                                        .load(Ordering::Acquire);
+                                                    broadcast.handle_kvm_message(
+                                                        peer_id,
+                                                        allow_control,
+                                                        message,
+                                                        privacy_enabled,
+                                                        &event,
+                                                    );
+                                                    if let Some(media) = broadcast.media.as_mut()
+                                                        && let Ok(bounds) =
+                                                            media.desktop.active_monitor_bounds()
+                                                    {
+                                                        *active_monitor_bounds
+                                                            .lock()
+                                                            .unwrap_or_else(|e| e.into_inner()) =
+                                                            Some(bounds);
+                                                    }
+                                                }
                                             }
                                         }
                                         PeerEvent::Recovery(peer_id, req) => {
@@ -835,6 +873,8 @@ impl Host {
                                             );
                                         }
                                         PeerEvent::Closed(peer_id, result) => {
+                                            let sidecar_teardown =
+                                                broadcast.sidecar.on_peer_disconnected(peer_id);
                                             let Some((remaining, was_controller)) =
                                                 broadcast.remove_peer(peer_id)
                                             else {
@@ -854,6 +894,23 @@ impl Host {
                                                 event(HostEvent::Finished(result));
                                                 while attached_rx.try_recv().is_ok() {}
                                             } else {
+                                                if let Some(outcome) = sidecar_teardown {
+                                                    if broadcast
+                                                        .virtual_display_id
+                                                        .map(display::format_display_id)
+                                                        .as_deref()
+                                                        == Some(outcome.removed_display_id.as_str())
+                                                    {
+                                                        broadcast.virtual_display_id = None;
+                                                    }
+                                                    let privacy_enabled = worker_privacy_screen
+                                                        .load(Ordering::Acquire);
+                                                    broadcast.switch_display(
+                                                        &outcome.restore_display_id,
+                                                        privacy_enabled,
+                                                        &event,
+                                                    );
+                                                }
                                                 broadcast.emit_peers(&event);
                                             }
                                         }
@@ -950,6 +1007,15 @@ impl Host {
                         }
                         match first_viewer {
                             FirstViewer::Quic(Ok(pending)) => {
+                                if pending.is_input_only() {
+                                    spawn_input_only_kvm_peer(
+                                        pending,
+                                        worker_view_only.clone(),
+                                        Arc::clone(&event_arc),
+                                        drop_outcome_tx.clone(),
+                                    );
+                                    continue;
+                                }
                                 let mode = HostControlMode::from_u8(
                                     worker_control_mode.load(Ordering::Acquire),
                                 );
@@ -1226,6 +1292,12 @@ impl PeerAux {
         match self {
             Self::Quic(aux) => Some(aux.clone()),
             Self::WebRtc(_) => None,
+        }
+    }
+
+    async fn send_kvm(&self, message: &remoters_core::KvmControlMessage) {
+        if let Self::Quic(aux) = self {
+            let _ = aux.send_kvm(message).await;
         }
     }
 }
@@ -1643,6 +1715,7 @@ struct ActiveBroadcast {
     last_sequence: Option<u64>,
     media: Option<BroadcastMedia>,
     virtual_display: Option<display::VirtualDisplay>,
+    sidecar: crate::sidecar::SidecarHostTracker<display::VirtualDisplay>,
     privacy_target: PrivacyTarget,
     privacy_screen: Option<PrivacyScreenGuard>,
     #[cfg(target_os = "macos")]
@@ -2502,6 +2575,131 @@ impl ActiveBroadcast {
         }
     }
 
+    fn send_peer_kvm(&self, peer_id: u64, message: remoters_core::KvmControlMessage) {
+        if let Some(peer) = self.peers.get(&peer_id) {
+            let aux = peer.aux.clone();
+            tokio::spawn(async move {
+                aux.send_kvm(&message).await;
+            });
+        }
+    }
+
+    fn handle_kvm_message(
+        &mut self,
+        peer_id: u64,
+        allow_control: bool,
+        message: remoters_core::KvmControlMessage,
+        privacy_enabled: bool,
+        event: &impl Fn(HostEvent),
+    ) {
+        use remoters_core::KvmControlMessage;
+
+        match message {
+            KvmControlMessage::SidecarRequest(spec) => {
+                if let Err(reason) = self
+                    .sidecar
+                    .authorize_request(peer_id, allow_control, &spec)
+                {
+                    self.send_peer_kvm(
+                        peer_id,
+                        KvmControlMessage::SidecarAck {
+                            ok: false,
+                            display_id: None,
+                            message: Some(reason),
+                        },
+                    );
+                    return;
+                }
+                if let Err(err) = display::virtual_display_supported() {
+                    self.send_peer_kvm(
+                        peer_id,
+                        KvmControlMessage::SidecarAck {
+                            ok: false,
+                            display_id: None,
+                            message: Some(format!("{err:#}")),
+                        },
+                    );
+                    return;
+                }
+                let virtual_spec = match crate::sidecar::virtual_spec_from_sidecar(spec) {
+                    Ok(vspec) => vspec,
+                    Err(err) => {
+                        self.send_peer_kvm(
+                            peer_id,
+                            KvmControlMessage::SidecarAck {
+                                ok: false,
+                                display_id: None,
+                                message: Some(format!("{err:#}")),
+                            },
+                        );
+                        return;
+                    }
+                };
+                match display::create_virtual(virtual_spec) {
+                    Ok((monitor, virtual_display)) => {
+                        let Ok(monitor_id) = monitor.id() else {
+                            drop(virtual_display);
+                            self.send_peer_kvm(
+                                peer_id,
+                                KvmControlMessage::SidecarAck {
+                                    ok: false,
+                                    display_id: None,
+                                    message: Some(
+                                        "Could not identify created virtual display.".to_owned(),
+                                    ),
+                                },
+                            );
+                            return;
+                        };
+                        let new_display_id = display::format_display_id(monitor_id);
+                        let previous_display_id = self.active_display_id.clone();
+                        let ack = self.sidecar.activate(
+                            peer_id,
+                            new_display_id.clone(),
+                            previous_display_id,
+                            spec,
+                            virtual_display,
+                        );
+                        self.virtual_display_id = Some(monitor_id);
+                        self.switch_display(&new_display_id, privacy_enabled, event);
+                        self.send_peer_kvm(peer_id, ack);
+                    }
+                    Err(err) => {
+                        self.send_peer_kvm(
+                            peer_id,
+                            KvmControlMessage::SidecarAck {
+                                ok: false,
+                                display_id: None,
+                                message: Some(format!("{err:#}")),
+                            },
+                        );
+                    }
+                }
+            }
+            KvmControlMessage::EnterEdge {
+                entry_edge,
+                normalized_pos,
+            } => {
+                if allow_control {
+                    let pt = crate::soft_kvm::normalized_entry_point_for_edge(
+                        entry_edge,
+                        normalized_pos,
+                    );
+                    let _ = self.apply_remote_input(Input::Move(pt));
+                }
+            }
+            KvmControlMessage::LeaveEdge { .. } => {
+                if allow_control {
+                    let _ = self.apply_remote_input(Input::Release);
+                }
+            }
+            KvmControlMessage::EdgePing => {
+                self.send_peer_kvm(peer_id, KvmControlMessage::EdgePong);
+            }
+            KvmControlMessage::SidecarAck { .. } | KvmControlMessage::EdgePong => {}
+        }
+    }
+
     fn remove_peer(&mut self, peer_id: u64) -> Option<(usize, bool)> {
         let removed = self.peers.remove(&peer_id)?;
         self.peer_order.retain(|&id| id != peer_id);
@@ -2694,7 +2892,8 @@ async fn teardown_broadcast(
         return;
     };
     crate::debug::clear_host_broadcast();
-    let had_virtual_display = broadcast.virtual_display.is_some();
+    let had_virtual_display =
+        broadcast.virtual_display.is_some() || broadcast.sidecar.active_grant().is_some();
     // Restore local physical screens immediately before tearing down media and virtual display.
     drop(broadcast.privacy_screen.take());
     broadcast.peers.clear();
@@ -2714,7 +2913,169 @@ async fn teardown_broadcast(
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     let _ = had_virtual_display;
+    let _ = broadcast.sidecar.teardown_all();
     drop(broadcast.virtual_display.take());
+}
+
+/// Runs a zero-video Soft KVM (`input_only`) peer session without starting any video capture,
+/// hardware encoder, UDP video socket, or audio capture pipeline.
+fn spawn_input_only_kvm_peer(
+    pending: remoters_core::session::PendingHostSession,
+    worker_view_only: Arc<AtomicBool>,
+    event_arc: Arc<StdMutex<Box<dyn Fn(HostEvent) + Send>>>,
+    drop_outcome_tx: mpsc::Sender<crate::platform::file_drop::DropDeliveryOutcome>,
+) {
+    tokio::spawn(async move {
+        let effective_view_only = worker_view_only.load(Ordering::Acquire);
+        let receive_dir = (!effective_view_only).then(crate::clipboard::remote_receive_dir);
+        let staging_dir = (!effective_view_only).then(default_file_staging_dir);
+        let session = match pending
+            .with_file_staging_dir(staging_dir)
+            .start_input_only(Some(effective_view_only), receive_dir)
+            .await
+        {
+            Ok(session) => session,
+            Err(err) => {
+                eprintln!("Failed to start zero-video Soft KVM peer: {err:#}");
+                return;
+            }
+        };
+        let (video, mut inputs) = session.split();
+        let aux = video.aux_sender();
+        // `NativeDesktop` is thread-affine (`!Send` on macOS/Windows), so own it on a
+        // lightweight dedicated input injector thread for the duration of this Soft KVM session.
+        let (input_tx, input_rx) = std::sync::mpsc::channel::<Input>();
+        let monitor_bounds = Arc::new(StdMutex::new(None::<(i32, i32, u32, u32)>));
+        let bounds_for_thread = Arc::clone(&monitor_bounds);
+        let injector_handle = thread::Builder::new()
+            .name("kvm-input".into())
+            .spawn(move || {
+                let mut desktop = crate::platform::primary_monitor()
+                    .ok()
+                    .and_then(|monitor| NativeDesktop::new(effective_view_only, monitor).ok());
+                if let Some(ref mut d) = desktop
+                    && let Ok(bounds) = d.active_monitor_bounds()
+                {
+                    *bounds_for_thread.lock().unwrap_or_else(|e| e.into_inner()) = Some(bounds);
+                }
+                while let Ok(ev) = input_rx.recv() {
+                    if let Some(ref mut d) = desktop {
+                        let _ = d.input(ev);
+                    }
+                }
+                if let Some(ref mut d) = desktop {
+                    let _ = d.input(Input::Release);
+                }
+            })
+            .ok();
+
+        while let Ok(Some(item)) = inputs.next_input().await {
+            let allow_control = !worker_view_only.load(Ordering::Acquire);
+            match item {
+                HostInput::Remote(remote) => {
+                    if allow_control {
+                        let _ = input_tx.send(remote);
+                    }
+                }
+                HostInput::Clipboard(data) => {
+                    if allow_control {
+                        let guard = event_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        guard(HostEvent::Clipboard(data));
+                    }
+                }
+                HostInput::FileReceived(file) => {
+                    if allow_control {
+                        let guard = event_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        guard(HostEvent::FileReceived(file));
+                    }
+                }
+                HostInput::FileBatchReceived(batch) => {
+                    if allow_control {
+                        match batch.purpose {
+                            FileTransferPurpose::Clipboard => {
+                                let top_paths = batch.top_level_paths();
+                                if !top_paths.is_empty() {
+                                    let guard = event_arc.lock().unwrap_or_else(|e| e.into_inner());
+                                    guard(HostEvent::ClipboardFiles(top_paths));
+                                }
+                            }
+                            FileTransferPurpose::Drop { point } => {
+                                let bounds =
+                                    *monitor_bounds.lock().unwrap_or_else(|e| e.into_inner());
+                                let top_paths = batch.top_level_paths();
+                                let staging = batch.staging_dir.clone();
+                                let tx = drop_outcome_tx.clone();
+                                tokio::task::spawn_blocking(move || {
+                                    crate::clipboard::cleanup_stale_staging();
+                                    if let Ok(outcome) =
+                                        crate::platform::file_drop::deliver_drop_batch(
+                                            &top_paths, &staging, point, bounds,
+                                        )
+                                    {
+                                        let _ = tx.blocking_send(outcome);
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+                HostInput::Kvm(msg) => match msg {
+                    remoters_core::KvmControlMessage::EnterEdge {
+                        entry_edge,
+                        normalized_pos,
+                    } => {
+                        if allow_control {
+                            let pt = crate::soft_kvm::normalized_entry_point_for_edge(
+                                entry_edge,
+                                normalized_pos,
+                            );
+                            let _ = input_tx.send(Input::Move(pt));
+                        }
+                    }
+                    remoters_core::KvmControlMessage::LeaveEdge { .. } => {
+                        if allow_control {
+                            let _ = input_tx.send(Input::Release);
+                        }
+                    }
+                    remoters_core::KvmControlMessage::EdgePing => {
+                        let aux = aux.clone();
+                        tokio::spawn(async move {
+                            let _ = aux
+                                .send_kvm(&remoters_core::KvmControlMessage::EdgePong)
+                                .await;
+                        });
+                    }
+                    remoters_core::KvmControlMessage::SidecarRequest(_) => {
+                        let aux = aux.clone();
+                        tokio::spawn(async move {
+                            let _ = aux
+                                .send_kvm(&remoters_core::KvmControlMessage::SidecarAck {
+                                    ok: false,
+                                    display_id: None,
+                                    message: Some(
+                                        "Sidecar display requires a video-enabled session."
+                                            .to_owned(),
+                                    ),
+                                })
+                                .await;
+                        });
+                    }
+                    remoters_core::KvmControlMessage::SidecarAck { .. }
+                    | remoters_core::KvmControlMessage::EdgePong => {}
+                },
+                HostInput::Keyframe
+                | HostInput::Bitrate(_)
+                | HostInput::HostCursorEmbedded(_)
+                | HostInput::Control(_)
+                | HostInput::MicState(_)
+                | HostInput::Coherence(_) => {}
+            }
+        }
+        drop(input_tx);
+        if let Some(handle) = injector_handle {
+            let _ = tokio::task::spawn_blocking(move || handle.join()).await;
+        }
+    });
 }
 
 struct PreparedBroadcastMedia {
@@ -3162,6 +3523,7 @@ fn finalize_broadcast(
             _audio_capture: audio_capture,
         }),
         virtual_display,
+        sidecar: crate::sidecar::SidecarHostTracker::new(),
         privacy_target,
         privacy_screen: privacy_guard,
         #[cfg(target_os = "macos")]

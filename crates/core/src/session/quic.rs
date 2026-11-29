@@ -34,4 +34,4 @@ pub use protocol::{
     RecoveryRequest, StreamPreference, negotiate_codec,
 };
 pub use transport::TransportStats;
-pub use viewer::{KeyframeRequestBreakdown, ViewerSession};
+pub use viewer::{KeyframeRequestBreakdown, ViewerConnectOptions, ViewerSession};

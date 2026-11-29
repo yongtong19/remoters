@@ -453,6 +453,13 @@ impl Desktop {
                 IconName::WindowRestore,
                 self.is_sharing_active(),
             ),
+            (
+                Role::KvmSidecar,
+                "nav-kvm-sidecar",
+                t.nav_kvm_sidecar,
+                IconName::LayoutDashboard,
+                self.soft_kvm.is_enabled() || self.active_sidecar_badge().is_some(),
+            ),
         ];
 
         let mut nearby_rows = Vec::with_capacity(self.discovered.len());

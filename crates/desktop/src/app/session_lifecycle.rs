@@ -191,6 +191,7 @@ impl Desktop {
             replay_saved_toast: None,
             replay_scrub_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
             coherence: None,
+            sidecar: None,
         })
     }
 
@@ -804,6 +805,207 @@ impl Desktop {
             Err(err) => self.status = Some((format!("{err:#}"), true)),
         }
         cx.notify();
+    }
+
+    pub(crate) fn start_sidecar_for_account_device(
+        &mut self,
+        device: &DeviceRecord,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = self
+            .sidecar_resolution_mode
+            .resolve_spec(self.sidecar_placement);
+        self.connect_to_account_device(device, window, cx);
+        if self.status.is_none()
+            && let Some(tab) = self.active_session_mut()
+        {
+            tab.viewer.sidecar = Some(crate::sidecar::SidecarSessionState::new(spec, true));
+            if tab.viewer.was_established && tab.viewer.can_control {
+                tab.viewer
+                    .connection
+                    .send_kvm(remoters_core::KvmControlMessage::SidecarRequest(spec));
+                if let Some(sc) = tab.viewer.sidecar.as_mut() {
+                    sc.request_sent = true;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_sidecar_from_connect(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = self
+            .sidecar_resolution_mode
+            .resolve_spec(self.sidecar_placement);
+        self.connect(window, cx);
+        if self.status.is_none()
+            && let Some(tab) = self.active_session_mut()
+        {
+            tab.viewer.sidecar = Some(crate::sidecar::SidecarSessionState::new(spec, true));
+            if tab.viewer.was_established && tab.viewer.can_control {
+                tab.viewer
+                    .connection
+                    .send_kvm(remoters_core::KvmControlMessage::SidecarRequest(spec));
+                if let Some(sc) = tab.viewer.sidecar.as_mut() {
+                    sc.request_sent = true;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn start_sidecar_for_candidate(
+        &mut self,
+        candidate_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(device) = self
+            .account
+            .devices
+            .iter()
+            .find(|d| d.device_id == candidate_id)
+            .cloned()
+        {
+            self.start_sidecar_for_account_device(&device, window, cx);
+            return;
+        }
+        if let Some(addr) = candidate_id.strip_prefix("lan:") {
+            let addr_owned = addr.to_owned();
+            self.address.update(cx, |input, cx| {
+                input.set_value(addr_owned, window, cx);
+            });
+            let code_empty = self.code.read(cx).value().trim().is_empty();
+            if code_empty {
+                self.role = Role::Connect;
+                self.status = Some((i18n::tr().pairing_code_placeholder.into(), true));
+                cx.notify();
+                return;
+            }
+            self.start_sidecar_from_connect(window, cx);
+        }
+    }
+
+    fn collect_kvm_peer_endpoints(&self) -> Vec<crate::soft_kvm::KvmPeerEndpoint> {
+        let mut endpoints = Vec::new();
+        for cfg in &self.kvm_topology.edges {
+            if !cfg.enabled {
+                continue;
+            }
+            let Ok(address) = network::endpoint(&cfg.peer_address) else {
+                continue;
+            };
+            let pairing_code = self
+                .account
+                .devices
+                .iter()
+                .find(|d| d.device_id == cfg.peer_id)
+                .and_then(|d| d.pairing_code.clone())
+                .filter(|c| !c.trim().is_empty());
+            if let Some(pairing_code) = pairing_code {
+                endpoints.push(crate::soft_kvm::KvmPeerEndpoint {
+                    config: cfg.clone(),
+                    address,
+                    pairing_code,
+                });
+            }
+        }
+        endpoints
+    }
+
+    fn persist_and_sync_kvm_topology(&mut self) {
+        let _ = crate::soft_kvm::save_topology(&self.kvm_topology);
+        if self.soft_kvm.is_enabled() {
+            let endpoints = self.collect_kvm_peer_endpoints();
+            self.soft_kvm
+                .update_topology(self.kvm_topology.clone(), endpoints);
+        }
+    }
+
+    pub(crate) fn toggle_soft_kvm_enabled(&mut self, cx: &mut Context<Self>) {
+        let next = !self.soft_kvm.is_enabled();
+        let endpoints = if next {
+            self.collect_kvm_peer_endpoints()
+        } else {
+            Vec::new()
+        };
+        self.soft_kvm
+            .set_enabled(next, self.kvm_topology.clone(), endpoints);
+        cx.notify();
+    }
+
+    pub(crate) fn assign_kvm_edge(
+        &mut self,
+        config: remoters_core::KvmPeerEdgeConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.kvm_topology.set_edge(config);
+        self.kvm_selected_edge = None;
+        self.persist_and_sync_kvm_topology();
+        cx.notify();
+    }
+
+    pub(crate) fn clear_kvm_edge(
+        &mut self,
+        edge: remoters_core::ScreenEdge,
+        cx: &mut Context<Self>,
+    ) {
+        if self.kvm_topology.clear_edge(edge) {
+            self.persist_and_sync_kvm_topology();
+        }
+        if self.kvm_selected_edge == Some(edge) {
+            self.kvm_selected_edge = None;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_kvm_edge_lock(&mut self, locked: bool, cx: &mut Context<Self>) {
+        if self.kvm_topology.edge_lock_enabled != locked {
+            self.kvm_topology.edge_lock_enabled = locked;
+            if locked {
+                self.soft_kvm.force_return_local();
+            }
+            self.persist_and_sync_kvm_topology();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_kvm_fullscreen_guard(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.kvm_topology.fullscreen_guard != enabled {
+            self.kvm_topology.fullscreen_guard = enabled;
+            self.persist_and_sync_kvm_topology();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn handle_kvm_edge_lock_keydown(
+        &mut self,
+        key: &gpui::Keystroke,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_edge_lock_hotkey = if cfg!(target_os = "macos") {
+            key.modifiers.platform
+                && key.modifiers.shift
+                && !key.modifiers.control
+                && !key.modifiers.alt
+                && key.key.eq_ignore_ascii_case("l")
+        } else {
+            key.modifiers.control
+                && key.modifiers.alt
+                && !key.modifiers.shift
+                && !key.modifiers.platform
+                && key.key.eq_ignore_ascii_case("l")
+        };
+        if !is_edge_lock_hotkey {
+            return false;
+        }
+        let next = !self.kvm_topology.edge_lock_enabled;
+        self.set_kvm_edge_lock(next, cx);
+        true
     }
 
     pub(crate) fn release_active_input(&mut self) {
@@ -2787,6 +2989,15 @@ impl Desktop {
                             tab.viewer.connection.set_host_cursor_embedded(true);
                         }
                         if can_control
+                            && let Some(sidecar) = tab.viewer.sidecar.as_mut()
+                            && !sidecar.request_sent
+                        {
+                            tab.viewer.connection.send_kvm(
+                                remoters_core::KvmControlMessage::SidecarRequest(sidecar.spec),
+                            );
+                            sidecar.request_sent = true;
+                        }
+                        if can_control
                             && let Some(device_id) = tab.reconnect.remote_control_device_id.clone()
                         {
                             privacy_sync_targets.push((tab.id, device_id));
@@ -2871,6 +3082,44 @@ impl Desktop {
                         ) && is_active
                         {
                             changed = true;
+                        }
+                    }
+                    viewer::Event::Kvm(message) => {
+                        if let remoters_core::KvmControlMessage::SidecarAck {
+                            ok,
+                            display_id,
+                            message: reason,
+                        } = message
+                        {
+                            let mut enter_borderless_fullscreen = false;
+                            if let Some(sidecar) = tab.viewer.sidecar.as_mut() {
+                                sidecar.apply_ack(ok, display_id.clone(), reason.clone());
+                                if ok {
+                                    tab.viewer.control_bar_hidden = true;
+                                    tab.viewer.session_menu_open = false;
+                                    enter_borderless_fullscreen =
+                                        is_active && sidecar.borderless_fullscreen;
+                                }
+                            }
+                            if ok {
+                                if is_active && tab.viewer.can_control && window.is_window_active()
+                                {
+                                    tab.viewer.controlling = true;
+                                    focus_remote = true;
+                                }
+                                if enter_borderless_fullscreen && !window.is_fullscreen() {
+                                    window.toggle_fullscreen();
+                                }
+                            } else {
+                                let err_text = reason.unwrap_or_else(|| {
+                                    "Host rejected wireless display request.".to_owned()
+                                });
+                                tab.viewer.transfer_notice =
+                                    Some((err_text, true, false, Instant::now()));
+                            }
+                            if is_active {
+                                changed = true;
+                            }
                         }
                     }
                     viewer::Event::MicStatus { enabled, error } => {

@@ -118,6 +118,7 @@ impl Desktop {
 
         let preview = self.previews.get(&device.device_id);
         let device_for_connect = device.clone();
+        let device_for_sidecar = device.clone();
         let device_id_for_refresh = device.device_id.clone();
         let addr_for_refresh = device.host_address.clone();
         let code_for_refresh = device.pairing_code.clone();
@@ -259,6 +260,28 @@ impl Desktop {
                             .flex()
                             .items_center()
                             .gap(px(6.))
+                            .when(can_connect && !is_this_device, |actions| {
+                                actions.child(
+                                    Button::new("my-device-sidecar")
+                                        .ghost()
+                                        .small()
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(rgb(p.muted))
+                                                .child(s.sidecar_quick_btn),
+                                        )
+                                        .on_click(cx.listener(move |desktop, _, window, cx| {
+                                            desktop.start_sidecar_for_account_device(
+                                                &device_for_sidecar,
+                                                window,
+                                                cx,
+                                            );
+                                        })),
+                                )
+                            })
                             .child(
                                 Button::new("my-device-refresh")
                                     .ghost()

@@ -23,6 +23,17 @@ const MIN_FPS_CAP: u16 = 30;
 const MAX_FPS_CAP: u16 = MAX_FPS;
 const MIN_BITRATE_MBPS: u16 = 5;
 const MAX_BITRATE_MBPS: u16 = 150;
+const STREAM_FLAG_HDR: u8 = 1 << 0;
+const STREAM_FLAG_INPUT_ONLY: u8 = 1 << 1;
+const STREAM_FLAGS_ALL: u8 = STREAM_FLAG_HDR | STREAM_FLAG_INPUT_ONLY;
+
+pub(super) const INPUT_ONLY_PLACEHOLDER_FORMAT: Format = Format {
+    codec: Codec::H264,
+    width: 2,
+    height: 2,
+    frames_per_second: 1,
+    hdr: false,
+};
 
 pub const CODEC_BIT_H264: u8 = 1;
 pub const CODEC_BIT_HEVC: u8 = 2;
@@ -189,6 +200,7 @@ pub struct StreamPreference {
     pub target_bitrate_mbps: Option<u16>,
     pub supported_codecs: u8,
     pub hdr: bool,
+    pub input_only: bool,
 }
 
 impl StreamPreference {
@@ -205,9 +217,22 @@ impl StreamPreference {
             target_bitrate_mbps,
             supported_codecs: 0,
             hdr: false,
+            input_only: false,
         };
         preference.validate()?;
         Ok(preference)
+    }
+
+    pub const fn input_only() -> Self {
+        Self {
+            display: None,
+            codec: CodecPreference::Auto,
+            max_fps: None,
+            target_bitrate_mbps: None,
+            supported_codecs: 0,
+            hdr: false,
+            input_only: true,
+        }
     }
 
     pub const fn with_supported_codecs(mut self, supported_codecs: u8) -> Self {
@@ -217,6 +242,11 @@ impl StreamPreference {
 
     pub const fn with_hdr(mut self, hdr: bool) -> Self {
         self.hdr = hdr;
+        self
+    }
+
+    pub const fn with_input_only(mut self, input_only: bool) -> Self {
+        self.input_only = input_only;
         self
     }
 
@@ -254,7 +284,12 @@ impl StreamPreference {
         out[9] = b1;
         out[10] = b2;
         out[11] = self.supported_codecs;
-        out[12] = u8::from(self.hdr);
+        out[12] = (if self.hdr { STREAM_FLAG_HDR } else { 0 })
+            | (if self.input_only {
+                STREAM_FLAG_INPUT_ONLY
+            } else {
+                0
+            });
         Ok(out)
     }
 
@@ -270,14 +305,19 @@ impl StreamPreference {
             0 => None,
             mbps => Some(mbps),
         };
-        ensure!(bytes[12] <= 1, "Invalid HDR preference: {}.", bytes[12]);
+        ensure!(
+            bytes[12] & !STREAM_FLAGS_ALL == 0,
+            "Invalid stream preference flags: {:#x}.",
+            bytes[12]
+        );
         let preference = Self {
             display,
             codec,
             max_fps,
             target_bitrate_mbps,
             supported_codecs: bytes[11],
-            hdr: bytes[12] == 1,
+            hdr: (bytes[12] & STREAM_FLAG_HDR) != 0,
+            input_only: (bytes[12] & STREAM_FLAG_INPUT_ONLY) != 0,
         };
         preference.validate()?;
         Ok(preference)
@@ -397,10 +437,25 @@ pub(super) fn decode_rfi_request(bytes: &[u8]) -> Result<(u64, u64)> {
     Ok((last_good_seq, first_lost_seq))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn format_packet(format: Format, can_control: bool) -> [u8; 9] {
+    format_packet_with_mode(format, can_control, false)
+}
+
+pub(super) fn format_packet_with_mode(
+    format: Format,
+    can_control: bool,
+    input_only: bool,
+) -> [u8; 9] {
     let [w1, w2] = format.width.to_be_bytes();
     let [h1, h2] = format.height.to_be_bytes();
     let [f1, f2] = format.frames_per_second.to_be_bytes();
+    let flags = (if format.hdr { STREAM_FLAG_HDR } else { 0 })
+        | (if input_only {
+            STREAM_FLAG_INPUT_ONLY
+        } else {
+            0
+        });
     [
         format.codec as u8,
         u8::from(can_control),
@@ -410,26 +465,35 @@ pub(super) fn format_packet(format: Format, can_control: bool) -> [u8; 9] {
         h2,
         f1,
         f2,
-        u8::from(format.hdr),
+        flags,
     ]
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn parse_format(bytes: [u8; 9]) -> Result<(Format, bool)> {
-    let [codec, control, w1, w2, h1, h2, f1, f2, hdr] = bytes;
+    let (format, can_control, _) = parse_format_with_mode(bytes)?;
+    Ok((format, can_control))
+}
+
+pub(super) fn parse_format_with_mode(bytes: [u8; 9]) -> Result<(Format, bool, bool)> {
+    let [codec, control, w1, w2, h1, h2, f1, f2, flags] = bytes;
     let codec = match codec {
         1 => Codec::H264,
         2 => Codec::Hevc,
         3 => Codec::Av1,
         _ => bail!("Unsupported video codec."),
     };
-    ensure!(control <= 1 && hdr <= 1, "Invalid session options.");
+    ensure!(
+        control <= 1 && (flags & !STREAM_FLAGS_ALL) == 0,
+        "Invalid session options."
+    );
     let format = Format {
         codec,
         width: u16::from_be_bytes([w1, w2]),
         height: u16::from_be_bytes([h1, h2]),
         frames_per_second: u16::from_be_bytes([f1, f2]),
-        hdr: hdr == 1,
+        hdr: (flags & STREAM_FLAG_HDR) != 0,
     };
     format.validate()?;
-    Ok((format, control == 1))
+    Ok((format, control == 1, (flags & STREAM_FLAG_INPUT_ONLY) != 0))
 }

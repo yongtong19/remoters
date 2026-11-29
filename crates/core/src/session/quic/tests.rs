@@ -492,6 +492,7 @@ fn codec_preference_and_stream_preference_validation_and_wire_round_trip() {
             target_bitrate_mbps: None,
             supported_codecs: 0,
             hdr: false,
+            input_only: false,
         }
     );
     let default_bytes = default_pref.encode().unwrap();
@@ -570,10 +571,22 @@ fn codec_preference_and_stream_preference_validation_and_wire_round_trip() {
             target_bitrate_mbps: None,
             supported_codecs: 0,
             hdr: false,
+            input_only: false,
         }
         .validate()
         .is_err()
     );
+
+    let input_only_pref = StreamPreference::input_only();
+    let input_only_encoded = input_only_pref.encode().unwrap();
+    assert_eq!(input_only_encoded[12], 0x02);
+    assert_eq!(
+        StreamPreference::decode(input_only_encoded).unwrap(),
+        input_only_pref
+    );
+    let mut bad_flags = input_only_encoded;
+    bad_flags[12] = 0x04;
+    assert!(StreamPreference::decode(bad_flags).is_err());
     assert!(
         StreamPreference::default()
             .with_supported_codecs(8)
@@ -598,9 +611,9 @@ fn codec_preference_and_stream_preference_validation_and_wire_round_trip() {
     bad_mask[11] = 0b1000;
     assert!(StreamPreference::decode(bad_mask).is_err());
 
-    let mut bad_hdr = [0u8; 13];
-    bad_hdr[12] = 2;
-    assert!(StreamPreference::decode(bad_hdr).is_err());
+    let mut bad_flags = [0u8; 13];
+    bad_flags[12] = 0b100;
+    assert!(StreamPreference::decode(bad_flags).is_err());
 }
 
 #[test]
@@ -684,9 +697,16 @@ fn format_packet_round_trips_av1_and_hdr() {
     assert_eq!(parsed, fmt);
     assert!(can_control);
 
-    let mut bad_hdr = packet;
-    bad_hdr[8] = 2;
-    assert!(parse_format(bad_hdr).is_err());
+    let input_only_pkt = super::protocol::format_packet_with_mode(fmt, true, true);
+    let (parsed_io, can_control_io, input_only) =
+        super::protocol::parse_format_with_mode(input_only_pkt).unwrap();
+    assert_eq!(parsed_io, fmt);
+    assert!(can_control_io);
+    assert!(input_only);
+
+    let mut bad_flags = packet;
+    bad_flags[8] = 0b100;
+    assert!(parse_format(bad_flags).is_err());
 }
 
 #[tokio::test]
@@ -3643,6 +3663,224 @@ async fn quic_aux_coherence_roundtrip_and_view_only_enforcement() -> Result<()> 
         }
 
         vo_viewer.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn quic_aux_kvm_roundtrip_and_view_only_rejection() -> Result<()> {
+    use crate::kvm::{KvmControlMessage, ScreenEdge, SidecarDisplaySpec};
+    use crate::session::quic::aux_stream::AUX_KVM;
+
+    assert_eq!(AUX_KVM, 13);
+
+    timeout(Duration::from_secs(15), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+
+        // 1. Full-control session: bidirectional AUX_KVM round-trip succeeds.
+        let host = SessionHost::bind(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            format,
+            false,
+        )?;
+        let addr = host.address()?;
+        let pairing = Pairing::parse(&host.pairing_code())?;
+        let (host_res, viewer_res) =
+            tokio::join!(host.accept(), ViewerSession::connect(addr, pairing));
+        let (host_video, mut host_inputs) = host_res?.split();
+        let mut viewer = viewer_res?;
+
+        let spec = SidecarDisplaySpec {
+            width: 2560,
+            height: 1600,
+            scale_factor_x100: 200,
+            refresh_hz: 60,
+            placement: ScreenEdge::Right,
+        };
+        let req = KvmControlMessage::SidecarRequest(spec);
+        viewer.send_kvm(&req).await?;
+        match timeout(Duration::from_secs(3), host_inputs.next_input()).await?? {
+            Some(HostInput::Kvm(actual)) => assert_eq!(actual, req),
+            other => anyhow::bail!("Expected HostInput::Kvm(SidecarRequest), got {other:?}"),
+        }
+
+        let ack = KvmControlMessage::SidecarAck {
+            ok: true,
+            display_id: Some("sidecar-virtual-1".to_owned()),
+            message: None,
+        };
+        host_video.send_kvm(&ack).await?;
+        match timeout(Duration::from_secs(3), viewer.recv_aux()).await? {
+            Some(SessionAuxiliary::Kvm(actual)) => assert_eq!(actual, ack),
+            other => anyhow::bail!("Expected SessionAuxiliary::Kvm(SidecarAck), got {other:?}"),
+        }
+
+        let enter = KvmControlMessage::EnterEdge {
+            entry_edge: ScreenEdge::Left,
+            normalized_pos: 0.375,
+        };
+        viewer.send_kvm(&enter).await?;
+        match timeout(Duration::from_secs(3), host_inputs.next_input()).await?? {
+            Some(HostInput::Kvm(actual)) => assert_eq!(actual, enter),
+            other => anyhow::bail!("Expected HostInput::Kvm(EnterEdge), got {other:?}"),
+        }
+
+        let leave = KvmControlMessage::LeaveEdge {
+            exit_edge: ScreenEdge::Right,
+            normalized_pos: 0.625,
+        };
+        viewer.send_kvm(&leave).await?;
+        match timeout(Duration::from_secs(3), host_inputs.next_input()).await?? {
+            Some(HostInput::Kvm(actual)) => assert_eq!(actual, leave),
+            other => anyhow::bail!("Expected HostInput::Kvm(LeaveEdge), got {other:?}"),
+        }
+
+        viewer.send_kvm(&KvmControlMessage::EdgePing).await?;
+        match timeout(Duration::from_secs(3), host_inputs.next_input()).await?? {
+            Some(HostInput::Kvm(KvmControlMessage::EdgePing)) => {}
+            other => anyhow::bail!("Expected EdgePing, got {other:?}"),
+        }
+        host_video.send_kvm(&KvmControlMessage::EdgePong).await?;
+        match timeout(Duration::from_secs(3), viewer.recv_aux()).await? {
+            Some(SessionAuxiliary::Kvm(KvmControlMessage::EdgePong)) => {}
+            other => anyhow::bail!("Expected EdgePong, got {other:?}"),
+        }
+
+        viewer.disconnect().await;
+
+        // 2. View-only host MUST reject mutating KVM/Sidecar control messages while still
+        // allowing non-mutating EdgePing probes.
+        let view_only_host = SessionHost::bind(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            format,
+            true,
+        )?;
+        let addr_vo = view_only_host.address()?;
+        let pairing_vo = Pairing::parse(&view_only_host.pairing_code())?;
+        let (vo_host_res, vo_viewer_res) = tokio::join!(
+            view_only_host.accept(),
+            ViewerSession::connect(addr_vo, pairing_vo)
+        );
+        let (_vo_video, mut vo_inputs) = vo_host_res?.split();
+        let vo_viewer = vo_viewer_res?;
+
+        assert!(
+            vo_viewer.send_kvm(&req).await.is_err(),
+            "view-only host must reject SidecarRequest"
+        );
+        assert!(
+            vo_viewer.send_kvm(&enter).await.is_err(),
+            "view-only host must reject EnterEdge"
+        );
+        assert!(
+            vo_viewer.send_kvm(&leave).await.is_err(),
+            "view-only host must reject LeaveEdge"
+        );
+        vo_viewer.send_kvm(&KvmControlMessage::EdgePing).await?;
+        match timeout(Duration::from_secs(3), vo_inputs.next_input()).await?? {
+            Some(HostInput::Kvm(KvmControlMessage::EdgePing)) => {}
+            other => anyhow::bail!("Expected EdgePing on view-only session, got {other:?}"),
+        }
+        vo_viewer.disconnect().await;
+
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn quic_input_only_zero_video_session_mode() -> Result<()> {
+    use crate::kvm::{KvmControlMessage, ScreenEdge};
+
+    timeout(Duration::from_secs(15), async {
+        let host = SessionHost::bind_dynamic(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            false,
+        )?;
+        let addr = host.address()?;
+        let pairing = Pairing::parse(&host.pairing_code())?;
+
+        let host_fut = async {
+            let pending = host.accept_pending().await?;
+            assert!(
+                pending.is_input_only(),
+                "pending session must report input_only=true"
+            );
+            pending.start_input_only(None, None).await
+        };
+        let viewer_fut = ViewerSession::connect_with_options(
+            addr,
+            pairing,
+            StreamPreference::default(),
+            ViewerConnectOptions { input_only: true },
+        );
+        let (host_res, viewer_res) = tokio::join!(host_fut, viewer_fut);
+        let host_session = host_res?;
+        let mut viewer = viewer_res?;
+
+        assert!(host_session.is_input_only());
+        assert!(viewer.is_input_only());
+        assert!(viewer.can_control());
+        assert!(!viewer.udp_video_active());
+        assert!(viewer.take_audio_receiver().is_none());
+
+        let (mut host_video, mut host_inputs) = host_session.split();
+        assert!(!host_video.udp_video_active());
+
+        // Sending video in input_only mode must be a zero-bandwidth no-op.
+        let sample_au = AccessUnit::from_annex_b(
+            Codec::H264,
+            1,
+            bytes::Bytes::from_static(&[0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88]),
+        )?;
+        assert!(
+            !host_video.send(&sample_au).await?,
+            "input_only host must not transmit video access units"
+        );
+        assert_eq!(host_video.quic_video_datagrams_sent(), 0);
+        assert_eq!(host_video.udp_video_packets_sent(), 0);
+        assert!(
+            viewer.recv().await?.is_none(),
+            "input_only viewer must not spawn a video receiver"
+        );
+
+        // Input, clipboard, and KVM control must all work cleanly with zero video.
+        let click = crate::Input::Button {
+            button: crate::Button::Left,
+            down: true,
+            at: crate::Point { x: 32768, y: 32768 },
+        };
+        viewer.input(click.clone()).await?;
+        match timeout(Duration::from_secs(3), host_inputs.next_input()).await?? {
+            Some(HostInput::Remote(actual)) => assert_eq!(actual, click),
+            other => anyhow::bail!("Expected HostInput::Remote, got {other:?}"),
+        }
+
+        let clip = ClipboardData::Text("soft-kvm-clipboard".to_owned());
+        viewer.aux_sender().send_clipboard(&clip).await?;
+        match timeout(Duration::from_secs(3), host_inputs.next_input()).await?? {
+            Some(HostInput::Clipboard(actual)) => assert_eq!(actual, clip),
+            other => anyhow::bail!("Expected HostInput::Clipboard, got {other:?}"),
+        }
+
+        let enter = KvmControlMessage::EnterEdge {
+            entry_edge: ScreenEdge::Right,
+            normalized_pos: 0.5,
+        };
+        viewer.send_kvm(&enter).await?;
+        match timeout(Duration::from_secs(3), host_inputs.next_input()).await?? {
+            Some(HostInput::Kvm(actual)) => assert_eq!(actual, enter),
+            other => anyhow::bail!("Expected HostInput::Kvm(EnterEdge), got {other:?}"),
+        }
+
+        viewer.disconnect().await;
         Ok::<_, anyhow::Error>(())
     })
     .await?

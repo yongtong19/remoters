@@ -46,6 +46,7 @@ pub(crate) enum Role {
     #[default]
     Connect,
     Share,
+    KvmSidecar,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -206,6 +207,7 @@ pub(crate) struct Viewer {
     pub(crate) replay_saved_toast: Option<crate::replay_dvr::SavedClipToast>,
     pub(crate) replay_scrub_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
     pub(crate) coherence: Option<crate::coherence::CoherenceClientState>,
+    pub(crate) sidecar: Option<crate::sidecar::SidecarSessionState>,
 }
 
 impl Viewer {
@@ -383,6 +385,12 @@ pub(crate) struct Desktop {
     pub(crate) approval_seen_ids: HashSet<String>,
     pub(crate) approval_responding_ids: HashSet<String>,
     pub(crate) approval_last_countdown_sec: Option<u64>,
+    pub(crate) sidecar_target_id: Option<String>,
+    pub(crate) sidecar_placement: remoters_core::ScreenEdge,
+    pub(crate) sidecar_resolution_mode: crate::sidecar::SidecarResolutionMode,
+    pub(crate) kvm_topology: remoters_core::KvmTopology,
+    pub(crate) kvm_selected_edge: Option<remoters_core::ScreenEdge>,
+    pub(crate) soft_kvm: crate::soft_kvm::SoftKvmRuntime,
     #[cfg(target_os = "macos")]
     pub(crate) native_video_layer: Option<platform::macos_video_layer::MacosVideoLayer>,
     #[cfg(target_os = "windows")]
@@ -925,6 +933,12 @@ impl Desktop {
             approval_seen_ids: HashSet::new(),
             approval_responding_ids: HashSet::new(),
             approval_last_countdown_sec: None,
+            sidecar_target_id: None,
+            sidecar_placement: remoters_core::ScreenEdge::Right,
+            sidecar_resolution_mode: crate::sidecar::SidecarResolutionMode::MatchLocal,
+            kvm_topology: crate::soft_kvm::load_topology(),
+            kvm_selected_edge: None,
+            soft_kvm: crate::soft_kvm::SoftKvmRuntime::new(),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             native_video_layer,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1195,6 +1209,7 @@ impl Desktop {
                 replay_saved_toast: None,
                 replay_scrub_bounds: Rc::new(Cell::new(None)),
                 coherence: None,
+                sidecar: None,
             };
             SessionTab {
                 id,
@@ -1288,6 +1303,49 @@ impl Desktop {
                 });
                 self.sessions.push(tab);
                 self.active_tab = ActiveTab::Session(1);
+            }
+            "kvm-sidecar" => {
+                let render_rig = DeviceRecord {
+                    device_id: "dev-render-03".to_owned(),
+                    name: "Render Rig".to_owned(),
+                    platform: "linux".to_owned(),
+                    host_address: Some("198.51.100.28:47821".to_owned()),
+                    pairing_code: Some("FXTR-MASK-0002".to_owned()),
+                    sharing: true,
+                    view_only: false,
+                    display_label: "Main Display · 1920 × 1080".to_owned(),
+                    online: true,
+                    group_name: Some("Studio".to_owned()),
+                    mac_address: Some("AA:BB:CC:DD:EE:28".to_owned()),
+                    control_connected: true,
+                    ..Default::default()
+                };
+                self.account.devices.insert(1, render_rig);
+                self.role = Role::KvmSidecar;
+                self.account.selection = crate::account_ui::AccountSelection::None;
+                self.active_tab = ActiveTab::Home;
+                self.sidecar_target_id = Some("dev-studio-01".to_owned());
+                self.sidecar_placement = remoters_core::ScreenEdge::Right;
+                self.sidecar_resolution_mode = crate::sidecar::SidecarResolutionMode::MatchLocal;
+                let mut topo = remoters_core::KvmTopology::default();
+                topo.set_edge(remoters_core::KvmPeerEdgeConfig {
+                    peer_id: "dev-studio-01".to_owned(),
+                    peer_label: "Studio Mac".to_owned(),
+                    peer_address: "198.51.100.14:47821".to_owned(),
+                    edge: remoters_core::ScreenEdge::Right,
+                    enabled: true,
+                });
+                topo.set_edge(remoters_core::KvmPeerEdgeConfig {
+                    peer_id: "dev-render-03".to_owned(),
+                    peer_label: "Render Rig".to_owned(),
+                    peer_address: "198.51.100.28:47821".to_owned(),
+                    edge: remoters_core::ScreenEdge::Left,
+                    enabled: true,
+                });
+                topo.edge_lock_enabled = false;
+                topo.fullscreen_guard = true;
+                self.kvm_topology = topo;
+                self.kvm_selected_edge = None;
             }
             _ => {}
         }
@@ -2108,6 +2166,7 @@ pub(crate) fn build_stream_preference(
         target_bitrate_mbps: bitrate_mbps.map(|mbps| mbps.clamp(5, 150)),
         supported_codecs: 0,
         hdr,
+        input_only: false,
     }
 }
 

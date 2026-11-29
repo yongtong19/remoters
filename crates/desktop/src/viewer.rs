@@ -126,6 +126,7 @@ pub enum Event {
         displays: Vec<HostDisplayDescriptor>,
         active_id: String,
     },
+    Kvm(remoters_core::KvmControlMessage),
     MicStatus {
         enabled: bool,
         error: Option<MicStatusError>,
@@ -151,6 +152,7 @@ enum Command {
     SetBitrate(Option<u16>),
     SetHostCursorEmbedded(bool),
     SwitchDisplay(String),
+    SendKvm(remoters_core::KvmControlMessage),
     SetMicEnabled(bool),
     Coherence(CoherenceViewerCommand),
     Clipboard(ClipboardData),
@@ -1379,6 +1381,10 @@ impl Connection {
         let _ = self.sink.send(Command::SwitchDisplay(display_id));
     }
 
+    pub fn send_kvm(&self, message: remoters_core::KvmControlMessage) {
+        let _ = self.sink.send(Command::SendKvm(message));
+    }
+
     pub fn set_mic_enabled(&self, enabled: bool) {
         let _ = self.sink.send(Command::SetMicEnabled(enabled));
     }
@@ -1735,6 +1741,12 @@ async fn run(
                             let _ = aux.send_switch_display(display_id).await;
                         });
                     }
+                    Some(Command::SendKvm(message)) => {
+                        let aux = aux_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = aux.send_kvm(&message).await;
+                        });
+                    }
                     Some(Command::SetMicEnabled(enabled)) => {
                         mic_generation = mic_generation.wrapping_add(1);
                         let generation = mic_generation;
@@ -1905,6 +1917,10 @@ async fn run(
                     )) => {}
                     Some(SessionAuxiliary::CoherenceEvent(coherence_event)) => {
                         let _ = events.send(Event::Coherence(coherence_event));
+                        wake.notify_one();
+                    }
+                    Some(SessionAuxiliary::Kvm(message)) => {
+                        let _ = events.send(Event::Kvm(message));
                         wake.notify_one();
                     }
                     Some(

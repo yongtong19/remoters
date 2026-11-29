@@ -1,6 +1,7 @@
 mod approval_modal;
 pub(crate) mod coherence_window;
 mod connect;
+mod kvm_sidecar;
 mod replay_overlay;
 mod session;
 mod session_menu;
@@ -63,6 +64,10 @@ impl Render for Desktop {
                         desktop.respond_to_approval(req.request_id, false, false, cx);
                         return;
                     }
+                    if desktop.handle_kvm_edge_lock_keydown(&event.keystroke, cx) {
+                        cx.stop_propagation();
+                        return;
+                    }
                     if desktop.handle_session_replay_keydown(&event.keystroke, window, cx) {
                         cx.stop_propagation();
                     }
@@ -87,6 +92,7 @@ impl Render for Desktop {
                 (Role::Connect, _) => self.connect_panel(narrow, p, cx),
                 (Role::Share, true) => self.invitation(narrow, p, cx),
                 (Role::Share, false) => self.share_panel(narrow, p, cx),
+                (Role::KvmSidecar, _) => self.kvm_sidecar_panel(narrow, p, cx),
             }
         };
 

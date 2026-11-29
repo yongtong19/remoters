@@ -502,6 +502,7 @@ struct CGPoint {
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
+    fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
     fn CGEventCreateMouseEvent(
         source: CGEventSourceRef,
         mouse_type: u32,
@@ -528,10 +529,20 @@ unsafe extern "C" {
     fn CGEventGetType(event: CGEventRef) -> u32;
     #[cfg(test)]
     fn CGEventGetFlags(event: CGEventRef) -> u64;
-    #[cfg(test)]
     fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     #[cfg(test)]
     fn CGEventGetIntegerValueField(event: CGEventRef, field: u32) -> i64;
+}
+
+#[cfg(target_os = "macos")]
+pub fn current_cursor_location() -> Option<(f32, f32)> {
+    let event = unsafe { CGEventCreate(std::ptr::null_mut()) };
+    if event.is_null() {
+        return None;
+    }
+    let loc = unsafe { CGEventGetLocation(event) };
+    unsafe { CFRelease(event as *const c_void) };
+    Some((loc.x as f32, loc.y as f32))
 }
 
 #[cfg(target_os = "macos")]

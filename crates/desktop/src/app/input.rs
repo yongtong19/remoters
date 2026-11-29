@@ -150,6 +150,11 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
+        if down && self.handle_kvm_edge_lock_keydown(key, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if down && self.handle_replay_hotkey(key, window, cx) {
             window.prevent_default();
             cx.stop_propagation();

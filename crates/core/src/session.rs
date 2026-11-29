@@ -11,6 +11,10 @@ pub use crate::coherence::{
     CoherenceWindowRect, CoherenceWindowState, MAX_COHERENCE_APPS, MAX_COHERENCE_MSG_BYTES,
     MAX_COHERENCE_WINDOWS,
 };
+pub use crate::kvm::{
+    KvmControlMessage, KvmPeerEdgeConfig, KvmTopology, MAX_KVM_MSG_BYTES, ScreenEdge,
+    SidecarDisplaySpec,
+};
 pub use crate::protocol::{Control, HostDisplayDescriptor};
 pub use crate::ui_tree::{
     UiNode, UiRect, UiTreeHandler, UiTreeRequest, UiTreeScope, UiTreeSnapshot,
@@ -27,6 +31,7 @@ pub use quic::{
     MAX_MIC_SAMPLES, MIC_CHANNELS, MIC_FRAME_HEADER_BYTES, MIC_SAMPLE_RATE, MicFrame,
     MicFrameReceiver, MicJitterQueue, PendingHostSession, ReceivedFile, ReceivedFileBatch,
     RecoveryRequest, SessionAuxiliary, SessionHost, StaticFrameBatch, StaticFramePatch,
-    StreamPreference, TransportPath, TransportStats, ViewerSession, default_file_staging_dir,
-    negotiate_codec, next_file_batch_id, sanitize_relative_path, unique_destination,
+    StreamPreference, TransportPath, TransportStats, ViewerConnectOptions, ViewerSession,
+    default_file_staging_dir, negotiate_codec, next_file_batch_id, sanitize_relative_path,
+    unique_destination,
 };

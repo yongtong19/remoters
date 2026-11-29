@@ -953,6 +953,7 @@ pub enum SessionAuxiliary {
     StaticFrame(StaticFrameBatch),
     CoherenceCommand(CoherenceViewerCommand),
     CoherenceEvent(CoherenceHostEvent),
+    Kvm(crate::kvm::KvmControlMessage),
 }
 
 pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {

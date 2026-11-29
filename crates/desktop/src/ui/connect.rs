@@ -179,8 +179,10 @@ impl Desktop {
                 div()
                     .pt(px(4.))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_start()
+                    .gap(px(8.))
                     .child(
                         Button::new("connect")
                             .primary()
@@ -196,6 +198,23 @@ impl Desktop {
                             .on_click(
                                 cx.listener(|desktop, _, window, cx| desktop.connect(window, cx)),
                             ),
+                    )
+                    .child(
+                        Button::new("connect-sidecar")
+                            .ghost()
+                            .small()
+                            .h(px(30.))
+                            .px(px(12.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(rgb(p.muted))
+                                    .child(s.sidecar_quick_btn),
+                            )
+                            .on_click(cx.listener(|desktop, _, window, cx| {
+                                desktop.start_sidecar_from_connect(window, cx);
+                            })),
                     ),
             )
             .child(

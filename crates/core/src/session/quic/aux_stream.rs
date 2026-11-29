@@ -32,6 +32,7 @@ use super::{
 
 use crate::{
     coherence::{CoherenceHostEvent, CoherenceViewerCommand, MAX_COHERENCE_MSG_BYTES},
+    kvm::{KvmControlMessage, MAX_KVM_MSG_BYTES},
     protocol::{Control, HostDisplayDescriptor, MAX_CONTROL_JSON_BYTES},
     static_frame::{MAX_STATIC_FRAME_BYTES, StaticFrameBatch},
     ui_tree::{
@@ -58,6 +59,7 @@ pub(super) const AUX_UI_TREE: u8 = 11;
 pub(super) const AUX_COHERENCE: u8 = 12;
 pub(super) const COHERENCE_DIR_VIEWER_CMD: u8 = 0;
 pub(super) const COHERENCE_DIR_HOST_EVENT: u8 = 1;
+pub(super) const AUX_KVM: u8 = 13;
 pub(super) const AUX_CLIPBOARD_LZ4: u8 = 14;
 pub(super) const AUX_FILE_BATCH_LZ4: u8 = 15;
 pub(super) const AUX_CAPABILITIES: u8 = 16;
@@ -406,6 +408,25 @@ impl AuxSender {
         let mut ack = [0u8; 1];
         timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
         ensure!(ack[0] == 0, "Remote viewer rejected coherence event.");
+        Ok(())
+    }
+
+    pub async fn send_kvm(&self, message: &KvmControlMessage) -> Result<()> {
+        let payload = message.encode_json()?;
+        let (mut send, mut recv) = self.connection.open_bi().await?;
+        send.set_priority(4)?;
+        let mut header = [0u8; 5];
+        header[0] = AUX_KVM;
+        header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        send.write_all(&header).await?;
+        send.write_all(&payload).await?;
+        send.finish()?;
+        let mut ack = [0u8; 1];
+        timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
+        ensure!(
+            ack[0] == 0,
+            "Remote KVM/Sidecar control message was rejected."
+        );
         Ok(())
     }
 
@@ -1755,6 +1776,28 @@ async fn handle_aux_stream(
                 }
             }
             .await
+        }
+        AUX_KVM => {
+            let mut len_bytes = [0u8; 4];
+            recv.read_exact(&mut len_bytes).await?;
+            let len = u32::from_be_bytes(len_bytes) as usize;
+            ensure!(
+                (1..=MAX_KVM_MSG_BYTES).contains(&len),
+                "KVM control message length ({len}) out of range."
+            );
+            let mut payload = vec![0u8; len];
+            recv.read_exact(&mut payload).await?;
+            let message = KvmControlMessage::decode_json(&payload)?;
+            if !allow_incoming && message.is_mutating() {
+                Err(anyhow::anyhow!(
+                    "KVM and Sidecar control is disabled for view-only sessions."
+                ))
+            } else {
+                tx.send(SessionAuxiliary::Kvm(message))
+                    .await
+                    .context("Auxiliary receiver closed.")?;
+                Ok(())
+            }
         }
         _ => Err(anyhow::anyhow!("Unknown auxiliary stream type.")),
     };

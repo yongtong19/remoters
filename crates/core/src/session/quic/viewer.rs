@@ -34,7 +34,7 @@ use super::{
         BITRATE_REQUEST, CAP_AUX_LZ4, DisplayPreference, FRAME_HEADER, FecFeedbackReport,
         HANDSHAKE_CAPS_MAGIC, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST,
         LOCAL_AUX_CAPABILITIES, RFI_STREAM_LATENCY_FLAG, StreamPreference, encode_bitrate_mbps,
-        encode_delay_feedback, encode_fec_feedback, encode_rfi_request, parse_format,
+        encode_delay_feedback, encode_fec_feedback, encode_rfi_request, parse_format_with_mode,
     },
     transport::{
         ALPN, CLOSE_NORMAL, CONNECT_TIMEOUT, FRAME_EXPIRED, FRAME_TIMEOUT, MAX_VIDEO_STREAMS,
@@ -105,6 +105,13 @@ enum ViewerFeedback {
     },
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ViewerConnectOptions {
+    /// When `true`, negotiates a zero-video (input + clipboard + file + KVM control only)
+    /// session so neither host nor viewer spins up video capture/encode/decode pipelines.
+    pub input_only: bool,
+}
+
 pub struct ViewerSession {
     _endpoint: QuicEndpoint,
     pub(super) connection: QuicConnection,
@@ -122,6 +129,7 @@ pub struct ViewerSession {
     mic_worker: Option<JoinHandle<Result<()>>>,
     format: Format,
     can_control: bool,
+    input_only: bool,
     supports_rfi: bool,
     input_epoch: u64,
     movement: u64,
@@ -163,6 +171,30 @@ impl ViewerSession {
             CONNECT_TIMEOUT,
         )
         .await
+    }
+
+    /// Connects directly using explicit [`ViewerConnectOptions`] (e.g. `input_only: true`
+    /// for zero-video Soft KVM sessions).
+    pub async fn connect_with_options(
+        address: SocketAddrV4,
+        pairing: Pairing,
+        preference: StreamPreference,
+        options: ViewerConnectOptions,
+    ) -> Result<Self> {
+        let preference = preference.with_input_only(preference.input_only || options.input_only);
+        Self::connect_with_stream_preference(address, pairing, preference).await
+    }
+
+    /// Connects with direct-first + `iroh` relay fallback using explicit [`ViewerConnectOptions`].
+    pub async fn connect_with_iroh_fallback_options(
+        direct_candidates: &[SocketAddrV4],
+        pairing: Pairing,
+        preference: StreamPreference,
+        iroh_config: Option<IrohConnectConfig>,
+        options: ViewerConnectOptions,
+    ) -> Result<Self> {
+        let preference = preference.with_input_only(preference.input_only || options.input_only);
+        Self::connect_with_iroh_fallback(direct_candidates, pairing, preference, iroh_config).await
     }
 
     /// Connects directly to `address` using `dial_timeout` for the QUIC transport dial and the
@@ -261,21 +293,23 @@ impl ViewerSession {
             .await
             .map_err(|_| anyhow::anyhow!("Direct connection to {address} timed out."))??;
         let connection = QuicConnection::Direct(raw_conn);
-        let (control, format, can_control, udp_offer, peer_caps) = timeout(
+        let (control, format, can_control, input_only, udp_offer, peer_caps) = timeout(
             handshake_timeout,
             complete_viewer_handshake(&connection, &pairing, encoded_preference),
         )
         .await
         .map_err(|_| anyhow::anyhow!("Host handshake on {address} timed out."))??;
+        let effective_input_only = input_only || preference.input_only;
         Self::spawn_session(
             QuicEndpoint::Direct(ep),
             connection,
             control,
             format,
             can_control,
+            effective_input_only,
             udp_offer,
             peer_caps,
-            Some((local, *address.ip())),
+            (!effective_input_only).then_some((local, *address.ip())),
         )
     }
 
@@ -302,35 +336,38 @@ impl ViewerSession {
         let outcome = timeout(connect_timeout, async {
             let raw_conn = ep.connect(target_addr, IROH_ALPN).await?;
             let connection = QuicConnection::Iroh(raw_conn);
-            let (control, format, can_control, udp_offer, peer_caps) =
+            let (control, format, can_control, input_only, udp_offer, peer_caps) =
                 complete_viewer_handshake(&connection, &pairing, encoded_preference).await?;
             Ok::<_, anyhow::Error>((
                 connection,
                 control,
                 format,
                 can_control,
+                input_only,
                 udp_offer,
                 peer_caps,
             ))
         })
         .await;
-        let (connection, control, format, can_control, udp_offer, peer_caps) = match outcome {
-            Ok(Ok(parts)) => parts,
-            Ok(Err(error)) => {
-                ep.close().await;
-                return Err(error);
-            }
-            Err(elapsed) => {
-                ep.close().await;
-                return Err(elapsed.into());
-            }
-        };
+        let (connection, control, format, can_control, input_only, udp_offer, peer_caps) =
+            match outcome {
+                Ok(Ok(parts)) => parts,
+                Ok(Err(error)) => {
+                    ep.close().await;
+                    return Err(error);
+                }
+                Err(elapsed) => {
+                    ep.close().await;
+                    return Err(elapsed.into());
+                }
+            };
         Self::spawn_session(
             QuicEndpoint::Iroh(ep),
             connection,
             control,
             format,
             can_control,
+            input_only || preference.input_only,
             udp_offer,
             peer_caps,
             None,
@@ -344,52 +381,72 @@ impl ViewerSession {
         control: QuicSendStream,
         format: Format,
         can_control: bool,
+        input_only: bool,
         udp_offer: Option<UdpVideoOffer>,
         peer_caps: u64,
         direct_udp_route: Option<(std::net::Ipv4Addr, std::net::Ipv4Addr)>,
     ) -> Result<Self> {
-        let supports_rfi = udp_offer.is_some_and(|offer| offer.supports_rfi);
-        let udp_video = direct_udp_route.and_then(|(local, remote)| {
-            udp_offer
-                .filter(|offer| offer.udp_port != 0)
-                .and_then(|offer| ViewerUdpVideoChannel::connect(local, remote, offer).ok())
+        let supports_rfi = !input_only && udp_offer.is_some_and(|offer| offer.supports_rfi);
+        let udp_video = (!input_only)
+            .then_some(direct_udp_route)
+            .flatten()
+            .and_then(|(local, remote)| {
+                udp_offer
+                    .filter(|offer| offer.udp_port != 0)
+                    .and_then(|offer| ViewerUdpVideoChannel::connect(local, remote, offer).ok())
+            });
+        let (output, frames) = mpsc::channel(if input_only {
+            1
+        } else {
+            VIEWER_OUTPUT_CHANNEL_CAPACITY
         });
-        let (output, frames) = mpsc::channel(VIEWER_OUTPUT_CHANNEL_CAPACITY);
         let (aux_tx, aux_rx) = mpsc::channel(64);
-        let (audio_tx, audio_rx) = mpsc::channel(VIEWER_AUDIO_CHANNEL_CAPACITY);
-        let (feedback_tx, feedback_rx) = mpsc::channel(FEEDBACK_CHANNEL_CAPACITY);
         let control = Arc::new(Mutex::new(control));
         let telemetry = Arc::new(ViewerTransportTelemetry::default());
-        let feedback_worker = tokio::spawn(send_feedback_loop(control.clone(), feedback_rx));
-        let worker = tokio::spawn(read_video(
-            connection.clone(),
-            format.codec,
-            udp_video,
-            supports_rfi,
-            output,
-            feedback_tx,
-            telemetry.clone(),
-        ));
+        let (feedback_worker, worker, audio_tx, audio) = if input_only {
+            drop(output);
+            (None, None, None, None)
+        } else {
+            let (audio_tx, audio_rx) = mpsc::channel(VIEWER_AUDIO_CHANNEL_CAPACITY);
+            let (feedback_tx, feedback_rx) = mpsc::channel(FEEDBACK_CHANNEL_CAPACITY);
+            let feedback_worker = tokio::spawn(send_feedback_loop(control.clone(), feedback_rx));
+            let worker = tokio::spawn(read_video(
+                connection.clone(),
+                format.codec,
+                udp_video,
+                supports_rfi,
+                output,
+                feedback_tx,
+                telemetry.clone(),
+            ));
+            (
+                Some(feedback_worker),
+                Some(worker),
+                Some(audio_tx),
+                Some(audio_rx),
+            )
+        };
         let file_staging_dir = Arc::new(StdMutex::new(default_file_staging_dir()));
         let file_config = AuxFileConfig {
             receive_dir: None,
             staging_dir: Some(file_staging_dir.clone()),
-            allow_drop_batch: false,
+            allow_drop_batch: input_only,
             allow_clipboard_batch: true,
         };
         let peer_aux_caps = Arc::new(AtomicU64::new(peer_caps));
         let aux_worker = tokio::spawn(accept_aux_loop(
             connection.clone(),
             true,
-            true,
+            !input_only,
             file_config,
             aux_tx,
-            Some(audio_tx),
+            audio_tx,
             None,
             None,
             peer_aux_caps.clone(),
         ));
-        let mic = can_control.then(|| MicFrameQueue::new(VIEWER_MIC_QUEUE_CAPACITY));
+        let mic =
+            (can_control && !input_only).then(|| MicFrameQueue::new(VIEWER_MIC_QUEUE_CAPACITY));
         let mic_worker = mic
             .as_ref()
             .map(|queue| tokio::spawn(mic_send_loop(connection.clone(), queue.clone())));
@@ -400,16 +457,17 @@ impl ViewerSession {
             telemetry,
             frames,
             aux: Some(aux_rx),
-            audio: Some(audio_rx),
+            audio,
             mic,
             peer_aux_caps,
             file_staging_dir,
-            worker: Some(worker),
-            feedback_worker: Some(feedback_worker),
+            worker,
+            feedback_worker,
             aux_worker: Some(aux_worker),
             mic_worker,
             format,
             can_control,
+            input_only,
             supports_rfi,
             input_epoch: 0,
             movement: 0,
@@ -461,6 +519,10 @@ impl ViewerSession {
         self.aux_sender().send_coherence_command(cmd).await
     }
 
+    pub async fn send_kvm(&self, message: &crate::kvm::KvmControlMessage) -> Result<()> {
+        self.aux_sender().send_kvm(message).await
+    }
+
     pub fn take_aux_receiver(&mut self) -> Option<mpsc::Receiver<SessionAuxiliary>> {
         self.aux.take()
     }
@@ -480,6 +542,10 @@ impl ViewerSession {
 
     pub fn can_control(&self) -> bool {
         self.can_control
+    }
+
+    pub fn is_input_only(&self) -> bool {
+        self.input_only
     }
 
     pub fn rtt(&self) -> Duration {
@@ -630,7 +696,14 @@ async fn complete_viewer_handshake(
     connection: &QuicConnection,
     pairing: &Pairing,
     encoded_preference: [u8; 13],
-) -> Result<(QuicSendStream, Format, bool, Option<UdpVideoOffer>, u64)> {
+) -> Result<(
+    QuicSendStream,
+    Format,
+    bool,
+    bool,
+    Option<UdpVideoOffer>,
+    u64,
+)> {
     let (mut control, mut reply) = connection.open_bi().await?;
     control.set_priority(10)?;
     let mut hello = [0; HELLO_SIZE];
@@ -654,14 +727,22 @@ async fn complete_viewer_handshake(
             }
             other => anyhow::Error::new(other).context("QUIC pairing was not accepted."),
         })?;
-    let (format, can_control) = parse_format(metadata)?;
-    let (udp_offer, mut peer_caps) = read_handshake_extensions(&mut reply).await?;
+    let (format, can_control, input_only) = parse_format_with_mode(metadata)?;
+    let (raw_udp_offer, mut peer_caps) = read_handshake_extensions(&mut reply).await?;
+    let udp_offer = if input_only { None } else { raw_udp_offer };
     if (peer_caps & LOCAL_AUX_CAPABILITIES) != 0
         && !advertise_aux_capabilities(connection, LOCAL_AUX_CAPABILITIES).await
     {
         peer_caps = 0;
     }
-    Ok((control, format, can_control, udp_offer, peer_caps))
+    Ok((
+        control,
+        format,
+        can_control,
+        input_only,
+        udp_offer,
+        peer_caps,
+    ))
 }
 
 async fn read_handshake_extensions(
