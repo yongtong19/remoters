@@ -31,7 +31,7 @@ APP_VERSION="$(awk '
   /^\[/ { in_pkg = 0 }
   in_pkg && $1 == "version" { gsub(/"/, "", $3); print $3; exit }
 ' "${REPO_ROOT}/Cargo.toml")"
-APP_VERSION="${APP_VERSION:-0.2.2}"
+APP_VERSION="${APP_VERSION:-0.3.0}"
 CERT_CN="Remote.rs Local Sign"
 APP_SUPPORT_DIR="$HOME/Library/Application Support/remoters"
 SIGNING_DIR="${APP_SUPPORT_DIR}/signing"
