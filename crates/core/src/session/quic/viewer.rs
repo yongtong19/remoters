@@ -148,7 +148,32 @@ impl ViewerSession {
         pairing: Pairing,
         preference: StreamPreference,
     ) -> Result<Self> {
-        Self::connect_direct_with_timeout(address, pairing, preference, CONNECT_TIMEOUT).await
+        Self::connect_direct_with_timeouts(
+            address,
+            pairing,
+            preference,
+            CONNECT_TIMEOUT,
+            CONNECT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Connects directly to `address` using `dial_timeout` for the QUIC transport dial and the
+    /// full [`CONNECT_TIMEOUT`] for the application handshake once the peer is reachable.
+    pub async fn connect_with_stream_preference_and_dial_timeout(
+        address: SocketAddrV4,
+        pairing: Pairing,
+        preference: StreamPreference,
+        dial_timeout: Duration,
+    ) -> Result<Self> {
+        Self::connect_direct_with_timeouts(
+            address,
+            pairing,
+            preference,
+            dial_timeout,
+            CONNECT_TIMEOUT,
+        )
+        .await
     }
 
     /// Attempts direct LAN/VPN QUIC connections first; if all direct candidates fail (or none
@@ -167,11 +192,12 @@ impl ViewerSession {
             CONNECT_TIMEOUT
         };
         for &candidate in direct_candidates {
-            match Self::connect_direct_with_timeout(
+            match Self::connect_direct_with_timeouts(
                 candidate,
                 pairing.clone(),
                 preference,
                 direct_timeout,
+                CONNECT_TIMEOUT,
             )
             .await
             {
@@ -203,11 +229,12 @@ impl ViewerSession {
         self.connection.transport_path()
     }
 
-    async fn connect_direct_with_timeout(
+    async fn connect_direct_with_timeouts(
         address: SocketAddrV4,
         pairing: Pairing,
         preference: StreamPreference,
-        connect_timeout: Duration,
+        dial_timeout: Duration,
+        handshake_timeout: Duration,
     ) -> Result<Self> {
         let encoded_preference = preference.encode()?;
         let local = network::local_route(address)?;
@@ -222,15 +249,17 @@ impl ViewerSession {
         let mut config = quinn::ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?));
         config.transport_config(transport(false));
         ep.set_default_client_config(config);
-        let (connection, control, format, can_control, udp_offer) =
-            timeout(connect_timeout, async {
-                let raw_conn = ep.connect(address.into(), "lan-remote.local")?.await?;
-                let connection = QuicConnection::Direct(raw_conn);
-                let (control, format, can_control, udp_offer) =
-                    complete_viewer_handshake(&connection, &pairing, encoded_preference).await?;
-                Ok::<_, anyhow::Error>((connection, control, format, can_control, udp_offer))
-            })
-            .await??;
+        let connecting = ep.connect(address.into(), "lan-remote.local")?;
+        let raw_conn = timeout(dial_timeout, connecting)
+            .await
+            .map_err(|_| anyhow::anyhow!("Direct connection to {address} timed out."))??;
+        let connection = QuicConnection::Direct(raw_conn);
+        let (control, format, can_control, udp_offer) = timeout(
+            handshake_timeout,
+            complete_viewer_handshake(&connection, &pairing, encoded_preference),
+        )
+        .await
+        .map_err(|_| anyhow::anyhow!("Host handshake on {address} timed out."))??;
         Self::spawn_session(
             QuicEndpoint::Direct(ep),
             connection,

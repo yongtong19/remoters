@@ -18,7 +18,10 @@ use jni::{
 use remoters_core::{
     Input, Point,
     account::{AccountClient, RelayTicketRequest, RelayTicketResponse},
-    network::{self, Pairing, nat_relay::IrohConnectConfig},
+    network::{
+        self, Pairing,
+        nat_relay::{IrohConnectConfig, format_error_chain_dedup},
+    },
     session::{StreamPreference, ViewerSession},
 };
 use tokio::sync::{Notify, oneshot};
@@ -104,12 +107,11 @@ pub(crate) fn build_iroh_connect_config(
         })
         .map(ToOwned::to_owned);
 
+    // Only pass dedicated iroh direct endpoints here; `host_candidates` carries the
+    // direct QUIC listener (`:47821`, ALPN `remoters-desktop/7`), which rejects
+    // `iroh` (`remoters/1`) with TLS alert 120 (`no_application_protocol`).
     let mut direct_addrs: Vec<SocketAddr> = Vec::new();
-    for raw in ticket_resp
-        .direct_addrs
-        .iter()
-        .chain(ticket_resp.host_candidates.iter())
-    {
+    for raw in ticket_resp.direct_addrs.iter() {
         if let Ok(addr) = raw.trim().parse::<SocketAddr>()
             && !direct_addrs.contains(&addr)
         {
@@ -134,15 +136,16 @@ async fn connect_viewer_session(
     };
 
     let direct_err = if let Some(addr) = direct_addr {
-        match tokio::time::timeout(
+        match ViewerSession::connect_with_stream_preference_and_dial_timeout(
+            addr,
+            pairing.clone(),
+            preference,
             DIRECT_CONNECT_BEFORE_RELAY_TIMEOUT,
-            ViewerSession::connect_with_stream_preference(addr, pairing.clone(), preference),
         )
         .await
         {
-            Ok(Ok(session)) => return Ok(session),
-            Ok(Err(error)) => Some(error),
-            Err(_) => Some(anyhow!("Direct connection to {addr} timed out.")),
+            Ok(session) => return Ok(session),
+            Err(error) => Some(error),
         }
     } else {
         None
@@ -167,9 +170,11 @@ async fn connect_viewer_session(
         Ok(session) => Ok(session),
         Err(relay_err) => match direct_err {
             Some(direct_err) => Err(anyhow!(
-                "{direct_err:#} (iroh relay fallback unavailable: {relay_err:#})"
+                "{} (iroh relay fallback unavailable: {})",
+                format_error_chain_dedup(&direct_err),
+                format_error_chain_dedup(&relay_err),
             )),
-            None => Err(relay_err),
+            None => Err(anyhow!("{}", format_error_chain_dedup(&relay_err))),
         },
     }
 }
@@ -1084,9 +1089,9 @@ mod tests {
             iroh_endpoint_id: Some("  endpoint-xyz  ".into()),
             iroh_relay_url: Some("https://relay.example.invalid".into()),
             direct_addrs: vec![
-                "192.0.2.50:47821".into(),
+                "192.0.2.50:44359".into(),
                 "not-a-socket".into(),
-                "192.0.2.50:47821".into(),
+                "192.0.2.50:44359".into(),
             ],
             host_candidates: vec!["198.51.100.12:47821".into()],
             ..Default::default()
@@ -1098,7 +1103,8 @@ mod tests {
             Some("https://relay.example.invalid")
         );
         assert!(!cfg.use_n0_defaults);
-        assert_eq!(cfg.direct_addrs.len(), 2);
+        assert_eq!(cfg.direct_addrs.len(), 1);
+        assert_eq!(cfg.direct_addrs[0].to_string(), "192.0.2.50:44359");
 
         let n0_default = RelayTicketResponse {
             iroh_endpoint_id: Some("endpoint-n0".into()),

@@ -15,7 +15,10 @@ use anyhow::{Context, Result, anyhow};
 use remoters_core::{
     Control, GamepadState, HostDisplayDescriptor, Input, Point,
     account::{AccountClient, RelayTicketRequest, RelayTicketResponse},
-    network::{Pairing, nat_relay::IrohConnectConfig},
+    network::{
+        Pairing,
+        nat_relay::{IrohConnectConfig, format_error_chain_dedup},
+    },
     session::{
         ClipboardData, CursorUpdate, DisplayPreference, SessionAuxiliary, StreamPreference,
         ViewerSession,
@@ -896,11 +899,13 @@ pub(crate) fn build_iroh_connect_config(
         })
         .or_else(|| non_empty_trimmed(fallback_relay_url));
 
+    // Only pass dedicated iroh direct endpoints here; `host_candidates` carries the
+    // direct QUIC listener (`:47821`, ALPN `remoters-desktop/7`), which rejects
+    // `iroh` (`remoters/1`) with TLS alert 120 (`no_application_protocol`).
     let mut direct_addrs: Vec<SocketAddr> = Vec::new();
     for raw in ticket
         .direct_addrs
         .iter()
-        .chain(ticket.host_candidates.iter())
         .chain(fallback_direct_addrs.iter())
     {
         if let Ok(addr) = raw.trim().parse::<SocketAddr>()
@@ -930,19 +935,16 @@ async fn connect_viewer_with_optional_relay(
     };
 
     let direct_err = if has_direct_target {
-        match tokio::time::timeout(
+        match ViewerSession::connect_with_stream_preference_and_dial_timeout(
+            address,
+            pairing.clone(),
+            stream_preference,
             DIRECT_CONNECT_BEFORE_RELAY_TIMEOUT,
-            ViewerSession::connect_with_stream_preference(
-                address,
-                pairing.clone(),
-                stream_preference,
-            ),
         )
         .await
         {
-            Ok(Ok(session)) => return Ok(session),
-            Ok(Err(err)) => Some(err),
-            Err(_) => Some(anyhow!("Direct connection to {address} timed out.")),
+            Ok(session) => return Ok(session),
+            Err(err) => Some(err),
         }
     } else {
         None
@@ -983,9 +985,11 @@ async fn connect_viewer_with_optional_relay(
     match (relay_result, direct_err) {
         (Ok(session), _) => Ok(session),
         (Err(relay_err), Some(direct_err)) => Err(anyhow!(
-            "{direct_err:#} (iroh relay fallback unavailable: {relay_err:#})"
+            "{} (iroh relay fallback unavailable: {})",
+            format_error_chain_dedup(&direct_err),
+            format_error_chain_dedup(&relay_err),
         )),
-        (Err(relay_err), None) => Err(relay_err),
+        (Err(relay_err), None) => Err(anyhow!("{}", format_error_chain_dedup(&relay_err))),
     }
 }
 
@@ -3065,7 +3069,7 @@ mod tests {
             device_id: "dev-1".to_owned(),
             iroh_endpoint_id: Some("endpoint-from-ticket".to_owned()),
             iroh_relay_url: Some(" https://relay.example.com ".to_owned()),
-            direct_addrs: vec!["192.0.2.10:47821".to_owned(), "invalid-addr".to_owned()],
+            direct_addrs: vec!["192.0.2.10:44359".to_owned(), "invalid-addr".to_owned()],
             host_candidates: vec!["192.0.2.10:47821".to_owned(), "192.0.2.11:47821".to_owned()],
             ..Default::default()
         };
@@ -3073,13 +3077,19 @@ mod tests {
             &ticket,
             Some("fallback-ep"),
             Some("https://fallback.example.com"),
-            &["192.0.2.12:47821".to_owned()],
+            &["192.0.2.10:44359".to_owned(), "192.0.2.12:44360".to_owned()],
         )
         .expect("valid config");
         assert_eq!(cfg.endpoint_id, "endpoint-from-ticket");
         assert_eq!(cfg.relay_url.as_deref(), Some("https://relay.example.com"));
         assert!(!cfg.use_n0_defaults);
-        assert_eq!(cfg.direct_addrs.len(), 3);
+        assert_eq!(
+            cfg.direct_addrs,
+            vec![
+                "192.0.2.10:44359".parse::<std::net::SocketAddr>().unwrap(),
+                "192.0.2.12:44360".parse::<std::net::SocketAddr>().unwrap(),
+            ]
+        );
 
         // Fallback to n0 defaults when no relay URL is configured anywhere.
         let n0_ticket = RelayTicketResponse {

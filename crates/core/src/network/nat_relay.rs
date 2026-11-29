@@ -309,6 +309,30 @@ pub async fn build_iroh_endpoint(
         .context("Failed to bind iroh Endpoint.")
 }
 
+/// Formats an `anyhow::Error` cause chain into a single concise line without repeating
+/// identical or already-included error messages (such as nested `iroh`/`noq` wrappers).
+pub fn format_error_chain_dedup(error: &anyhow::Error) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for cause in error.chain() {
+        let segment = cause.to_string();
+        let segment = segment.trim();
+        if segment.is_empty() {
+            continue;
+        }
+        if let Some(last) = parts.last_mut() {
+            if *last == segment || last.contains(segment) {
+                continue;
+            }
+            if segment.contains(last.as_str()) {
+                *last = segment.to_owned();
+                continue;
+            }
+        }
+        parts.push(segment.to_owned());
+    }
+    parts.join(": ")
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -461,5 +485,45 @@ mod tests {
         assert!(viewer.transport_path().is_iroh());
         assert!(viewer.transport_path().is_direct());
         viewer.disconnect().await;
+    }
+
+    #[test]
+    fn format_error_chain_dedup_collapses_repeated_causes_and_keeps_distinct_context() {
+        use std::fmt;
+
+        #[derive(Debug)]
+        struct RepeatError {
+            msg: &'static str,
+            source: Option<Box<dyn std::error::Error + Send + Sync>>,
+        }
+        impl fmt::Display for RepeatError {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.msg)
+            }
+        }
+        impl std::error::Error for RepeatError {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source
+                    .as_deref()
+                    .map(|e| e as &(dyn std::error::Error + 'static))
+            }
+        }
+
+        let repeated = anyhow::Error::new(RepeatError {
+            msg: "aborted by peer: the cryptographic handshake failed: error 120: peer doesn't support any known protocol",
+            source: Some(Box::new(RepeatError {
+                msg: "aborted by peer: the cryptographic handshake failed: error 120: peer doesn't support any known protocol",
+                source: Some(Box::new(RepeatError {
+                    msg: "the cryptographic handshake failed: error 120: peer doesn't support any known protocol",
+                    source: None,
+                })),
+            })),
+        })
+        .context("Failed to dial iroh endpoint");
+
+        assert_eq!(
+            super::format_error_chain_dedup(&repeated),
+            "Failed to dial iroh endpoint: aborted by peer: the cryptographic handshake failed: error 120: peer doesn't support any known protocol"
+        );
     }
 }
