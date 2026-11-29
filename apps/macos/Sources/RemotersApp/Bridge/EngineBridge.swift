@@ -120,8 +120,10 @@ public final class OwnedStaticOverlay: @unchecked Sendable {
 ///   completely decoupled from SwiftUI `body` diffing so dragging/resizing `NSWindow`s never
 ///   stalls video frames.
 public final class EngineBridge: @unchecked Sendable {
-    private let lock = NSLock()
+    private let handlersLock = NSLock()
+    private var engineRWLock = pthread_rwlock_t()
     private var engine: OpaquePointer?
+    private var isShutDown = false
     private var wakeHandlers: [UUID: @Sendable () -> Void] = [:]
     private var videoWakeHandlers: [UUID: @Sendable (UInt64, UInt32) -> Void] = [:]
 
@@ -132,6 +134,7 @@ public final class EngineBridge: @unchecked Sendable {
     }
 
     public init(configDir: String? = nil, accountServerUrl: String? = nil, debugLogPath: String? = nil) {
+        pthread_rwlock_init(&engineRWLock, nil)
         let ctx = Unmanaged.passUnretained(self).toOpaque()
         let configDirC = configDir.flatMap { strdup($0) }
         let serverUrlC = accountServerUrl.flatMap { strdup($0) }
@@ -170,34 +173,52 @@ public final class EngineBridge: @unchecked Sendable {
 
     deinit {
         shutdown()
+        pthread_rwlock_destroy(&engineRWLock)
     }
 
+    /// Thread-safe, UAF-free shutdown:
+    /// 1. Silences native Rust callbacks (`remoters_engine_shutdown`) while holding `rdlock`
+    ///    so no new callbacks fire and no deadlock occurs with concurrent readers.
+    /// 2. Removes Swift wake handlers under `handlersLock`.
+    /// 3. Acquires exclusive `wrlock` (draining every in-flight `withEngine` call on GCD/MainActor)
+    ///    before clearing `engine` and invoking `remoters_engine_destroy`.
     public func shutdown() {
-        lock.lock()
-        let ptr = engine
-        engine = nil
+        pthread_rwlock_rdlock(&engineRWLock)
+        let ptrForShutdown = isShutDown ? nil : engine
+        if let ptr = ptrForShutdown {
+            _ = remoters_engine_shutdown(ptr)
+        }
+        pthread_rwlock_unlock(&engineRWLock)
+
+        handlersLock.lock()
         wakeHandlers.removeAll()
         videoWakeHandlers.removeAll()
-        lock.unlock()
-        if let ptr {
-            _ = remoters_engine_shutdown(ptr)
-            remoters_engine_destroy(ptr)
+        handlersLock.unlock()
+
+        pthread_rwlock_wrlock(&engineRWLock)
+        let ptrToDestroy = engine
+        engine = nil
+        isShutDown = true
+        pthread_rwlock_unlock(&engineRWLock)
+
+        if let ptrToDestroy {
+            remoters_engine_destroy(ptrToDestroy)
         }
     }
 
     @discardableResult
     public func addWakeHandler(_ handler: @escaping @Sendable () -> Void) -> UUID {
         let id = UUID()
-        lock.lock()
+        handlersLock.lock()
         wakeHandlers[id] = handler
-        lock.unlock()
+        handlersLock.unlock()
         return id
     }
 
     public func removeWakeHandler(_ id: UUID) {
-        lock.lock()
+        handlersLock.lock()
         wakeHandlers.removeValue(forKey: id)
-        lock.unlock()
+        handlersLock.unlock()
     }
 
     /// Registers a direct zero-overhead video frame ready handler invoked via
@@ -206,41 +227,42 @@ public final class EngineBridge: @unchecked Sendable {
     @discardableResult
     public func addVideoWakeHandler(_ handler: @escaping @Sendable (UInt64, UInt32) -> Void) -> UUID {
         let id = UUID()
-        lock.lock()
+        handlersLock.lock()
         videoWakeHandlers[id] = handler
-        lock.unlock()
+        handlersLock.unlock()
         return id
     }
 
     public func removeVideoWakeHandler(_ id: UUID) {
-        lock.lock()
+        handlersLock.lock()
         videoWakeHandlers.removeValue(forKey: id)
-        lock.unlock()
+        handlersLock.unlock()
     }
 
     private func fireWake() {
-        lock.lock()
+        handlersLock.lock()
         let handlers = Array(wakeHandlers.values)
-        lock.unlock()
+        handlersLock.unlock()
         for handler in handlers {
             handler()
         }
     }
 
     private func fireVideoWake(sessionId: UInt64, frameSource: UInt32) {
-        lock.lock()
+        handlersLock.lock()
         let handlers = Array(videoWakeHandlers.values)
-        lock.unlock()
+        handlersLock.unlock()
         for handler in handlers {
             handler(sessionId, frameSource)
         }
     }
 
+    /// Holds shared `pthread_rwlock_rdlock` across the entire `body(ptr)` execution so
+    /// `shutdown()` cannot destroy `RemotersEngine*` while an off-main-thread call is in flight.
     private func withEngine<T>(_ body: (OpaquePointer) -> T) -> T? {
-        lock.lock()
-        let ptr = engine
-        lock.unlock()
-        guard let ptr else { return nil }
+        pthread_rwlock_rdlock(&engineRWLock)
+        defer { pthread_rwlock_unlock(&engineRWLock) }
+        guard !isShutDown, let ptr = engine else { return nil }
         return body(ptr)
     }
 

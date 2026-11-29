@@ -92,12 +92,46 @@ struct RemotersAppTests {
         #expect(opts.screenshotOut == "/tmp/out.png")
     }
 
-    @Test("EngineBridge C-ABI version and clean lifecycle")
+    @Test("EngineBridge C-ABI version, concurrent teardown safety, and clean lifecycle")
     func engineBridgeAbiVersionAndLifecycle() {
         let bridge = EngineBridge()
         #expect(bridge.abiVersion == REMOTERS_DESKTOP_ABI_VERSION)
         #expect(bridge.drainEvents().isEmpty)
+
+        // Verify rwlock prevents UAF when off-main-thread frame acquisition races with shutdown()
+        let group = DispatchGroup()
+        let q = DispatchQueue.global(qos: .userInteractive)
+        for _ in 0..<4 {
+            group.enter()
+            q.async {
+                for seq in UInt64(1)...200 {
+                    _ = bridge.acquireVideoFrame(sessionId: 1, lastSeenSeq: seq)
+                }
+                group.leave()
+            }
+        }
         bridge.shutdown()
+        group.wait()
+        // Post-shutdown calls must safely return nil / empty without crashing
+        #expect(bridge.acquireVideoFrame(sessionId: 1, lastSeenSeq: 0) == nil)
+        #expect(bridge.drainEvents().isEmpty)
+    }
+
+    @Test("Live and rewind frame sequence numbers never collide on mode switch")
+    func frameSequenceTrackerLiveRewindIsolation() {
+        var tracker = FrameSequenceTracker()
+        tracker.recordPresented(seq: 42, isRewind: false)
+        #expect(tracker.currentLastSeq == 42)
+
+        // Entering rewind resets rewind seq to 0 so rewind frame seq 42 is NOT skipped
+        tracker.setRewindMode(true)
+        #expect(tracker.currentLastSeq == 0)
+        tracker.recordPresented(seq: 42, isRewind: true)
+        #expect(tracker.currentLastSeq == 42)
+
+        // Exiting rewind back to live resets live seq to 0 so live frame seq 42 is NOT skipped
+        tracker.setRewindMode(false)
+        #expect(tracker.currentLastSeq == 0)
     }
 
     @Test("CVPixelBuffer sRGB 1-13-1 SDR tagging preserves 10-bit HDR untouched")

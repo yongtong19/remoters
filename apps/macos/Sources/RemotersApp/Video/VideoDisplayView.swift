@@ -127,6 +127,43 @@ public enum VideoColorAndGeometry {
     }
 }
 
+/// Tracks independent live and rewind frame sequences so toggling between Live and Instant Rewind
+/// never collides on equal sequence numbers and always presents the first frame immediately.
+public struct FrameSequenceTracker: Equatable, Sendable {
+    public private(set) var lastLiveSeq: UInt64 = 0
+    public private(set) var lastRewindSeq: UInt64 = 0
+    public private(set) var rewindMode: Bool = false
+
+    public init() {}
+
+    public var currentLastSeq: UInt64 {
+        rewindMode ? lastRewindSeq : lastLiveSeq
+    }
+
+    public mutating func setRewindMode(_ next: Bool) {
+        guard rewindMode != next else { return }
+        rewindMode = next
+        if next {
+            lastRewindSeq = 0
+        } else {
+            lastLiveSeq = 0
+        }
+    }
+
+    public mutating func recordPresented(seq: UInt64, isRewind: Bool) {
+        if isRewind {
+            lastRewindSeq = seq
+        } else {
+            lastLiveSeq = seq
+        }
+    }
+
+    public mutating func resetAll() {
+        lastLiveSeq = 0
+        lastRewindSeq = 0
+    }
+}
+
 /// Off-main-thread dedicated serial video presenter (zero-drop 120Hz/144Hz/360Hz invariant).
 ///
 /// Driven directly by `RemotersEngineConfig.video_wake_callback` on a `.userInteractive`
@@ -138,9 +175,9 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
     private let renderer: AVSampleBufferVideoRenderer
     private weak var bridge: EngineBridge?
     private var sessionId: UInt64 = 0
-    private var rewindMode: Bool = false
+    private var primaryLayerHidden: Bool = false
     private var videoWakeId: UUID?
-    private var lastFrameSeq: UInt64 = 0
+    private var seqTracker = FrameSequenceTracker()
     private var lastOverlayGen: UInt64 = 0
     private var sampleSeq: Int64 = 1
     private var cachedKey: FormatDescCacheKey?
@@ -159,10 +196,11 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
         detach()
     }
 
-    func attach(bridge: EngineBridge, sessionId: UInt64, rewindMode: Bool) {
+    func attach(bridge: EngineBridge, sessionId: UInt64, rewindMode: Bool, primaryLayerHidden: Bool) {
         stateLock.lock()
         let same = (self.bridge === bridge && self.sessionId == sessionId)
-        self.rewindMode = rewindMode
+        self.seqTracker.setRewindMode(rewindMode)
+        self.primaryLayerHidden = primaryLayerHidden
         stateLock.unlock()
 
         if same {
@@ -174,7 +212,9 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
         stateLock.lock()
         self.bridge = bridge
         self.sessionId = sessionId
-        self.lastFrameSeq = 0
+        self.seqTracker.resetAll()
+        self.seqTracker.setRewindMode(rewindMode)
+        self.primaryLayerHidden = primaryLayerHidden
         self.lastOverlayGen = 0
         stateLock.unlock()
 
@@ -225,8 +265,9 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
         drainScheduled = false
         let b = bridge
         let sid = sessionId
-        let isRewind = rewindMode
-        let lastSeq = lastFrameSeq
+        let isRewind = seqTracker.rewindMode
+        let lastSeq = seqTracker.currentLastSeq
+        let hidePrimary = primaryLayerHidden
         let lastGen = lastOverlayGen
         stateLock.unlock()
 
@@ -238,16 +279,22 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
 
         if let frame = ownedFrame {
             stateLock.lock()
-            lastFrameSeq = frame.frameSeq
+            seqTracker.recordPresented(seq: frame.frameSeq, isRewind: isRewind)
             stateLock.unlock()
 
             if frame.width > 0 && frame.height > 0 {
                 onFrameSizeChanged?(frame.width, frame.height)
             }
             if let pixelBuffer = frame.pixelBuffer {
-                enqueueOnVideoQueue(pixelBuffer: pixelBuffer, isHdr: frame.isHdr)
+                if !hidePrimary {
+                    enqueueOnVideoQueue(pixelBuffer: pixelBuffer, isHdr: frame.isHdr)
+                }
                 onPresentedPixelBuffer?(pixelBuffer, frame.width, frame.height, frame.isHdr)
             }
+        }
+
+        if hidePrimary {
+            return
         }
 
         let overlayRes = b.acquireStaticOverlay(sessionId: sid, lastSeenGeneration: lastGen)
@@ -362,8 +409,14 @@ public final class VideoSurfaceNSView: NSView {
         }
     }
 
-    public func attach(bridge: EngineBridge, sessionId: UInt64, rewindMode: Bool) {
-        presenter?.attach(bridge: bridge, sessionId: sessionId, rewindMode: rewindMode)
+    public func attach(bridge: EngineBridge, sessionId: UInt64, rewindMode: Bool, primaryLayerHidden: Bool = false) {
+        isHidden = primaryLayerHidden
+        presenter?.attach(
+            bridge: bridge,
+            sessionId: sessionId,
+            rewindMode: rewindMode,
+            primaryLayerHidden: primaryLayerHidden
+        )
     }
 
     public func flushDisplayedImage() {
@@ -436,29 +489,42 @@ public struct NativeVideoLayerRepresentable: NSViewRepresentable {
     public let bridge: EngineBridge
     public let sessionId: UInt64
     public let rewindMode: Bool
+    public let primaryLayerHidden: Bool
     public let onPresentedPixelBuffer: (@Sendable (CVPixelBuffer, Int, Int, Bool) -> Void)?
 
     public init(
         bridge: EngineBridge,
         sessionId: UInt64,
         rewindMode: Bool,
+        primaryLayerHidden: Bool = false,
         onPresentedPixelBuffer: (@Sendable (CVPixelBuffer, Int, Int, Bool) -> Void)? = nil
     ) {
         self.bridge = bridge
         self.sessionId = sessionId
         self.rewindMode = rewindMode
+        self.primaryLayerHidden = primaryLayerHidden
         self.onPresentedPixelBuffer = onPresentedPixelBuffer
     }
 
     public func makeNSView(context: Context) -> VideoSurfaceNSView {
         let view = VideoSurfaceNSView(frame: .zero)
         view.onPresentedPixelBuffer = onPresentedPixelBuffer
-        view.attach(bridge: bridge, sessionId: sessionId, rewindMode: rewindMode)
+        view.attach(
+            bridge: bridge,
+            sessionId: sessionId,
+            rewindMode: rewindMode,
+            primaryLayerHidden: primaryLayerHidden
+        )
         return view
     }
 
     public func updateNSView(_ nsView: VideoSurfaceNSView, context: Context) {
         nsView.onPresentedPixelBuffer = onPresentedPixelBuffer
-        nsView.attach(bridge: bridge, sessionId: sessionId, rewindMode: rewindMode)
+        nsView.attach(
+            bridge: bridge,
+            sessionId: sessionId,
+            rewindMode: rewindMode,
+            primaryLayerHidden: primaryLayerHidden
+        )
     }
 }

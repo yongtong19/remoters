@@ -13,7 +13,22 @@ public struct SessionView: View {
         let coherenceManager = store.coherenceManager(for: tab.id)
 
         ZStack {
-            // Layer 0: Coherence workspace OR Live AVSampleBufferDisplayLayer / Synthetic Fixture Backdrop
+            // Keep NativeVideoLayerRepresentable mounted for the entire live session (even while
+            // Coherence Mode is active!) so OffMainVideoPresenter never detaches and continues
+            // zero-copy CVPixelBuffer fan-out to borderless Coherence NSWindows on the video queue.
+            if !tab.syntheticBackdrop {
+                NativeVideoLayerRepresentable(
+                    bridge: store.bridge,
+                    sessionId: tab.id,
+                    rewindMode: tab.rewind != nil,
+                    primaryLayerHidden: tab.coherence != nil,
+                    onPresentedPixelBuffer: { buffer, _, _, isHdr in
+                        coherenceManager.broadcastFrame(buffer, isHdr: isHdr)
+                    }
+                )
+            }
+
+            // Layer 0: Coherence workspace OR Full-Desktop backdrop + input responder
             if let coherence = tab.coherence {
                 CoherenceWorkspaceView(
                     store: store,
@@ -23,23 +38,12 @@ public struct SessionView: View {
                 )
             } else {
                 ZStack {
-                    Color.black
-
                     if tab.syntheticBackdrop {
+                        Color.black
                         SyntheticDesktopView(
                             hostTitle: tab.title,
                             hostAddress: tab.hostAddress,
                             isDark: p.isDark
-                        )
-                    } else {
-                        NativeVideoLayerRepresentable(
-                            bridge: store.bridge,
-                            sessionId: tab.id,
-                            rewindMode: tab.rewind != nil,
-                            onPresentedPixelBuffer: { buffer, _, _, isHdr in
-                                // Zero-copy fan-out directly to borderless Coherence NSWindows on .commonModes
-                                coherenceManager.broadcastFrame(buffer, isHdr: isHdr)
-                            }
                         )
                     }
 
