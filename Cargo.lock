@@ -7150,7 +7150,7 @@ dependencies = [
 
 [[package]]
 name = "remoters"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "ashpd 0.12.3",
@@ -7179,7 +7179,7 @@ dependencies = [
 
 [[package]]
 name = "remoters-android-ffi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "if-addrs",
@@ -7192,7 +7192,7 @@ dependencies = [
 
 [[package]]
 name = "remoters-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7221,7 +7221,7 @@ dependencies = [
 
 [[package]]
 name = "remoters-server"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",

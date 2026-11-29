@@ -1264,8 +1264,16 @@ async fn run(
     rtt_us.store(initial_transport.rtt.as_micros() as u64, Ordering::Relaxed);
     telemetry.record_transport(initial_transport);
     let audio_task = session.take_audio_receiver().map(|mut audio_rx| {
-        let player = Arc::new(crate::audio::AudioPlayer::new(audio_muted));
         tokio::spawn(async move {
+            // Initialize audio playback off the session setup path so a stalled output device
+            // (e.g. DisplayPort audio hanging for ~10s) never delays the first video frame.
+            let Ok(player) =
+                tokio::task::spawn_blocking(move || crate::audio::AudioPlayer::new(audio_muted))
+                    .await
+            else {
+                return;
+            };
+            while audio_rx.try_recv().is_ok() {}
             while let Some(frame) = audio_rx.recv().await {
                 player.push_frame(&frame);
             }
