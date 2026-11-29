@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -72,9 +73,13 @@ internal fun PcKeyboardOverlay(
     onSendShortcut: (PcShortcut) -> Unit,
     onOpenSoftKeyboard: () -> Unit,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    quickShortcuts: List<PcShortcut> = PcVirtualKeys.DEFAULT_QUICK_SHORTCUTS,
+    onToggleQuickShortcut: ((shortcutId: String) -> Unit)? = null,
+    onResetQuickShortcuts: (() -> Unit)? = null
 ) {
     var showFunctionRow by rememberSaveable { mutableStateOf(false) }
+    var editingShortcuts by rememberSaveable { mutableStateOf(false) }
     val imeVisible = WindowInsets.isImeVisible
 
     Surface(
@@ -90,7 +95,7 @@ internal fun PcKeyboardOverlay(
             .fillMaxWidth()
     ) {
         if (imeVisible) {
-            // Compact single-row modifier & quick-key strip while system IME is open
+            // Compact single-row modifier, quick-shortcuts & quick-key strip while system IME is open
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -105,6 +110,19 @@ internal fun PcKeyboardOverlay(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    quickShortcuts.forEach { shortcut ->
+                        PcShortcutChip(
+                            label = shortcut.label,
+                            onClick = { onSendShortcut(shortcut) }
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .width(1.dp)
+                            .height(22.dp)
+                            .background(RemotersColors.SessionGlassDivider)
+                    )
                     PcModifier.entries.forEach { mod ->
                         StickyModifierKeycap(
                             label = mod.label,
@@ -149,7 +167,7 @@ internal fun PcKeyboardOverlay(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            // Row 1: One-tap common shortcuts + F1-F12 toggle + System IME + Close
+            // Row 1: Customizable one-tap Quick Shortcuts + Customize + F1-F12 + System IME + Close
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -162,10 +180,33 @@ internal fun PcKeyboardOverlay(
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    PcVirtualKeys.COMMON_SHORTCUTS.forEach { shortcut ->
+                    quickShortcuts.forEach { shortcut ->
                         PcShortcutChip(
                             label = shortcut.label,
                             onClick = { onSendShortcut(shortcut) }
+                        )
+                    }
+                }
+
+                if (onToggleQuickShortcut != null) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (editingShortcuts) RemotersColors.Accent else KeycapFace)
+                            .border(
+                                width = 1.dp,
+                                color = if (editingShortcuts) RemotersColors.Accent else KeycapBorder,
+                                shape = RoundedCornerShape(6.dp)
+                            )
+                            .clickable { editingShortcuts = !editingShortcuts }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Tune,
+                            contentDescription = stringResource(R.string.cd_customize_shortcuts),
+                            tint = if (editingShortcuts) Color.White else RemotersColors.SessionGlassMuted,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
@@ -183,6 +224,41 @@ internal fun PcKeyboardOverlay(
                 )
 
                 PcKeyboardCloseButton(onClick = onClose)
+            }
+
+            if (editingShortcuts && onToggleQuickShortcut != null) {
+                val activeIds = quickShortcuts.map { it.id }.toSet()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = stringResource(R.string.quick_shortcuts_customize_label),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = RemotersColors.SessionGlassMuted,
+                        modifier = Modifier.padding(end = 2.dp)
+                    )
+                    PcVirtualKeys.ALL_QUICK_SHORTCUTS.forEach { candidate ->
+                        val active = candidate.id in activeIds
+                        PcShortcutChip(
+                            label = candidate.label,
+                            active = active,
+                            onClick = { onToggleQuickShortcut(candidate.id) }
+                        )
+                    }
+                    if (onResetQuickShortcuts != null) {
+                        PcKeycap(
+                            label = stringResource(R.string.action_reset),
+                            onClick = onResetQuickShortcuts,
+                            horizontalPadding = 9.dp,
+                            height = 36.dp
+                        )
+                    }
+                }
             }
 
             // Toggleable F1-F12 row
@@ -492,15 +568,20 @@ private fun PcKeycap(
 @Composable
 private fun PcShortcutChip(
     label: String,
-    onClick: () -> Unit
+    onClick: () -> Unit,
+    active: Boolean = false
 ) {
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .height(36.dp)
             .clip(RoundedCornerShape(6.dp))
-            .background(RemotersColors.SessionGlassInset)
-            .border(1.dp, KeycapBorder, RoundedCornerShape(6.dp))
+            .background(if (active) RemotersColors.Accent else RemotersColors.SessionGlassInset)
+            .border(
+                width = 1.dp,
+                color = if (active) RemotersColors.Accent else KeycapBorder,
+                shape = RoundedCornerShape(6.dp)
+            )
             .clickable(onClick = onClick)
             .padding(horizontal = 11.dp)
     ) {
@@ -508,8 +589,8 @@ private fun PcShortcutChip(
             text = label,
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Medium,
-            color = RemotersColors.SessionGlassInk,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            color = if (active) Color.White else RemotersColors.SessionGlassInk,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )

@@ -342,9 +342,9 @@ class SessionManagerTest {
         assertEquals(VideoDecoder.FramePacingMode.BALANCED, s1.framePacingMode)
         assertEquals(VideoDecoder.FramePacingMode.BALANCED, engines[0].first.pacingMode)
 
-        cb.onClosed("Connection lost")
+        cb.onClosed("Disconnected by host")
         assertEquals(SessionConnectionState.CLOSED, s1.connectionState)
-        assertEquals("Connection lost", s1.lastError)
+        assertEquals("Disconnected by host", s1.lastError)
 
         // Connecting again to same address + code replaces the CLOSED session
         val reconnect = coordinator.connectOrSwitch(

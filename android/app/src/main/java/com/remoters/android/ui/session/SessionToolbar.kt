@@ -78,6 +78,7 @@ internal fun SessionFloatingChrome(
     onGoHome: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleKeyboard: () -> Unit,
+    onSendFiles: () -> Unit = {},
     onSelectInputMode: (InputMode) -> Unit,
     onSelectResolution: (ResolutionChoice) -> Unit,
     onSelectMaxFps: (Int) -> Unit,
@@ -232,9 +233,11 @@ internal fun SessionFloatingChrome(
                 effectiveE2eP95Ms = activeSnapshot.effectiveE2eP95Ms,
                 effectiveJitterMs = activeSnapshot.effectiveJitterMs,
                 gamepadCount = gamepadCount,
+                fileTransferInProgress = activeSnapshot.fileTransferProgress != null,
                 onCollapse = onToggleExpanded,
                 onToggleMute = onToggleMute,
                 onToggleKeyboard = onToggleKeyboard,
+                onSendFiles = onSendFiles,
                 onSelectInputMode = onSelectInputMode,
                 onSelectResolution = onSelectResolution,
                 onSelectMaxFps = onSelectMaxFps,
@@ -358,7 +361,8 @@ private fun SessionStatusPill(
     }
     val dotColor = when (connectionState) {
         SessionConnectionState.CONNECTED -> RemotersColors.Online
-        SessionConnectionState.CONNECTING -> RemotersColors.Connecting
+        SessionConnectionState.CONNECTING,
+        SessionConnectionState.RECONNECTING -> RemotersColors.Connecting
         SessionConnectionState.CLOSED -> RemotersColors.Danger
     }
 

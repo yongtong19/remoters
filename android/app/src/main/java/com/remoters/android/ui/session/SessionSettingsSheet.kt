@@ -22,6 +22,8 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.UploadFile
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
@@ -64,9 +66,11 @@ internal fun SessionSettingsSheet(
     effectiveE2eP95Ms: Double = stats.e2eP95Ms,
     effectiveJitterMs: Double = stats.jitterMs,
     gamepadCount: Int,
+    fileTransferInProgress: Boolean = false,
     onCollapse: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleKeyboard: () -> Unit,
+    onSendFiles: () -> Unit = {},
     onSelectInputMode: (InputMode) -> Unit,
     onSelectResolution: (ResolutionChoice) -> Unit,
     onSelectMaxFps: (Int) -> Unit,
@@ -226,6 +230,57 @@ internal fun SessionSettingsSheet(
                     selected = framePacingMode,
                     onSelect = onSelectFramePacing
                 )
+            }
+
+            if (!viewOnly) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = RemotersColors.SessionGlassSurface,
+                    border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
+                    shadowElevation = 0.dp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = !fileTransferInProgress, onClick = onSendFiles)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
+                    ) {
+                        if (fileTransferInProgress) {
+                            CircularProgressIndicator(
+                                color = RemotersColors.Accent,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.action_sending_files),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = RemotersColors.SessionGlassInk,
+                                maxLines = 1
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.UploadFile,
+                                contentDescription = null,
+                                tint = RemotersColors.SessionGlassInk,
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.action_send_files),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Medium,
+                                color = RemotersColors.SessionGlassInk,
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
             }
 
             HorizontalDivider(thickness = 1.dp, color = RemotersColors.SessionGlassDivider)

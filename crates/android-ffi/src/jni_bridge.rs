@@ -201,3 +201,96 @@ pub(crate) fn call_on_closed(env: &mut JNIEnv<'_>, callback: &JObject<'_>, error
         Ok::<_, jni::errors::Error>(())
     });
 }
+
+pub(crate) fn call_on_file_transfer_progress(
+    env: &mut JNIEnv<'_>,
+    callback: &JObject<'_>,
+    transfer_id: i64,
+    file_index: i32,
+    file_count: i32,
+    bytes_sent: i64,
+    bytes_total: i64,
+) {
+    let _ = env.with_local_frame(8, |env| {
+        if env
+            .call_method(
+                callback,
+                "onFileTransferProgress",
+                "(JIIJJ)V",
+                &[
+                    JValue::Long(transfer_id),
+                    JValue::Int(file_index),
+                    JValue::Int(file_count),
+                    JValue::Long(bytes_sent),
+                    JValue::Long(bytes_total),
+                ],
+            )
+            .is_err()
+        {
+            clear_java_exception(env);
+        }
+        Ok::<_, jni::errors::Error>(())
+    });
+}
+
+pub(crate) fn call_on_file_transfer_completed(
+    env: &mut JNIEnv<'_>,
+    callback: &JObject<'_>,
+    transfer_id: i64,
+    total_bytes: i64,
+    error: Option<&str>,
+) {
+    let _ = env.with_local_frame(8, |env| {
+        let err_obj = match error {
+            Some(msg) => match env.new_string(msg) {
+                Ok(s) => JObject::from(s),
+                Err(_) => {
+                    clear_java_exception(env);
+                    JObject::null()
+                }
+            },
+            None => JObject::null(),
+        };
+        if env
+            .call_method(
+                callback,
+                "onFileTransferCompleted",
+                "(JJLjava/lang/String;)V",
+                &[
+                    JValue::Long(transfer_id),
+                    JValue::Long(total_bytes),
+                    JValue::Object(&err_obj),
+                ],
+            )
+            .is_err()
+        {
+            clear_java_exception(env);
+        }
+        Ok::<_, jni::errors::Error>(())
+    });
+}
+
+pub(crate) fn call_on_file_batch_received_json(
+    env: &mut JNIEnv<'_>,
+    callback: &JObject<'_>,
+    json: &str,
+) {
+    let _ = env.with_local_frame(8, |env| {
+        let Ok(jjson) = env.new_string(json) else {
+            clear_java_exception(env);
+            return Ok(());
+        };
+        if env
+            .call_method(
+                callback,
+                "onFileBatchReceivedJson",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&jjson)],
+            )
+            .is_err()
+        {
+            clear_java_exception(env);
+        }
+        Ok::<_, jni::errors::Error>(())
+    });
+}

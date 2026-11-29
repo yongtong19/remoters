@@ -87,7 +87,8 @@ internal fun SessionTabPill(
     val snapshot by session.state.collectAsState()
     val dotColor = when (snapshot.connectionState) {
         SessionConnectionState.CONNECTED -> if (darkGlass) RemotersColors.Online else colors.online
-        SessionConnectionState.CONNECTING -> RemotersColors.Connecting
+        SessionConnectionState.CONNECTING,
+        SessionConnectionState.RECONNECTING -> RemotersColors.Connecting
         SessionConnectionState.CLOSED -> if (darkGlass) RemotersColors.Danger else colors.danger
     }
 

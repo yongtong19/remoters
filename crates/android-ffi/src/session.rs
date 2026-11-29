@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     net::{SocketAddr, SocketAddrV4},
+    path::PathBuf,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, AtomicI64, Ordering},
@@ -9,7 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use jni::{
     JNIEnv, JavaVM,
     objects::{GlobalRef, JClass, JObject, JString},
@@ -22,9 +23,13 @@ use remoters_core::{
         self, Pairing,
         nat_relay::{IrohConnectConfig, format_error_chain_dedup},
     },
-    session::{StreamPreference, ViewerSession},
+    session::{
+        FileTransferPurpose, ReceivedFile, ReceivedFileBatch, SessionAuxiliary, StreamPreference,
+        ViewerSession,
+    },
 };
-use tokio::sync::{Notify, oneshot};
+use serde::{Deserialize, Serialize};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::{
     input::{
@@ -32,8 +37,9 @@ use crate::{
         map_pointer_button, map_scroll_input,
     },
     jni_bridge::{
-        call_on_audio_pcm, call_on_closed, call_on_ready, call_on_stats_json, call_on_video_frame,
-        read_jstring, read_optional_trimmed_jstring,
+        call_on_audio_pcm, call_on_closed, call_on_file_batch_received_json,
+        call_on_file_transfer_completed, call_on_file_transfer_progress, call_on_ready,
+        call_on_stats_json, call_on_video_frame, read_jstring, read_optional_trimmed_jstring,
     },
     types::{StatsAccumulator, TransportSnapshot},
 };
@@ -42,6 +48,120 @@ const STATS_INTERVAL: Duration = Duration::from_millis(500);
 const MAX_COMMAND_QUEUE: usize = 512;
 const GAMEPAD_SOFT_LIMIT: usize = 96;
 const DIRECT_CONNECT_BEFORE_RELAY_TIMEOUT: Duration = Duration::from_secs(3);
+const FILE_PROGRESS_STEP_BYTES: u64 = 64 * 1024;
+
+static FILE_STAGING_DIR: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+
+fn file_staging_dir_slot() -> &'static Mutex<Option<PathBuf>> {
+    FILE_STAGING_DIR.get_or_init(|| Mutex::new(None))
+}
+
+pub(crate) fn set_global_file_staging_dir(dir: PathBuf) {
+    let mut guard = file_staging_dir_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *guard = Some(dir);
+}
+
+pub(crate) fn global_file_staging_dir() -> Option<PathBuf> {
+    file_staging_dir_slot()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone()
+}
+
+#[derive(Deserialize)]
+struct OutboundFileEntryJson {
+    name: String,
+    path: String,
+}
+
+#[derive(Serialize)]
+struct ReceivedFileItemJson {
+    #[serde(rename = "relativePath")]
+    relative_path: String,
+    #[serde(rename = "savedPath")]
+    saved_path: String,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
+struct ReceivedFileBatchJson {
+    #[serde(rename = "batchId")]
+    batch_id: u64,
+    #[serde(rename = "stagingDir")]
+    staging_dir: String,
+    #[serde(rename = "totalBytes")]
+    total_bytes: u64,
+    files: Vec<ReceivedFileItemJson>,
+}
+
+pub(crate) fn parse_file_batch_entries_json(raw: &str) -> Result<Vec<(String, PathBuf)>> {
+    let parsed: Vec<OutboundFileEntryJson> =
+        serde_json::from_str(raw).context("Invalid file batch JSON payload.")?;
+    ensure!(!parsed.is_empty(), "File batch cannot be empty.");
+    let mut entries = Vec::with_capacity(parsed.len());
+    for item in parsed {
+        let name = item.name.trim();
+        let path = item.path.trim();
+        ensure!(!name.is_empty(), "File entry name cannot be empty.");
+        ensure!(!path.is_empty(), "File entry path cannot be empty.");
+        entries.push((name.to_owned(), PathBuf::from(path)));
+    }
+    Ok(entries)
+}
+
+pub(crate) fn serialize_received_file_batch_json(batch: &ReceivedFileBatch) -> String {
+    let payload = ReceivedFileBatchJson {
+        batch_id: batch.batch_id,
+        staging_dir: batch.staging_dir.to_string_lossy().into_owned(),
+        total_bytes: batch.total_bytes,
+        files: batch
+            .files
+            .iter()
+            .map(|f| ReceivedFileItemJson {
+                relative_path: f.relative_path.clone(),
+                saved_path: f.saved_path.to_string_lossy().into_owned(),
+                bytes: f.bytes,
+            })
+            .collect(),
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
+}
+
+pub(crate) fn serialize_received_file_json(file: &ReceivedFile) -> String {
+    let staging_dir = file
+        .saved_path
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let payload = ReceivedFileBatchJson {
+        batch_id: 0,
+        staging_dir,
+        total_bytes: file.bytes,
+        files: vec![ReceivedFileItemJson {
+            relative_path: file.relative_path.clone(),
+            saved_path: file.saved_path.to_string_lossy().into_owned(),
+            bytes: file.bytes,
+        }],
+    };
+    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned())
+}
+
+enum FileTransferEvent {
+    Progress {
+        transfer_id: i64,
+        file_index: i32,
+        file_count: i32,
+        bytes_sent: i64,
+        bytes_total: i64,
+    },
+    Completed {
+        transfer_id: i64,
+        total_bytes: i64,
+        error: Option<String>,
+    },
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SessionRelayFallbackConfig {
@@ -190,6 +310,10 @@ fn sessions() -> &'static Mutex<HashMap<jlong, Arc<SessionController>>> {
 enum SessionCommand {
     Input(Input),
     SetBitrate(Option<u16>),
+    SendFileBatch {
+        transfer_id: i64,
+        entries: Vec<(String, PathBuf)>,
+    },
 }
 
 struct CommandQueueInner {
@@ -414,10 +538,17 @@ fn run_session_worker(
                 result = connect_viewer_session(address, pairing, preference, relay_fallback) => result?,
             };
 
+            if let Some(staging_dir) = global_file_staging_dir() {
+                session.set_file_staging_dir(staging_dir);
+            }
+
             let format = session.format();
             call_on_ready(&mut env, callback.as_obj(), !session.can_control(), format.hdr);
             let mut audio_rx = session.take_audio_receiver();
             let mut audio_open = audio_rx.is_some();
+            let mut aux_rx = session.take_aux_receiver();
+            let mut aux_open = aux_rx.is_some();
+            let (file_event_tx, mut file_event_rx) = mpsc::unbounded_channel::<FileTransferEvent>();
             let mut stats = StatsAccumulator::new(format);
             let mut stats_tick = tokio::time::interval(STATS_INTERVAL);
             stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -438,7 +569,116 @@ fn run_session_worker(
                                     break Err(error);
                                 }
                             }
+                            Some(SessionCommand::SendFileBatch { transfer_id, entries }) => {
+                                if !session.can_control() {
+                                    call_on_file_transfer_completed(
+                                        &mut env,
+                                        callback.as_obj(),
+                                        transfer_id,
+                                        0,
+                                        Some("File transfer requires control permission."),
+                                    );
+                                } else {
+                                    let aux_sender = session.aux_sender();
+                                    let tx = file_event_tx.clone();
+                                    tokio::spawn(async move {
+                                        let mut last_idx: usize = usize::MAX;
+                                        let mut last_reported: u64 = 0;
+                                        let result = aux_sender
+                                            .send_file_batch(
+                                                FileTransferPurpose::Drop { point: None },
+                                                &entries,
+                                                |file_index, file_count, bytes_sent, bytes_total| {
+                                                    let index_changed = file_index != last_idx;
+                                                    let finished = bytes_sent >= bytes_total;
+                                                    let delta = bytes_sent.saturating_sub(last_reported);
+                                                    if index_changed || finished || delta >= FILE_PROGRESS_STEP_BYTES {
+                                                        last_idx = file_index;
+                                                        last_reported = bytes_sent;
+                                                        let _ = tx.send(FileTransferEvent::Progress {
+                                                            transfer_id,
+                                                            file_index: file_index as i32,
+                                                            file_count: file_count as i32,
+                                                            bytes_sent: bytes_sent as i64,
+                                                            bytes_total: bytes_total as i64,
+                                                        });
+                                                    }
+                                                },
+                                            )
+                                            .await;
+                                        match result {
+                                            Ok(total_bytes) => {
+                                                let _ = tx.send(FileTransferEvent::Completed {
+                                                    transfer_id,
+                                                    total_bytes: total_bytes as i64,
+                                                    error: None,
+                                                });
+                                            }
+                                            Err(error) => {
+                                                let _ = tx.send(FileTransferEvent::Completed {
+                                                    transfer_id,
+                                                    total_bytes: 0,
+                                                    error: Some(format!("{error:#}")),
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
+                            }
                             None => break Ok(()),
+                        }
+                    }
+                    Some(file_event) = file_event_rx.recv() => {
+                        match file_event {
+                            FileTransferEvent::Progress {
+                                transfer_id,
+                                file_index,
+                                file_count,
+                                bytes_sent,
+                                bytes_total,
+                            } => {
+                                call_on_file_transfer_progress(
+                                    &mut env,
+                                    callback.as_obj(),
+                                    transfer_id,
+                                    file_index,
+                                    file_count,
+                                    bytes_sent,
+                                    bytes_total,
+                                );
+                            }
+                            FileTransferEvent::Completed {
+                                transfer_id,
+                                total_bytes,
+                                error,
+                            } => {
+                                call_on_file_transfer_completed(
+                                    &mut env,
+                                    callback.as_obj(),
+                                    transfer_id,
+                                    total_bytes,
+                                    error.as_deref(),
+                                );
+                            }
+                        }
+                    }
+                    aux = async {
+                        match aux_rx.as_mut() {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    }, if aux_open => {
+                        match aux {
+                            Some(SessionAuxiliary::FileBatchReceived(batch)) => {
+                                let json = serialize_received_file_batch_json(&batch);
+                                call_on_file_batch_received_json(&mut env, callback.as_obj(), &json);
+                            }
+                            Some(SessionAuxiliary::FileReceived(file)) => {
+                                let json = serialize_received_file_json(&file);
+                                call_on_file_batch_received_json(&mut env, callback.as_obj(), &json);
+                            }
+                            Some(_) => {}
+                            None => aux_open = false,
                         }
                     }
                     audio = async {
@@ -847,6 +1087,45 @@ pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_sessi
 }
 
 #[unsafe(no_mangle)]
+pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_setFileStagingDir<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    dir: JString<'local>,
+) {
+    if let Ok(Some(path)) = read_optional_trimmed_jstring(&mut env, &dir) {
+        set_global_file_staging_dir(PathBuf::from(path));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_sessionSendFileBatch<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    handle: jlong,
+    transfer_id: jlong,
+    entries_json: JString<'local>,
+) -> jboolean {
+    let Ok(raw) = read_jstring(&mut env, &entries_json) else {
+        return 0;
+    };
+    let Ok(entries) = parse_file_batch_entries_json(&raw) else {
+        return 0;
+    };
+    let mut queued = false;
+    with_session(handle, |controller| {
+        queued = controller.commands.send(SessionCommand::SendFileBatch {
+            transfer_id,
+            entries,
+        });
+    });
+    jboolean::from(queued)
+}
+
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_sessionStop<'local>(
     _env: JNIEnv<'local>,
     _class: JClass<'local>,
@@ -1114,5 +1393,68 @@ mod tests {
         assert_eq!(n0_cfg.endpoint_id, "endpoint-n0");
         assert!(n0_cfg.relay_url.is_none());
         assert!(n0_cfg.use_n0_defaults);
+    }
+
+    #[test]
+    fn parses_outbound_file_batch_entries_and_rejects_invalid_payloads() {
+        let entries = parse_file_batch_entries_json(
+            r#"[{"name":"notes.txt","path":"/tmp/staging/notes.txt"},{"name":" img.png ","path":" /tmp/staging/img.png "}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            entries,
+            vec![
+                (
+                    "notes.txt".to_owned(),
+                    PathBuf::from("/tmp/staging/notes.txt")
+                ),
+                ("img.png".to_owned(), PathBuf::from("/tmp/staging/img.png")),
+            ]
+        );
+
+        assert!(parse_file_batch_entries_json("[]").is_err());
+        assert!(parse_file_batch_entries_json("not-json").is_err());
+        assert!(parse_file_batch_entries_json(r#"[{"name":"","path":"/tmp/a"}]"#).is_err());
+        assert!(parse_file_batch_entries_json(r#"[{"name":"a","path":"  "}]"#).is_err());
+    }
+
+    #[test]
+    fn serializes_received_file_batch_and_single_file_json() {
+        let batch = ReceivedFileBatch {
+            purpose: FileTransferPurpose::Drop { point: None },
+            batch_id: 42,
+            staging_dir: PathBuf::from("/data/cache/incoming/batch-42"),
+            files: vec![ReceivedFile {
+                relative_path: "report.pdf".to_owned(),
+                saved_path: PathBuf::from("/data/cache/incoming/batch-42/report.pdf"),
+                bytes: 12_345,
+            }],
+            paths: vec![PathBuf::from("/data/cache/incoming/batch-42/report.pdf")],
+            total_bytes: 12_345,
+        };
+        let encoded = serialize_received_file_batch_json(&batch);
+        let v: serde_json::Value = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(v["batchId"], 42);
+        assert_eq!(v["totalBytes"], 12_345);
+        assert_eq!(v["stagingDir"], "/data/cache/incoming/batch-42");
+        assert_eq!(v["files"][0]["relativePath"], "report.pdf");
+        assert_eq!(
+            v["files"][0]["savedPath"],
+            "/data/cache/incoming/batch-42/report.pdf"
+        );
+        assert_eq!(v["files"][0]["bytes"], 12_345);
+
+        let single = serialize_received_file_json(&batch.files[0]);
+        let sv: serde_json::Value = serde_json::from_str(&single).unwrap();
+        assert_eq!(sv["batchId"], 0);
+        assert_eq!(sv["totalBytes"], 12_345);
+        assert_eq!(sv["files"][0]["relativePath"], "report.pdf");
+    }
+
+    #[test]
+    fn global_file_staging_dir_round_trips() {
+        let dir = PathBuf::from("/tmp/remoters-android-test-staging");
+        set_global_file_staging_dir(dir.clone());
+        assert_eq!(global_file_staging_dir(), Some(dir));
     }
 }

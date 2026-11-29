@@ -59,12 +59,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.remoters.android.BuildConfig
 import com.remoters.android.R
 import com.remoters.android.nativebridge.NativeBridge
+import com.remoters.android.update.AppUpdateRelease
+import com.remoters.android.update.AppUpdateUiState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -84,7 +88,14 @@ internal fun AccountTab(
     onServerUrlChanged: (String) -> Unit,
     onSignOut: () -> Unit,
     initialFormState: AuthFormState = AuthFormState(),
-    initialTotpSetup: TotpSetupInfo? = null
+    initialTotpSetup: TotpSetupInfo? = null,
+    currentTheme: AppThemeMode = AppThemeMode.SYSTEM,
+    onSelectTheme: (AppThemeMode) -> Unit = {},
+    currentVersion: String = BuildConfig.VERSION_NAME,
+    updateState: AppUpdateUiState = AppUpdateUiState.Idle,
+    onCheckUpdates: () -> Unit = {},
+    onDownloadAndInstall: (AppUpdateRelease) -> Unit = {},
+    onInstallReady: (AppUpdateRelease, File) -> Unit = { _, _ -> }
 ) {
     val colors = LocalRemotersColors.current
     val context = LocalContext.current
@@ -109,7 +120,14 @@ internal fun AccountTab(
                 }
                 onSignOut()
             },
-            initialTotpSetup = initialTotpSetup
+            initialTotpSetup = initialTotpSetup,
+            currentTheme = currentTheme,
+            onSelectTheme = onSelectTheme,
+            currentVersion = currentVersion,
+            updateState = updateState,
+            onCheckUpdates = onCheckUpdates,
+            onDownloadAndInstall = onDownloadAndInstall,
+            onInstallReady = onInstallReady
         )
         return
     }
@@ -307,6 +325,16 @@ internal fun AccountTab(
             modifier = Modifier.fillMaxWidth(),
             onClick = { submitAuth() }
         )
+
+        AppSettingsAndUpdateSection(
+            currentTheme = currentTheme,
+            onSelectTheme = onSelectTheme,
+            currentVersion = currentVersion,
+            updateState = updateState,
+            onCheckUpdates = onCheckUpdates,
+            onDownloadAndInstall = onDownloadAndInstall,
+            onInstallReady = onInstallReady
+        )
     }
 }
 
@@ -316,7 +344,14 @@ private fun SignedInAccountContent(
     session: SavedAccountSession,
     onSessionUpdated: (SavedAccountSession) -> Unit,
     onSignOut: () -> Unit,
-    initialTotpSetup: TotpSetupInfo? = null
+    initialTotpSetup: TotpSetupInfo? = null,
+    currentTheme: AppThemeMode = AppThemeMode.SYSTEM,
+    onSelectTheme: (AppThemeMode) -> Unit = {},
+    currentVersion: String = BuildConfig.VERSION_NAME,
+    updateState: AppUpdateUiState = AppUpdateUiState.Idle,
+    onCheckUpdates: () -> Unit = {},
+    onDownloadAndInstall: (AppUpdateRelease) -> Unit = {},
+    onInstallReady: (AppUpdateRelease, File) -> Unit = { _, _ -> }
 ) {
     val colors = LocalRemotersColors.current
     var confirmSignOut by remember { mutableStateOf(false) }
@@ -494,6 +529,16 @@ private fun SignedInAccountContent(
             AccountSubTab.Audit -> AuditLogsSection(session = session)
             AccountSubTab.Invites -> AdminInvitesSection(session = session)
         }
+
+        AppSettingsAndUpdateSection(
+            currentTheme = currentTheme,
+            onSelectTheme = onSelectTheme,
+            currentVersion = currentVersion,
+            updateState = updateState,
+            onCheckUpdates = onCheckUpdates,
+            onDownloadAndInstall = onDownloadAndInstall,
+            onInstallReady = onInstallReady
+        )
     }
 
     if (confirmSignOut) {

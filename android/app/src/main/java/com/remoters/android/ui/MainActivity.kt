@@ -26,9 +26,11 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Scaffold
@@ -57,6 +59,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowCompat
+import com.remoters.android.BuildConfig
 import com.remoters.android.R
 import com.remoters.android.i18n.AppLocale
 import com.remoters.android.i18n.AppLocaleManager
@@ -66,10 +69,14 @@ import com.remoters.android.session.ManagedSession
 import com.remoters.android.session.SessionLaunchRequest
 import com.remoters.android.session.SessionManager
 import com.remoters.android.ui.session.SessionActivity
+import com.remoters.android.update.AppUpdateController
+import com.remoters.android.update.AppUpdateRelease
+import com.remoters.android.update.AppUpdateUiState
 import com.remoters.android.video.VideoDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 private enum class HomeTab {
     Devices,
@@ -96,19 +103,46 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         NativeBridge.initAndroidContext(applicationContext)
+        SessionManager.initAppContext(applicationContext)
         AppLocaleManager.resolveLocale(this)
+        AppThemeManager.resolveTheme(this)
+        AppUpdateController.checkSilentlyOnce(BuildConfig.VERSION_NAME)
         val deepLinkAddress = intent?.data?.getQueryParameter("address").orEmpty()
         val deepLinkCode = intent?.data?.getQueryParameter("code").orEmpty()
 
         setContent {
             val currentLocale by AppLocaleManager.currentLocale.collectAsState()
+            val currentTheme by AppThemeManager.currentTheme.collectAsState()
+            val updateState by AppUpdateController.state.collectAsState()
             LocalizedAppContent(locale = currentLocale) {
-                RemotersTheme {
+                RemotersTheme(themeMode = currentTheme) {
                     SyncSystemBarsWithPalette()
                     RemotersMainScreen(
                         currentLocale = currentLocale,
                         onSelectLocale = { locale ->
                             AppLocaleManager.setLocale(this@MainActivity, locale)
+                        },
+                        currentTheme = currentTheme,
+                        onSelectTheme = { mode ->
+                            AppThemeManager.setTheme(this@MainActivity, mode)
+                        },
+                        updateState = updateState,
+                        onCheckUpdates = {
+                            AppUpdateController.checkManually(BuildConfig.VERSION_NAME)
+                        },
+                        onDownloadAndInstall = { release ->
+                            AppUpdateController.downloadAndInstall(
+                                context = this@MainActivity,
+                                release = release,
+                                currentVersion = BuildConfig.VERSION_NAME
+                            )
+                        },
+                        onInstallReady = { release, apkFile ->
+                            AppUpdateController.installOrRequestPermission(
+                                context = this@MainActivity,
+                                release = release,
+                                apkFile = apkFile
+                            )
                         },
                         initialAddress = deepLinkAddress,
                         initialCode = deepLinkCode,
@@ -122,6 +156,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        AppUpdateController.onResumeCheckPendingInstall(this)
     }
 }
 
@@ -149,6 +188,12 @@ private fun SyncSystemBarsWithPalette() {
 private fun RemotersMainScreen(
     currentLocale: AppLocale,
     onSelectLocale: (AppLocale) -> Unit,
+    currentTheme: AppThemeMode,
+    onSelectTheme: (AppThemeMode) -> Unit,
+    updateState: AppUpdateUiState,
+    onCheckUpdates: () -> Unit,
+    onDownloadAndInstall: (AppUpdateRelease) -> Unit,
+    onInstallReady: (AppUpdateRelease, File) -> Unit,
     initialAddress: String = "",
     initialCode: String = "",
     onOpenSession: (sessionId: String) -> Unit
@@ -321,6 +366,8 @@ private fun RemotersMainScreen(
                     sessions = liveSessions,
                     currentLocale = currentLocale,
                     onSelectLocale = onSelectLocale,
+                    currentTheme = currentTheme,
+                    onSelectTheme = onSelectTheme,
                     isLandscape = isLandscape,
                     selectedTab = selectedTab,
                     onSelectTab = { selectedTab = it },
@@ -353,9 +400,15 @@ private fun RemotersMainScreen(
         },
         bottomBar = {
             if (!isLandscape && !imeVisible) {
+                val hasUpdate = updateState is AppUpdateUiState.Available ||
+                    updateState is AppUpdateUiState.Downloading ||
+                    updateState is AppUpdateUiState.Verifying ||
+                    updateState is AppUpdateUiState.PermissionRequired ||
+                    updateState is AppUpdateUiState.ReadyToInstall
                 AccountFooterBar(
                     session = accountSession,
                     selected = selectedTab == HomeTab.Account,
+                    hasUpdateBadge = hasUpdate,
                     onClick = { selectedTab = HomeTab.Account },
                     onSignOut = { confirmFooterSignOut = true }
                 )
@@ -499,7 +552,14 @@ private fun RemotersMainScreen(
                         accountSession = accountSession.copy(serverUrl = url)
                         prefs.saveServerUrl(url)
                     },
-                    onSignOut = { signOut() }
+                    onSignOut = { signOut() },
+                    currentTheme = currentTheme,
+                    onSelectTheme = onSelectTheme,
+                    currentVersion = BuildConfig.VERSION_NAME,
+                    updateState = updateState,
+                    onCheckUpdates = onCheckUpdates,
+                    onDownloadAndInstall = onDownloadAndInstall,
+                    onInstallReady = onInstallReady
                 )
             }
         }
@@ -524,6 +584,8 @@ private fun MinimalTopBar(
     sessions: List<ManagedSession>,
     currentLocale: AppLocale,
     onSelectLocale: (AppLocale) -> Unit,
+    currentTheme: AppThemeMode,
+    onSelectTheme: (AppThemeMode) -> Unit,
     isLandscape: Boolean,
     selectedTab: HomeTab,
     onSelectTab: (HomeTab) -> Unit,
@@ -610,6 +672,11 @@ private fun MinimalTopBar(
             }
         }
 
+        ThemePickerPill(
+            currentTheme = currentTheme,
+            onSelectTheme = onSelectTheme
+        )
+
         LanguagePickerPill(
             currentLocale = currentLocale,
             onSelectLocale = onSelectLocale
@@ -666,6 +733,7 @@ private fun MinimalNavigationBar(
 private fun AccountFooterBar(
     session: SavedAccountSession,
     selected: Boolean,
+    hasUpdateBadge: Boolean = false,
     onClick: () -> Unit,
     onSignOut: () -> Unit
 ) {
@@ -708,6 +776,14 @@ private fun AccountFooterBar(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
+                    if (hasUpdateBadge) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(RemotersColors.Accent)
+                        )
+                    }
                 }
 
                 if (!selected) {
@@ -739,12 +815,25 @@ private fun AccountFooterBar(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = stringResource(R.string.tab_account),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.muted
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.tab_account),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.muted
+                        )
+                        if (hasUpdateBadge) {
+                            Box(
+                                modifier = Modifier
+                                    .size(6.dp)
+                                    .clip(CircleShape)
+                                    .background(RemotersColors.Accent)
+                            )
+                        }
+                    }
                     Text(
                         text = stringResource(R.string.action_sign_in),
                         fontSize = 13.sp,

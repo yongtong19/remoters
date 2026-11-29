@@ -40,6 +40,7 @@ pub use input::{
 };
 pub use session::{
     Java_com_remoters_android_nativebridge_NativeBridge_sessionReleaseAll,
+    Java_com_remoters_android_nativebridge_NativeBridge_sessionSendFileBatch,
     Java_com_remoters_android_nativebridge_NativeBridge_sessionSendGamepad,
     Java_com_remoters_android_nativebridge_NativeBridge_sessionSendKey,
     Java_com_remoters_android_nativebridge_NativeBridge_sessionSendPointerButton,
@@ -50,6 +51,7 @@ pub use session::{
     Java_com_remoters_android_nativebridge_NativeBridge_sessionStart,
     Java_com_remoters_android_nativebridge_NativeBridge_sessionStartWithRelay,
     Java_com_remoters_android_nativebridge_NativeBridge_sessionStop,
+    Java_com_remoters_android_nativebridge_NativeBridge_setFileStagingDir,
 };
 
 #[cfg(target_os = "android")]

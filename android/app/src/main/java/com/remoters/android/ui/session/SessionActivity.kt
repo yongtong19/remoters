@@ -14,6 +14,7 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -29,6 +30,7 @@ import com.remoters.android.i18n.LocalizedAppContent
 import com.remoters.android.input.GamepadHandler
 import com.remoters.android.input.InputMode
 import com.remoters.android.input.InputSink
+import com.remoters.android.input.PcVirtualKeys
 import com.remoters.android.input.StickyModifierController
 import com.remoters.android.input.TouchInputHandler
 import com.remoters.android.session.ManagedSession
@@ -36,6 +38,7 @@ import com.remoters.android.session.SessionConnectionState
 import com.remoters.android.session.SessionLaunchRequest
 import com.remoters.android.session.SessionManager
 import com.remoters.android.ui.AccountPreferences
+import com.remoters.android.ui.AppThemeManager
 import com.remoters.android.ui.MainActivity
 import com.remoters.android.ui.NativeDisplaySize
 import com.remoters.android.ui.RemotersTheme
@@ -52,6 +55,7 @@ class SessionActivity : ComponentActivity() {
     private var videoHost: VideoHostViews? = null
     private var currentSurface: Surface? = null
     private var nativeDisplaySize: NativeDisplaySize = NativeDisplaySize(1920, 1080)
+    private var pendingFileSendSessionId: String? = null
 
     private var pillExpanded by mutableStateOf(false)
     private var pcKeyboardVisible by mutableStateOf(false)
@@ -60,6 +64,18 @@ class SessionActivity : ComponentActivity() {
     private var cursorY by mutableIntStateOf(TouchInputHandler.CENTER_COORD)
     private var dragLocked by mutableStateOf(false)
     private var mouseBarMinimized by mutableStateOf(false)
+    private var pointerCaptured by mutableStateOf(false)
+    private var quickShortcutIds by mutableStateOf(PcVirtualKeys.DEFAULT_QUICK_SHORTCUT_IDS)
+
+    private val openFilesLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        val targetSessionId = pendingFileSendSessionId ?: SessionManager.activeSessionId.value
+        pendingFileSendSessionId = null
+        if (!uris.isNullOrEmpty() && !targetSessionId.isNullOrBlank()) {
+            SessionManager.sendFilesFromUris(this, targetSessionId, uris)
+        }
+    }
 
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocaleManager.wrapContext(newBase))
@@ -67,7 +83,9 @@ class SessionActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        SessionManager.initAppContext(applicationContext)
         AppLocaleManager.resolveLocale(this)
+        AppThemeManager.resolveTheme(this)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
@@ -80,6 +98,8 @@ class SessionActivity : ComponentActivity() {
         accountPrefs = AccountPreferences(this)
         nativeDisplaySize = detectNativeLandscapeSize(this)
         inputMode = InputMode.fromStoredName(accountPrefs.loadInputMode())
+        quickShortcutIds = PcVirtualKeys.resolveQuickShortcuts(accountPrefs.loadQuickShortcutIds())
+            .map { it.id }
 
         val inputSink = object : InputSink {
             override fun sendPointerMove(x: Int, y: Int) {
@@ -150,6 +170,7 @@ class SessionActivity : ComponentActivity() {
 
         setContent {
             val currentLocale by AppLocaleManager.currentLocale.collectAsState()
+            val currentTheme by AppThemeManager.currentTheme.collectAsState()
             val sessions by SessionManager.sessions.collectAsState()
             val activeSessionId by SessionManager.activeSessionId.collectAsState()
             val activeSession = sessions.firstOrNull { it.id == activeSessionId }
@@ -165,7 +186,7 @@ class SessionActivity : ComponentActivity() {
             }
 
             LocalizedAppContent(locale = currentLocale) {
-                RemotersTheme {
+                RemotersTheme(themeMode = currentTheme) {
                     if (activeSession != null) {
                         val snapshot by activeSession.state.collectAsState()
                         LaunchedEffect(snapshot.connectionState, snapshot.lastError) {
@@ -181,6 +202,7 @@ class SessionActivity : ComponentActivity() {
                             height = snapshot.requestedHeight,
                             nativeSize = nativeDisplaySize
                         )
+                        val resolvedQuickShortcuts = PcVirtualKeys.resolveQuickShortcuts(quickShortcutIds)
 
                         SessionScreen(
                             sessions = sessions,
@@ -197,10 +219,13 @@ class SessionActivity : ComponentActivity() {
                             cursorY = cursorY,
                             dragLocked = dragLocked,
                             mouseBarMinimized = mouseBarMinimized,
+                            pointerCaptured = pointerCaptured,
+                            quickShortcuts = resolvedQuickShortcuts,
                             onToggleExpanded = {
                                 val nextExpanded = !pillExpanded
                                 pillExpanded = nextExpanded
                                 if (nextExpanded) {
+                                    releasePointerCaptureIfActive()
                                     if (pcKeyboardVisible) {
                                         stickyModifierController.releaseAll()
                                         pcKeyboardVisible = false
@@ -213,6 +238,7 @@ class SessionActivity : ComponentActivity() {
                                 if (!nextVisible) {
                                     stickyModifierController.releaseAll()
                                 } else {
+                                    releasePointerCaptureIfActive()
                                     pillExpanded = false
                                 }
                                 pcKeyboardVisible = nextVisible
@@ -232,7 +258,17 @@ class SessionActivity : ComponentActivity() {
                                     stickyModifierController.sendShortcut(shortcut)
                                 }
                             },
+                            onToggleQuickShortcut = { shortcutId ->
+                                val updated = PcVirtualKeys.toggleQuickShortcutId(quickShortcutIds, shortcutId)
+                                quickShortcutIds = updated
+                                accountPrefs.saveQuickShortcutIds(updated)
+                            },
+                            onResetQuickShortcuts = {
+                                quickShortcutIds = PcVirtualKeys.DEFAULT_QUICK_SHORTCUT_IDS
+                                accountPrefs.saveQuickShortcutIds(quickShortcutIds)
+                            },
                             onSelectSession = { targetId ->
+                                releasePointerCaptureIfActive()
                                 touchHandler.cancelActiveGestures()
                                 touchHandler.setDragLocked(false)
                                 stickyModifierController.releaseAll()
@@ -250,6 +286,18 @@ class SessionActivity : ComponentActivity() {
                                 SessionManager.setAudioMuted(activeSession.id, !snapshot.audioMuted)
                             },
                             onToggleKeyboard = { toggleSoftKeyboard() },
+                            onSendFiles = {
+                                if (snapshot.canControl) {
+                                    releasePointerCaptureIfActive()
+                                    pillExpanded = false
+                                    pendingFileSendSessionId = activeSession.id
+                                    openFilesLauncher.launch(arrayOf("*/*"))
+                                }
+                            },
+                            onDismissFileNotice = { noticeId ->
+                                SessionManager.clearFileTransferNotice(activeSession.id, noticeId)
+                            },
+                            onReleasePointerCapture = { releasePointerCaptureIfActive() },
                             onSelectInputMode = { nextMode ->
                                 inputMode = nextMode
                                 accountPrefs.saveInputMode(nextMode.name)
@@ -300,6 +348,9 @@ class SessionActivity : ComponentActivity() {
                             onReconnect = {
                                 SessionManager.reconnectSession(activeSession.id)
                             },
+                            onRetryReconnectNow = {
+                                SessionManager.retryReconnectNow(activeSession.id)
+                            },
                             onCancelConnecting = {
                                 closeSessionOrFinish(activeSession.id)
                             },
@@ -333,6 +384,7 @@ class SessionActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        releasePointerCaptureIfActive()
         touchHandler.cancelActiveGestures()
         touchHandler.setDragLocked(false)
         stickyModifierController.releaseAll()
@@ -393,10 +445,25 @@ class SessionActivity : ComponentActivity() {
             onSurfaceDestroyed = {
                 currentSurface = null
                 SessionManager.updateForegroundSurface(null)
+            },
+            onPointerCaptureChanged = { hasCapture ->
+                pointerCaptured = hasCapture
+            },
+            canRequestPointerCapture = {
+                !pillExpanded && !pcKeyboardVisible
             }
         )
         videoHost = built
         return built.container
+    }
+
+    private fun releasePointerCaptureIfActive() {
+        val container = videoHost?.container ?: return
+        if (container.hasPointerCapture()) {
+            container.releasePointerCapture()
+        }
+        touchHandler.releaseCapturedButtons()
+        pointerCaptured = false
     }
 
     private fun syncActiveSessionMetrics(session: ManagedSession) {
@@ -489,6 +556,14 @@ class SessionActivity : ComponentActivity() {
         if (gamepadHandler.handleKeyEvent(event)) {
             return true
         }
+        if (pointerCaptured &&
+            (event.keyCode == KeyEvent.KEYCODE_ESCAPE || event.keyCode == KeyEvent.KEYCODE_BACK)
+        ) {
+            if (event.action == KeyEvent.ACTION_UP) {
+                releasePointerCaptureIfActive()
+            }
+            return true
+        }
         val canControl = SessionManager.activeSession?.canControl ?: false
         if (canControl &&
             event.keyCode != KeyEvent.KEYCODE_BACK &&
@@ -510,7 +585,8 @@ class SessionActivity : ComponentActivity() {
                 pcKeyboardVisible = false
             } else if (active != null &&
                 (active.connectionState == SessionConnectionState.CLOSED ||
-                    active.connectionState == SessionConnectionState.CONNECTING)
+                    active.connectionState == SessionConnectionState.CONNECTING ||
+                    active.connectionState == SessionConnectionState.RECONNECTING)
             ) {
                 closeSessionOrFinish(active.id)
             } else {

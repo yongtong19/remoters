@@ -1,5 +1,6 @@
 package com.remoters.android.ui
 
+import android.content.Context
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
@@ -10,6 +11,49 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+
+enum class AppThemeMode(val storageKey: String) {
+    SYSTEM("system"),
+    LIGHT("light"),
+    DARK("dark");
+
+    fun isDark(systemDark: Boolean): Boolean = when (this) {
+        SYSTEM -> systemDark
+        LIGHT -> false
+        DARK -> true
+    }
+
+    companion object {
+        fun fromStorageKey(key: String?): AppThemeMode {
+            val normalized = key?.trim()?.lowercase().orEmpty()
+            return entries.firstOrNull { it.storageKey == normalized } ?: SYSTEM
+        }
+    }
+}
+
+object AppThemeManager {
+    private const val PREFS_NAME = "remoters_theme_prefs"
+    private const val KEY_THEME_MODE = "theme_mode"
+
+    private val _currentTheme = MutableStateFlow(AppThemeMode.SYSTEM)
+    val currentTheme: StateFlow<AppThemeMode> = _currentTheme.asStateFlow()
+
+    fun resolveTheme(context: Context): AppThemeMode {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val stored = AppThemeMode.fromStorageKey(prefs.getString(KEY_THEME_MODE, null))
+        _currentTheme.value = stored
+        return stored
+    }
+
+    fun setTheme(context: Context, mode: AppThemeMode) {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs.edit().putString(KEY_THEME_MODE, mode.storageKey).apply()
+        _currentTheme.value = mode
+    }
+}
 
 @Immutable
 data class RemotersPalette(
@@ -145,7 +189,8 @@ private val DarkColorScheme = darkColorScheme(
 
 @Composable
 fun RemotersTheme(
-    darkTheme: Boolean = isSystemInDarkTheme(),
+    themeMode: AppThemeMode = AppThemeMode.SYSTEM,
+    darkTheme: Boolean = themeMode.isDark(isSystemInDarkTheme()),
     content: @Composable () -> Unit
 ) {
     val palette = if (darkTheme) DarkRemotersPalette else LightRemotersPalette

@@ -346,6 +346,17 @@ class AccountPreferences(context: Context) {
         prefs.edit().putString(KEY_INPUT_MODE, modeName).apply()
     }
 
+    fun loadQuickShortcutIds(): List<String>? {
+        val raw = prefs.getString(KEY_QUICK_SHORTCUTS, null)?.trim().orEmpty()
+        if (raw.isEmpty()) return null
+        return raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }.ifEmpty { null }
+    }
+
+    fun saveQuickShortcutIds(ids: List<String>) {
+        val serialized = ids.map { it.trim() }.filter { it.isNotEmpty() }.distinct().joinToString(",")
+        prefs.edit().putString(KEY_QUICK_SHORTCUTS, serialized).apply()
+    }
+
     companion object {
         private const val PREFS_NAME = "remoters_account_prefs"
         const val DEFAULT_SERVER_URL = "http://127.0.0.1:8787"
@@ -359,6 +370,7 @@ class AccountPreferences(context: Context) {
         private const val KEY_LAST_ADDRESS = "last_address"
         private const val KEY_RESOLUTION_CHOICE = "resolution_choice"
         private const val KEY_INPUT_MODE = "input_mode"
+        private const val KEY_QUICK_SHORTCUTS = "quick_shortcuts"
     }
 }
 

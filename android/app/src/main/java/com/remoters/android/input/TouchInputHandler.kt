@@ -90,6 +90,8 @@ class TouchInputHandler(
     var dragLocked: Boolean = false
         private set
 
+    private var capturedButtonMask: Int = 0
+
     private enum class GestureMode {
         NONE,
         SINGLE_PENDING,
@@ -551,6 +553,150 @@ class TouchInputHandler(
         }
     }
 
+    fun onCapturedPointerEvent(event: MotionEvent): Boolean {
+        val action = event.actionMasked
+        val scrollV = if (action == MotionEvent.ACTION_SCROLL) {
+            event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        } else {
+            0f
+        }
+        val scrollH = if (action == MotionEvent.ACTION_SCROLL) {
+            event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+        } else {
+            0f
+        }
+        val dx = when (action) {
+            MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_UP -> {
+                val relX = event.getAxisValue(MotionEvent.AXIS_RELATIVE_X)
+                if (relX != 0f) relX else event.x
+            }
+            else -> 0f
+        }
+        val dy = when (action) {
+            MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_UP -> {
+                val relY = event.getAxisValue(MotionEvent.AXIS_RELATIVE_Y)
+                if (relY != 0f) relY else event.y
+            }
+            else -> 0f
+        }
+
+        var mask = extractCapturedButtonMask(event.buttonState)
+        if (action == MotionEvent.ACTION_BUTTON_PRESS) {
+            mask = mask or extractCapturedButtonMask(event.actionButton)
+        } else if (action == MotionEvent.ACTION_BUTTON_RELEASE) {
+            mask = mask and extractCapturedButtonMask(event.actionButton).inv()
+        } else if (action == MotionEvent.ACTION_DOWN && mask == 0) {
+            mask = CAPTURED_BTN_LEFT
+        } else if (action == MotionEvent.ACTION_UP && event.buttonState == 0) {
+            mask = 0
+        }
+
+        handleCapturedPointerDelta(
+            dx = dx,
+            dy = dy,
+            scrollVerticalTicks = scrollV,
+            scrollHorizontalTicks = scrollH,
+            buttonMask = mask
+        )
+        return true
+    }
+
+    fun handleCapturedPointerDelta(
+        dx: Float,
+        dy: Float,
+        scrollVerticalTicks: Float = 0f,
+        scrollHorizontalTicks: Float = 0f,
+        buttonMask: Int = capturedButtonMask
+    ) {
+        if (dx != 0f || dy != 0f) {
+            val fw = frameWidth.coerceAtLeast(1).toFloat()
+            val fh = frameHeight.coerceAtLeast(1).toFloat()
+            val normDx = (dx / fw) * MAX_COORD
+            val normDy = (dy / fh) * MAX_COORD
+            cursorXf = (cursorXf + normDx).coerceIn(0f, MAX_COORD.toFloat())
+            cursorYf = (cursorYf + normDy).coerceIn(0f, MAX_COORD.toFloat())
+            cursorX = cursorXf.roundToInt().coerceIn(0, MAX_COORD)
+            cursorY = cursorYf.roundToInt().coerceIn(0, MAX_COORD)
+            sink.sendPointerMove(cursorX, cursorY)
+            onCursorChanged?.invoke(cursorX, cursorY)
+        }
+
+        syncCapturedButtons(buttonMask)
+
+        if (scrollVerticalTicks != 0f || scrollHorizontalTicks != 0f) {
+            val vertical = (scrollVerticalTicks * 120f).roundToInt().coerceIn(-1200, 1200)
+            val horizontal = (scrollHorizontalTicks * 120f).roundToInt().coerceIn(-1200, 1200)
+            if (vertical != 0 || horizontal != 0) {
+                sink.sendScroll(cursorX, cursorY, vertical, horizontal)
+            }
+        }
+    }
+
+    fun releaseCapturedButtons() {
+        syncCapturedButtons(0)
+    }
+
+    fun onUncapturedMouseMotionEvent(event: MotionEvent): Boolean {
+        return when (event.actionMasked) {
+            MotionEvent.ACTION_HOVER_MOVE -> {
+                val (hx, hy) = mapToHost(event.x, event.y)
+                cursorX = hx
+                cursorY = hy
+                cursorXf = hx.toFloat()
+                cursorYf = hy.toFloat()
+                sink.sendPointerMove(hx, hy)
+                onCursorChanged?.invoke(hx, hy)
+                true
+            }
+            MotionEvent.ACTION_SCROLL -> {
+                val (hx, hy) = mapToHost(event.x, event.y)
+                val v = (event.getAxisValue(MotionEvent.AXIS_VSCROLL) * 120f)
+                    .roundToInt()
+                    .coerceIn(-1200, 1200)
+                val h = (event.getAxisValue(MotionEvent.AXIS_HSCROLL) * 120f)
+                    .roundToInt()
+                    .coerceIn(-1200, 1200)
+                if (v != 0 || h != 0) {
+                    sink.sendScroll(hx, hy, v, h)
+                }
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun syncCapturedButtons(newMask: Int) {
+        val prevMask = capturedButtonMask
+        if (prevMask == newMask) return
+        capturedButtonMask = newMask
+        val mappings = arrayOf(
+            CAPTURED_BTN_LEFT to BUTTON_LEFT,
+            CAPTURED_BTN_RIGHT to BUTTON_RIGHT,
+            CAPTURED_BTN_MIDDLE to BUTTON_MIDDLE
+        )
+        for ((flag, hostButton) in mappings) {
+            val wasDown = (prevMask and flag) != 0
+            val isDown = (newMask and flag) != 0
+            if (wasDown != isDown) {
+                sink.sendPointerButton(cursorX, cursorY, hostButton, isDown)
+            }
+        }
+    }
+
+    private fun extractCapturedButtonMask(androidButtons: Int): Int {
+        var mask = 0
+        if ((androidButtons and MotionEvent.BUTTON_PRIMARY) != 0) mask = mask or CAPTURED_BTN_LEFT
+        if ((androidButtons and MotionEvent.BUTTON_SECONDARY) != 0) mask = mask or CAPTURED_BTN_RIGHT
+        if ((androidButtons and MotionEvent.BUTTON_TERTIARY) != 0) mask = mask or CAPTURED_BTN_MIDDLE
+        return mask
+    }
+
     @Suppress("DEPRECATION")
     fun handleKeyEvent(event: KeyEvent): Boolean {
         if (GamepadHandler.isGamepadEventSource(event.source)) return false
@@ -620,6 +766,9 @@ class TouchInputHandler(
         const val BUTTON_LEFT = 0
         const val BUTTON_RIGHT = 1
         const val BUTTON_MIDDLE = 2
+        const val CAPTURED_BTN_LEFT = 1
+        const val CAPTURED_BTN_RIGHT = 2
+        const val CAPTURED_BTN_MIDDLE = 4
         const val MAX_COORD = 65535
         const val CENTER_COORD = 32767
         const val DOUBLE_TAP_TIMEOUT_MS = 280L

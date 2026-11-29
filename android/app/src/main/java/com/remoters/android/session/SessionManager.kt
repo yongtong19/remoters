@@ -1,5 +1,7 @@
 package com.remoters.android.session
 
+import android.content.Context
+import android.net.Uri
 import android.view.Surface
 import com.remoters.android.audio.AudioPlayer
 import com.remoters.android.nativebridge.NativeBridge
@@ -11,15 +13,19 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 
 enum class SessionConnectionState {
     CONNECTING,
     CONNECTED,
+    RECONNECTING,
     CLOSED
 }
 
@@ -64,7 +70,11 @@ data class ManagedSessionSnapshot(
     val hdr: Boolean = false,
     val lastError: String? = null,
     val frameWidth: Int = 0,
-    val frameHeight: Int = 0
+    val frameHeight: Int = 0,
+    val reconnectAttempt: Int = 0,
+    val reconnectMaxAttempts: Int = ReconnectPolicy.MAX_ATTEMPTS,
+    val fileTransferProgress: FileTransferProgressState? = null,
+    val fileTransferNotice: FileTransferEventNotice? = null
 ) {
     val effectiveAudioMuted: Boolean
         get() = audioMuted || backgroundMuted
@@ -127,6 +137,7 @@ interface SessionNativeAdapter {
         rx: Int,
         ry: Int
     )
+    fun sessionSendFileBatch(handle: Long, transferId: Long, entriesJson: String): Boolean = false
 }
 
 interface SessionVideoEngine {
@@ -227,6 +238,9 @@ private class AndroidNativeAdapter : SessionNativeAdapter {
         rx: Int,
         ry: Int
     ) = NativeBridge.sessionSendGamepad(handle, slot, connected, buttons, lt, rt, lx, ly, rx, ry)
+
+    override fun sessionSendFileBatch(handle: Long, transferId: Long, entriesJson: String): Boolean =
+        NativeBridge.sessionSendFileBatch(handle, transferId, entriesJson)
 }
 
 private class AndroidVideoEngine(
@@ -283,11 +297,18 @@ class ManagedSession internal constructor(
     val state: StateFlow<ManagedSessionSnapshot> = _state.asStateFlow()
 
     internal val closedLocally = AtomicBoolean(false)
+    internal val hasBeenConnected = AtomicBoolean(false)
     internal val sessionGeneration = AtomicInteger(0)
+    internal val pendingReconnectTask = AtomicReference<CancellableTask?>(null)
+    internal val outboundFileNames = ConcurrentHashMap<Long, List<String>>()
     @Volatile
     internal var lastContainerWidth: Int = 0
     @Volatile
     internal var lastContainerHeight: Int = 0
+
+    internal fun cancelPendingReconnect() {
+        pendingReconnectTask.getAndSet(null)?.cancel()
+    }
 
     val nativeHandle: Long get() = _state.value.nativeHandle
     val stats: StreamStats get() = _state.value.stats
@@ -325,10 +346,13 @@ class SessionCoordinator(
     private val audioFactory: () -> SessionAudioEngine,
     private val ioExecutor: Executor = Executors.newCachedThreadPool { r ->
         Thread(r, "remoters-session-io").apply { isDaemon = true }
-    }
+    },
+    private val reconnectScheduler: ReconnectScheduler = DefaultReconnectScheduler()
 ) {
     private val lock = Any()
     private val nextId = AtomicInteger(0)
+    private val nextTransferId = AtomicLong(1L)
+    private val nextNoticeId = AtomicLong(1L)
 
     private val _sessions = MutableStateFlow<List<ManagedSession>>(emptyList())
     val sessions: StateFlow<List<ManagedSession>> = _sessions.asStateFlow()
@@ -340,6 +364,8 @@ class SessionCoordinator(
     private var foregroundSurface: Surface? = null
     private var onFrameSizeChanged: ((sessionId: String, width: Int, height: Int) -> Unit)? = null
     private var onSessionStarted: ((session: ManagedSession) -> Unit)? = null
+    private var onFileBatchReceived: ((session: ManagedSession, batch: ReceivedFileBatchPayload) -> Unit)? = null
+    private var onFileTransferFinished: ((sessionId: String, transferId: Long) -> Unit)? = null
 
     val activeSession: ManagedSession?
         get() {
@@ -357,6 +383,101 @@ class SessionCoordinator(
         synchronized(lock) {
             this.onFrameSizeChanged = onFrameSizeChanged
             this.onSessionStarted = onSessionStarted
+        }
+    }
+
+    fun setFileTransferHandlers(
+        onFileBatchReceived: ((session: ManagedSession, batch: ReceivedFileBatchPayload) -> Unit)? = null,
+        onFileTransferFinished: ((sessionId: String, transferId: Long) -> Unit)? = null
+    ) {
+        synchronized(lock) {
+            this.onFileBatchReceived = onFileBatchReceived
+            this.onFileTransferFinished = onFileTransferFinished
+        }
+    }
+
+    fun allocateTransferId(): Long = nextTransferId.getAndIncrement()
+
+    fun sendFileBatch(
+        sessionId: String,
+        transferId: Long,
+        entries: List<OutboundFileEntry>
+    ): Boolean {
+        if (entries.isEmpty()) return false
+        val session = synchronized(lock) {
+            _sessions.value.firstOrNull { it.id == sessionId }
+        } ?: return false
+        val handle = session.nativeHandle
+        if (handle == 0L || !session.canControl || session.connectionState != SessionConnectionState.CONNECTED) {
+            return false
+        }
+        val names = entries.map { it.name }
+        session.outboundFileNames[transferId] = names
+        session.updateState {
+            it.copy(
+                fileTransferProgress = FileTransferProgressState(
+                    transferId = transferId,
+                    fileIndex = 0,
+                    fileCount = entries.size,
+                    currentFileName = names.firstOrNull().orEmpty(),
+                    bytesSent = 0L,
+                    bytesTotal = 0L
+                )
+            )
+        }
+        val payloadJson = SessionFileTransfer.encodeOutboundEntriesJson(entries)
+        val queued = nativeAdapter.sessionSendFileBatch(handle, transferId, payloadJson)
+        if (!queued) {
+            session.outboundFileNames.remove(transferId)
+            session.updateState {
+                it.copy(
+                    fileTransferProgress = null,
+                    fileTransferNotice = FileTransferEventNotice(
+                        id = nextNoticeId.getAndIncrement(),
+                        isReceived = false,
+                        fileCount = entries.size,
+                        totalBytes = 0L,
+                        error = "Failed to start file transfer."
+                    )
+                )
+            }
+        }
+        return queued
+    }
+
+    fun postFileTransferNotice(
+        sessionId: String,
+        isReceived: Boolean,
+        fileCount: Int,
+        totalBytes: Long,
+        error: String? = null
+    ) {
+        val session = synchronized(lock) {
+            _sessions.value.firstOrNull { it.id == sessionId }
+        } ?: return
+        session.updateState {
+            it.copy(
+                fileTransferNotice = FileTransferEventNotice(
+                    id = nextNoticeId.getAndIncrement(),
+                    isReceived = isReceived,
+                    fileCount = fileCount,
+                    totalBytes = totalBytes,
+                    error = error
+                )
+            )
+        }
+    }
+
+    fun clearFileTransferNotice(sessionId: String, noticeId: Long) {
+        val session = synchronized(lock) {
+            _sessions.value.firstOrNull { it.id == sessionId }
+        } ?: return
+        session.updateState { current ->
+            if (current.fileTransferNotice?.id == noticeId) {
+                current.copy(fileTransferNotice = null)
+            } else {
+                current
+            }
         }
     }
 
@@ -471,7 +592,14 @@ class SessionCoordinator(
         height: Int,
         maxFps: Int
     ): Boolean {
-        return restartSessionLocked(sessionId, width, height, maxFps, forceReconnect = false)
+        return restartSessionLocked(
+            sessionId = sessionId,
+            width = width,
+            height = height,
+            maxFps = maxFps,
+            forceReconnect = false,
+            autoReconnectAttempt = 0
+        )
     }
 
     fun reconnectSession(sessionId: String): Boolean {
@@ -483,7 +611,24 @@ class SessionCoordinator(
             width = session.requestedWidth,
             height = session.requestedHeight,
             maxFps = session.requestedMaxFps,
-            forceReconnect = true
+            forceReconnect = true,
+            autoReconnectAttempt = 0
+        )
+    }
+
+    fun retryReconnectNow(sessionId: String): Boolean {
+        val (session, attempt) = synchronized(lock) {
+            val s = _sessions.value.firstOrNull { it.id == sessionId } ?: return false
+            val currentAttempt = s.state.value.reconnectAttempt.coerceAtLeast(1)
+            s to currentAttempt
+        }
+        return restartSessionLocked(
+            sessionId = sessionId,
+            width = session.requestedWidth,
+            height = session.requestedHeight,
+            maxFps = session.requestedMaxFps,
+            forceReconnect = true,
+            autoReconnectAttempt = attempt
         )
     }
 
@@ -492,7 +637,8 @@ class SessionCoordinator(
         width: Int,
         height: Int,
         maxFps: Int,
-        forceReconnect: Boolean
+        forceReconnect: Boolean,
+        autoReconnectAttempt: Int
     ): Boolean {
         val target: ManagedSession
         val oldHandle: Long
@@ -511,6 +657,7 @@ class SessionCoordinator(
                 return false
             }
 
+            session.cancelPendingReconnect()
             newGeneration = session.sessionGeneration.incrementAndGet()
             oldHandle = session.nativeHandle
             session.lastContainerWidth = 0
@@ -534,16 +681,24 @@ class SessionCoordinator(
                 deviceId = session.deviceId
             )
 
+            val nextState = if (autoReconnectAttempt > 0) {
+                SessionConnectionState.RECONNECTING
+            } else {
+                SessionConnectionState.CONNECTING
+            }
             session.updateState {
                 it.copy(
                     nativeHandle = 0L,
                     requestedWidth = width,
                     requestedHeight = height,
                     requestedMaxFps = maxFps,
-                    connectionState = SessionConnectionState.CONNECTING,
-                    lastError = null,
+                    connectionState = nextState,
+                    reconnectAttempt = autoReconnectAttempt,
+                    reconnectMaxAttempts = ReconnectPolicy.MAX_ATTEMPTS,
+                    lastError = if (autoReconnectAttempt > 0) it.lastError else null,
                     frameWidth = 0,
-                    frameHeight = 0
+                    frameHeight = 0,
+                    fileTransferProgress = null
                 )
             }
             if (oldHandle != 0L) {
@@ -691,6 +846,7 @@ class SessionCoordinator(
 
         val removed = list[index]
         removed.closedLocally.set(true)
+        removed.cancelPendingReconnect()
         val remaining = list.filterNot { it.id == sessionId }
         _sessions.value = remaining
 
@@ -861,12 +1017,15 @@ class SessionCoordinator(
         return object : SessionCallback {
             override fun onReady(viewOnly: Boolean, hdr: Boolean) {
                 if (isStale()) return
+                session.hasBeenConnected.set(true)
+                session.cancelPendingReconnect()
                 session.videoDecoder.setHdr(hdr)
                 session.updateState {
                     it.copy(
                         connectionState = SessionConnectionState.CONNECTED,
                         canControl = !viewOnly,
                         hdr = hdr,
+                        reconnectAttempt = 0,
                         lastError = null
                     )
                 }
@@ -924,10 +1083,124 @@ class SessionCoordinator(
 
             override fun onClosed(error: String?) {
                 if (isStale()) return
+                val cleanError = error?.takeIf { msg -> msg.isNotBlank() }
+                val shouldAutoReconnect = ReconnectPolicy.isTransientDisconnect(
+                    error = cleanError,
+                    wasEverConnected = session.hasBeenConnected.get(),
+                    closedLocally = session.closedLocally.get()
+                )
+                val currentAttempt = session.state.value.reconnectAttempt
+                if (shouldAutoReconnect && currentAttempt < ReconnectPolicy.MAX_ATTEMPTS) {
+                    val nextAttempt = currentAttempt + 1
+                    val delayMs = ReconnectPolicy.delayForAttemptMs(nextAttempt)
+                    val scheduledGeneration = expectedGeneration
+                    session.cancelPendingReconnect()
+                    session.updateState {
+                        it.copy(
+                            nativeHandle = 0L,
+                            connectionState = SessionConnectionState.RECONNECTING,
+                            reconnectAttempt = nextAttempt,
+                            reconnectMaxAttempts = ReconnectPolicy.MAX_ATTEMPTS,
+                            lastError = cleanError,
+                            fileTransferProgress = null
+                        )
+                    }
+                    val task = reconnectScheduler.schedule(delayMs) {
+                        if (session.closedLocally.get() ||
+                            session.sessionGeneration.get() != scheduledGeneration
+                        ) {
+                            return@schedule
+                        }
+                        restartSessionLocked(
+                            sessionId = session.id,
+                            width = session.requestedWidth,
+                            height = session.requestedHeight,
+                            maxFps = session.requestedMaxFps,
+                            forceReconnect = true,
+                            autoReconnectAttempt = nextAttempt
+                        )
+                    }
+                    session.pendingReconnectTask.set(task)
+                } else {
+                    session.cancelPendingReconnect()
+                    session.updateState {
+                        it.copy(
+                            connectionState = SessionConnectionState.CLOSED,
+                            reconnectAttempt = 0,
+                            lastError = cleanError,
+                            fileTransferProgress = null
+                        )
+                    }
+                }
+            }
+
+            override fun onFileTransferProgress(
+                transferId: Long,
+                fileIndex: Int,
+                fileCount: Int,
+                bytesSent: Long,
+                bytesTotal: Long
+            ) {
+                if (isStale()) return
+                val names = session.outboundFileNames[transferId].orEmpty()
+                val currentName = names.getOrNull(fileIndex).orEmpty()
                 session.updateState {
                     it.copy(
-                        connectionState = SessionConnectionState.CLOSED,
-                        lastError = error?.takeIf { msg -> msg.isNotBlank() }
+                        fileTransferProgress = FileTransferProgressState(
+                            transferId = transferId,
+                            fileIndex = fileIndex,
+                            fileCount = fileCount.coerceAtLeast(1),
+                            currentFileName = currentName,
+                            bytesSent = bytesSent.coerceAtLeast(0L),
+                            bytesTotal = bytesTotal.coerceAtLeast(0L)
+                        )
+                    )
+                }
+            }
+
+            override fun onFileTransferCompleted(
+                transferId: Long,
+                totalBytes: Long,
+                error: String?
+            ) {
+                val names = session.outboundFileNames.remove(transferId)
+                val finishedHandler = synchronized(lock) { onFileTransferFinished }
+                finishedHandler?.invoke(session.id, transferId)
+                if (isStale()) return
+                val fileCount = names?.size ?: 1
+                session.updateState { current ->
+                    val nextProgress = if (current.fileTransferProgress?.transferId == transferId) {
+                        null
+                    } else {
+                        current.fileTransferProgress
+                    }
+                    current.copy(
+                        fileTransferProgress = nextProgress,
+                        fileTransferNotice = FileTransferEventNotice(
+                            id = nextNoticeId.getAndIncrement(),
+                            isReceived = false,
+                            fileCount = fileCount,
+                            totalBytes = totalBytes.coerceAtLeast(0L),
+                            error = error?.takeIf { msg -> msg.isNotBlank() }
+                        )
+                    )
+                }
+            }
+
+            override fun onFileBatchReceivedJson(json: String) {
+                if (isStale()) return
+                val batch = SessionFileTransfer.parseReceivedBatchJson(json) ?: return
+                val handler = synchronized(lock) { onFileBatchReceived }
+                if (handler != null) {
+                    ioExecutor.execute {
+                        handler.invoke(session, batch)
+                    }
+                } else {
+                    postFileTransferNotice(
+                        sessionId = session.id,
+                        isReceived = true,
+                        fileCount = batch.files.size,
+                        totalBytes = batch.totalBytes
                     )
                 }
             }
@@ -950,6 +1223,11 @@ class SessionCoordinator(
 }
 
 object SessionManager {
+    private val fileIoExecutor: Executor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "remoters-file-io").apply { isDaemon = true }
+    }
+    private val appContextInitialized = AtomicBoolean(false)
+
     private val coordinator = SessionCoordinator(
         nativeAdapter = AndroidNativeAdapter(),
         videoFactory = { AndroidVideoEngine() },
@@ -959,6 +1237,66 @@ object SessionManager {
     val sessions: StateFlow<List<ManagedSession>> get() = coordinator.sessions
     val activeSessionId: StateFlow<String?> get() = coordinator.activeSessionId
     val activeSession: ManagedSession? get() = coordinator.activeSession
+
+    fun initAppContext(context: Context) {
+        val appCtx = context.applicationContext
+        if (!appContextInitialized.compareAndSet(false, true)) return
+        val stagingDir = SessionFileTransfer.incomingStagingDir(appCtx)
+        runCatching { NativeBridge.setFileStagingDir(stagingDir.absolutePath) }
+        coordinator.setFileTransferHandlers(
+            onFileBatchReceived = { session, batch ->
+                val result = SessionFileTransfer.exportReceivedBatchToDownloads(appCtx, batch)
+                result.onSuccess { count ->
+                    coordinator.postFileTransferNotice(
+                        sessionId = session.id,
+                        isReceived = true,
+                        fileCount = count.coerceAtLeast(batch.files.size),
+                        totalBytes = batch.totalBytes
+                    )
+                }.onFailure { err ->
+                    coordinator.postFileTransferNotice(
+                        sessionId = session.id,
+                        isReceived = true,
+                        fileCount = batch.files.size,
+                        totalBytes = 0L,
+                        error = err.message ?: "Failed to save received files."
+                    )
+                }
+            },
+            onFileTransferFinished = { _, transferId ->
+                fileIoExecutor.execute {
+                    SessionFileTransfer.cleanupOutboundStaging(appCtx, transferId)
+                }
+            }
+        )
+    }
+
+    fun sendFilesFromUris(context: Context, sessionId: String, uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        val appCtx = context.applicationContext
+        val transferId = coordinator.allocateTransferId()
+        fileIoExecutor.execute {
+            val staged = SessionFileTransfer.stageOutboundUris(appCtx, transferId, uris)
+            staged.onSuccess { entries ->
+                val started = coordinator.sendFileBatch(sessionId, transferId, entries)
+                if (!started) {
+                    SessionFileTransfer.cleanupOutboundStaging(appCtx, transferId)
+                }
+            }.onFailure { err ->
+                SessionFileTransfer.cleanupOutboundStaging(appCtx, transferId)
+                coordinator.postFileTransferNotice(
+                    sessionId = sessionId,
+                    isReceived = false,
+                    fileCount = uris.size,
+                    totalBytes = 0L,
+                    error = err.message ?: "Failed to prepare selected files."
+                )
+            }
+        }
+    }
+
+    fun clearFileTransferNotice(sessionId: String, noticeId: Long) =
+        coordinator.clearFileTransferNotice(sessionId, noticeId)
 
     fun getSession(sessionId: String): ManagedSession? = coordinator.getSession(sessionId)
 
@@ -994,6 +1332,9 @@ object SessionManager {
 
     fun reconnectSession(sessionId: String): Boolean =
         coordinator.reconnectSession(sessionId)
+
+    fun retryReconnectNow(sessionId: String): Boolean =
+        coordinator.retryReconnectNow(sessionId)
 
     fun releaseActiveInputs() = coordinator.releaseActiveInputs()
 

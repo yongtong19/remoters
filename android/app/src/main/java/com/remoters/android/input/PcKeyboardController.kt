@@ -29,7 +29,8 @@ data class PcKey(
 data class PcShortcut(
     val label: String,
     val modifiers: List<PcModifier>,
-    val keyVk: Int
+    val keyVk: Int,
+    val id: String = label.lowercase().replace('+', '_')
 )
 
 object PcVirtualKeys {
@@ -55,12 +56,15 @@ object PcVirtualKeys {
     const val VK_LMENU = 0xA4
 
     const val VK_F1 = 0x70
+    const val VK_F4 = 0x73
     const val VK_F12 = 0x7B
 
     const val VK_A = 0x41
     const val VK_C = 0x43
     const val VK_D = 0x44
+    const val VK_S = 0x53
     const val VK_V = 0x56
+    const val VK_W = 0x57
     const val VK_X = 0x58
     const val VK_Z = 0x5A
 
@@ -101,6 +105,44 @@ object PcVirtualKeys {
         PcShortcut("Win+D", listOf(PcModifier.WIN), VK_D),
         PcShortcut("Ctrl+Shift+Esc", listOf(PcModifier.CTRL, PcModifier.SHIFT), VK_ESCAPE)
     )
+
+    val DEFAULT_QUICK_SHORTCUTS: List<PcShortcut> = listOf(
+        PcShortcut("Ctrl+C", listOf(PcModifier.CTRL), VK_C),
+        PcShortcut("Ctrl+V", listOf(PcModifier.CTRL), VK_V),
+        PcShortcut("Ctrl+Z", listOf(PcModifier.CTRL), VK_Z),
+        PcShortcut("Ctrl+A", listOf(PcModifier.CTRL), VK_A),
+        PcShortcut("Alt+Tab", listOf(PcModifier.ALT), VK_TAB),
+        PcShortcut("Win+D", listOf(PcModifier.WIN), VK_D),
+        PcShortcut("Esc", emptyList(), VK_ESCAPE)
+    )
+
+    val ALL_QUICK_SHORTCUTS: List<PcShortcut> = DEFAULT_QUICK_SHORTCUTS + listOf(
+        PcShortcut("Ctrl+X", listOf(PcModifier.CTRL), VK_X),
+        PcShortcut("Ctrl+S", listOf(PcModifier.CTRL), VK_S),
+        PcShortcut("Ctrl+W", listOf(PcModifier.CTRL), VK_W),
+        PcShortcut("Alt+F4", listOf(PcModifier.ALT), VK_F4),
+        PcShortcut("Ctrl+Shift+Esc", listOf(PcModifier.CTRL, PcModifier.SHIFT), VK_ESCAPE)
+    )
+
+    val DEFAULT_QUICK_SHORTCUT_IDS: List<String> = DEFAULT_QUICK_SHORTCUTS.map { it.id }
+
+    fun resolveQuickShortcuts(storedIds: List<String>?): List<PcShortcut> {
+        if (storedIds.isNullOrEmpty()) return DEFAULT_QUICK_SHORTCUTS
+        val byId = ALL_QUICK_SHORTCUTS.associateBy { it.id }
+        val resolved = storedIds.mapNotNull { byId[it.trim()] }.distinctBy { it.id }
+        return resolved.ifEmpty { DEFAULT_QUICK_SHORTCUTS }
+    }
+
+    fun toggleQuickShortcutId(currentIds: List<String>, toggleId: String): List<String> {
+        val validIds = ALL_QUICK_SHORTCUTS.map { it.id }.toSet()
+        if (toggleId !in validIds) return currentIds
+        val cleaned = currentIds.filter { it in validIds }.distinct()
+        return if (toggleId in cleaned) {
+            if (cleaned.size <= 1) cleaned else cleaned.filterNot { it == toggleId }
+        } else {
+            cleaned + toggleId
+        }
+    }
 }
 
 /**

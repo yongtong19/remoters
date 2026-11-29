@@ -285,4 +285,35 @@
     <string name="err_load_audit_logs">Failed to load audit logs.</string>
     <string name="err_load_invites">Failed to load invites.</string>
     <string name="err_create_invite">Failed to create invite.</string>
+
+    <!-- v0.3.0: Auto-Update, File Transfer, Auto-Reconnect, Pointer Capture, Shortcuts & Theme -->
+    <string name="section_appearance">Appearance</string>
+    <string name="theme_picker_desc">Switch theme</string>
+    <string name="theme_system">System</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_dark">Dark</string>
+    <string name="section_app_updates">App Updates</string>
+    <string name="update_current_version">Current version v%1$s</string>
+    <string name="action_check_updates">Check for updates</string>
+    <string name="update_checking">Checking…</string>
+    <string name="update_up_to_date">You are up to date (v%1$s).</string>
+    <string name="update_available_version">Update available: v%1$s</string>
+    <string name="action_download_install">Download &amp; Install</string>
+    <string name="update_downloading_progress">Downloading %1$s / %2$s</string>
+    <string name="update_verifying_sha256">Verifying SHA-256…</string>
+    <string name="update_unknown_sources_hint">Allow Remote.rs to install app updates in Android Settings, then return here.</string>
+    <string name="action_allow_install_permission">Open Install Settings</string>
+    <string name="action_install_now">Install Now</string>
+    <string name="action_send_files">Send files</string>
+    <string name="action_sending_files">Sending files…</string>
+    <string name="file_transfer_sending_single">Sending %1$s</string>
+    <string name="file_transfer_sending_multi">Sending %1$d/%2$d · %3$s</string>
+    <string name="file_transfer_sent_toast">Sent %1$d file(s) to host.</string>
+    <string name="file_transfer_received_toast">Saved %1$d file(s) to Downloads/Remote.rs.</string>
+    <string name="session_reconnecting_attempt">Reconnecting (%1$d/%2$d)…</string>
+    <string name="action_retry_now">Retry now</string>
+    <string name="pointer_capture_active_hint">Mouse captured · Esc to release</string>
+    <string name="cd_customize_shortcuts">Customize quick shortcuts</string>
+    <string name="quick_shortcuts_customize_label">Shortcuts:</string>
+    <string name="action_reset">Reset</string>
 </resources>

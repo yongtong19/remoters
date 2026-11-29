@@ -285,4 +285,35 @@
     <string name="err_load_audit_logs">无法加载审计日志。</string>
     <string name="err_load_invites">无法加载注册邀请码。</string>
     <string name="err_create_invite">生成邀请码失败。</string>
+
+    <!-- v0.3.0: Auto-Update, File Transfer, Auto-Reconnect, Pointer Capture, Shortcuts & Theme -->
+    <string name="section_appearance">外观</string>
+    <string name="theme_picker_desc">切换主题</string>
+    <string name="theme_system">跟随系统</string>
+    <string name="theme_light">浅色</string>
+    <string name="theme_dark">深色</string>
+    <string name="section_app_updates">应用更新</string>
+    <string name="update_current_version">当前版本 v%1$s</string>
+    <string name="action_check_updates">检查更新</string>
+    <string name="update_checking">正在检查…</string>
+    <string name="update_up_to_date">已是最新版本 (v%1$s)。</string>
+    <string name="update_available_version">发现新版本：v%1$s</string>
+    <string name="action_download_install">下载并安装</string>
+    <string name="update_downloading_progress">正在下载 %1$s / %2$s</string>
+    <string name="update_verifying_sha256">正在校验 SHA-256…</string>
+    <string name="update_unknown_sources_hint">请在系统设置中允许 Remote.rs 安装应用更新，完成后返回此页面。</string>
+    <string name="action_allow_install_permission">前往安装权限设置</string>
+    <string name="action_install_now">立即安装</string>
+    <string name="action_send_files">发送文件</string>
+    <string name="action_sending_files">正在发送文件…</string>
+    <string name="file_transfer_sending_single">正在发送 %1$s</string>
+    <string name="file_transfer_sending_multi">正在发送 %1$d/%2$d · %3$s</string>
+    <string name="file_transfer_sent_toast">已向主机发送 %1$d 个文件。</string>
+    <string name="file_transfer_received_toast">已将 %1$d 个文件保存到 Downloads/Remote.rs。</string>
+    <string name="session_reconnecting_attempt">正在重连 (%1$d/%2$d)…</string>
+    <string name="action_retry_now">立即重试</string>
+    <string name="pointer_capture_active_hint">鼠标已捕获 · 按 Esc 释放</string>
+    <string name="cd_customize_shortcuts">自定义快捷组合键</string>
+    <string name="quick_shortcuts_customize_label">快捷键：</string>
+    <string name="action_reset">重置</string>
 </resources>

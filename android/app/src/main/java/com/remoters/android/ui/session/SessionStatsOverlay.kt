@@ -13,7 +13,14 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.Mouse
+import androidx.compose.material.icons.rounded.UploadFile
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -24,9 +31,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remoters.android.R
+import com.remoters.android.session.FileTransferEventNotice
+import com.remoters.android.session.FileTransferProgressState
 import com.remoters.android.ui.RemotersColors
 import com.remoters.android.ui.StreamStats
 import com.remoters.android.video.VideoDecoder
@@ -85,6 +95,255 @@ internal fun ConnectingOverlayCard(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+internal fun ReconnectingOverlayCard(
+    attempt: Int,
+    maxAttempts: Int,
+    onRetryNow: () -> Unit,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .widthIn(max = 380.dp)
+            .padding(16.dp),
+        shape = RoundedCornerShape(8.dp),
+        color = RemotersColors.SessionGlassPanel,
+        border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
+        shadowElevation = 10.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                CircularProgressIndicator(
+                    color = RemotersColors.Connecting,
+                    strokeWidth = 2.dp,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = stringResource(
+                        R.string.session_reconnecting_attempt,
+                        attempt.coerceAtLeast(1),
+                        maxAttempts.coerceAtLeast(1)
+                    ),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = RemotersColors.SessionGlassInk
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = RemotersColors.SessionGlassSurface,
+                    border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
+                    shadowElevation = 0.dp,
+                    modifier = Modifier
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onCancel)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_cancel),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = RemotersColors.SessionGlassInk
+                        )
+                    }
+                }
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = RemotersColors.Accent,
+                    shadowElevation = 0.dp,
+                    modifier = Modifier
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onRetryNow)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_retry_now),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FileTransferProgressPill(
+    progress: FileTransferProgressState,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .widthIn(min = 210.dp, max = 300.dp)
+            .padding(12.dp),
+        shape = RoundedCornerShape(8.dp),
+        color = RemotersColors.SessionGlassPanel,
+        border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
+        shadowElevation = 8.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.UploadFile,
+                    contentDescription = null,
+                    tint = RemotersColors.Accent,
+                    modifier = Modifier.size(16.dp)
+                )
+                Text(
+                    text = if (progress.fileCount > 1) {
+                        stringResource(
+                            R.string.file_transfer_sending_multi,
+                            progress.fileIndex + 1,
+                            progress.fileCount,
+                            progress.currentFileName
+                        )
+                    } else {
+                        stringResource(R.string.file_transfer_sending_single, progress.currentFileName)
+                    },
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = RemotersColors.SessionGlassInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    text = "${(progress.progressFraction * 100f).roundToInt()}%",
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    color = RemotersColors.SessionGlassInk
+                )
+            }
+            LinearProgressIndicator(
+                progress = { progress.progressFraction },
+                color = RemotersColors.Accent,
+                trackColor = RemotersColors.SessionGlassSurface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+            )
+        }
+    }
+}
+
+@Composable
+internal fun FileTransferNoticeBanner(
+    notice: FileTransferEventNotice,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val isError = !notice.error.isNullOrBlank()
+    val message = when {
+        isError -> notice.error!!
+        notice.isReceived -> stringResource(R.string.file_transfer_received_toast, notice.fileCount)
+        else -> stringResource(R.string.file_transfer_sent_toast, notice.fileCount)
+    }
+    Surface(
+        modifier = modifier
+            .widthIn(max = 340.dp)
+            .padding(12.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onDismiss),
+        shape = RoundedCornerShape(8.dp),
+        color = RemotersColors.SessionGlassPanel,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isError) RemotersColors.Danger.copy(alpha = 0.6f) else RemotersColors.Online.copy(alpha = 0.5f)
+        ),
+        shadowElevation = 8.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Icon(
+                imageVector = if (isError) Icons.Rounded.ErrorOutline else Icons.Rounded.CheckCircle,
+                contentDescription = null,
+                tint = if (isError) Color(0xFFFF6B6B) else RemotersColors.Online,
+                modifier = Modifier.size(16.dp)
+            )
+            Text(
+                text = message,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = RemotersColors.SessionGlassInk,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
+@Composable
+internal fun PointerCaptureIndicatorPill(
+    onRelease: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .padding(12.dp)
+            .clip(RoundedCornerShape(20.dp))
+            .clickable(onClick = onRelease),
+        shape = RoundedCornerShape(20.dp),
+        color = RemotersColors.SessionGlass,
+        border = BorderStroke(1.dp, RemotersColors.Accent.copy(alpha = 0.65f)),
+        shadowElevation = 6.dp
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Mouse,
+                contentDescription = null,
+                tint = RemotersColors.Accent,
+                modifier = Modifier.size(14.dp)
+            )
+            Text(
+                text = stringResource(R.string.pointer_capture_active_hint),
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Medium,
+                color = RemotersColors.SessionGlassInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

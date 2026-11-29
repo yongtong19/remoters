@@ -16,6 +16,15 @@ interface SessionCallback {
     fun onAudioPcm(pcm16Le: ByteArray, sampleRate: Int, channels: Int)
     fun onStatsJson(json: String)
     fun onClosed(error: String?)
+    fun onFileTransferProgress(
+        transferId: Long,
+        fileIndex: Int,
+        fileCount: Int,
+        bytesSent: Long,
+        bytesTotal: Long
+    ) = Unit
+    fun onFileTransferCompleted(transferId: Long, totalBytes: Long, error: String?) = Unit
+    fun onFileBatchReceivedJson(json: String) = Unit
 }
 
 object NativeBridge {
@@ -24,6 +33,7 @@ object NativeBridge {
     }
 
     external fun initAndroidContext(context: Context)
+    external fun setFileStagingDir(dir: String)
 
     external fun accountLogin(serverUrl: String, username: String, password: String): String
     external fun accountLoginWithTotp(
@@ -219,5 +229,6 @@ object NativeBridge {
     external fun sessionSetBitrate(handle: Long, bitrateMbps: Int)
     external fun sessionSetAudioMuted(handle: Long, muted: Boolean)
     external fun sessionReleaseAll(handle: Long)
+    external fun sessionSendFileBatch(handle: Long, transferId: Long, entriesJson: String): Boolean
     external fun sessionStop(handle: Long)
 }

@@ -285,4 +285,35 @@
     <string name="err_load_audit_logs">No se pudo cargar el registro de auditoría.</string>
     <string name="err_load_invites">No se pudieron cargar las invitaciones.</string>
     <string name="err_create_invite">No se pudo crear la invitación.</string>
+
+    <!-- v0.3.0: Auto-Update, File Transfer, Auto-Reconnect, Pointer Capture, Shortcuts & Theme -->
+    <string name="section_appearance">Apariencia</string>
+    <string name="theme_picker_desc">Cambiar tema</string>
+    <string name="theme_system">Sistema</string>
+    <string name="theme_light">Claro</string>
+    <string name="theme_dark">Oscuro</string>
+    <string name="section_app_updates">Actualizaciones</string>
+    <string name="update_current_version">Versión actual v%1$s</string>
+    <string name="action_check_updates">Buscar actualizaciones</string>
+    <string name="update_checking">Comprobando…</string>
+    <string name="update_up_to_date">Estás al día (v%1$s).</string>
+    <string name="update_available_version">Actualización disponible: v%1$s</string>
+    <string name="action_download_install">Descargar e instalar</string>
+    <string name="update_downloading_progress">Descargando %1$s / %2$s</string>
+    <string name="update_verifying_sha256">Verificando SHA-256…</string>
+    <string name="update_unknown_sources_hint">Permite que Remote.rs instale actualizaciones en Ajustes de Android y vuelve aquí.</string>
+    <string name="action_allow_install_permission">Abrir ajustes de instalación</string>
+    <string name="action_install_now">Instalar ahora</string>
+    <string name="action_send_files">Enviar archivos</string>
+    <string name="action_sending_files">Enviando archivos…</string>
+    <string name="file_transfer_sending_single">Enviando %1$s</string>
+    <string name="file_transfer_sending_multi">Enviando %1$d/%2$d · %3$s</string>
+    <string name="file_transfer_sent_toast">Se enviaron %1$d archivo(s) al host.</string>
+    <string name="file_transfer_received_toast">Se guardaron %1$d archivo(s) en Downloads/Remote.rs.</string>
+    <string name="session_reconnecting_attempt">Reconectando (%1$d/%2$d)…</string>
+    <string name="action_retry_now">Reintentar ahora</string>
+    <string name="pointer_capture_active_hint">Ratón capturado · Esc para liberar</string>
+    <string name="cd_customize_shortcuts">Personalizar atajos rápidos</string>
+    <string name="quick_shortcuts_customize_label">Atajos:</string>
+    <string name="action_reset">Restablecer</string>
 </resources>

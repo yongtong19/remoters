@@ -285,4 +285,35 @@
     <string name="err_load_audit_logs">감사 로그를 불러오지 못했습니다.</string>
     <string name="err_load_invites">초대 목록을 불러오지 못했습니다.</string>
     <string name="err_create_invite">초대 생성에 실패했습니다.</string>
+
+    <!-- v0.3.0: Auto-Update, File Transfer, Auto-Reconnect, Pointer Capture, Shortcuts & Theme -->
+    <string name="section_appearance">테마</string>
+    <string name="theme_picker_desc">테마 전환</string>
+    <string name="theme_system">시스템</string>
+    <string name="theme_light">라이트</string>
+    <string name="theme_dark">다크</string>
+    <string name="section_app_updates">앱 업데이트</string>
+    <string name="update_current_version">현재 버전 v%1$s</string>
+    <string name="action_check_updates">업데이트 확인</string>
+    <string name="update_checking">확인 중…</string>
+    <string name="update_up_to_date">최신 버전입니다 (v%1$s).</string>
+    <string name="update_available_version">업데이트 가능: v%1$s</string>
+    <string name="action_download_install">다운로드 및 설치</string>
+    <string name="update_downloading_progress">다운로드 중 %1$s / %2$s</string>
+    <string name="update_verifying_sha256">SHA-256 검증 중…</string>
+    <string name="update_unknown_sources_hint">Android 설정에서 Remote.rs의 앱 설치 권한을 허용한 뒤 돌아와 주세요.</string>
+    <string name="action_allow_install_permission">설치 권한 설정 열기</string>
+    <string name="action_install_now">지금 설치</string>
+    <string name="action_send_files">파일 보내기</string>
+    <string name="action_sending_files">파일 전송 중…</string>
+    <string name="file_transfer_sending_single">%1$s 전송 중</string>
+    <string name="file_transfer_sending_multi">%1$d/%2$d 전송 중 · %3$s</string>
+    <string name="file_transfer_sent_toast">호스트로 파일 %1$d개를 전송했습니다.</string>
+    <string name="file_transfer_received_toast">파일 %1$d개를 Downloads/Remote.rs에 저장했습니다.</string>
+    <string name="session_reconnecting_attempt">다시 연결 중 (%1$d/%2$d)…</string>
+    <string name="action_retry_now">지금 재시도</string>
+    <string name="pointer_capture_active_hint">마우스 캡처됨 · Esc로 해제</string>
+    <string name="cd_customize_shortcuts">빠른 단축키 사용자 지정</string>
+    <string name="quick_shortcuts_customize_label">단축키:</string>
+    <string name="action_reset">초기화</string>
 </resources>
