@@ -450,6 +450,7 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      packages: read
     steps:
       - name: Check CNB_TOKEN availability
         id: cnb_auth
@@ -480,3 +481,92 @@ jobs:
           set +x
           set -euo pipefail
           bash scripts/mirror-cnb-release.sh "${RELEASE_TAG}"
+      - name: Check CNB Docker push scope
+        id: cnb_docker
+        if: steps.cnb_auth.outputs.configured == 'true'
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          CNB_REPO: ${{ vars.CNB_REPO || 'yongtong.me/remote.rs' }}
+        run: |
+          set +x
+          set -euo pipefail
+          CAN_PUSH="$(python3 - <<'PY'
+          import base64, json, os, urllib.request
+          tok = os.environ["CNB_TOKEN"].strip()
+          repo = os.environ["CNB_REPO"].strip().lower()
+          auth = base64.b64encode(f"cnb:{tok}".encode()).decode()
+          url = f"https://docker.cnb.cool/service/token?service=cnb-registry&scope=repository:{repo}/remoters-server:pull,push"
+          try:
+              req = urllib.request.Request(url, headers={"Authorization": f"Basic {auth}"})
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  jwt = json.load(r).get("token", "")
+              p = jwt.split(".")[1]
+              payload = json.loads(base64.urlsafe_b64decode(p + "=" * (-len(p) % 4)))
+              actions = {a for entry in (payload.get("access") or []) for a in (entry.get("actions") or [])}
+              print("true" if "push" in actions else "false")
+          except Exception:
+              print("false")
+          PY
+          )"
+          echo "can_push=${CAN_PUSH}" >> "${GITHUB_OUTPUT}"
+          if [ "${CAN_PUSH}" != "true" ]; then
+            echo "CNB_TOKEN does not have Docker push scope for docker.cnb.cool/${CNB_REPO}/remoters-server; skipping image mirror."
+          fi
+      - name: Set up Docker Buildx for CNB image mirror
+        if: steps.cnb_auth.outputs.configured == 'true' && steps.cnb_docker.outputs.can_push == 'true'
+        uses: docker/setup-buildx-action@v3
+      - name: Log in to GitHub Container Registry
+        if: steps.cnb_auth.outputs.configured == 'true' && steps.cnb_docker.outputs.can_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Log in to CNB Docker Registry
+        if: steps.cnb_auth.outputs.configured == 'true' && steps.cnb_docker.outputs.can_push == 'true'
+        uses: docker/login-action@v3
+        with:
+          registry: docker.cnb.cool
+          username: cnb
+          password: ${{ secrets.CNB_TOKEN }}
+      - name: Mirror multi-arch server image to CNB Docker Registry
+        if: steps.cnb_auth.outputs.configured == 'true' && steps.cnb_docker.outputs.can_push == 'true'
+        env:
+          GHCR_IMAGE: ${{ needs.prepare.outputs.image }}
+          CNB_REPO: ${{ vars.CNB_REPO || 'yongtong.me/remote.rs' }}
+          GITHUB_REPO: ${{ github.repository }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          MAJOR_MINOR: ${{ needs.prepare.outputs.major_minor }}
+          HAS_MAJOR_MINOR: ${{ needs.prepare.outputs.has_major_minor }}
+          PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
+          MIRROR_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.mirror_only == true }}
+        run: |
+          set +x
+          set -euo pipefail
+          CNB_REPO_LOWER="$(printf '%s' "${CNB_REPO}" | tr '[:upper:]' '[:lower:]')"
+          CNB_IMAGE="docker.cnb.cool/${CNB_REPO_LOWER}/remoters-server"
+          IS_LATEST="true"
+          if [ "${PRERELEASE}" = "true" ]; then
+            IS_LATEST="false"
+          elif [ "${MIRROR_ONLY}" = "true" ]; then
+            LATEST_TAG="$(curl -fsSL \
+              -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${GITHUB_REPO}/releases/latest" \
+              | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name",""))' || true)"
+            if [ -n "${LATEST_TAG}" ] && [ "${LATEST_TAG}" != "${RELEASE_TAG}" ]; then
+              IS_LATEST="false"
+            fi
+          fi
+
+          TAG_ARGS=(-t "${CNB_IMAGE}:${RELEASE_TAG}")
+          if [ "${IS_LATEST}" = "true" ]; then
+            if [ "${HAS_MAJOR_MINOR}" = "true" ] && [ -n "${MAJOR_MINOR}" ]; then
+              TAG_ARGS+=(-t "${CNB_IMAGE}:${MAJOR_MINOR}")
+            fi
+            TAG_ARGS+=(-t "${CNB_IMAGE}:latest")
+          fi
+
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${GHCR_IMAGE}:${RELEASE_TAG}"
+          docker buildx imagetools inspect "${CNB_IMAGE}:${RELEASE_TAG}"
