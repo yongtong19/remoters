@@ -494,4 +494,39 @@ class SessionManagerTest {
         assertEquals("tok_mobile", reconfigured.authToken)
         assertEquals("dev-office-1", reconfigured.deviceId)
     }
+
+    @Test
+    fun reconnectsClosedSessionPreservingPreferences() {
+        val (coordinator, native, _) = createCoordinator()
+        coordinator.attachForeground(null)
+
+        val session = coordinator.connectOrSwitch(
+            SessionLaunchRequest(
+                title = "Studio",
+                address = "192.168.1.42:47821",
+                code = "ABCD-1234",
+                width = 2560,
+                height = 1440,
+                maxFps = 90,
+                bitrateMbps = 50
+            )
+        ).session
+        val initialHandle = session.nativeHandle
+        native.callbacksByHandle[initialHandle]!!.onClosed("Connection reset")
+        assertEquals(SessionConnectionState.CLOSED, session.connectionState)
+        assertEquals("Connection reset", session.lastError)
+
+        assertTrue(coordinator.reconnectSession(session.id))
+        assertEquals(SessionConnectionState.CONNECTING, session.connectionState)
+        assertNull(session.lastError)
+        assertTrue(native.stoppedHandles.contains(initialHandle))
+        assertTrue(session.nativeHandle != initialHandle)
+        val restarted = native.startedRequests.last()
+        assertEquals("192.168.1.42:47821", restarted.address)
+        assertEquals("ABCD-1234", restarted.code)
+        assertEquals(2560, restarted.width)
+        assertEquals(1440, restarted.height)
+        assertEquals(90, restarted.maxFps)
+        assertEquals(50, restarted.bitrateMbps)
+    }
 }

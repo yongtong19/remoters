@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -49,11 +50,12 @@ internal fun LanguagePickerPill(
     Box(modifier = modifier) {
         Row(
             modifier = Modifier
+                .heightIn(min = 40.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(if (expanded) colors.surfaceHover else colors.sidebar)
                 .clickable { expanded = !expanded }
                 .semantics { contentDescription = pickerDesc }
-                .padding(horizontal = 8.dp, vertical = 5.dp),
+                .padding(horizontal = 10.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {

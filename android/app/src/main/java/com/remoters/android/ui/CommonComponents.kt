@@ -14,19 +14,26 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.wrapContentWidth
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,15 +42,18 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
@@ -90,12 +100,24 @@ internal fun RemotersField(
     isPassword: Boolean = false,
     ascii: Boolean = true,
     monospace: Boolean = false,
-    showPasteButton: Boolean = false
+    showPasteButton: Boolean = false,
+    keyboardType: KeyboardType? = null,
+    imeAction: ImeAction = ImeAction.Next,
+    onImeAction: (() -> Unit)? = null
 ) {
     val colors = LocalRemotersColors.current
     val clipboard = LocalClipboardManager.current
+    val focusManager = LocalFocusManager.current
     val pasteLabel = stringResource(R.string.action_paste)
     var focused by remember { mutableStateOf(false) }
+    var passwordVisible by remember { mutableStateOf(false) }
+
+    val resolvedKeyboardType = keyboardType ?: when {
+        isPassword -> KeyboardType.Password
+        ascii -> KeyboardType.Ascii
+        else -> KeyboardType.Text
+    }
+    val autoCorrect = !isPassword && !ascii && resolvedKeyboardType == KeyboardType.Text
 
     Column(
         modifier = Modifier.fillMaxWidth(),
@@ -109,15 +131,16 @@ internal fun RemotersField(
         )
 
         val borderColor = if (focused) colors.ink else colors.border
+        val hasTrailing = showPasteButton || isPassword
 
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp)
+                .height(48.dp)
                 .clip(RoundedCornerShape(8.dp))
                 .background(colors.inputBg)
                 .border(1.dp, borderColor, RoundedCornerShape(8.dp))
-                .padding(start = 12.dp, end = if (showPasteButton) 6.dp else 12.dp),
+                .padding(start = 12.dp, end = if (hasTrailing) 4.dp else 12.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(
@@ -144,46 +167,101 @@ internal fun RemotersField(
                         color = colors.ink
                     ),
                     cursorBrush = SolidColor(colors.ink),
-                    visualTransformation = if (isPassword) {
+                    visualTransformation = if (isPassword && !passwordVisible) {
                         PasswordVisualTransformation()
                     } else {
                         VisualTransformation.None
                     },
-                    keyboardOptions = when {
-                        isPassword || ascii -> KeyboardOptions(
-                            keyboardType = KeyboardType.Password,
-                            autoCorrectEnabled = false
-                        )
-                        else -> KeyboardOptions.Default
-                    },
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = resolvedKeyboardType,
+                        autoCorrectEnabled = autoCorrect,
+                        imeAction = imeAction
+                    ),
+                    keyboardActions = KeyboardActions(
+                        onNext = {
+                            if (onImeAction != null) {
+                                onImeAction()
+                            } else {
+                                focusManager.moveFocus(FocusDirection.Down)
+                            }
+                        },
+                        onDone = {
+                            if (onImeAction != null) {
+                                onImeAction()
+                            } else {
+                                focusManager.clearFocus()
+                            }
+                        },
+                        onGo = {
+                            if (onImeAction != null) {
+                                onImeAction()
+                            } else {
+                                focusManager.clearFocus()
+                            }
+                        }
+                    ),
                     modifier = Modifier
                         .fillMaxWidth()
                         .onFocusChanged { focused = it.isFocused }
                 )
             }
 
-            if (showPasteButton) {
-                Spacer(Modifier.width(6.dp))
+            if (isPassword) {
+                Spacer(Modifier.width(4.dp))
                 Box(
                     modifier = Modifier
+                        .size(40.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(colors.surface)
-                        .border(1.dp, colors.border, RoundedCornerShape(6.dp))
+                        .clickable { passwordVisible = !passwordVisible },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = if (passwordVisible) {
+                            Icons.Rounded.VisibilityOff
+                        } else {
+                            Icons.Rounded.Visibility
+                        },
+                        contentDescription = stringResource(
+                            if (passwordVisible) R.string.cd_hide_password else R.string.cd_show_password
+                        ),
+                        tint = colors.muted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            }
+
+            if (showPasteButton) {
+                Spacer(Modifier.width(4.dp))
+                Box(
+                    modifier = Modifier
+                        .height(40.dp)
+                        .widthIn(min = 44.dp)
+                        .clip(RoundedCornerShape(6.dp))
                         .clickable {
                             val pasted = clipboard.getText()?.text?.trim().orEmpty()
                             if (pasted.isNotEmpty()) {
                                 onValueChange(pasted)
                             }
                         }
-                        .padding(horizontal = 9.dp, vertical = 5.dp),
+                        .padding(horizontal = 4.dp, vertical = 5.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Text(
-                        text = pasteLabel,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = colors.ink
-                    )
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(colors.surface)
+                            .border(1.dp, colors.border, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = pasteLabel,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.ink,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -234,21 +312,30 @@ internal fun CompactChip(
 
     Box(
         modifier = Modifier
-            .height(30.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .background(bgColor)
-            .border(1.dp, borderColor, RoundedCornerShape(6.dp))
+            .heightIn(min = 40.dp)
+            .clip(RoundedCornerShape(7.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .padding(vertical = 2.dp),
         contentAlignment = Alignment.Center
     ) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = textColor,
-            maxLines = 1
-        )
+        Box(
+            modifier = Modifier
+                .height(36.dp)
+                .clip(RoundedCornerShape(7.dp))
+                .background(bgColor)
+                .border(1.dp, borderColor, RoundedCornerShape(7.dp))
+                .padding(horizontal = 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = textColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }
 
@@ -258,7 +345,7 @@ internal fun CompactPrimaryButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     enabled: Boolean = true,
-    height: Dp = 40.dp,
+    height: Dp = 44.dp,
     shape: Shape = RoundedCornerShape(8.dp),
     horizontalPadding: Dp = 16.dp
 ) {
@@ -279,15 +366,14 @@ internal fun CompactPrimaryButton(
             disabledContentColor = colors.subtle
         ),
         contentPadding = PaddingValues(horizontal = horizontalPadding, vertical = 0.dp),
-        modifier = modifier
-            .wrapContentWidth()
-            .height(height)
+        modifier = modifier.height(height.coerceAtLeast(40.dp))
     ) {
         Text(
             text = label,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
-            maxLines = 1
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }
@@ -303,16 +389,16 @@ internal fun CompactSecondaryButton(
     val colors = LocalRemotersColors.current
     Surface(
         modifier = modifier
-            .height(30.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .heightIn(min = 40.dp)
+            .clip(RoundedCornerShape(7.dp))
             .clickable(enabled = enabled, onClick = onClick),
-        shape = RoundedCornerShape(6.dp),
+        shape = RoundedCornerShape(7.dp),
         color = colors.canvas,
         border = BorderStroke(1.dp, colors.border),
         shadowElevation = 0.dp
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
@@ -321,17 +407,72 @@ internal fun CompactSecondaryButton(
                     imageVector = icon,
                     contentDescription = null,
                     tint = if (enabled) colors.muted else colors.subtle,
-                    modifier = Modifier.size(13.dp)
+                    modifier = Modifier.size(14.dp)
                 )
             }
             Text(
                 text = label,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
-                color = if (enabled) colors.muted else colors.subtle
+                color = if (enabled) colors.muted else colors.subtle,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
+}
+
+@Composable
+internal fun ConfirmActionDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    destructive: Boolean = true,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val colors = LocalRemotersColors.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = colors.canvas,
+        titleContentColor = colors.ink,
+        textContentColor = colors.muted,
+        title = {
+            Text(
+                text = title,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = colors.ink
+            )
+        },
+        text = {
+            Text(
+                text = message,
+                fontSize = 13.sp,
+                color = colors.muted
+            )
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    text = stringResource(R.string.action_cancel),
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = colors.muted
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = onConfirm) {
+                Text(
+                    text = confirmLabel,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (destructive) colors.danger else colors.ink
+                )
+            }
+        }
+    )
 }
 
 @Composable

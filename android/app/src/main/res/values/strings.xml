@@ -246,4 +246,43 @@
     <string name="totp_scan_qr_hint">Scan this QR code with your authenticator app, or enter the secret manually.</string>
     <string name="badge_iroh_p2p">iroh P2P</string>
     <string name="badge_iroh_relay">iroh Relay</string>
+
+    <!-- UI Polish, Confirmations, Controls & Localized Errors -->
+    <string name="action_cancel">Cancel</string>
+    <string name="action_reconnect">Reconnect</string>
+    <string name="cd_show_password">Show password</string>
+    <string name="cd_hide_password">Hide password</string>
+    <string name="cd_backspace">Backspace</string>
+    <string name="cd_enter">Enter</string>
+    <string name="stat_stutters_short">stut</string>
+    <string name="confirm_remove_device_title">Remove device?</string>
+    <string name="confirm_remove_device_message">Remove %1$s from your account? You can re-register it from the host later.</string>
+    <string name="confirm_sign_out_title">Sign out?</string>
+    <string name="confirm_sign_out_message">Sign out of your account on this device?</string>
+    <string name="confirm_revoke_share_title">Revoke share?</string>
+    <string name="confirm_revoke_share_message">Revoke access for @%1$s?</string>
+    <string name="confirm_revoke_guest_title">Revoke guest link?</string>
+    <string name="confirm_revoke_guest_message">Revoke this guest link? Anyone with it will no longer be able to connect.</string>
+    <string name="confirm_revoke_session_title">Revoke session?</string>
+    <string name="confirm_revoke_session_message">Sign out %1$s immediately?</string>
+    <string name="confirm_revoke_invite_title">Revoke invite?</string>
+    <string name="confirm_revoke_invite_message">Revoke invite code %1$s?</string>
+    <string name="err_load_shares">Failed to load shares.</string>
+    <string name="err_load_guest_links">Failed to load guest links.</string>
+    <string name="err_command_failed">Command failed.</string>
+    <string name="err_wol_failed">Wake-on-LAN failed.</string>
+    <string name="err_share_device">Failed to share device.</string>
+    <string name="err_revoke_share">Failed to revoke share.</string>
+    <string name="err_create_guest_link">Failed to create guest link.</string>
+    <string name="err_revoke_failed">Failed to revoke.</string>
+    <string name="err_save_device">Failed to save device.</string>
+    <string name="err_setup_2fa">Failed to start 2FA setup.</string>
+    <string name="err_enable_2fa">Failed to enable 2FA.</string>
+    <string name="err_disable_2fa">Failed to disable 2FA.</string>
+    <string name="err_update_password">Failed to update password.</string>
+    <string name="err_load_sessions">Failed to load sessions.</string>
+    <string name="err_revoke_session">Failed to revoke session.</string>
+    <string name="err_load_audit_logs">Failed to load audit logs.</string>
+    <string name="err_load_invites">Failed to load invites.</string>
+    <string name="err_create_invite">Failed to create invite.</string>
 </resources>

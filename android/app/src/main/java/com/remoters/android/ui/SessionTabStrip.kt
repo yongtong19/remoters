@@ -48,12 +48,12 @@ internal fun HomeTabPill(
         border = if (active) BorderStroke(1.dp, colors.border) else null,
         shadowElevation = 0.dp,
         modifier = modifier
-            .height(28.dp)
+            .height(40.dp)
             .clip(RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 9.dp),
+            modifier = Modifier.padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
@@ -61,7 +61,7 @@ internal fun HomeTabPill(
                 imageVector = Icons.Rounded.Home,
                 contentDescription = stringResource(R.string.cd_home),
                 tint = if (active) colors.ink else colors.muted,
-                modifier = Modifier.size(13.dp)
+                modifier = Modifier.size(14.dp)
             )
             Text(
                 text = stringResource(R.string.tab_home),
@@ -115,23 +115,23 @@ internal fun SessionTabPill(
     }
 
     Surface(
-        shape = RoundedCornerShape(6.dp),
+        shape = RoundedCornerShape(8.dp),
         color = containerColor,
         border = BorderStroke(1.dp, borderColor),
         shadowElevation = 0.dp,
         modifier = modifier
-            .height(28.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .height(38.dp)
+            .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(start = 9.dp, end = 5.dp),
+            modifier = Modifier.padding(start = 10.dp, end = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(6.dp)
+                    .size(7.dp)
                     .clip(CircleShape)
                     .background(dotColor)
             )
@@ -146,8 +146,8 @@ internal fun SessionTabPill(
             )
             Box(
                 modifier = Modifier
-                    .size(17.dp)
-                    .clip(RoundedCornerShape(4.dp))
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(6.dp))
                     .clickable(onClick = onClose),
                 contentAlignment = Alignment.Center
             ) {
@@ -155,7 +155,7 @@ internal fun SessionTabPill(
                     imageVector = Icons.Rounded.Close,
                     contentDescription = stringResource(R.string.cd_close_session),
                     tint = closeTint,
-                    modifier = Modifier.size(11.dp)
+                    modifier = Modifier.size(14.dp)
                 )
             }
         }
@@ -168,23 +168,28 @@ internal fun TopBarAddTabButton(
     modifier: Modifier = Modifier
 ) {
     val colors = LocalRemotersColors.current
-    Surface(
-        shape = RoundedCornerShape(6.dp),
-        color = colors.canvas,
-        border = BorderStroke(1.dp, colors.border),
-        shadowElevation = 0.dp,
+    Box(
+        contentAlignment = Alignment.Center,
         modifier = modifier
-            .size(26.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .size(40.dp)
+            .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
     ) {
-        Box(contentAlignment = Alignment.Center) {
-            Icon(
-                imageVector = Icons.Rounded.Add,
-                contentDescription = stringResource(R.string.action_connect),
-                tint = colors.muted,
-                modifier = Modifier.size(14.dp)
-            )
+        Surface(
+            shape = RoundedCornerShape(6.dp),
+            color = colors.canvas,
+            border = BorderStroke(1.dp, colors.border),
+            shadowElevation = 0.dp,
+            modifier = Modifier.size(30.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = stringResource(R.string.action_connect),
+                    tint = colors.muted,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
         }
     }
 }
@@ -197,7 +202,7 @@ internal fun AddHomeTabButton(
 ) {
     val colors = LocalRemotersColors.current
     Surface(
-        shape = RoundedCornerShape(6.dp),
+        shape = RoundedCornerShape(8.dp),
         color = if (darkGlass) RemotersColors.SessionGlassSurface else colors.canvas,
         border = BorderStroke(
             width = 1.dp,
@@ -205,12 +210,12 @@ internal fun AddHomeTabButton(
         ),
         shadowElevation = 0.dp,
         modifier = modifier
-            .height(28.dp)
-            .clip(RoundedCornerShape(6.dp))
+            .height(38.dp)
+            .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 9.dp),
+            modifier = Modifier.padding(horizontal = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
@@ -218,13 +223,14 @@ internal fun AddHomeTabButton(
                 imageVector = Icons.Rounded.Add,
                 contentDescription = stringResource(R.string.cd_home),
                 tint = if (darkGlass) RemotersColors.SessionGlassInk else colors.ink,
-                modifier = Modifier.size(13.dp)
+                modifier = Modifier.size(14.dp)
             )
             Text(
                 text = stringResource(R.string.tab_home),
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
-                color = if (darkGlass) RemotersColors.SessionGlassInk else colors.ink
+                color = if (darkGlass) RemotersColors.SessionGlassInk else colors.ink,
+                maxLines = 1
             )
         }
     }

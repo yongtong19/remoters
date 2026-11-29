@@ -130,18 +130,18 @@ internal fun MouseActionBar(
             shadowElevation = 6.dp,
             modifier = modifier
                 .padding(12.dp)
+                .size(44.dp)
                 .clip(CircleShape)
                 .clickable(onClick = onToggleMinimized)
         ) {
             Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.padding(10.dp)
+                contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Mouse,
                     contentDescription = stringResource(R.string.cd_expand_mouse_bar),
                     tint = if (dragLocked) Color.White else RemotersColors.SessionGlassInk,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(20.dp)
                 )
             }
         }
@@ -183,7 +183,7 @@ internal fun MouseActionBar(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(28.dp)
+                    .size(40.dp)
                     .clip(CircleShape)
                     .clickable(onClick = onToggleMinimized)
             ) {
@@ -191,7 +191,7 @@ internal fun MouseActionBar(
                     imageVector = Icons.Rounded.ChevronLeft,
                     contentDescription = stringResource(R.string.cd_minimize_mouse_bar),
                     tint = RemotersColors.SessionGlassMuted,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(20.dp)
                 )
             }
         }
@@ -207,7 +207,7 @@ private fun MouseBarButton(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .height(28.dp)
+            .height(40.dp)
             .clip(RoundedCornerShape(999.dp))
             .background(if (active) RemotersColors.Accent else RemotersColors.SessionGlassSurface)
             .border(
@@ -216,13 +216,14 @@ private fun MouseBarButton(
                 shape = RoundedCornerShape(999.dp)
             )
             .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp)
+            .padding(horizontal = 13.dp)
     ) {
         Text(
             text = label,
-            fontSize = 11.sp,
+            fontSize = 12.sp,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (active) Color.White else RemotersColors.SessionGlassInk
+            color = if (active) Color.White else RemotersColors.SessionGlassInk,
+            maxLines = 1
         )
     }
 }

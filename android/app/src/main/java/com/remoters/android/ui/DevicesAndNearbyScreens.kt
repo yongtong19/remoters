@@ -15,8 +15,11 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -51,6 +54,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -58,9 +63,11 @@ import com.remoters.android.R
 import com.remoters.android.nativebridge.NativeBridge
 import com.remoters.android.video.VideoDecoder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.util.Locale
 import kotlin.math.roundToInt
 
 private enum class DeviceSheetTab {
@@ -97,11 +104,14 @@ internal fun MyDevicesTab(
     onConnectDevice: (AccountDevice) -> Unit,
     onDeviceUpdated: (AccountDevice) -> Unit,
     onDeleteDevice: (AccountDevice) -> Unit,
-    onSelectNearbyHost: (NearbyHost) -> Unit
+    onSelectNearbyHost: (NearbyHost) -> Unit,
+    nearbyLoading: Boolean = false,
+    onScanNearby: () -> Unit = onRefresh
 ) {
     val colors = LocalRemotersColors.current
     var expandedDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
     var managingDeviceId by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingDeleteDevice by remember { mutableStateOf<AccountDevice?>(null) }
 
     val ungroupedLabel = stringResource(R.string.group_ungrouped)
     val sections = remember(devices, ungroupedLabel) {
@@ -115,6 +125,8 @@ internal fun MyDevicesTab(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.canvas)
+            .displayCutoutPadding()
+            .imePadding()
             .verticalScroll(rememberScrollState())
     ) {
         if (!signedIn) {
@@ -135,19 +147,34 @@ internal fun MyDevicesTab(
                     fontSize = 13.sp,
                     color = colors.muted
                 )
-                CompactPrimaryButton(
-                    label = stringResource(R.string.action_open_account),
-                    onClick = onGoAccount,
-                    height = 40.dp,
-                    shape = RoundedCornerShape(8.dp)
-                )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CompactPrimaryButton(
+                        label = stringResource(R.string.action_open_account),
+                        onClick = onGoAccount,
+                        height = 42.dp,
+                        shape = RoundedCornerShape(8.dp)
+                    )
+                    CompactSecondaryButton(
+                        label = if (nearbyLoading) {
+                            stringResource(R.string.status_scanning)
+                        } else {
+                            stringResource(R.string.action_scan_lan)
+                        },
+                        enabled = !nearbyLoading,
+                        icon = Icons.Rounded.Refresh,
+                        onClick = onScanNearby
+                    )
+                }
             }
             HorizontalDivider(thickness = 1.dp, color = colors.border)
         } else {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -159,9 +186,10 @@ internal fun MyDevicesTab(
                 )
                 Row(
                     modifier = Modifier
+                        .heightIn(min = 40.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .clickable(enabled = !loading, onClick = onRefresh)
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -270,7 +298,7 @@ internal fun MyDevicesTab(
                             },
                             onConnect = { onConnectDevice(device) },
                             onManage = { managingDeviceId = device.deviceId },
-                            onDelete = { onDeleteDevice(device) }
+                            onDelete = { pendingDeleteDevice = device }
                         )
                         HorizontalDivider(thickness = 1.dp, color = colors.border)
                     }
@@ -278,12 +306,12 @@ internal fun MyDevicesTab(
             }
         }
 
-        // Nearby section: hidden completely when empty (only shown when hosts are discovered)
+        // Nearby section: shown when hosts are discovered, or with an explicit empty-state hint when signed out
         if (nearbyHosts.isNotEmpty()) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 12.dp),
+                    .padding(horizontal = 20.dp, vertical = 6.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -293,6 +321,32 @@ internal fun MyDevicesTab(
                     fontWeight = FontWeight.Medium,
                     color = colors.muted
                 )
+                Row(
+                    modifier = Modifier
+                        .heightIn(min = 40.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(enabled = !nearbyLoading, onClick = onScanNearby)
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        tint = if (nearbyLoading) colors.subtle else colors.muted,
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(
+                        text = if (nearbyLoading) {
+                            stringResource(R.string.status_scanning)
+                        } else {
+                            stringResource(R.string.action_scan_lan)
+                        },
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = if (nearbyLoading) colors.subtle else colors.muted
+                    )
+                }
             }
             HorizontalDivider(thickness = 1.dp, color = colors.border)
 
@@ -302,6 +356,18 @@ internal fun MyDevicesTab(
                     onUse = { onSelectNearbyHost(host) }
                 )
                 HorizontalDivider(thickness = 1.dp, color = colors.border)
+            }
+        } else if (!signedIn) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 20.dp, vertical = 16.dp)
+            ) {
+                Text(
+                    text = stringResource(R.string.nearby_empty),
+                    fontSize = 12.sp,
+                    color = colors.muted
+                )
             }
         }
     }
@@ -314,6 +380,19 @@ internal fun MyDevicesTab(
             onDeviceUpdated = onDeviceUpdated,
             onRefreshDevices = onRefresh,
             onDismiss = { managingDeviceId = null }
+        )
+    }
+
+    pendingDeleteDevice?.let { target ->
+        ConfirmActionDialog(
+            title = stringResource(R.string.confirm_remove_device_title),
+            message = stringResource(R.string.confirm_remove_device_message, target.name),
+            confirmLabel = stringResource(R.string.action_remove),
+            onConfirm = {
+                pendingDeleteDevice = null
+                onDeleteDevice(target)
+            },
+            onDismiss = { pendingDeleteDevice = null }
         )
     }
 }
@@ -451,9 +530,9 @@ private fun DeviceFlatRow(
                         stringResource(R.string.action_connect)
                     },
                     onClick = onConnect,
-                    height = 32.dp,
+                    height = 40.dp,
                     shape = CircleShape,
-                    horizontalPadding = 14.dp
+                    horizontalPadding = 16.dp
                 )
             } else {
                 Text(
@@ -522,10 +601,12 @@ private fun DeviceFlatRow(
                         )
 
                         Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
+                                .heightIn(min = 40.dp)
                                 .clip(RoundedCornerShape(6.dp))
                                 .clickable(onClick = onDelete)
-                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
                         ) {
                             Text(
                                 text = stringResource(R.string.action_remove),
@@ -568,7 +649,7 @@ private fun buildTelemetryChips(device: AccountDevice): List<Pair<String, Boolea
         }
         m.memoryMb?.let { mb ->
             val ramLabel = if (mb >= 1024L) {
-                String.format("%.1f GB", mb / 1024.0)
+                String.format(Locale.US, "%.1f GB", mb / 1024.0)
             } else {
                 "$mb MB"
             }
@@ -642,6 +723,17 @@ private fun DeviceControlSheet(
     var guestExpiresHours by remember { mutableStateOf("1") }
     var copiedGuestId by remember { mutableStateOf<String?>(null) }
 
+    // Pending destructive confirmations
+    var pendingRevokeShare by remember { mutableStateOf<DeviceShareRecord?>(null) }
+    var pendingRevokeGuest by remember { mutableStateOf<GuestInviteRecord?>(null) }
+
+    LaunchedEffect(copiedGuestId) {
+        if (copiedGuestId != null) {
+            delay(1500L)
+            copiedGuestId = null
+        }
+    }
+
     // Edit device state
     var editName by remember(device.deviceId, device.name) { mutableStateOf(device.name) }
     var editGroup by remember(device.deviceId, device.groupName) {
@@ -668,7 +760,7 @@ private fun DeviceControlSheet(
                 )
             }
             res.onSuccess { shares = it }
-                .onFailure { notice = (it.message ?: "Failed to load shares") to true }
+                .onFailure { notice = (it.message ?: context.getString(R.string.err_load_shares)) to true }
         }
     }
 
@@ -683,7 +775,7 @@ private fun DeviceControlSheet(
                 )
             }
             res.onSuccess { guestInvites = it }
-                .onFailure { notice = (it.message ?: "Failed to load guest links") to true }
+                .onFailure { notice = (it.message ?: context.getString(R.string.err_load_guest_links)) to true }
         }
     }
 
@@ -721,7 +813,7 @@ private fun DeviceControlSheet(
                 notice = (cmd.message ?: context.getString(R.string.command_sent_notice)) to false
                 onRefreshDevices()
             }.onFailure {
-                notice = (it.message ?: "Command failed") to true
+                notice = (it.message ?: context.getString(R.string.err_command_failed)) to true
             }
             busy = false
         }
@@ -744,7 +836,9 @@ private fun DeviceControlSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .displayCutoutPadding()
                 .navigationBarsPadding()
+                .imePadding()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
@@ -818,7 +912,7 @@ private fun DeviceControlSheet(
                                 stringResource(R.string.action_start_share)
                             },
                             enabled = !busy && device.controlConnected,
-                            height = 34.dp,
+                            height = 40.dp,
                             onClick = {
                                 if (device.sharing) {
                                     sendCommand("stop_share")
@@ -899,7 +993,7 @@ private fun DeviceControlSheet(
                                             wol.macAddress.ifBlank { wol.via }
                                         ) to false
                                     }.onFailure {
-                                        notice = (it.message ?: "Wake-on-LAN failed") to true
+                                        notice = (it.message ?: context.getString(R.string.err_wol_failed)) to true
                                     }
                                     busy = false
                                 }
@@ -913,7 +1007,9 @@ private fun DeviceControlSheet(
                         value = shareUsername,
                         onValueChange = { shareUsername = it },
                         label = stringResource(R.string.field_username),
-                        placeholder = stringResource(R.string.field_username_placeholder)
+                        placeholder = stringResource(R.string.field_username_placeholder),
+                        keyboardType = KeyboardType.Ascii,
+                        imeAction = ImeAction.Done
                     )
                     ChipSelectorRow(
                         label = stringResource(R.string.field_permission),
@@ -941,7 +1037,7 @@ private fun DeviceControlSheet(
                             stringResource(R.string.action_share_device)
                         },
                         enabled = !busy && shareUsername.isNotBlank(),
-                        height = 36.dp,
+                        height = 42.dp,
                         onClick = {
                             scope.launch {
                                 busy = true
@@ -972,7 +1068,7 @@ private fun DeviceControlSheet(
                                         created.granteeUsername
                                     ) to false
                                 }.onFailure {
-                                    notice = (it.message ?: "Failed to share device") to true
+                                    notice = (it.message ?: context.getString(R.string.err_share_device)) to true
                                 }
                                 busy = false
                             }
@@ -1014,33 +1110,12 @@ private fun DeviceControlSheet(
                                     )
                                 }
                                 Box(
+                                    contentAlignment = Alignment.Center,
                                     modifier = Modifier
+                                        .heightIn(min = 40.dp)
                                         .clip(RoundedCornerShape(6.dp))
-                                        .clickable {
-                                            scope.launch {
-                                                val res = withContext(Dispatchers.IO) {
-                                                    runCatching {
-                                                        NativeBridge.accountRevokeDeviceShare(
-                                                            serverUrl,
-                                                            token,
-                                                            device.deviceId,
-                                                            share.granteeUserId
-                                                        )
-                                                    }.fold(
-                                                        onSuccess = { JsonParsers.parseOkResult(it) },
-                                                        onFailure = { Result.failure(it) }
-                                                    )
-                                                }
-                                                res.onSuccess {
-                                                    shares = shares.filterNot {
-                                                        it.granteeUserId == share.granteeUserId
-                                                    }
-                                                }.onFailure {
-                                                    notice = (it.message ?: "Failed to revoke share") to true
-                                                }
-                                            }
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        .clickable { pendingRevokeShare = share }
+                                        .padding(horizontal = 10.dp, vertical = 8.dp)
                                 ) {
                                     Text(
                                         text = stringResource(R.string.action_revoke),
@@ -1060,7 +1135,9 @@ private fun DeviceControlSheet(
                         onValueChange = { guestLabel = it },
                         label = stringResource(R.string.field_guest_label),
                         placeholder = stringResource(R.string.field_guest_label_placeholder),
-                        ascii = false
+                        ascii = false,
+                        keyboardType = KeyboardType.Text,
+                        imeAction = ImeAction.Next
                     )
                     ChipSelectorRow(
                         label = stringResource(R.string.field_permission),
@@ -1081,7 +1158,9 @@ private fun DeviceControlSheet(
                                 onValueChange = { guestMaxUses = it.filter(Char::isDigit).take(4) },
                                 label = stringResource(R.string.field_max_uses),
                                 placeholder = "1",
-                                monospace = true
+                                monospace = true,
+                                keyboardType = KeyboardType.Number,
+                                imeAction = ImeAction.Next
                             )
                         }
                         Box(modifier = Modifier.weight(1f)) {
@@ -1090,7 +1169,9 @@ private fun DeviceControlSheet(
                                 onValueChange = { guestExpiresHours = it.filter(Char::isDigit).take(4) },
                                 label = stringResource(R.string.field_expires_hours),
                                 placeholder = "1",
-                                monospace = true
+                                monospace = true,
+                                keyboardType = KeyboardType.Number,
+                                imeAction = ImeAction.Done
                             )
                         }
                     }
@@ -1101,7 +1182,7 @@ private fun DeviceControlSheet(
                             stringResource(R.string.action_create_guest_link)
                         },
                         enabled = !busy,
-                        height = 36.dp,
+                        height = 42.dp,
                         onClick = {
                             scope.launch {
                                 busy = true
@@ -1129,7 +1210,7 @@ private fun DeviceControlSheet(
                                     guestLabel = ""
                                     guestInvites = listOf(created) + guestInvites
                                 }.onFailure {
-                                    notice = (it.message ?: "Failed to create guest link") to true
+                                    notice = (it.message ?: context.getString(R.string.err_create_guest_link)) to true
                                 }
                                 busy = false
                             }
@@ -1171,8 +1252,13 @@ private fun DeviceControlSheet(
                                             invite.maxUses
                                         )
                                     }
+                                    val permLabel = if (invite.permission == "control") {
+                                        stringResource(R.string.perm_control)
+                                    } else {
+                                        stringResource(R.string.perm_view_only)
+                                    }
                                     Text(
-                                        text = "${invite.permission} · $uses",
+                                        text = "$permLabel · $uses",
                                         fontSize = 11.sp,
                                         color = colors.muted
                                     )
@@ -1201,30 +1287,12 @@ private fun DeviceControlSheet(
                                             }
                                         )
                                         Box(
+                                            contentAlignment = Alignment.Center,
                                             modifier = Modifier
+                                                .heightIn(min = 40.dp)
                                                 .clip(RoundedCornerShape(6.dp))
-                                                .clickable {
-                                                    scope.launch {
-                                                        val res = withContext(Dispatchers.IO) {
-                                                            runCatching {
-                                                                NativeBridge.accountRevokeGuestInvite(
-                                                                    serverUrl,
-                                                                    token,
-                                                                    device.deviceId,
-                                                                    invite.id
-                                                                )
-                                                            }.fold(
-                                                                onSuccess = { JsonParsers.parseOkResult(it) },
-                                                                onFailure = { Result.failure(it) }
-                                                            )
-                                                        }
-                                                        res.onSuccess { loadGuestInvites() }
-                                                            .onFailure {
-                                                                notice = (it.message ?: "Failed to revoke") to true
-                                                            }
-                                                    }
-                                                }
-                                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                                                .clickable { pendingRevokeGuest = invite }
+                                                .padding(horizontal = 10.dp, vertical = 8.dp)
                                         ) {
                                             Text(
                                                 text = stringResource(R.string.action_revoke),
@@ -1246,28 +1314,36 @@ private fun DeviceControlSheet(
                         onValueChange = { editName = it },
                         label = stringResource(R.string.field_device_name),
                         placeholder = device.name,
-                        ascii = false
+                        ascii = false,
+                        keyboardType = KeyboardType.Text,
+                        imeAction = ImeAction.Next
                     )
                     RemotersField(
                         value = editGroup,
                         onValueChange = { editGroup = it },
                         label = stringResource(R.string.field_group_name),
                         placeholder = stringResource(R.string.field_group_placeholder),
-                        ascii = false
+                        ascii = false,
+                        keyboardType = KeyboardType.Text,
+                        imeAction = ImeAction.Next
                     )
                     RemotersField(
                         value = editTags,
                         onValueChange = { editTags = it },
                         label = stringResource(R.string.field_tags),
                         placeholder = stringResource(R.string.field_tags_placeholder),
-                        ascii = false
+                        ascii = false,
+                        keyboardType = KeyboardType.Text,
+                        imeAction = ImeAction.Next
                     )
                     RemotersField(
                         value = editMac,
                         onValueChange = { editMac = it },
                         label = stringResource(R.string.field_mac_address),
                         placeholder = stringResource(R.string.field_mac_placeholder),
-                        monospace = true
+                        monospace = true,
+                        keyboardType = KeyboardType.Ascii,
+                        imeAction = ImeAction.Done
                     )
                     ToggleOptionRow(
                         label = stringResource(R.string.toggle_require_approval),
@@ -1281,7 +1357,7 @@ private fun DeviceControlSheet(
                             stringResource(R.string.action_save)
                         },
                         enabled = !busy && editName.isNotBlank(),
-                        height = 38.dp,
+                        height = 42.dp,
                         onClick = {
                             scope.launch {
                                 busy = true
@@ -1314,7 +1390,7 @@ private fun DeviceControlSheet(
                                     onDeviceUpdated(updated)
                                     notice = context.getString(R.string.device_saved_notice) to false
                                 }.onFailure {
-                                    notice = (it.message ?: "Failed to save device") to true
+                                    notice = (it.message ?: context.getString(R.string.err_save_device)) to true
                                 }
                                 busy = false
                             }
@@ -1323,6 +1399,69 @@ private fun DeviceControlSheet(
                 }
             }
         }
+    }
+
+    pendingRevokeShare?.let { share ->
+        ConfirmActionDialog(
+            title = stringResource(R.string.confirm_revoke_share_title),
+            message = stringResource(R.string.confirm_revoke_share_message, share.granteeUsername),
+            confirmLabel = stringResource(R.string.action_revoke),
+            onConfirm = {
+                pendingRevokeShare = null
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            NativeBridge.accountRevokeDeviceShare(
+                                serverUrl,
+                                token,
+                                device.deviceId,
+                                share.granteeUserId
+                            )
+                        }.fold(
+                            onSuccess = { JsonParsers.parseOkResult(it) },
+                            onFailure = { Result.failure(it) }
+                        )
+                    }
+                    res.onSuccess {
+                        shares = shares.filterNot { it.granteeUserId == share.granteeUserId }
+                    }.onFailure {
+                        notice = (it.message ?: context.getString(R.string.err_revoke_share)) to true
+                    }
+                }
+            },
+            onDismiss = { pendingRevokeShare = null }
+        )
+    }
+
+    pendingRevokeGuest?.let { invite ->
+        ConfirmActionDialog(
+            title = stringResource(R.string.confirm_revoke_guest_title),
+            message = stringResource(R.string.confirm_revoke_guest_message),
+            confirmLabel = stringResource(R.string.action_revoke),
+            onConfirm = {
+                pendingRevokeGuest = null
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            NativeBridge.accountRevokeGuestInvite(
+                                serverUrl,
+                                token,
+                                device.deviceId,
+                                invite.id
+                            )
+                        }.fold(
+                            onSuccess = { JsonParsers.parseOkResult(it) },
+                            onFailure = { Result.failure(it) }
+                        )
+                    }
+                    res.onSuccess { loadGuestInvites() }
+                        .onFailure {
+                            notice = (it.message ?: context.getString(R.string.err_revoke_failed)) to true
+                        }
+                }
+            },
+            onDismiss = { pendingRevokeGuest = null }
+        )
     }
 }
 
@@ -1398,9 +1537,9 @@ private fun NearbyFlatRow(
         CompactPrimaryButton(
             label = stringResource(R.string.action_use),
             onClick = onUse,
-            height = 32.dp,
+            height = 40.dp,
             shape = CircleShape,
-            horizontalPadding = 14.dp
+            horizontalPadding = 16.dp
         )
     }
 }

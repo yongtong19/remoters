@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -94,9 +95,10 @@ internal fun AdvancedOptionsCard(
     Column(modifier = modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
+                .heightIn(min = 40.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .clickable { expanded = !expanded }
-                .padding(vertical = 8.dp),
+                .padding(horizontal = 2.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {

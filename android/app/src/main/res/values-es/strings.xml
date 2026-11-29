@@ -246,4 +246,43 @@
     <string name="totp_scan_qr_hint">Escanea este código QR con tu app de autenticación o introduce la clave manualmente.</string>
     <string name="badge_iroh_p2p">iroh P2P</string>
     <string name="badge_iroh_relay">iroh Relé</string>
+
+    <!-- UI Polish, Confirmations, Controls & Localized Errors -->
+    <string name="action_cancel">Cancelar</string>
+    <string name="action_reconnect">Reconectar</string>
+    <string name="cd_show_password">Mostrar contraseña</string>
+    <string name="cd_hide_password">Ocultar contraseña</string>
+    <string name="cd_backspace">Retroceso</string>
+    <string name="cd_enter">Intro</string>
+    <string name="stat_stutters_short">cortes</string>
+    <string name="confirm_remove_device_title">¿Eliminar dispositivo?</string>
+    <string name="confirm_remove_device_message">¿Eliminar %1$s de tu cuenta? Podrás volver a registrarlo desde el host más tarde.</string>
+    <string name="confirm_sign_out_title">¿Cerrar sesión?</string>
+    <string name="confirm_sign_out_message">¿Cerrar sesión de tu cuenta en este dispositivo?</string>
+    <string name="confirm_revoke_share_title">¿Revocar acceso?</string>
+    <string name="confirm_revoke_share_message">¿Revocar el acceso para @%1$s?</string>
+    <string name="confirm_revoke_guest_title">¿Revocar enlace de invitado?</string>
+    <string name="confirm_revoke_guest_message">¿Revocar este enlace de invitado? Nadie podrá conectarse con él.</string>
+    <string name="confirm_revoke_session_title">¿Revocar sesión?</string>
+    <string name="confirm_revoke_session_message">¿Cerrar la sesión de %1$s de inmediato?</string>
+    <string name="confirm_revoke_invite_title">¿Revocar invitación?</string>
+    <string name="confirm_revoke_invite_message">¿Revocar el código de invitación %1$s?</string>
+    <string name="err_load_shares">No se pudieron cargar los accesos compartidos.</string>
+    <string name="err_load_guest_links">No se pudieron cargar los enlaces de invitado.</string>
+    <string name="err_command_failed">El comando falló.</string>
+    <string name="err_wol_failed">Error al enviar Wake-on-LAN.</string>
+    <string name="err_share_device">No se pudo compartir el dispositivo.</string>
+    <string name="err_revoke_share">No se pudo revocar el acceso.</string>
+    <string name="err_create_guest_link">No se pudo crear el enlace de invitado.</string>
+    <string name="err_revoke_failed">Error al revocar.</string>
+    <string name="err_save_device">No se pudo guardar el dispositivo.</string>
+    <string name="err_setup_2fa">No se pudo iniciar la configuración 2FA.</string>
+    <string name="err_enable_2fa">No se pudo activar 2FA.</string>
+    <string name="err_disable_2fa">No se pudo desactivar 2FA.</string>
+    <string name="err_update_password">No se pudo actualizar la contraseña.</string>
+    <string name="err_load_sessions">No se pudieron cargar las sesiones.</string>
+    <string name="err_revoke_session">No se pudo revocar la sesión.</string>
+    <string name="err_load_audit_logs">No se pudo cargar el registro de auditoría.</string>
+    <string name="err_load_invites">No se pudieron cargar las invitaciones.</string>
+    <string name="err_create_invite">No se pudo crear la invitación.</string>
 </resources>

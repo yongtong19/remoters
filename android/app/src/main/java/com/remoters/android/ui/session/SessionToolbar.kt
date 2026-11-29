@@ -8,13 +8,16 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +43,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remoters.android.R
@@ -110,97 +114,102 @@ internal fun SessionFloatingChrome(
             .padding(12.dp),
         horizontalAlignment = Alignment.End
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .alpha(pillAlpha),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (pillExpanded) {
-                Surface(
-                    shape = CircleShape,
-                    color = RemotersColors.SessionGlass,
-                    border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
-                    shadowElevation = 6.dp,
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .padding(end = 8.dp)
-                ) {
-                    Row(
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val compactQuickPills = pillExpanded && maxWidth < 720.dp
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .alpha(pillAlpha),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (pillExpanded) {
+                    Surface(
+                        shape = CircleShape,
+                        color = RemotersColors.SessionGlass,
+                        border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
+                        shadowElevation = 6.dp,
                         modifier = Modifier
-                            .horizontalScroll(rememberScrollState())
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                            .weight(1f, fill = false)
+                            .padding(end = 8.dp)
                     ) {
-                        AddHomeTabButton(
-                            onClick = {
-                                interactionEpoch++
-                                onGoHome()
-                            },
-                            darkGlass = true
-                        )
-                        sessions.forEach { session ->
-                            SessionTabPill(
-                                session = session,
-                                selected = session.id == activeSessionId,
+                        Row(
+                            modifier = Modifier
+                                .horizontalScroll(rememberScrollState())
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AddHomeTabButton(
                                 onClick = {
                                     interactionEpoch++
-                                    onSelectSession(session.id)
-                                },
-                                onClose = {
-                                    interactionEpoch++
-                                    onCloseSession(session.id)
+                                    onGoHome()
                                 },
                                 darkGlass = true
                             )
-                        }
-                    }
-                }
-            } else {
-                Spacer(Modifier.weight(1f))
-            }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (!viewOnly) {
-                    PcKeyboardQuickPill(
-                        active = pcKeyboardVisible,
-                        onToggle = {
-                            interactionEpoch++
-                            onTogglePcKeyboard()
-                        }
-                    )
-
-                    InputModeQuickPill(
-                        inputMode = inputMode,
-                        onToggle = {
-                            interactionEpoch++
-                            val next = if (inputMode == InputMode.MOUSE) {
-                                InputMode.TOUCH
-                            } else {
-                                InputMode.MOUSE
+                            sessions.forEach { session ->
+                                SessionTabPill(
+                                    session = session,
+                                    selected = session.id == activeSessionId,
+                                    onClick = {
+                                        interactionEpoch++
+                                        onSelectSession(session.id)
+                                    },
+                                    onClose = {
+                                        interactionEpoch++
+                                        onCloseSession(session.id)
+                                    },
+                                    darkGlass = true
+                                )
                             }
-                            onSelectInputMode(next)
+                        }
+                    }
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (!viewOnly) {
+                        PcKeyboardQuickPill(
+                            active = pcKeyboardVisible,
+                            compact = compactQuickPills,
+                            onToggle = {
+                                interactionEpoch++
+                                onTogglePcKeyboard()
+                            }
+                        )
+
+                        InputModeQuickPill(
+                            inputMode = inputMode,
+                            compact = compactQuickPills,
+                            onToggle = {
+                                interactionEpoch++
+                                val next = if (inputMode == InputMode.MOUSE) {
+                                    InputMode.TOUCH
+                                } else {
+                                    InputMode.MOUSE
+                                }
+                                onSelectInputMode(next)
+                            }
+                        )
+                    }
+
+                    SessionStatusPill(
+                        connectionState = connectionState,
+                        viewOnly = viewOnly,
+                        statsFps = activeSnapshot.stats.fps,
+                        statsE2eMs = activeSnapshot.effectiveE2eMs,
+                        gamepadCount = gamepadCount,
+                        sessionCount = sessions.size,
+                        onClick = {
+                            interactionEpoch++
+                            onToggleExpanded()
                         }
                     )
                 }
-
-                SessionStatusPill(
-                    connectionState = connectionState,
-                    viewOnly = viewOnly,
-                    statsFps = activeSnapshot.stats.fps,
-                    statsE2eMs = activeSnapshot.effectiveE2eMs,
-                    gamepadCount = gamepadCount,
-                    sessionCount = sessions.size,
-                    onClick = {
-                        interactionEpoch++
-                        onToggleExpanded()
-                    }
-                )
             }
         }
 
@@ -242,6 +251,7 @@ internal fun SessionFloatingChrome(
 @Composable
 private fun PcKeyboardQuickPill(
     active: Boolean,
+    compact: Boolean = false,
     onToggle: () -> Unit
 ) {
     Surface(
@@ -253,26 +263,32 @@ private fun PcKeyboardQuickPill(
         ),
         shadowElevation = 6.dp,
         modifier = Modifier
+            .heightIn(min = 38.dp)
+            .widthIn(min = 38.dp)
             .clip(CircleShape)
             .clickable(onClick = onToggle)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = if (compact) 11.dp else 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Icon(
                 imageVector = Icons.Rounded.Keyboard,
                 contentDescription = stringResource(R.string.cd_pc_keyboard),
                 tint = if (active) Color.White else RemotersColors.SessionGlassInk,
-                modifier = Modifier.size(13.dp)
+                modifier = Modifier.size(16.dp)
             )
-            Text(
-                text = stringResource(R.string.pc_keyboard_toggle),
-                fontSize = 11.sp,
-                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (active) Color.White else RemotersColors.SessionGlassInk
-            )
+            if (!compact) {
+                Text(
+                    text = stringResource(R.string.pc_keyboard_toggle),
+                    fontSize = 11.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (active) Color.White else RemotersColors.SessionGlassInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -280,6 +296,7 @@ private fun PcKeyboardQuickPill(
 @Composable
 private fun InputModeQuickPill(
     inputMode: InputMode,
+    compact: Boolean = false,
     onToggle: () -> Unit
 ) {
     val isMouse = inputMode == InputMode.MOUSE
@@ -292,28 +309,34 @@ private fun InputModeQuickPill(
         ),
         shadowElevation = 6.dp,
         modifier = Modifier
+            .heightIn(min = 38.dp)
+            .widthIn(min = 38.dp)
             .clip(CircleShape)
             .clickable(onClick = onToggle)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = if (compact) 11.dp else 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Icon(
                 imageVector = if (isMouse) Icons.Rounded.Mouse else Icons.Rounded.TouchApp,
                 contentDescription = stringResource(R.string.cd_switch_input_mode),
                 tint = if (isMouse) Color.White else RemotersColors.SessionGlassInk,
-                modifier = Modifier.size(13.dp)
+                modifier = Modifier.size(16.dp)
             )
-            Text(
-                text = stringResource(
-                    if (isMouse) R.string.input_mode_mouse else R.string.input_mode_touch
-                ),
-                fontSize = 11.sp,
-                fontWeight = if (isMouse) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (isMouse) Color.White else RemotersColors.SessionGlassInk
-            )
+            if (!compact) {
+                Text(
+                    text = stringResource(
+                        if (isMouse) R.string.input_mode_mouse else R.string.input_mode_touch
+                    ),
+                    fontSize = 11.sp,
+                    fontWeight = if (isMouse) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (isMouse) Color.White else RemotersColors.SessionGlassInk,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
     }
 }
@@ -345,11 +368,12 @@ private fun SessionStatusPill(
         border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
         shadowElevation = 6.dp,
         modifier = Modifier
+            .heightIn(min = 38.dp)
             .clip(CircleShape)
             .clickable(onClick = onClick)
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 11.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
@@ -371,7 +395,9 @@ private fun SessionStatusPill(
                 },
                 fontSize = 11.sp,
                 fontWeight = FontWeight.Medium,
-                color = RemotersColors.SessionGlassInk
+                color = RemotersColors.SessionGlassInk,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             if (sessionCount > 1) {
                 Surface(

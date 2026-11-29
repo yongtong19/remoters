@@ -3,20 +3,27 @@ package com.remoters.android.ui
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -41,6 +48,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.stringResource
@@ -70,6 +78,7 @@ private enum class HomeTab {
 }
 
 private val TopNavTabs = listOf(HomeTab.Devices, HomeTab.Connect)
+private val LandscapeNavTabs = listOf(HomeTab.Devices, HomeTab.Connect, HomeTab.Account)
 
 @Composable
 private fun HomeTab.labelText(): String = when (this) {
@@ -85,6 +94,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
         NativeBridge.initAndroidContext(applicationContext)
         AppLocaleManager.resolveLocale(this)
         val deepLinkAddress = intent?.data?.getQueryParameter("address").orEmpty()
@@ -134,6 +144,7 @@ private fun SyncSystemBarsWithPalette() {
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RemotersMainScreen(
     currentLocale: AppLocale,
@@ -144,6 +155,8 @@ private fun RemotersMainScreen(
 ) {
     val colors = LocalRemotersColors.current
     val context = LocalContext.current
+    val isLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val imeVisible = WindowInsets.isImeVisible
     val prefs = remember { AccountPreferences(context) }
     val nativeDisplaySize = remember(context) { detectNativeLandscapeSize(context) }
     val supportedCodecsMask = remember { VideoDecoder.probeSupportedCodecsMask() }
@@ -152,6 +165,7 @@ private fun RemotersMainScreen(
     val liveSessions by SessionManager.sessions.collectAsState()
 
     var accountSession by remember { mutableStateOf(prefs.load()) }
+    var confirmFooterSignOut by remember { mutableStateOf(false) }
     var selectedTab by remember {
         mutableStateOf(
             if (initialAddress.isBlank() && accountSession.token.isNotBlank()) {
@@ -295,6 +309,7 @@ private fun RemotersMainScreen(
 
     Scaffold(
         containerColor = colors.canvas,
+        contentWindowInsets = WindowInsets(0, 0, 0, 0),
         topBar = {
             Column(
                 modifier = Modifier
@@ -306,6 +321,9 @@ private fun RemotersMainScreen(
                     sessions = liveSessions,
                     currentLocale = currentLocale,
                     onSelectLocale = onSelectLocale,
+                    isLandscape = isLandscape,
+                    selectedTab = selectedTab,
+                    onSelectTab = { selectedTab = it },
                     onGoHome = {
                         if (selectedTab == HomeTab.Account) {
                             selectedTab = HomeTab.Devices
@@ -324,20 +342,24 @@ private fun RemotersMainScreen(
                     }
                 )
                 HorizontalDivider(thickness = 1.dp, color = colors.border)
-                MinimalNavigationBar(
-                    selectedTab = selectedTab,
-                    onSelectTab = { selectedTab = it }
-                )
-                HorizontalDivider(thickness = 1.dp, color = colors.border)
+                if (!isLandscape) {
+                    MinimalNavigationBar(
+                        selectedTab = selectedTab,
+                        onSelectTab = { selectedTab = it }
+                    )
+                    HorizontalDivider(thickness = 1.dp, color = colors.border)
+                }
             }
         },
         bottomBar = {
-            AccountFooterBar(
-                session = accountSession,
-                selected = selectedTab == HomeTab.Account,
-                onClick = { selectedTab = HomeTab.Account },
-                onSignOut = { signOut() }
-            )
+            if (!isLandscape && !imeVisible) {
+                AccountFooterBar(
+                    session = accountSession,
+                    selected = selectedTab == HomeTab.Account,
+                    onClick = { selectedTab = HomeTab.Account },
+                    onSignOut = { confirmFooterSignOut = true }
+                )
+            }
         }
     ) { padding ->
         Box(
@@ -345,6 +367,9 @@ private fun RemotersMainScreen(
                 .fillMaxSize()
                 .background(colors.canvas)
                 .padding(padding)
+                .then(
+                    if (isLandscape) Modifier.navigationBarsPadding() else Modifier
+                )
         ) {
             when (selectedTab) {
                 HomeTab.Connect -> ConnectTab(
@@ -384,6 +409,7 @@ private fun RemotersMainScreen(
                     loading = devicesLoading,
                     error = devicesError,
                     nearbyHosts = nearbyHosts,
+                    nearbyLoading = nearbyLoading,
                     nativeDisplaySize = nativeDisplaySize,
                     resolutionChoice = resolutionChoice,
                     onResolutionChange = { choice ->
@@ -404,11 +430,12 @@ private fun RemotersMainScreen(
                         refreshDevices()
                         scanNearby()
                     },
+                    onScanNearby = { scanNearby() },
                     onGoAccount = { selectedTab = HomeTab.Account },
                     onConnectDevice = { device ->
                         val hostAddr = device.hostAddress.orEmpty()
                         val code = device.pairingCode.orEmpty()
-                        if ((hostAddr.isNotBlank() || device.relayAvailable) && code.isNotBlank()) {
+                        if ((hostAddr.isNotBlank() || device.relayAvailable || device.hasIroh) && code.isNotBlank()) {
                             if (hostAddr.isNotBlank()) {
                                 address = hostAddr
                             }
@@ -477,6 +504,19 @@ private fun RemotersMainScreen(
             }
         }
     }
+
+    if (confirmFooterSignOut) {
+        ConfirmActionDialog(
+            title = stringResource(R.string.confirm_sign_out_title),
+            message = stringResource(R.string.confirm_sign_out_message),
+            confirmLabel = stringResource(R.string.action_sign_out),
+            onConfirm = {
+                confirmFooterSignOut = false
+                signOut()
+            },
+            onDismiss = { confirmFooterSignOut = false }
+        )
+    }
 }
 
 @Composable
@@ -484,6 +524,9 @@ private fun MinimalTopBar(
     sessions: List<ManagedSession>,
     currentLocale: AppLocale,
     onSelectLocale: (AppLocale) -> Unit,
+    isLandscape: Boolean,
+    selectedTab: HomeTab,
+    onSelectTab: (HomeTab) -> Unit,
     onGoHome: () -> Unit,
     onAddConnection: () -> Unit,
     onSelectSession: (ManagedSession) -> Unit,
@@ -493,24 +536,59 @@ private fun MinimalTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(46.dp)
+            .displayCutoutPadding()
+            .height(48.dp)
             .background(colors.sidebar)
             .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        Text(
-            text = stringResource(R.string.app_name),
-            fontSize = 15.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = (-0.2).sp,
-            color = colors.ink,
-            maxLines = 1,
+        Box(
+            contentAlignment = Alignment.CenterStart,
             modifier = Modifier
+                .heightIn(min = 40.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .clickable(onClick = onGoHome)
-                .padding(vertical = 2.dp)
-        )
+                .padding(horizontal = 2.dp)
+        ) {
+            Text(
+                text = stringResource(R.string.app_name),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = (-0.2).sp,
+                color = colors.ink,
+                maxLines = 1
+            )
+        }
+
+        if (isLandscape) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LandscapeNavTabs.forEach { tab ->
+                    val selected = selectedTab == tab
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(if (selected) colors.surfaceHover else Color.Transparent)
+                            .clickable { onSelectTab(tab) }
+                            .padding(horizontal = 10.dp)
+                    ) {
+                        Text(
+                            text = tab.labelText(),
+                            fontSize = 12.sp,
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            color = if (selected) colors.ink else colors.muted,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+        }
 
         Row(
             modifier = Modifier
@@ -548,6 +626,7 @@ private fun MinimalNavigationBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .displayCutoutPadding()
             .background(colors.canvas)
             .padding(horizontal = 20.dp),
         horizontalArrangement = Arrangement.spacedBy(22.dp),
@@ -558,9 +637,10 @@ private fun MinimalNavigationBar(
             Column(
                 modifier = Modifier
                     .width(IntrinsicSize.Max)
-                    .clickable { onSelectTab(tab) }
-                    .padding(top = 11.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+                    .heightIn(min = 44.dp)
+                    .clickable { onSelectTab(tab) },
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Bottom
             ) {
                 Text(
                     text = tab.labelText(),
@@ -569,7 +649,7 @@ private fun MinimalNavigationBar(
                     color = if (selected) colors.ink else colors.muted,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(bottom = 9.dp)
+                    modifier = Modifier.padding(top = 12.dp, bottom = 10.dp)
                 )
                 Box(
                     modifier = Modifier
@@ -602,15 +682,20 @@ private fun AccountFooterBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .displayCutoutPadding()
                 .background(if (selected) colors.surfaceHover else colors.sidebar)
-                .clickable(onClick = onClick)
-                .padding(horizontal = 20.dp, vertical = 12.dp),
+                .padding(horizontal = 12.dp, vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             if (signedIn) {
                 Row(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onClick)
+                        .padding(horizontal = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
@@ -625,29 +710,48 @@ private fun AccountFooterBar(
                     )
                 }
 
-                Text(
-                    text = stringResource(R.string.action_sign_out),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.muted,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onSignOut)
-                        .padding(horizontal = 6.dp, vertical = 2.dp)
-                )
+                if (!selected) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .heightIn(min = 44.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onSignOut)
+                            .padding(horizontal = 12.dp)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_sign_out),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = colors.muted,
+                            maxLines = 1
+                        )
+                    }
+                }
             } else {
-                Text(
-                    text = stringResource(R.string.tab_account),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = colors.muted
-                )
-                Text(
-                    text = stringResource(R.string.action_sign_in),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    color = colors.ink
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 44.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onClick)
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = stringResource(R.string.tab_account),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                        color = colors.muted
+                    )
+                    Text(
+                        text = stringResource(R.string.action_sign_in),
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = colors.ink
+                    )
+                }
             }
         }
     }

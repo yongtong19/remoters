@@ -3,8 +3,10 @@ package com.remoters.android.ui
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -14,6 +16,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.remoters.android.R
@@ -47,8 +51,10 @@ internal fun ConnectTab(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.canvas)
+            .displayCutoutPadding()
+            .imePadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 24.dp),
+            .padding(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
         Text(
@@ -64,7 +70,9 @@ internal fun ConnectTab(
             onValueChange = onAddressChange,
             label = stringResource(R.string.field_host_address),
             placeholder = stringResource(R.string.field_host_address_placeholder),
-            monospace = true
+            monospace = true,
+            keyboardType = KeyboardType.Uri,
+            imeAction = ImeAction.Next
         )
 
         RemotersField(
@@ -73,7 +81,10 @@ internal fun ConnectTab(
             label = stringResource(R.string.field_pairing_code),
             placeholder = stringResource(R.string.field_pairing_code_placeholder),
             monospace = true,
-            showPasteButton = true
+            showPasteButton = true,
+            keyboardType = KeyboardType.Ascii,
+            imeAction = ImeAction.Done,
+            onImeAction = onConnect
         )
 
         if (error != null) {
@@ -99,7 +110,7 @@ internal fun ConnectTab(
         CompactPrimaryButton(
             label = stringResource(R.string.action_connect),
             onClick = onConnect,
-            height = 44.dp,
+            height = 46.dp,
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth()
         )

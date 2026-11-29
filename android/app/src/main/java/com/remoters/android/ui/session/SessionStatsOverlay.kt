@@ -35,10 +35,11 @@ import kotlin.math.roundToInt
 
 @Composable
 internal fun ConnectingOverlayCard(
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onCancel: (() -> Unit)? = null
 ) {
     Surface(
-        modifier = modifier,
+        modifier = modifier.padding(16.dp),
         shape = RoundedCornerShape(8.dp),
         color = RemotersColors.SessionGlass,
         border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
@@ -47,12 +48,12 @@ internal fun ConnectingOverlayCard(
         Row(
             modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             CircularProgressIndicator(
                 color = RemotersColors.Accent,
                 strokeWidth = 2.dp,
-                modifier = Modifier.size(15.dp)
+                modifier = Modifier.size(16.dp)
             )
             Text(
                 text = stringResource(R.string.session_connecting),
@@ -60,6 +61,30 @@ internal fun ConnectingOverlayCard(
                 fontWeight = FontWeight.Medium,
                 color = RemotersColors.SessionGlassInk
             )
+            if (onCancel != null) {
+                Surface(
+                    shape = RoundedCornerShape(6.dp),
+                    color = RemotersColors.SessionGlassSurface,
+                    border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
+                    shadowElevation = 0.dp,
+                    modifier = Modifier
+                        .height(38.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onCancel)
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = stringResource(R.string.action_cancel),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = RemotersColors.SessionGlassInk
+                        )
+                    }
+                }
+            }
         }
     }
 }
@@ -68,11 +93,12 @@ internal fun ConnectingOverlayCard(
 internal fun SessionEndedCard(
     errorMessage: String,
     onClose: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onReconnect: (() -> Unit)? = null
 ) {
     Surface(
         modifier = modifier
-            .widthIn(max = 340.dp)
+            .widthIn(max = 360.dp)
             .padding(16.dp),
         shape = RoundedCornerShape(8.dp),
         color = RemotersColors.SessionGlassPanel,
@@ -95,14 +121,16 @@ internal fun SessionEndedCard(
             Spacer(Modifier.height(14.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                verticalAlignment = Alignment.CenterVertically
             ) {
                 Surface(
                     shape = RoundedCornerShape(6.dp),
-                    color = RemotersColors.Accent,
+                    color = RemotersColors.SessionGlassSurface,
+                    border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
                     shadowElevation = 0.dp,
                     modifier = Modifier
-                        .height(32.dp)
+                        .height(40.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .clickable(onClick = onClose)
                 ) {
@@ -113,9 +141,32 @@ internal fun SessionEndedCard(
                         Text(
                             text = stringResource(R.string.action_close),
                             fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            color = Color.White
+                            fontWeight = FontWeight.Medium,
+                            color = RemotersColors.SessionGlassInk
                         )
+                    }
+                }
+                if (onReconnect != null) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = RemotersColors.Accent,
+                        shadowElevation = 0.dp,
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(onClick = onReconnect)
+                    ) {
+                        Box(
+                            modifier = Modifier.padding(horizontal = 16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = stringResource(R.string.action_reconnect),
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.White
+                            )
+                        }
                     }
                 }
             }
@@ -151,7 +202,7 @@ internal fun SessionTelemetryRows(
     )
     TelemetryRow(
         stringResource(R.string.stat_present),
-        formatPresentPacing(videoTelemetry)
+        formatPresentPacing(videoTelemetry, stringResource(R.string.stat_stutters_short))
     )
     TelemetryRow(
         stringResource(R.string.stat_rtt_loss),
@@ -261,7 +312,10 @@ internal fun formatTransportTelemetry(
     }
 }
 
-internal fun formatPresentPacing(telemetry: VideoDecoder.VideoTelemetrySnapshot): String {
+internal fun formatPresentPacing(
+    telemetry: VideoDecoder.VideoTelemetrySnapshot,
+    stuttersLabel: String = "stut"
+): String {
     val hasInterval = telemetry.presentIntervalP95Ms.isFinite() && telemetry.presentIntervalP95Ms > 0.0
     val target = telemetry.jitterBufferTargetFrames.coerceAtLeast(1)
     val depth = telemetry.presentQueueDepth.coerceAtLeast(0)
@@ -269,7 +323,7 @@ internal fun formatPresentPacing(telemetry: VideoDecoder.VideoTelemetrySnapshot)
         return "— · PQ 0/$target"
     }
     val presText = if (hasInterval) "${formatMsCompact(telemetry.presentIntervalP95Ms)} ms" else "—"
-    return "$presText · ${telemetry.presentStutters} stut · PQ $depth/$target"
+    return "$presText · ${telemetry.presentStutters} $stuttersLabel · PQ $depth/$target"
 }
 
 internal fun formatMbps(bps: Double): String {

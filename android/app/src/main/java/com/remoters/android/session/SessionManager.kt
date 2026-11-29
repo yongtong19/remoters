@@ -471,6 +471,29 @@ class SessionCoordinator(
         height: Int,
         maxFps: Int
     ): Boolean {
+        return restartSessionLocked(sessionId, width, height, maxFps, forceReconnect = false)
+    }
+
+    fun reconnectSession(sessionId: String): Boolean {
+        val session = synchronized(lock) {
+            _sessions.value.firstOrNull { it.id == sessionId }
+        } ?: return false
+        return restartSessionLocked(
+            sessionId = sessionId,
+            width = session.requestedWidth,
+            height = session.requestedHeight,
+            maxFps = session.requestedMaxFps,
+            forceReconnect = true
+        )
+    }
+
+    private fun restartSessionLocked(
+        sessionId: String,
+        width: Int,
+        height: Int,
+        maxFps: Int,
+        forceReconnect: Boolean
+    ): Boolean {
         val target: ManagedSession
         val oldHandle: Long
         val newGeneration: Int
@@ -479,7 +502,8 @@ class SessionCoordinator(
         synchronized(lock) {
             val session = _sessions.value.firstOrNull { it.id == sessionId } ?: return false
             if (session.closedLocally.get()) return false
-            if (session.requestedWidth == width &&
+            if (!forceReconnect &&
+                session.requestedWidth == width &&
                 session.requestedHeight == height &&
                 session.requestedMaxFps == maxFps &&
                 session.connectionState != SessionConnectionState.CLOSED
@@ -967,6 +991,9 @@ object SessionManager {
 
     fun reconfigureStream(sessionId: String, width: Int, height: Int, maxFps: Int): Boolean =
         coordinator.reconfigureStream(sessionId, width, height, maxFps)
+
+    fun reconnectSession(sessionId: String): Boolean =
+        coordinator.reconnectSession(sessionId)
 
     fun releaseActiveInputs() = coordinator.releaseActiveInputs()
 

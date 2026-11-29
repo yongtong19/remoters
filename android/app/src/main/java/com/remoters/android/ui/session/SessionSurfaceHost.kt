@@ -14,6 +14,7 @@ import android.view.inputmethod.InputConnection
 import android.widget.FrameLayout
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -193,6 +194,8 @@ internal fun SessionScreen(
     onToggleDragLock: () -> Unit,
     onToggleMouseBarMinimized: () -> Unit,
     onDisconnect: () -> Unit,
+    onReconnect: () -> Unit,
+    onCancelConnecting: () -> Unit,
     createVideoHost: (Context) -> FrameLayout
 ) {
     val isConnecting = activeSnapshot.connectionState == SessionConnectionState.CONNECTING
@@ -222,67 +225,78 @@ internal fun SessionScreen(
             )
         }
 
-        if (isConnecting && closedError == null) {
-            ConnectingOverlayCard(modifier = Modifier.align(Alignment.Center))
-        }
+        // Keep all interactive overlays clear of landscape display cutouts and curved screen corners
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .displayCutoutPadding()
+        ) {
+            if (isConnecting && closedError == null) {
+                ConnectingOverlayCard(
+                    modifier = Modifier.align(Alignment.Center),
+                    onCancel = onCancelConnecting
+                )
+            }
 
-        if (closedError != null) {
-            SessionEndedCard(
-                errorMessage = closedError,
-                onClose = onDisconnect,
-                modifier = Modifier.align(Alignment.Center)
+            if (closedError != null) {
+                SessionEndedCard(
+                    errorMessage = closedError,
+                    onClose = onDisconnect,
+                    onReconnect = onReconnect,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
+
+            if (inputMode == InputMode.MOUSE && activeSnapshot.canControl && closedError == null && !pcKeyboardVisible) {
+                MouseActionBar(
+                    dragLocked = dragLocked,
+                    minimized = mouseBarMinimized,
+                    onLeftClick = onMouseLeftClick,
+                    onMiddleClick = onMouseMiddleClick,
+                    onRightClick = onMouseRightClick,
+                    onToggleDragLock = onToggleDragLock,
+                    onToggleMinimized = onToggleMouseBarMinimized,
+                    modifier = Modifier.align(Alignment.BottomStart)
+                )
+            }
+
+            if (pcKeyboardVisible && activeSnapshot.canControl && closedError == null) {
+                PcKeyboardOverlay(
+                    modifierStates = modifierStates,
+                    onTapModifier = onTapModifier,
+                    onSendKey = onSendPcKey,
+                    onSendShortcut = onSendPcShortcut,
+                    onOpenSoftKeyboard = onToggleKeyboard,
+                    onClose = onTogglePcKeyboard,
+                    modifier = Modifier.align(Alignment.BottomCenter)
+                )
+            }
+
+            SessionFloatingChrome(
+                sessions = sessions,
+                activeSessionId = activeSessionId,
+                activeSnapshot = activeSnapshot,
+                nativeDisplaySize = nativeDisplaySize,
+                selectedResolution = selectedResolution,
+                pillExpanded = pillExpanded,
+                pcKeyboardVisible = pcKeyboardVisible,
+                gamepadCount = gamepadCount,
+                inputMode = inputMode,
+                onToggleExpanded = onToggleExpanded,
+                onTogglePcKeyboard = onTogglePcKeyboard,
+                onSelectSession = onSelectSession,
+                onCloseSession = onCloseSession,
+                onGoHome = onGoHome,
+                onToggleMute = onToggleMute,
+                onToggleKeyboard = onToggleKeyboard,
+                onSelectInputMode = onSelectInputMode,
+                onSelectResolution = onSelectResolution,
+                onSelectMaxFps = onSelectMaxFps,
+                onSelectBitrate = onSelectBitrate,
+                onSelectFramePacing = onSelectFramePacing,
+                onDisconnect = onDisconnect,
+                modifier = Modifier.align(Alignment.TopEnd)
             )
         }
-
-        if (inputMode == InputMode.MOUSE && activeSnapshot.canControl && closedError == null && !pcKeyboardVisible) {
-            MouseActionBar(
-                dragLocked = dragLocked,
-                minimized = mouseBarMinimized,
-                onLeftClick = onMouseLeftClick,
-                onMiddleClick = onMouseMiddleClick,
-                onRightClick = onMouseRightClick,
-                onToggleDragLock = onToggleDragLock,
-                onToggleMinimized = onToggleMouseBarMinimized,
-                modifier = Modifier.align(Alignment.BottomStart)
-            )
-        }
-
-        if (pcKeyboardVisible && activeSnapshot.canControl && closedError == null) {
-            PcKeyboardOverlay(
-                modifierStates = modifierStates,
-                onTapModifier = onTapModifier,
-                onSendKey = onSendPcKey,
-                onSendShortcut = onSendPcShortcut,
-                onOpenSoftKeyboard = onToggleKeyboard,
-                onClose = onTogglePcKeyboard,
-                modifier = Modifier.align(Alignment.BottomCenter)
-            )
-        }
-
-        SessionFloatingChrome(
-            sessions = sessions,
-            activeSessionId = activeSessionId,
-            activeSnapshot = activeSnapshot,
-            nativeDisplaySize = nativeDisplaySize,
-            selectedResolution = selectedResolution,
-            pillExpanded = pillExpanded,
-            pcKeyboardVisible = pcKeyboardVisible,
-            gamepadCount = gamepadCount,
-            inputMode = inputMode,
-            onToggleExpanded = onToggleExpanded,
-            onTogglePcKeyboard = onTogglePcKeyboard,
-            onSelectSession = onSelectSession,
-            onCloseSession = onCloseSession,
-            onGoHome = onGoHome,
-            onToggleMute = onToggleMute,
-            onToggleKeyboard = onToggleKeyboard,
-            onSelectInputMode = onSelectInputMode,
-            onSelectResolution = onSelectResolution,
-            onSelectMaxFps = onSelectMaxFps,
-            onSelectBitrate = onSelectBitrate,
-            onSelectFramePacing = onSelectFramePacing,
-            onDisconnect = onDisconnect,
-            modifier = Modifier.align(Alignment.TopEnd)
-        )
     }
 }

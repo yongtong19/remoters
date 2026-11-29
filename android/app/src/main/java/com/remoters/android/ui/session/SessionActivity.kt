@@ -1,5 +1,6 @@
 package com.remoters.android.ui.session
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
 import android.os.Build
@@ -19,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -195,12 +197,25 @@ class SessionActivity : ComponentActivity() {
                             cursorY = cursorY,
                             dragLocked = dragLocked,
                             mouseBarMinimized = mouseBarMinimized,
-                            onToggleExpanded = { pillExpanded = !pillExpanded },
-                            onTogglePcKeyboard = {
-                                if (pcKeyboardVisible) {
-                                    stickyModifierController.releaseAll()
+                            onToggleExpanded = {
+                                val nextExpanded = !pillExpanded
+                                pillExpanded = nextExpanded
+                                if (nextExpanded) {
+                                    if (pcKeyboardVisible) {
+                                        stickyModifierController.releaseAll()
+                                        pcKeyboardVisible = false
+                                    }
+                                    hideSoftKeyboard()
                                 }
-                                pcKeyboardVisible = !pcKeyboardVisible
+                            },
+                            onTogglePcKeyboard = {
+                                val nextVisible = !pcKeyboardVisible
+                                if (!nextVisible) {
+                                    stickyModifierController.releaseAll()
+                                } else {
+                                    pillExpanded = false
+                                }
+                                pcKeyboardVisible = nextVisible
                             },
                             onTapModifier = { modifier ->
                                 if (snapshot.canControl) {
@@ -280,6 +295,12 @@ class SessionActivity : ComponentActivity() {
                                 mouseBarMinimized = !mouseBarMinimized
                             },
                             onDisconnect = {
+                                closeSessionOrFinish(activeSession.id)
+                            },
+                            onReconnect = {
+                                SessionManager.reconnectSession(activeSession.id)
+                            },
+                            onCancelConnecting = {
                                 closeSessionOrFinish(activeSession.id)
                             },
                             createVideoHost = { ctx -> createVideoContainer(ctx) }
@@ -440,14 +461,30 @@ class SessionActivity : ComponentActivity() {
         )
     }
 
+    private fun hideSoftKeyboard() {
+        val proxy = videoHost?.keyboardProxy ?: return
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(proxy.windowToken, 0)
+        proxy.clearFocus()
+    }
+
     private fun toggleSoftKeyboard() {
         val proxy = videoHost?.keyboardProxy ?: return
-        proxy.requestFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.showSoftInput(proxy, InputMethodManager.SHOW_IMPLICIT)
+        val imeVisible = ViewCompat.getRootWindowInsets(window.decorView)
+            ?.isVisible(WindowInsetsCompat.Type.ime()) == true
+        if (imeVisible) {
+            imm.hideSoftInputFromWindow(proxy.windowToken, 0)
+            proxy.clearFocus()
+        } else {
+            pillExpanded = false
+            proxy.requestFocus()
+            imm.showSoftInput(proxy, InputMethodManager.SHOW_IMPLICIT)
+        }
     }
 
     @Suppress("DEPRECATION")
+    @SuppressLint("RestrictedApi")
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (gamepadHandler.handleKeyEvent(event)) {
             return true
@@ -471,7 +508,10 @@ class SessionActivity : ComponentActivity() {
             } else if (pcKeyboardVisible) {
                 stickyModifierController.releaseAll()
                 pcKeyboardVisible = false
-            } else if (active != null && active.connectionState == SessionConnectionState.CLOSED) {
+            } else if (active != null &&
+                (active.connectionState == SessionConnectionState.CLOSED ||
+                    active.connectionState == SessionConnectionState.CONNECTING)
+            ) {
                 closeSessionOrFinish(active.id)
             } else {
                 goHomeKeepingSessionsAlive()

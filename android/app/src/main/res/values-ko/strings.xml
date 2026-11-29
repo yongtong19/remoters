@@ -246,4 +246,43 @@
     <string name="totp_scan_qr_hint">인증 앱으로 이 QR 코드를 스캔하거나 비밀 키를 직접 입력하세요.</string>
     <string name="badge_iroh_p2p">iroh P2P</string>
     <string name="badge_iroh_relay">iroh 릴레이</string>
+
+    <!-- UI Polish, Confirmations, Controls & Localized Errors -->
+    <string name="action_cancel">취소</string>
+    <string name="action_reconnect">다시 연결</string>
+    <string name="cd_show_password">비밀번호 표시</string>
+    <string name="cd_hide_password">비밀번호 숨기기</string>
+    <string name="cd_backspace">백스페이스</string>
+    <string name="cd_enter">엔터</string>
+    <string name="stat_stutters_short">끊김</string>
+    <string name="confirm_remove_device_title">기기를 제거할까요?</string>
+    <string name="confirm_remove_device_message">계정에서 %1$s 기기를 제거할까요? 나중에 호스트에서 다시 등록할 수 있습니다.</string>
+    <string name="confirm_sign_out_title">로그아웃할까요?</string>
+    <string name="confirm_sign_out_message">이 기기에서 계정 로그아웃할까요?</string>
+    <string name="confirm_revoke_share_title">공유를 취소할까요?</string>
+    <string name="confirm_revoke_share_message">@%1$s 사용자의 접근 권한을 취소할까요?</string>
+    <string name="confirm_revoke_guest_title">게스트 링크를 폐기할까요?</string>
+    <string name="confirm_revoke_guest_message">이 게스트 링크를 폐기할까요? 이후에는 링크로 연결할 수 없습니다.</string>
+    <string name="confirm_revoke_session_title">세션을 취소할까요?</string>
+    <string name="confirm_revoke_session_message">%1$s 세션을 즉시 로그아웃할까요?</string>
+    <string name="confirm_revoke_invite_title">초대를 취소할까요?</string>
+    <string name="confirm_revoke_invite_message">초대 코드 %1$s 을(를) 취소할까요?</string>
+    <string name="err_load_shares">공유 목록을 불러오지 못했습니다.</string>
+    <string name="err_load_guest_links">게스트 링크를 불러오지 못했습니다.</string>
+    <string name="err_command_failed">명령 실행에 실패했습니다.</string>
+    <string name="err_wol_failed">Wake-on-LAN 전송에 실패했습니다.</string>
+    <string name="err_share_device">기기 공유에 실패했습니다.</string>
+    <string name="err_revoke_share">공유 취소에 실패했습니다.</string>
+    <string name="err_create_guest_link">게스트 링크 생성에 실패했습니다.</string>
+    <string name="err_revoke_failed">취소에 실패했습니다.</string>
+    <string name="err_save_device">기기 설정 저장에 실패했습니다.</string>
+    <string name="err_setup_2fa">2단계 인증 설정을 시작하지 못했습니다.</string>
+    <string name="err_enable_2fa">2단계 인증 활성화에 실패했습니다.</string>
+    <string name="err_disable_2fa">2단계 인증 비활성화에 실패했습니다.</string>
+    <string name="err_update_password">비밀번호 변경에 실패했습니다.</string>
+    <string name="err_load_sessions">세션 목록을 불러오지 못했습니다.</string>
+    <string name="err_revoke_session">세션 취소에 실패했습니다.</string>
+    <string name="err_load_audit_logs">감사 로그를 불러오지 못했습니다.</string>
+    <string name="err_load_invites">초대 목록을 불러오지 못했습니다.</string>
+    <string name="err_create_invite">초대 생성에 실패했습니다.</string>
 </resources>

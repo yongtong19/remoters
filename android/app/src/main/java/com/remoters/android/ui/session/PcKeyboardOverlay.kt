@@ -8,11 +8,14 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -39,6 +42,9 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontFamily
@@ -57,6 +63,7 @@ import com.remoters.android.ui.RemotersColors
 private val KeycapFace = Color(0xFF1C222E)
 private val KeycapBorder = Color(0xFF2F384A)
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun PcKeyboardOverlay(
     modifierStates: Map<PcModifier, StickyModifierState>,
@@ -68,6 +75,7 @@ internal fun PcKeyboardOverlay(
     modifier: Modifier = Modifier
 ) {
     var showFunctionRow by rememberSaveable { mutableStateOf(false) }
+    val imeVisible = WindowInsets.isImeVisible
 
     Surface(
         shape = RoundedCornerShape(8.dp),
@@ -77,10 +85,66 @@ internal fun PcKeyboardOverlay(
         modifier = modifier
             .imePadding()
             .navigationBarsPadding()
-            .padding(horizontal = 10.dp, vertical = 10.dp)
-            .widthIn(max = 680.dp)
+            .padding(horizontal = 10.dp, vertical = if (imeVisible) 4.dp else 8.dp)
+            .widthIn(max = 720.dp)
             .fillMaxWidth()
     ) {
+        if (imeVisible) {
+            // Compact single-row modifier & quick-key strip while system IME is open
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    PcModifier.entries.forEach { mod ->
+                        StickyModifierKeycap(
+                            label = mod.label,
+                            state = modifierStates[mod] ?: StickyModifierState.IDLE,
+                            onClick = { onTapModifier(mod) }
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .padding(horizontal = 2.dp)
+                            .width(1.dp)
+                            .height(22.dp)
+                            .background(RemotersColors.SessionGlassDivider)
+                    )
+                    PcVirtualKeys.SPECIAL_KEYS.forEach { key ->
+                        PcKeycap(
+                            label = key.label,
+                            onClick = { onSendKey(key.vkCode) },
+                            horizontalPadding = 10.dp
+                        )
+                    }
+                    PcVirtualKeys.ARROW_KEYS.forEach { arrow ->
+                        PcKeycap(
+                            label = arrow.label,
+                            onClick = { onSendKey(arrow.vkCode) },
+                            horizontalPadding = 12.dp
+                        )
+                    }
+                }
+
+                SoftKeyboardToggleButton(
+                    active = true,
+                    onClick = onOpenSoftKeyboard
+                )
+
+                PcKeyboardCloseButton(onClick = onClose)
+            }
+            return@Surface
+        }
+
         Column(
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 9.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -110,56 +174,15 @@ internal fun PcKeyboardOverlay(
                     label = stringResource(R.string.pc_kb_fn_row),
                     active = showFunctionRow,
                     onClick = { showFunctionRow = !showFunctionRow },
-                    horizontalPadding = 8.dp
+                    horizontalPadding = 10.dp
                 )
 
-                Surface(
-                    shape = RoundedCornerShape(6.dp),
-                    color = KeycapFace,
-                    border = BorderStroke(1.dp, KeycapBorder),
-                    shadowElevation = 0.dp,
-                    modifier = Modifier
-                        .height(28.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onOpenSoftKeyboard)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Keyboard,
-                            contentDescription = stringResource(R.string.cd_soft_keyboard),
-                            tint = RemotersColors.SessionGlassInk,
-                            modifier = Modifier.size(13.dp)
-                        )
-                        Text(
-                            text = stringResource(R.string.pc_kb_ime_btn),
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium,
-                            color = RemotersColors.SessionGlassInk,
-                            maxLines = 1
-                        )
-                    }
-                }
+                SoftKeyboardToggleButton(
+                    active = false,
+                    onClick = onOpenSoftKeyboard
+                )
 
-                Box(
-                    contentAlignment = Alignment.Center,
-                    modifier = Modifier
-                        .size(28.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(KeycapFace)
-                        .border(1.dp, KeycapBorder, RoundedCornerShape(6.dp))
-                        .clickable(onClick = onClose)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = stringResource(R.string.cd_collapse),
-                        tint = RemotersColors.SessionGlassMuted,
-                        modifier = Modifier.size(14.dp)
-                    )
-                }
+                PcKeyboardCloseButton(onClick = onClose)
             }
 
             // Toggleable F1-F12 row
@@ -175,7 +198,7 @@ internal fun PcKeyboardOverlay(
                         PcKeycap(
                             label = key.label,
                             onClick = { onSendKey(key.vkCode) },
-                            horizontalPadding = 9.dp
+                            horizontalPadding = 10.dp
                         )
                     }
                 }
@@ -203,7 +226,7 @@ internal fun PcKeyboardOverlay(
                     modifier = Modifier
                         .padding(horizontal = 2.dp)
                         .width(1.dp)
-                        .height(20.dp)
+                        .height(22.dp)
                         .background(RemotersColors.SessionGlassDivider)
                 )
 
@@ -211,7 +234,7 @@ internal fun PcKeyboardOverlay(
                     PcKeycap(
                         label = key.label,
                         onClick = { onSendKey(key.vkCode) },
-                        horizontalPadding = 9.dp
+                        horizontalPadding = 10.dp
                     )
                 }
             }
@@ -225,18 +248,19 @@ internal fun PcKeyboardOverlay(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .height(30.dp)
+                        .height(40.dp)
+                        .widthIn(min = 44.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(KeycapFace)
                         .border(1.dp, KeycapBorder, RoundedCornerShape(6.dp))
                         .clickable { onSendKey(PcVirtualKeys.VK_BACK) }
-                        .padding(horizontal = 10.dp)
+                        .padding(horizontal = 12.dp)
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.Backspace,
-                        contentDescription = "Backspace",
+                        contentDescription = stringResource(R.string.cd_backspace),
                         tint = RemotersColors.SessionGlassInk,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                 }
 
@@ -244,7 +268,7 @@ internal fun PcKeyboardOverlay(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .weight(1f)
-                        .height(30.dp)
+                        .height(40.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(KeycapFace)
                         .border(1.dp, KeycapBorder, RoundedCornerShape(6.dp))
@@ -253,7 +277,7 @@ internal fun PcKeyboardOverlay(
                 ) {
                     Text(
                         text = stringResource(R.string.pc_kb_space),
-                        fontSize = 11.sp,
+                        fontSize = 12.sp,
                         fontWeight = FontWeight.Medium,
                         color = RemotersColors.SessionGlassMuted,
                         maxLines = 1
@@ -263,18 +287,19 @@ internal fun PcKeyboardOverlay(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .height(30.dp)
+                        .height(40.dp)
+                        .widthIn(min = 44.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .background(KeycapFace)
                         .border(1.dp, KeycapBorder, RoundedCornerShape(6.dp))
                         .clickable { onSendKey(PcVirtualKeys.VK_RETURN) }
-                        .padding(horizontal = 11.dp)
+                        .padding(horizontal = 12.dp)
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Rounded.KeyboardReturn,
-                        contentDescription = "Enter",
+                        contentDescription = stringResource(R.string.cd_enter),
                         tint = RemotersColors.SessionGlassInk,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                 }
 
@@ -285,13 +310,70 @@ internal fun PcKeyboardOverlay(
                         PcKeycap(
                             label = arrow.label,
                             onClick = { onSendKey(arrow.vkCode) },
-                            horizontalPadding = 11.dp,
-                            height = 30.dp
+                            horizontalPadding = 13.dp,
+                            height = 40.dp
                         )
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun SoftKeyboardToggleButton(
+    active: Boolean,
+    onClick: () -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(6.dp),
+        color = if (active) RemotersColors.Accent else KeycapFace,
+        border = BorderStroke(1.dp, if (active) RemotersColors.Accent else KeycapBorder),
+        shadowElevation = 0.dp,
+        modifier = Modifier
+            .height(38.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Keyboard,
+                contentDescription = stringResource(R.string.cd_soft_keyboard),
+                tint = if (active) Color.White else RemotersColors.SessionGlassInk,
+                modifier = Modifier.size(15.dp)
+            )
+            Text(
+                text = stringResource(R.string.pc_kb_ime_btn),
+                fontSize = 11.sp,
+                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                color = if (active) Color.White else RemotersColors.SessionGlassInk,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+@Composable
+private fun PcKeyboardCloseButton(onClick: () -> Unit) {
+    Box(
+        contentAlignment = Alignment.Center,
+        modifier = Modifier
+            .size(38.dp)
+            .clip(RoundedCornerShape(6.dp))
+            .background(KeycapFace)
+            .border(1.dp, KeycapBorder, RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Close,
+            contentDescription = stringResource(R.string.cd_collapse),
+            tint = RemotersColors.SessionGlassMuted,
+            modifier = Modifier.size(16.dp)
+        )
     }
 }
 
@@ -318,29 +400,29 @@ private fun StickyModifierKeycap(
 
     Box(
         modifier = Modifier
-            .height(30.dp)
+            .height(38.dp)
+            .widthIn(min = 44.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(bgColor)
+            .drawWithContent {
+                drawContent()
+                if (locked) {
+                    drawRect(
+                        color = RemotersColors.Online,
+                        topLeft = Offset.Zero,
+                        size = Size(size.width, 3.dp.toPx())
+                    )
+                }
+            }
             .border(1.dp, borderColor, RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
     ) {
-        // Emerald top-bar indicator for LOCKED state
-        if (locked) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .fillMaxWidth()
-                    .height(2.5.dp)
-                    .background(RemotersColors.Online)
-            )
-        }
-
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
             modifier = Modifier
                 .align(Alignment.Center)
-                .padding(horizontal = 10.dp)
+                .padding(horizontal = 11.dp)
         ) {
             Text(
                 text = label,
@@ -356,7 +438,7 @@ private fun StickyModifierKeycap(
                         imageVector = Icons.Rounded.Lock,
                         contentDescription = null,
                         tint = RemotersColors.Online,
-                        modifier = Modifier.size(10.dp)
+                        modifier = Modifier.size(11.dp)
                     )
                 }
                 StickyModifierState.LATCHED -> {
@@ -378,13 +460,14 @@ private fun PcKeycap(
     label: String,
     onClick: () -> Unit,
     active: Boolean = false,
-    horizontalPadding: Dp = 9.dp,
-    height: Dp = 28.dp
+    horizontalPadding: Dp = 10.dp,
+    height: Dp = 38.dp
 ) {
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
             .height(height)
+            .widthIn(min = 40.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(if (active) RemotersColors.Accent else KeycapFace)
             .border(
@@ -414,16 +497,16 @@ private fun PcShortcutChip(
     Box(
         contentAlignment = Alignment.Center,
         modifier = Modifier
-            .height(26.dp)
+            .height(36.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(RemotersColors.SessionGlassInset)
             .border(1.dp, KeycapBorder, RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp)
+            .padding(horizontal = 11.dp)
     ) {
         Text(
             text = label,
-            fontSize = 10.sp,
+            fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.Medium,
             color = RemotersColors.SessionGlassInk,

@@ -14,9 +14,12 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
@@ -50,6 +53,8 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -57,6 +62,7 @@ import androidx.compose.ui.unit.sp
 import com.remoters.android.R
 import com.remoters.android.nativebridge.NativeBridge
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
@@ -70,6 +76,7 @@ private enum class AccountSubTab {
     Invites
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun AccountTab(
     session: SavedAccountSession,
@@ -107,18 +114,63 @@ internal fun AccountTab(
         return
     }
 
+    fun submitAuth() {
+        if (loading) return
+        scope.launch {
+            loading = true
+            formState = formState.copy(error = null)
+            val trimmedUrl = serverUrl.trim()
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (formState.isRegisterMode) {
+                        NativeBridge.accountRegisterWithInvite(
+                            trimmedUrl,
+                            username.trim(),
+                            displayName.trim().ifBlank { username.trim() },
+                            password,
+                            formState.inviteCode.trim().ifBlank { null }
+                        )
+                    } else {
+                        NativeBridge.accountLoginWithTotp(
+                            trimmedUrl,
+                            username.trim(),
+                            password,
+                            formState.totpCode.trim().ifBlank { null }
+                        )
+                    }
+                }.fold(
+                    onSuccess = { JsonParsers.parseAuthSession(it, trimmedUrl) },
+                    onFailure = { Result.failure(it) }
+                )
+            }
+            result.onSuccess {
+                password = ""
+                formState = formState.onAuthSuccess()
+                onSessionUpdated(it)
+            }.onFailure { err ->
+                formState = formState.onAuthFailure(
+                    err,
+                    context.getString(R.string.err_auth_failed)
+                )
+            }
+            loading = false
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.canvas)
+            .displayCutoutPadding()
+            .imePadding()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 24.dp),
+            .padding(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
-        Row(
+        FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Text(
                 text = if (formState.isRegisterMode) {
@@ -129,7 +181,12 @@ internal fun AccountTab(
                 fontSize = 20.sp,
                 fontWeight = FontWeight.SemiBold,
                 letterSpacing = (-0.3).sp,
-                color = colors.ink
+                color = colors.ink,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .align(Alignment.CenterVertically)
+                    .padding(end = 8.dp)
             )
 
             Row(
@@ -163,7 +220,9 @@ internal fun AccountTab(
             },
             label = stringResource(R.string.field_server_url),
             placeholder = AccountPreferences.DEFAULT_SERVER_URL,
-            monospace = true
+            monospace = true,
+            keyboardType = KeyboardType.Uri,
+            imeAction = ImeAction.Next
         )
         RemotersField(
             value = username,
@@ -172,7 +231,9 @@ internal fun AccountTab(
                 formState = formState.copy(error = null)
             },
             label = stringResource(R.string.field_username),
-            placeholder = stringResource(R.string.field_username_placeholder)
+            placeholder = stringResource(R.string.field_username_placeholder),
+            keyboardType = KeyboardType.Ascii,
+            imeAction = ImeAction.Next
         )
         if (formState.isRegisterMode) {
             RemotersField(
@@ -180,7 +241,9 @@ internal fun AccountTab(
                 onValueChange = { displayName = it },
                 label = stringResource(R.string.field_display_name),
                 placeholder = stringResource(R.string.field_display_name_placeholder),
-                ascii = false
+                ascii = false,
+                keyboardType = KeyboardType.Text,
+                imeAction = ImeAction.Next
             )
             RemotersField(
                 value = formState.inviteCode,
@@ -188,9 +251,12 @@ internal fun AccountTab(
                 label = stringResource(R.string.field_invite_code),
                 placeholder = stringResource(R.string.field_invite_code_placeholder),
                 monospace = true,
-                showPasteButton = true
+                showPasteButton = true,
+                keyboardType = KeyboardType.Ascii,
+                imeAction = ImeAction.Next
             )
         }
+        val showTotp = !formState.isRegisterMode && formState.totpPromptVisible
         RemotersField(
             value = password,
             onValueChange = {
@@ -199,10 +265,12 @@ internal fun AccountTab(
             },
             label = stringResource(R.string.field_password),
             placeholder = "••••••••",
-            isPassword = true
+            isPassword = true,
+            imeAction = if (showTotp) ImeAction.Next else ImeAction.Done,
+            onImeAction = if (showTotp) null else { { submitAuth() } }
         )
 
-        if (!formState.isRegisterMode && formState.totpPromptVisible) {
+        if (showTotp) {
             NoticeBanner(
                 message = stringResource(R.string.totp_required_hint),
                 isError = false
@@ -216,7 +284,10 @@ internal fun AccountTab(
                 label = stringResource(R.string.field_totp_code),
                 placeholder = stringResource(R.string.field_totp_code_placeholder),
                 monospace = true,
-                showPasteButton = true
+                showPasteButton = true,
+                keyboardType = KeyboardType.Number,
+                imeAction = ImeAction.Done,
+                onImeAction = { submitAuth() }
             )
         }
 
@@ -231,50 +302,10 @@ internal fun AccountTab(
                 else -> stringResource(R.string.action_sign_in)
             },
             enabled = !loading,
-            height = 44.dp,
+            height = 46.dp,
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth(),
-            onClick = {
-                scope.launch {
-                    loading = true
-                    formState = formState.copy(error = null)
-                    val trimmedUrl = serverUrl.trim()
-                    val result = withContext(Dispatchers.IO) {
-                        runCatching {
-                            if (formState.isRegisterMode) {
-                                NativeBridge.accountRegisterWithInvite(
-                                    trimmedUrl,
-                                    username.trim(),
-                                    displayName.trim().ifBlank { username.trim() },
-                                    password,
-                                    formState.inviteCode.trim().ifBlank { null }
-                                )
-                            } else {
-                                NativeBridge.accountLoginWithTotp(
-                                    trimmedUrl,
-                                    username.trim(),
-                                    password,
-                                    formState.totpCode.trim().ifBlank { null }
-                                )
-                            }
-                        }.fold(
-                            onSuccess = { JsonParsers.parseAuthSession(it, trimmedUrl) },
-                            onFailure = { Result.failure(it) }
-                        )
-                    }
-                    result.onSuccess {
-                        password = ""
-                        formState = formState.onAuthSuccess()
-                        onSessionUpdated(it)
-                    }.onFailure { err ->
-                        formState = formState.onAuthFailure(
-                            err,
-                            context.getString(R.string.err_auth_failed)
-                        )
-                    }
-                    loading = false
-                }
-            }
+            onClick = { submitAuth() }
         )
     }
 }
@@ -288,7 +319,7 @@ private fun SignedInAccountContent(
     initialTotpSetup: TotpSetupInfo? = null
 ) {
     val colors = LocalRemotersColors.current
-    val scope = rememberCoroutineScope()
+    var confirmSignOut by remember { mutableStateOf(false) }
 
     var selectedSubTab by remember { mutableStateOf(AccountSubTab.Security) }
     val availableTabs = remember(session.isAdmin) {
@@ -329,6 +360,8 @@ private fun SignedInAccountContent(
         modifier = Modifier
             .fillMaxSize()
             .background(colors.canvas)
+            .displayCutoutPadding()
+            .imePadding()
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 20.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
@@ -356,10 +389,12 @@ private fun SignedInAccountContent(
                     StatusDot(online = true, sharing = true, size = 6.dp)
                 }
                 Box(
+                    contentAlignment = Alignment.Center,
                     modifier = Modifier
+                        .heightIn(min = 40.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onSignOut)
-                        .padding(horizontal = 6.dp, vertical = 4.dp)
+                        .clickable { confirmSignOut = true }
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
                 ) {
                     Text(
                         text = stringResource(R.string.action_sign_out),
@@ -460,6 +495,19 @@ private fun SignedInAccountContent(
             AccountSubTab.Invites -> AdminInvitesSection(session = session)
         }
     }
+
+    if (confirmSignOut) {
+        ConfirmActionDialog(
+            title = stringResource(R.string.confirm_sign_out_title),
+            message = stringResource(R.string.confirm_sign_out_message),
+            confirmLabel = stringResource(R.string.action_sign_out),
+            onConfirm = {
+                confirmSignOut = false
+                onSignOut()
+            },
+            onDismiss = { confirmSignOut = false }
+        )
+    }
 }
 
 @Composable
@@ -486,6 +534,13 @@ private fun SecuritySection(
     var passwordBusy by remember { mutableStateOf(false) }
     var passwordNotice by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
 
+    LaunchedEffect(copiedSecret) {
+        if (copiedSecret) {
+            delay(1500L)
+            copiedSecret = false
+        }
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         // 2FA TOTP Card
         SectionCard(title = stringResource(R.string.section_2fa_title)) {
@@ -503,7 +558,7 @@ private fun SecuritySection(
                             stringResource(R.string.action_setup_2fa)
                         },
                         enabled = !totpBusy,
-                        height = 36.dp,
+                        height = 42.dp,
                         onClick = {
                             scope.launch {
                                 totpBusy = true
@@ -520,7 +575,7 @@ private fun SecuritySection(
                                     totpSetup = it
                                     copiedSecret = false
                                 }.onFailure {
-                                    totpNotice = (it.message ?: "Failed to start 2FA setup") to true
+                                    totpNotice = (it.message ?: context.getString(R.string.err_setup_2fa)) to true
                                 }
                                 totpBusy = false
                             }
@@ -621,7 +676,9 @@ private fun SecuritySection(
                         label = stringResource(R.string.field_totp_code),
                         placeholder = stringResource(R.string.field_totp_code_placeholder),
                         monospace = true,
-                        showPasteButton = true
+                        showPasteButton = true,
+                        keyboardType = KeyboardType.Number,
+                        imeAction = ImeAction.Done
                     )
 
                     CompactPrimaryButton(
@@ -631,7 +688,7 @@ private fun SecuritySection(
                             stringResource(R.string.action_enable_2fa)
                         },
                         enabled = !totpBusy && totpCode.length == 6,
-                        height = 36.dp,
+                        height = 42.dp,
                         onClick = {
                             scope.launch {
                                 totpBusy = true
@@ -654,7 +711,7 @@ private fun SecuritySection(
                                     onSessionUpdated(session.copy(totpEnabled = true))
                                     totpNotice = context.getString(R.string.totp_enabled_notice) to false
                                 }.onFailure {
-                                    totpNotice = (it.message ?: "Failed to enable 2FA") to true
+                                    totpNotice = (it.message ?: context.getString(R.string.err_enable_2fa)) to true
                                 }
                                 totpBusy = false
                             }
@@ -667,14 +724,17 @@ private fun SecuritySection(
                     onValueChange = { disablePassword = it },
                     label = stringResource(R.string.field_current_password),
                     placeholder = "••••••••",
-                    isPassword = true
+                    isPassword = true,
+                    imeAction = ImeAction.Next
                 )
                 RemotersField(
                     value = totpCode,
                     onValueChange = { totpCode = it.filter(Char::isDigit).take(6) },
                     label = stringResource(R.string.field_totp_code),
                     placeholder = stringResource(R.string.field_totp_code_placeholder),
-                    monospace = true
+                    monospace = true,
+                    keyboardType = KeyboardType.Number,
+                    imeAction = ImeAction.Done
                 )
                 CompactSecondaryButton(
                     label = if (totpBusy) {
@@ -706,7 +766,7 @@ private fun SecuritySection(
                                 onSessionUpdated(session.copy(totpEnabled = false))
                                 totpNotice = context.getString(R.string.totp_disabled_notice) to false
                             }.onFailure {
-                                totpNotice = (it.message ?: "Failed to disable 2FA") to true
+                                totpNotice = (it.message ?: context.getString(R.string.err_disable_2fa)) to true
                             }
                             totpBusy = false
                         }
@@ -726,21 +786,24 @@ private fun SecuritySection(
                 onValueChange = { currentPassword = it; passwordNotice = null },
                 label = stringResource(R.string.field_current_password),
                 placeholder = "••••••••",
-                isPassword = true
+                isPassword = true,
+                imeAction = ImeAction.Next
             )
             RemotersField(
                 value = newPassword,
                 onValueChange = { newPassword = it; passwordNotice = null },
                 label = stringResource(R.string.field_new_password),
                 placeholder = "••••••••",
-                isPassword = true
+                isPassword = true,
+                imeAction = ImeAction.Next
             )
             RemotersField(
                 value = confirmPassword,
                 onValueChange = { confirmPassword = it; passwordNotice = null },
                 label = stringResource(R.string.field_confirm_password),
                 placeholder = "••••••••",
-                isPassword = true
+                isPassword = true,
+                imeAction = ImeAction.Done
             )
 
             passwordNotice?.let { (msg, isErr) ->
@@ -754,7 +817,7 @@ private fun SecuritySection(
                     stringResource(R.string.action_update_password)
                 },
                 enabled = !passwordBusy && currentPassword.isNotBlank() && newPassword.isNotBlank(),
-                height = 38.dp,
+                height = 42.dp,
                 onClick = {
                     if (newPassword != confirmPassword) {
                         passwordNotice = context.getString(R.string.err_passwords_mismatch) to true
@@ -782,7 +845,7 @@ private fun SecuritySection(
                             confirmPassword = ""
                             passwordNotice = context.getString(R.string.password_updated_notice) to false
                         }.onFailure {
-                            passwordNotice = (it.message ?: "Failed to update password") to true
+                            passwordNotice = (it.message ?: context.getString(R.string.err_update_password)) to true
                         }
                         passwordBusy = false
                     }
@@ -801,6 +864,7 @@ private fun SessionsSection(session: SavedAccountSession) {
     var sessions by remember { mutableStateOf<List<UserSessionRecord>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var notice by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
+    var pendingRevokeSession by remember { mutableStateOf<UserSessionRecord?>(null) }
 
     fun reload() {
         scope.launch {
@@ -814,7 +878,7 @@ private fun SessionsSection(session: SavedAccountSession) {
                 )
             }
             res.onSuccess { sessions = it }
-                .onFailure { notice = (it.message ?: "Failed to load sessions") to true }
+                .onFailure { notice = (it.message ?: context.getString(R.string.err_load_sessions)) to true }
             loading = false
         }
     }
@@ -886,31 +950,12 @@ private fun SessionsSection(session: SavedAccountSession) {
 
                     if (!item.current) {
                         Box(
+                            contentAlignment = Alignment.Center,
                             modifier = Modifier
+                                .heightIn(min = 40.dp)
                                 .clip(RoundedCornerShape(6.dp))
-                                .clickable {
-                                    scope.launch {
-                                        val res = withContext(Dispatchers.IO) {
-                                            runCatching {
-                                                NativeBridge.accountRevokeSession(
-                                                    session.serverUrl,
-                                                    session.token,
-                                                    item.sessionId
-                                                )
-                                            }.fold(
-                                                onSuccess = { JsonParsers.parseOkResult(it) },
-                                                onFailure = { Result.failure(it) }
-                                            )
-                                        }
-                                        res.onSuccess {
-                                            sessions = sessions.filterNot { it.sessionId == item.sessionId }
-                                            notice = context.getString(R.string.session_revoked_notice) to false
-                                        }.onFailure {
-                                            notice = (it.message ?: "Failed to revoke session") to true
-                                        }
-                                    }
-                                }
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                .clickable { pendingRevokeSession = item }
+                                .padding(horizontal = 10.dp, vertical = 8.dp)
                         ) {
                             Text(
                                 text = stringResource(R.string.action_revoke),
@@ -924,11 +969,47 @@ private fun SessionsSection(session: SavedAccountSession) {
             }
         }
     }
+
+    pendingRevokeSession?.let { target ->
+        ConfirmActionDialog(
+            title = stringResource(R.string.confirm_revoke_session_title),
+            message = stringResource(
+                R.string.confirm_revoke_session_message,
+                target.deviceLabel ?: target.sessionId.take(12)
+            ),
+            confirmLabel = stringResource(R.string.action_revoke),
+            onConfirm = {
+                pendingRevokeSession = null
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            NativeBridge.accountRevokeSession(
+                                session.serverUrl,
+                                session.token,
+                                target.sessionId
+                            )
+                        }.fold(
+                            onSuccess = { JsonParsers.parseOkResult(it) },
+                            onFailure = { Result.failure(it) }
+                        )
+                    }
+                    res.onSuccess {
+                        sessions = sessions.filterNot { it.sessionId == target.sessionId }
+                        notice = context.getString(R.string.session_revoked_notice) to false
+                    }.onFailure {
+                        notice = (it.message ?: context.getString(R.string.err_revoke_session)) to true
+                    }
+                }
+            },
+            onDismiss = { pendingRevokeSession = null }
+        )
+    }
 }
 
 @Composable
 private fun AuditLogsSection(session: SavedAccountSession) {
     val colors = LocalRemotersColors.current
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var logs by remember { mutableStateOf<List<AuditLogRecord>>(emptyList()) }
@@ -948,7 +1029,7 @@ private fun AuditLogsSection(session: SavedAccountSession) {
                 )
             }
             res.onSuccess { logs = it }
-                .onFailure { error = it.message ?: "Failed to load audit logs" }
+                .onFailure { error = it.message ?: context.getString(R.string.err_load_audit_logs) }
             loading = false
         }
     }
@@ -1024,6 +1105,7 @@ private fun AuditLogsSection(session: SavedAccountSession) {
 @Composable
 private fun AdminInvitesSection(session: SavedAccountSession) {
     val colors = LocalRemotersColors.current
+    val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
@@ -1034,6 +1116,14 @@ private fun AdminInvitesSection(session: SavedAccountSession) {
     var expiresHoursText by remember { mutableStateOf("168") }
     var notice by remember { mutableStateOf<Pair<String, Boolean>?>(null) }
     var copiedId by remember { mutableStateOf<String?>(null) }
+    var pendingRevokeInvite by remember { mutableStateOf<RegistrationInviteRecord?>(null) }
+
+    LaunchedEffect(copiedId) {
+        if (copiedId != null) {
+            delay(1500L)
+            copiedId = null
+        }
+    }
 
     fun reload() {
         scope.launch {
@@ -1047,7 +1137,7 @@ private fun AdminInvitesSection(session: SavedAccountSession) {
                 )
             }
             res.onSuccess { invites = it }
-                .onFailure { notice = (it.message ?: "Failed to load invites") to true }
+                .onFailure { notice = (it.message ?: context.getString(R.string.err_load_invites)) to true }
             loading = false
         }
     }
@@ -1068,7 +1158,9 @@ private fun AdminInvitesSection(session: SavedAccountSession) {
                     onValueChange = { maxUsesText = it.filter(Char::isDigit).take(4) },
                     label = stringResource(R.string.field_max_uses),
                     placeholder = "5",
-                    monospace = true
+                    monospace = true,
+                    keyboardType = KeyboardType.Number,
+                    imeAction = ImeAction.Next
                 )
             }
             Box(modifier = Modifier.weight(1f)) {
@@ -1077,7 +1169,9 @@ private fun AdminInvitesSection(session: SavedAccountSession) {
                     onValueChange = { expiresHoursText = it.filter(Char::isDigit).take(5) },
                     label = stringResource(R.string.field_expires_hours),
                     placeholder = "168",
-                    monospace = true
+                    monospace = true,
+                    keyboardType = KeyboardType.Number,
+                    imeAction = ImeAction.Done
                 )
             }
         }
@@ -1089,7 +1183,7 @@ private fun AdminInvitesSection(session: SavedAccountSession) {
                 stringResource(R.string.action_create_invite)
             },
             enabled = !creating,
-            height = 36.dp,
+            height = 42.dp,
             onClick = {
                 scope.launch {
                     creating = true
@@ -1112,7 +1206,7 @@ private fun AdminInvitesSection(session: SavedAccountSession) {
                     res.onSuccess { created ->
                         invites = listOf(created) + invites
                     }.onFailure {
-                        notice = (it.message ?: "Failed to create invite") to true
+                        notice = (it.message ?: context.getString(R.string.err_create_invite)) to true
                     }
                     creating = false
                 }
@@ -1186,27 +1280,12 @@ private fun AdminInvitesSection(session: SavedAccountSession) {
                                 }
                             )
                             Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier
+                                    .heightIn(min = 40.dp)
                                     .clip(RoundedCornerShape(6.dp))
-                                    .clickable {
-                                        scope.launch {
-                                            val res = withContext(Dispatchers.IO) {
-                                                runCatching {
-                                                    NativeBridge.accountRevokeRegistrationInvite(
-                                                        session.serverUrl,
-                                                        session.token,
-                                                        invite.id
-                                                    )
-                                                }.fold(
-                                                    onSuccess = { JsonParsers.parseOkResult(it) },
-                                                    onFailure = { Result.failure(it) }
-                                                )
-                                            }
-                                            res.onSuccess { reload() }
-                                                .onFailure { notice = (it.message ?: "Failed to revoke") to true }
-                                        }
-                                    }
-                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                                    .clickable { pendingRevokeInvite = invite }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
                             ) {
                                 Text(
                                     text = stringResource(R.string.action_revoke),
@@ -1220,6 +1299,34 @@ private fun AdminInvitesSection(session: SavedAccountSession) {
                 }
             }
         }
+    }
+
+    pendingRevokeInvite?.let { target ->
+        ConfirmActionDialog(
+            title = stringResource(R.string.confirm_revoke_invite_title),
+            message = stringResource(R.string.confirm_revoke_invite_message, target.code),
+            confirmLabel = stringResource(R.string.action_revoke),
+            onConfirm = {
+                pendingRevokeInvite = null
+                scope.launch {
+                    val res = withContext(Dispatchers.IO) {
+                        runCatching {
+                            NativeBridge.accountRevokeRegistrationInvite(
+                                session.serverUrl,
+                                session.token,
+                                target.id
+                            )
+                        }.fold(
+                            onSuccess = { JsonParsers.parseOkResult(it) },
+                            onFailure = { Result.failure(it) }
+                        )
+                    }
+                    res.onSuccess { reload() }
+                        .onFailure { notice = (it.message ?: context.getString(R.string.err_revoke_failed)) to true }
+                }
+            },
+            onDismiss = { pendingRevokeInvite = null }
+        )
     }
 }
 
@@ -1284,9 +1391,10 @@ private fun RefreshInlineButton(loading: Boolean, onClick: () -> Unit) {
     val colors = LocalRemotersColors.current
     Row(
         modifier = Modifier
+            .heightIn(min = 40.dp)
             .clip(RoundedCornerShape(6.dp))
             .clickable(enabled = !loading, onClick = onClick)
-            .padding(horizontal = 6.dp, vertical = 2.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
@@ -1294,7 +1402,7 @@ private fun RefreshInlineButton(loading: Boolean, onClick: () -> Unit) {
             imageVector = Icons.Rounded.Refresh,
             contentDescription = null,
             tint = if (loading) colors.subtle else colors.muted,
-            modifier = Modifier.size(13.dp)
+            modifier = Modifier.size(14.dp)
         )
         Text(
             text = if (loading) {
@@ -1302,7 +1410,7 @@ private fun RefreshInlineButton(loading: Boolean, onClick: () -> Unit) {
             } else {
                 stringResource(R.string.action_refresh)
             },
-            fontSize = 11.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.Medium,
             color = if (loading) colors.subtle else colors.muted
         )
@@ -1336,7 +1444,7 @@ private fun AuthModePill(
     val colors = LocalRemotersColors.current
     Surface(
         modifier = Modifier
-            .height(26.dp)
+            .height(34.dp)
             .clip(RoundedCornerShape(6.dp))
             .clickable(enabled = enabled, onClick = onClick),
         shape = RoundedCornerShape(6.dp),
@@ -1345,14 +1453,16 @@ private fun AuthModePill(
         shadowElevation = 0.dp
     ) {
         Box(
-            modifier = Modifier.padding(horizontal = 10.dp),
+            modifier = Modifier.padding(horizontal = 12.dp),
             contentAlignment = Alignment.Center
         ) {
             Text(
                 text = label,
-                fontSize = 11.sp,
+                fontSize = 12.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (selected) colors.ink else colors.muted
+                color = if (selected) colors.ink else colors.muted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }

@@ -246,4 +246,43 @@
     <string name="totp_scan_qr_hint">使用身份验证器应用扫描此二维码，或手动输入密钥。</string>
     <string name="badge_iroh_p2p">iroh 直连</string>
     <string name="badge_iroh_relay">iroh 中继</string>
+
+    <!-- UI Polish, Confirmations, Controls & Localized Errors -->
+    <string name="action_cancel">取消</string>
+    <string name="action_reconnect">重新连接</string>
+    <string name="cd_show_password">显示密码</string>
+    <string name="cd_hide_password">隐藏密码</string>
+    <string name="cd_backspace">退格</string>
+    <string name="cd_enter">回车</string>
+    <string name="stat_stutters_short">卡顿</string>
+    <string name="confirm_remove_device_title">移除设备？</string>
+    <string name="confirm_remove_device_message">确定从账号中移除 %1$s？之后仍可在主机上重新注册。</string>
+    <string name="confirm_sign_out_title">退出登录？</string>
+    <string name="confirm_sign_out_message">确定要退出当前设备上的账号登录？</string>
+    <string name="confirm_revoke_share_title">撤销共享？</string>
+    <string name="confirm_revoke_share_message">确定撤销 @%1$s 的访问权限？</string>
+    <string name="confirm_revoke_guest_title">吊销访客链接？</string>
+    <string name="confirm_revoke_guest_message">确定吊销此访客链接？吊销后将无法再通过该链接连接。</string>
+    <string name="confirm_revoke_session_title">吊销会话？</string>
+    <string name="confirm_revoke_session_message">确定立即退出 %1$s 的登录状态？</string>
+    <string name="confirm_revoke_invite_title">吊销邀请码？</string>
+    <string name="confirm_revoke_invite_message">确定吊销邀请码 %1$s？</string>
+    <string name="err_load_shares">无法加载共享列表。</string>
+    <string name="err_load_guest_links">无法加载访客链接。</string>
+    <string name="err_command_failed">远程指令执行失败。</string>
+    <string name="err_wol_failed">网络唤醒发送失败。</string>
+    <string name="err_share_device">共享设备失败。</string>
+    <string name="err_revoke_share">撤销共享失败。</string>
+    <string name="err_create_guest_link">生成访客链接失败。</string>
+    <string name="err_revoke_failed">吊销失败。</string>
+    <string name="err_save_device">保存设备配置失败。</string>
+    <string name="err_setup_2fa">启动两步验证设置失败。</string>
+    <string name="err_enable_2fa">启用两步验证失败。</string>
+    <string name="err_disable_2fa">关闭两步验证失败。</string>
+    <string name="err_update_password">更新密码失败。</string>
+    <string name="err_load_sessions">无法加载活跃会话。</string>
+    <string name="err_revoke_session">吊销会话失败。</string>
+    <string name="err_load_audit_logs">无法加载审计日志。</string>
+    <string name="err_load_invites">无法加载注册邀请码。</string>
+    <string name="err_create_invite">生成邀请码失败。</string>
 </resources>

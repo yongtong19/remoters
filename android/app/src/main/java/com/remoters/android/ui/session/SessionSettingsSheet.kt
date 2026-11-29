@@ -81,7 +81,7 @@ internal fun SessionSettingsSheet(
         color = RemotersColors.SessionGlassPanel,
         border = BorderStroke(1.dp, RemotersColors.SessionGlassBorder),
         shadowElevation = 10.dp,
-        modifier = modifier.widthIn(min = 276.dp, max = 332.dp)
+        modifier = modifier.widthIn(min = 304.dp, max = 360.dp)
     ) {
         Column(
             modifier = Modifier.padding(12.dp),
@@ -113,8 +113,8 @@ internal fun SessionSettingsSheet(
                 )
                 Box(
                     modifier = Modifier
-                        .size(22.dp)
-                        .clip(RoundedCornerShape(6.dp))
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(8.dp))
                         .clickable(onClick = onCollapse),
                     contentAlignment = Alignment.Center
                 ) {
@@ -122,7 +122,7 @@ internal fun SessionSettingsSheet(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = stringResource(R.string.cd_collapse),
                         tint = RemotersColors.SessionGlassMuted,
-                        modifier = Modifier.size(15.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
@@ -272,19 +272,20 @@ internal fun SessionSettingsSheet(
                     border = BorderStroke(1.dp, RemotersColors.Danger.copy(alpha = 0.50f)),
                     shadowElevation = 0.dp,
                     modifier = Modifier
-                        .height(30.dp)
+                        .height(40.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .clickable(onClick = onDisconnect)
                 ) {
                     Box(
-                        modifier = Modifier.padding(horizontal = 11.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
                             text = stringResource(R.string.action_disconnect),
-                            fontSize = 11.sp,
+                            fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
-                            color = Color(0xFFFF6B6B)
+                            color = Color(0xFFFF6B6B),
+                            maxLines = 1
                         )
                     }
                 }
@@ -319,19 +320,20 @@ private fun DarkGlassIconButton(
 ) {
     Box(
         modifier = Modifier
-            .height(30.dp)
+            .height(40.dp)
+            .widthIn(min = 42.dp)
             .clip(RoundedCornerShape(6.dp))
             .background(RemotersColors.SessionGlassSurface)
             .border(1.dp, RemotersColors.SessionGlassBorder, RoundedCornerShape(6.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp),
+            .padding(horizontal = 11.dp),
         contentAlignment = Alignment.Center
     ) {
         Icon(
             imageVector = icon,
             contentDescription = contentDescription,
             tint = tint,
-            modifier = Modifier.size(15.dp)
+            modifier = Modifier.size(18.dp)
         )
     }
 }
@@ -352,7 +354,7 @@ private fun <T> SegmentedOptionRow(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
                     .weight(1f)
-                    .height(27.dp)
+                    .height(36.dp)
                     .clip(RoundedCornerShape(6.dp))
                     .background(if (active) RemotersColors.Accent else RemotersColors.SessionGlassSurface)
                     .border(
@@ -361,7 +363,7 @@ private fun <T> SegmentedOptionRow(
                         shape = RoundedCornerShape(6.dp)
                     )
                     .clickable { onSelect(value) }
-                    .padding(horizontal = 4.dp)
+                    .padding(horizontal = 3.dp)
             ) {
                 Text(
                     text = label,

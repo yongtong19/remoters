@@ -246,4 +246,43 @@
     <string name="totp_scan_qr_hint">認証アプリでこの QR コードをスキャンするか、シークレットキーを手動入力してください。</string>
     <string name="badge_iroh_p2p">iroh P2P</string>
     <string name="badge_iroh_relay">iroh リレー</string>
+
+    <!-- UI Polish, Confirmations, Controls & Localized Errors -->
+    <string name="action_cancel">キャンセル</string>
+    <string name="action_reconnect">再接続</string>
+    <string name="cd_show_password">パスワードを表示</string>
+    <string name="cd_hide_password">パスワードを非表示</string>
+    <string name="cd_backspace">Backspace</string>
+    <string name="cd_enter">Enter</string>
+    <string name="stat_stutters_short">カクつき</string>
+    <string name="confirm_remove_device_title">デバイスを削除しますか？</string>
+    <string name="confirm_remove_device_message">%1$s をアカウントから削除しますか？後でホストから再登録できます。</string>
+    <string name="confirm_sign_out_title">サインアウトしますか？</string>
+    <string name="confirm_sign_out_message">このデバイスからアカウントをサインアウトしますか？</string>
+    <string name="confirm_revoke_share_title">共有を取り消しますか？</string>
+    <string name="confirm_revoke_share_message">@%1$s のアクセス権を取り消しますか？</string>
+    <string name="confirm_revoke_guest_title">ゲストリンクを取り消しますか？</string>
+    <string name="confirm_revoke_guest_message">このゲストリンクを取り消しますか？以降はこのリンクから接続できなくなります。</string>
+    <string name="confirm_revoke_session_title">セッションを取り消しますか？</string>
+    <string name="confirm_revoke_session_message">%1$s を直ちにサインアウトしますか？</string>
+    <string name="confirm_revoke_invite_title">招待を取り消しますか？</string>
+    <string name="confirm_revoke_invite_message">招待コード %1$s を取り消しますか？</string>
+    <string name="err_load_shares">共有設定の読み込みに失敗しました。</string>
+    <string name="err_load_guest_links">ゲストリンクの読み込みに失敗しました。</string>
+    <string name="err_command_failed">コマンドの実行に失敗しました。</string>
+    <string name="err_wol_failed">Wake-on-LAN の送信に失敗しました。</string>
+    <string name="err_share_device">デバイスの共有に失敗しました。</string>
+    <string name="err_revoke_share">共有の取り消しに失敗しました。</string>
+    <string name="err_create_guest_link">ゲストリンクの作成に失敗しました。</string>
+    <string name="err_revoke_failed">取り消しに失敗しました。</string>
+    <string name="err_save_device">デバイス設定の保存に失敗しました。</string>
+    <string name="err_setup_2fa">2FA の設定開始に失敗しました。</string>
+    <string name="err_enable_2fa">2FA の有効化に失敗しました。</string>
+    <string name="err_disable_2fa">2FA の無効化に失敗しました。</string>
+    <string name="err_update_password">パスワードの更新に失敗しました。</string>
+    <string name="err_load_sessions">セッション一覧の読み込みに失敗しました。</string>
+    <string name="err_revoke_session">セッションの取り消しに失敗しました。</string>
+    <string name="err_load_audit_logs">監査ログの読み込みに失敗しました。</string>
+    <string name="err_load_invites">招待一覧の読み込みに失敗しました。</string>
+    <string name="err_create_invite">招待の作成に失敗しました。</string>
 </resources>

@@ -47,6 +47,7 @@
             android:exported="false"
             android:launchMode="singleTop"
             android:screenOrientation="sensorLandscape"
+            android:theme="@style/Theme.Remoters.Session"
             android:windowSoftInputMode="adjustNothing" />
     </application>
 
