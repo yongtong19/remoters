@@ -60,11 +60,12 @@ Rust 编写的跨平台低延迟远程桌面系统（仓库与核心 crate 名�
 
 ## 构建
 
-桌面端和服务端需要 Rust **1.100** 或更新版本。Windows 需要 MSVC C++ 构建工具及包含 C++/WinRT 头文件和 `fxc.exe` 的 Windows SDK（若 SDK 不在默认目录，构建前将 `GPUI_FXC_PATH` 指向 x64 的 `fxc.exe`）。macOS 需要 Xcode 的 Swift 工具链和 macOS SDK。Ubuntu 依赖安装见 [packaging/linux/README.md](packaging/linux/README.md)。
+桌面端和服务端需要 Rust **1.100** 或更新版本，以及 Node.js（推荐 24+）用于先构建内嵌前端资源 `web/dist/`（`web/dist/` 不再提交到 Git 仓库）。Windows 需要 MSVC C++ 构建工具及包含 C++/WinRT 头文件和 `fxc.exe` 的 Windows SDK（若 SDK 不在默认目录，构建前将 `GPUI_FXC_PATH` 指向 x64 的 `fxc.exe`）。macOS 需要 Xcode 的 Swift 工具链和 macOS SDK。Ubuntu 依赖安装见 [packaging/linux/README.md](packaging/linux/README.md)。
 
 ### 桌面端（`remoters`）
 
 ```sh
+(cd web && npm ci && npm run build)
 cargo test --workspace --locked
 cargo build --release --locked -p remoters
 ```
@@ -100,7 +101,7 @@ mkdir -p data && docker compose up -d --build
 
 ### Web PWA（`web`）
 
-桌面端和服务端编译时会直接内嵌 `web/dist/` 中的静态文件。修改前端后需重新构建：
+桌面端和服务端编译时会直接内嵌 `web/dist/` 中的静态文件（`web/dist/` 为构建产物，不提交到 Git；Docker 构建会在多阶段 `node:24-alpine` 阶段自动构建）。从源码执行 `cargo build` / `cargo test` 前需先构建前端：
 
 ```sh
 cd web

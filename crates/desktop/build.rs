@@ -1,4 +1,8 @@
+use std::path::PathBuf;
+
 fn main() {
+    check_web_dist();
+
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
             println!("cargo:rerun-if-changed=native/macos_display.m");
@@ -57,7 +61,7 @@ fn main() {
             ] {
                 println!("cargo:rustc-link-lib={library}");
             }
-            embed_windows_icon();
+            embed_windows_resources();
         }
         Ok("linux") => {
             println!("cargo:rerun-if-changed=native/linux_gamepad.c");
@@ -88,35 +92,135 @@ fn main() {
     }
 }
 
-/// Converts `packaging/icons/remoters.ico` into a Win32 `.res` file and links it into `remoters.exe`
-/// with `RT_GROUP_ICON` ID 1 (required by GPUI's `LoadImageW(..., PCWSTR(1 as _), ...)` and Explorer).
-/// Pure Rust with zero external crates or SDK tool assumptions so `--offline` stays green everywhere.
-fn embed_windows_icon() {
-    use std::path::PathBuf;
+fn check_web_dist() {
+    let manifest_dir =
+        PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let web_dist = manifest_dir.join("../../web/dist");
+    println!("cargo:rerun-if-changed=../../web/dist");
 
+    let required = [
+        "index.html",
+        "app.css",
+        "app.js",
+        "manifest.webmanifest",
+        "icon.svg",
+    ];
+    for file in required {
+        println!("cargo:rerun-if-changed=../../web/dist/{file}");
+    }
+
+    if required.iter().any(|file| !web_dist.join(file).is_file()) {
+        println!(
+            "cargo::error=Web assets missing at web/dist. Run: cd web && npm ci && npm run build"
+        );
+    }
+}
+
+/// Embeds `packaging/icons/remoters.ico` (`RT_GROUP_ICON` ID 1, required by GPUI's
+/// `LoadImageW(..., PCWSTR(1 as _), ...)` and Explorer) and Win32 `VS_VERSION_INFO` (`RT_VERSION`
+/// ID 1) populated from `CARGO_PKG_VERSION` into `remoters.exe`.
+///
+/// On MSVC this emits a single combined Win32 `.res` file directly in pure Rust with zero external
+/// crates or SDK tool assumptions so `--offline` stays green everywhere. On GNU targets it falls
+/// back to compiling a generated `.rc` file with `windres` when available.
+fn embed_windows_resources() {
     let manifest_dir =
         PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ico_path = manifest_dir.join("../../packaging/icons/remoters.ico");
     println!("cargo:rerun-if-changed={}", ico_path.display());
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
 
-    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc") {
-        return;
-    }
-    let ico = std::fs::read(&ico_path)
-        .unwrap_or_else(|e| panic!("failed to read {}: {e}", ico_path.display()));
-    let res_bytes = ico_to_win32_res(&ico)
-        .unwrap_or_else(|e| panic!("invalid ICO {}: {e}", ico_path.display()));
-
+    let pkg_version = std::env::var("CARGO_PKG_VERSION").unwrap_or_else(|_| "0.0.0".to_owned());
     let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR"));
-    let res_path = out_dir.join("remoters_icon.res");
-    std::fs::write(&res_path, res_bytes)
-        .unwrap_or_else(|e| panic!("failed to write {}: {e}", res_path.display()));
-    println!("cargo:rustc-link-arg-bins={}", res_path.display());
+
+    match std::env::var("CARGO_CFG_TARGET_ENV").as_deref() {
+        Ok("msvc") => {
+            let ico = std::fs::read(&ico_path)
+                .unwrap_or_else(|e| panic!("failed to read {}: {e}", ico_path.display()));
+            let res_bytes = build_win32_res(&ico, &pkg_version)
+                .unwrap_or_else(|e| panic!("failed to build Win32 resources: {e}"));
+            let res_path = out_dir.join("remoters_resources.res");
+            std::fs::write(&res_path, res_bytes)
+                .unwrap_or_else(|e| panic!("failed to write {}: {e}", res_path.display()));
+            println!("cargo:rustc-link-arg-bins={}", res_path.display());
+        }
+        Ok("gnu") => {
+            embed_windows_resources_gnu(&out_dir, &ico_path, &pkg_version);
+        }
+        _ => {}
+    }
 }
 
-fn ico_to_win32_res(ico: &[u8]) -> Result<Vec<u8>, &'static str> {
+fn embed_windows_resources_gnu(
+    out_dir: &std::path::Path,
+    ico_path: &std::path::Path,
+    version: &str,
+) {
+    let (major, minor, patch, build) = parse_semver_quad(version);
+    let ico_escaped = ico_path.to_string_lossy().replace('\\', "/");
+    let rc_content = format!(
+        r#"1 ICON "{ico_escaped}"
+
+1 VERSIONINFO
+FILEVERSION {major},{minor},{patch},{build}
+PRODUCTVERSION {major},{minor},{patch},{build}
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "FileDescription", "Remote.rs Desktop\0"
+            VALUE "FileVersion", "{version}\0"
+            VALUE "InternalName", "remoters\0"
+            VALUE "OriginalFilename", "remoters.exe\0"
+            VALUE "ProductName", "Remote.rs\0"
+            VALUE "ProductVersion", "{version}\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"#
+    );
+
+    let rc_path = out_dir.join("remoters_resources.rc");
+    let obj_path = out_dir.join("remoters_resources.o");
+    std::fs::write(&rc_path, rc_content)
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", rc_path.display()));
+
+    for tool in ["windres", "x86_64-w64-mingw32-windres"] {
+        if let Ok(status) = std::process::Command::new(tool)
+            .args([
+                "-i",
+                rc_path.to_str().expect("utf8 rc path"),
+                "-o",
+                obj_path.to_str().expect("utf8 obj path"),
+                "-O",
+                "coff",
+            ])
+            .status()
+            && status.success()
+        {
+            println!("cargo:rustc-link-arg-bins={}", obj_path.display());
+            return;
+        }
+    }
+    println!(
+        "cargo:warning=windres not found; Windows icon and VERSIONINFO resources were not embedded"
+    );
+}
+
+fn build_win32_res(ico: &[u8], pkg_version: &str) -> Result<Vec<u8>, &'static str> {
     const RT_ICON: u16 = 3;
     const RT_GROUP_ICON: u16 = 14;
+    const RT_VERSION: u16 = 16;
     const LANG_EN_US: u16 = 0x0409;
 
     if ico.len() < 6 {
@@ -164,7 +268,136 @@ fn ico_to_win32_res(ico: &[u8]) -> Result<Vec<u8>, &'static str> {
     }
 
     push_res_record(&mut res, RT_GROUP_ICON, 1, 0x1030, LANG_EN_US, &group_icon);
+
+    let version_info = build_vs_version_info(pkg_version);
+    push_res_record(&mut res, RT_VERSION, 1, 0x0030, LANG_EN_US, &version_info);
     Ok(res)
+}
+
+fn parse_semver_quad(version: &str) -> (u16, u16, u16, u16) {
+    let core = version.split(['-', '+']).next().unwrap_or("");
+    let mut parts = core.split('.').map(|p| p.parse::<u16>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
+/// Encodes a standard Win32 `VS_VERSIONINFO` resource payload (`RT_VERSION` ID 1).
+fn build_vs_version_info(pkg_version: &str) -> Vec<u8> {
+    let (major, minor, patch, build) = parse_semver_quad(pkg_version);
+    let version_ms = ((major as u32) << 16) | (minor as u32);
+    let version_ls = ((patch as u32) << 16) | (build as u32);
+    let file_flags: u32 = if pkg_version.contains('-') { 0x2 } else { 0x0 };
+
+    // VS_FIXEDFILEINFO (52 bytes)
+    let mut fixed = Vec::with_capacity(52);
+    for word in [
+        0xFEEF_04BDu32, // dwSignature
+        0x0001_0000,    // dwStrucVersion
+        version_ms,     // dwFileVersionMS
+        version_ls,     // dwFileVersionLS
+        version_ms,     // dwProductVersionMS
+        version_ls,     // dwProductVersionLS
+        0x0000_003F,    // dwFileFlagsMask (VS_FFI_FILEFLAGSMASK)
+        file_flags,     // dwFileFlags
+        0x0004_0004,    // dwFileOS (VOS_NT_WINDOWS32)
+        0x0000_0001,    // dwFileType (VFT_APP)
+        0x0000_0000,    // dwFileSubtype
+        0x0000_0000,    // dwFileDateMS
+        0x0000_0000,    // dwFileDateLS
+    ] {
+        fixed.extend_from_slice(&word.to_le_bytes());
+    }
+    debug_assert_eq!(fixed.len(), 52);
+
+    let strings = [
+        ("FileDescription", "Remote.rs Desktop"),
+        ("FileVersion", pkg_version),
+        ("InternalName", "remoters"),
+        ("OriginalFilename", "remoters.exe"),
+        ("ProductName", "Remote.rs"),
+        ("ProductVersion", pkg_version),
+    ];
+
+    let mut buf = Vec::new();
+    push_version_block(
+        &mut buf,
+        "VS_VERSION_INFO",
+        fixed.len() as u16,
+        0,
+        &fixed,
+        |buf| {
+            pad4(buf);
+            push_version_block(buf, "StringFileInfo", 0, 1, &[], |buf| {
+                pad4(buf);
+                push_version_block(buf, "040904B0", 0, 1, &[], |buf| {
+                    for (key, value) in strings {
+                        pad4(buf);
+                        let value_utf16 = encode_utf16z(value);
+                        let value_words =
+                            u16::try_from(value_utf16.len() / 2).expect("version string too long");
+                        push_version_block(buf, key, value_words, 1, &value_utf16, |_| {});
+                    }
+                });
+            });
+
+            pad4(buf);
+            push_version_block(buf, "VarFileInfo", 0, 1, &[], |buf| {
+                pad4(buf);
+                // US English (0x0409) + Unicode UTF-16 codepage (0x04B0 = 1200)
+                let translation = [0x09u8, 0x04, 0xB0, 0x04];
+                push_version_block(
+                    buf,
+                    "Translation",
+                    translation.len() as u16,
+                    0,
+                    &translation,
+                    |_| {},
+                );
+            });
+        },
+    );
+    buf
+}
+
+fn push_version_block(
+    buf: &mut Vec<u8>,
+    key: &str,
+    value_len_field: u16,
+    block_type: u16,
+    value: &[u8],
+    children: impl FnOnce(&mut Vec<u8>),
+) {
+    let start = buf.len();
+    buf.extend_from_slice(&0u16.to_le_bytes()); // wLength placeholder
+    buf.extend_from_slice(&value_len_field.to_le_bytes()); // wValueLength
+    buf.extend_from_slice(&block_type.to_le_bytes()); // wType (0 = binary, 1 = text)
+    buf.extend_from_slice(&encode_utf16z(key));
+    if !value.is_empty() {
+        pad4(buf);
+        buf.extend_from_slice(value);
+    }
+    children(buf);
+    let total_len = u16::try_from(buf.len() - start).expect("VERSIONINFO block too large");
+    buf[start..start + 2].copy_from_slice(&total_len.to_le_bytes());
+}
+
+fn encode_utf16z(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((text.len() + 1) * 2);
+    for unit in text.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn pad4(buf: &mut Vec<u8>) {
+    while buf.len() % 4 != 0 {
+        buf.push(0);
+    }
 }
 
 fn push_res_record(
@@ -188,7 +421,5 @@ fn push_res_record(
     buf.extend_from_slice(&0u32.to_le_bytes()); // Version
     buf.extend_from_slice(&0u32.to_le_bytes()); // Characteristics
     buf.extend_from_slice(data);
-    while buf.len() % 4 != 0 {
-        buf.push(0);
-    }
+    pad4(buf);
 }

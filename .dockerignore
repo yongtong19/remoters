@@ -1,8 +1,7 @@
 .git
 target
 dist
-!web/dist
-!web/dist/**
+web/dist
 data
 android
 packaging

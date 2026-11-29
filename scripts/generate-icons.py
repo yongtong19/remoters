@@ -11,7 +11,7 @@ stream chevrons. All platform assets are derived from the same primitives:
   packaging/icons/remoters.ico            Windows icon (16-256, PNG-compressed)
   packaging/icons/remoters-1024.png       master raster
   packaging/icons/hicolor/<s>x<s>/apps/remoters.png, hicolor/scalable/apps/remoters.svg
-  web/public/icon.svg, web/dist/icon.svg  PWA / favicon
+  web/public/icon.svg                     PWA / favicon (copied to web/dist on build)
   android/app/src/main/res/...            adaptive icon (+ monochrome) and raster fallbacks
 
 Rasterization uses packaging/icons/render (resvg, builds with `cargo --offline`).
@@ -668,8 +668,9 @@ def main() -> None:
         scalable = ICONS / "hicolor" / "scalable" / "apps"
         scalable.mkdir(parents=True, exist_ok=True)
         (scalable / "remoters.svg").write_text(master)
-        for web in (ROOT / "web" / "public", ROOT / "web" / "dist"):
-            (web / "icon.svg").write_text(master)
+        (ROOT / "web" / "public" / "icon.svg").write_text(master)
+        if (ROOT / "web" / "dist").is_dir():
+            (ROOT / "web" / "dist" / "icon.svg").write_text(master)
 
         # Linux hicolor + master raster.
         for s in (16, 24, 32, 48, 64, 128, 256, 512):

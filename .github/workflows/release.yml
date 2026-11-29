@@ -38,7 +38,7 @@ jobs:
       prerelease: ${{ steps.meta.outputs.prerelease }}
       image: ${{ steps.meta.outputs.image }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Resolve release metadata
         id: meta
         env:
@@ -86,12 +86,41 @@ jobs:
             echo "image=${IMAGE}"
           } >> "${GITHUB_OUTPUT}"
 
+  build-web:
+    if: github.event_name != 'workflow_dispatch' || inputs.mirror_only != true
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: 'npm'
+          cache-dependency-path: web/package-lock.json
+      - name: Build web assets
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: Upload web assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
   windows:
     if: github.event_name != 'workflow_dispatch' || inputs.mirror_only != true
-    needs: prepare
+    needs: [prepare, build-web]
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - name: Download web assets
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
       - name: Select Rust
         run: |
           rustup update stable --no-self-update
@@ -116,7 +145,7 @@ jobs:
       - name: Package Windows installers
         shell: pwsh
         run: ./scripts/package-windows-installer.ps1 -SkipBuild -RequireInno
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: remoters-windows-x64
           path: |
@@ -127,10 +156,15 @@ jobs:
 
   linux-desktop:
     if: github.event_name != 'workflow_dispatch' || inputs.mirror_only != true
-    needs: prepare
+    needs: [prepare, build-web]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - name: Download web assets
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
       - name: Select Rust
         run: |
           rustup update stable --no-self-update
@@ -147,7 +181,7 @@ jobs:
         run: cargo build --release --locked -p remoters
       - name: Package .deb
         run: bash scripts/package-linux-deb.sh --skip-build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: remoters-linux-amd64-deb
           path: |
@@ -157,10 +191,15 @@ jobs:
 
   linux-server:
     if: github.event_name != 'workflow_dispatch' || inputs.mirror_only != true
-    needs: prepare
+    needs: [prepare, build-web]
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - name: Download web assets
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -190,7 +229,7 @@ jobs:
           TARBALL="remoters-server-${RELEASE_TAG}-linux-amd64.tar.gz"
           tar -C "${STAGE_DIR}" -czf "${OUT_DIR}/${TARBALL}" remoters-server
           (cd "${OUT_DIR}" && sha256sum "${TARBALL}" > "${TARBALL}.sha256")
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: remoters-server-linux-amd64
           path: |
@@ -216,17 +255,17 @@ jobs:
             arch_slug: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Extract Docker metadata
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ needs.prepare.outputs.image }}
           labels: |
@@ -235,7 +274,7 @@ jobs:
             org.opencontainers.image.version=${{ needs.prepare.outputs.tag }}
       - name: Build and push platform image by digest
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
@@ -249,7 +288,7 @@ jobs:
           mkdir -p /tmp/digests
           digest="${{ steps.build.outputs.digest }}"
           touch "/tmp/digests/${digest#sha256:}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: docker-digest-${{ matrix.arch_slug }}
           path: /tmp/digests/*
@@ -263,21 +302,21 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: docker-digest-*
           path: /tmp/digests
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@v4
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Compute multi-arch tags
         id: meta
-        uses: docker/metadata-action@v5
+        uses: docker/metadata-action@v6
         with:
           images: ${{ needs.prepare.outputs.image }}
           tags: |
@@ -316,9 +355,9 @@ jobs:
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Set up JDK 17
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '17'
@@ -367,7 +406,7 @@ jobs:
             echo "REMOTERS_ANDROID_KEYSTORE_BASE64 is not configured; building debug APK."
             bash scripts/package-android-apk.sh --debug
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: remoters-android-apk
           path: |
@@ -379,10 +418,15 @@ jobs:
     # Automatically build and persistently sign the macOS DMG on v* tag releases (AGENTS.md).
     # Manual workflow_dispatch runs also include macOS by default unless include_macos=false or mirror_only=true.
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.include_macos == true && inputs.mirror_only != true)
-    needs: prepare
+    needs: [prepare, build-web]
     runs-on: xcode-27
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - name: Download web assets
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
       - name: Select Rust
         run: |
           rustup update stable --no-self-update
@@ -403,7 +447,7 @@ jobs:
           set +x
           set -euo pipefail
           bash scripts/package-macos-dmg.sh --skip-build
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: remoters-macos-arm64
           path: |
@@ -435,7 +479,7 @@ jobs:
       contents: write
     steps:
       - name: Download release artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: remoters-*
           path: release-assets
@@ -450,7 +494,7 @@ jobs:
             | xargs sha256sum > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ needs.prepare.outputs.tag }}
           name: Remote.rs ${{ needs.prepare.outputs.tag }}
@@ -488,7 +532,7 @@ jobs:
           fi
       - name: Checkout repository
         if: steps.cnb_auth.outputs.configured == 'true'
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Mirror release to CNB.cool
@@ -536,17 +580,17 @@ jobs:
           fi
       - name: Set up Docker Buildx for CNB image mirror
         if: steps.cnb_auth.outputs.configured == 'true' && steps.cnb_docker.outputs.can_push == 'true'
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@v4
       - name: Log in to GitHub Container Registry
         if: steps.cnb_auth.outputs.configured == 'true' && steps.cnb_docker.outputs.can_push == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Log in to CNB Docker Registry
         if: steps.cnb_auth.outputs.configured == 'true' && steps.cnb_docker.outputs.can_push == 'true'
-        uses: docker/login-action@v3
+        uses: docker/login-action@v4
         with:
           registry: docker.cnb.cool
           username: cnb

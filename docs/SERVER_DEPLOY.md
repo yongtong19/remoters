@@ -288,9 +288,10 @@ sudo install -m 0755 remoters-server /usr/local/bin/remoters-server
 
 **方式 B：本地编译**
 
-需要 Rust `1.100+`（仓库已内置预构建的 `web/dist/`；如修改过 `web/` 前端源码，请先执行 `cd web && npm ci && npm run build`）：
+需要 Rust `1.100+` 与 Node.js（`web/dist/` 为构建产物，编译前需先构建内嵌前端资源）：
 
 ```sh
+(cd web && npm ci && npm run build)
 cargo build --release --locked -p remoters-server
 sudo install -m 0755 target/release/remoters-server /usr/local/bin/remoters-server
 ```
@@ -378,6 +379,7 @@ sudo systemctl restart remoters-server
 ### 1. 安装二进制文件与数据目录
 
 ```sh
+(cd web && npm ci && npm run build)
 cargo build --release --locked -p remoters-server
 mkdir -p "$HOME/.local/bin" "$HOME/Library/Application Support/remoters-server" "$HOME/Library/Logs/remoters-server"
 cp target/release/remoters-server "$HOME/.local/bin/remoters-server"

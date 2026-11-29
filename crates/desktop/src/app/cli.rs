@@ -7,8 +7,51 @@ use crate::{
     platform::display::DisplaySource, sharing::HostControlMode, ui, viewer::FramePacingMode,
 };
 
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub(crate) enum EarlyCliAction {
+    Version,
+    Help,
+}
+
+pub(crate) fn version_text() -> String {
+    format!("remoters {}", env!("CARGO_PKG_VERSION"))
+}
+
+pub(crate) fn help_text() -> String {
+    format!(
+        concat!(
+            "remoters {}\n",
+            "\n",
+            "USAGE:\n",
+            "  remoters [OPTIONS]\n",
+            "\n",
+            "OPTIONS:\n",
+            "  -V, --version                     Print version information and exit\n",
+            "  -h, --help                        Print this help message and exit\n",
+            "      --share                       Start sharing the desktop immediately\n",
+            "      --headless                    Run as a headless host without opening a GUI window\n",
+            "      --view-only                   Disable remote keyboard/mouse input while sharing\n",
+            "      --bind <ip[:port]>            Bind address for hosting (default port: 47821)\n",
+            "      --display <primary|virtual>   Display source to share\n",
+            "      --control-mode <mode>         Host control mode: collaborative | single\n",
+            "      --privacy-screen              Blank local display(s) while remote viewers are connected\n",
+            "      --connect <host:port>         Connect to a remote host on startup\n",
+            "      --code <code>                 Pairing code used with --connect\n",
+            "      --pacing <mode>               Frame pacing: low-latency | balanced\n",
+            "      --bitrate <mbps>              Target video bitrate in Mbps (5-150)\n",
+            "      --fps <fps>                   Target frame rate cap (30-120)\n",
+            "      --account-server <url>        Account / Control Tower server URL\n",
+            "      --config-dir <path>           Override configuration directory\n",
+            "      --debug-log <path>            Write diagnostic logs to a file\n",
+            "      --theme <system|light|dark>   Override UI theme preference\n",
+        ),
+        env!("CARGO_PKG_VERSION")
+    )
+}
+
 #[derive(Debug, Default, Eq, PartialEq)]
 pub(crate) struct StartupOptions {
+    pub(crate) early_action: Option<EarlyCliAction>,
     pub(crate) share: bool,
     pub(crate) headless: bool,
     pub(crate) view_only: bool,
@@ -63,6 +106,10 @@ pub(crate) struct StartupOptions {
 }
 
 impl StartupOptions {
+    pub(crate) fn early_cli_action(&self) -> Option<EarlyCliAction> {
+        self.early_action
+    }
+
     pub(crate) fn from_args() -> Self {
         Self::from_iter(std::env::args().skip(1))
     }
@@ -77,6 +124,12 @@ impl StartupOptions {
         while let Some(arg) = args.next() {
             let arg = arg.as_ref();
             match arg {
+                "--version" | "-V" => {
+                    options.early_action.get_or_insert(EarlyCliAction::Version);
+                }
+                "--help" | "-h" => {
+                    options.early_action.get_or_insert(EarlyCliAction::Help);
+                }
                 "--share" => options.share = true,
                 "--headless" => options.headless = true,
                 "--view-only" => options.view_only = true,
@@ -291,8 +344,45 @@ impl StartupOptions {
 mod tests {
     use std::net::Ipv4Addr;
 
-    use super::StartupOptions;
+    use super::{EarlyCliAction, StartupOptions, help_text, version_text};
     use crate::{platform::display::DisplaySource, sharing::HostControlMode};
+
+    #[test]
+    fn startup_options_parses_version_and_help_early_actions() {
+        assert_eq!(
+            StartupOptions::from_iter(["--version"]).early_cli_action(),
+            Some(EarlyCliAction::Version)
+        );
+        assert_eq!(
+            StartupOptions::from_iter(["-V"]).early_cli_action(),
+            Some(EarlyCliAction::Version)
+        );
+        assert_eq!(
+            StartupOptions::from_iter(["--help"]).early_cli_action(),
+            Some(EarlyCliAction::Help)
+        );
+        assert_eq!(
+            StartupOptions::from_iter(["-h"]).early_cli_action(),
+            Some(EarlyCliAction::Help)
+        );
+        assert_eq!(
+            StartupOptions::from_iter(["--code", "-V"]).early_cli_action(),
+            None
+        );
+        assert_eq!(
+            StartupOptions::from_iter(["--share"]).early_cli_action(),
+            None
+        );
+        assert_eq!(
+            version_text(),
+            format!("remoters {}", env!("CARGO_PKG_VERSION"))
+        );
+        let help = help_text();
+        assert!(help.contains(&version_text()));
+        assert!(help.contains("--version"));
+        assert!(help.contains("--help"));
+        assert!(help.contains("--headless"));
+    }
 
     #[test]
     fn startup_options_defaults_and_parses_privacy_screen_flag() {

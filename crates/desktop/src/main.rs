@@ -33,6 +33,22 @@ pub(crate) use app::{
     SessionTabStatus, Viewer,
 };
 
+#[cfg(all(windows, not(debug_assertions)))]
+fn attach_parent_console_if_needed() {
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> isize;
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    unsafe {
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if handle == 0 || handle == -1 {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 fn main() {
     #[cfg(target_os = "macos")]
     if std::env::args_os().nth(1).as_deref()
@@ -45,6 +61,15 @@ fn main() {
         return;
     }
     let startup = std::rc::Rc::new(app::StartupOptions::from_args());
+    if let Some(action) = startup.early_cli_action() {
+        #[cfg(all(windows, not(debug_assertions)))]
+        attach_parent_console_if_needed();
+        match action {
+            app::EarlyCliAction::Version => println!("{}", app::version_text()),
+            app::EarlyCliAction::Help => print!("{}", app::help_text()),
+        }
+        return;
+    }
     if let Some(config_dir) = startup.config_dir.as_deref() {
         // Applied once before spawning background runtimes or threads.
         unsafe {

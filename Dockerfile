@@ -1,3 +1,11 @@
+FROM node:24-alpine AS web-builder
+
+WORKDIR /web
+COPY web/package.json web/package-lock.json ./
+RUN npm ci
+COPY web/ ./
+RUN npm run build
+
 FROM rust:1.100-bookworm AS builder
 
 RUN apt-get update && \
@@ -23,12 +31,13 @@ RUN mkdir -p crates/core/src crates/server/src crates/desktop/src crates/android
     printf "pub fn _stub() {}\n" > crates/android-ffi/src/lib.rs && \
     cargo build --release --locked -p remoters-server
 
-# Copy embedded Web PWA assets and actual core/server sources.
-COPY web/dist web/dist
+# Copy built Web PWA assets and actual core/server sources.
+COPY --from=web-builder /web/dist web/dist
 COPY crates/core/src crates/core/src
+COPY crates/server/build.rs crates/server/build.rs
 COPY crates/server/src crates/server/src
 
-RUN touch crates/core/src/lib.rs crates/server/src/lib.rs crates/server/src/main.rs crates/server/src/http.rs && \
+RUN touch crates/core/src/lib.rs crates/server/build.rs crates/server/src/lib.rs crates/server/src/main.rs crates/server/src/http.rs && \
     cargo build --release --locked -p remoters-server && \
     strip target/release/remoters-server
 

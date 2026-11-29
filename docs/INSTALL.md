@@ -2,6 +2,12 @@
 
 Pre-built packages and local packaging scripts are provided for macOS, Windows, Ubuntu/Debian, and Android. All packaging outputs are written to `dist/` alongside a `.sha256` checksum.
 
+> **Building from source:** Desktop and server crates embed `web/dist/`, which is generated at build time (not committed to git). Before running `cargo build` or any local packaging script on a fresh checkout, build the web frontend once:
+>
+> ```sh
+> cd web && npm ci && npm run build
+> ```
+
 ---
 
 ## macOS (Apple Silicon / Intel, macOS 14+)
