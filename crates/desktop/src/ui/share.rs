@@ -77,12 +77,13 @@ impl Desktop {
                             .items_center()
                             .gap(px(6.))
                             .child(
-                                Select::new(&self.local_ip)
-                                    .h(px(30.))
-                                    .text_size(px(13.))
-                                    .flex_1()
-                                    .min_w_0()
-                                    .bg(rgb(p.input_bg)),
+                                div().flex_1().min_w_0().w_full().flex().flex_col().child(
+                                    Select::new(&self.local_ip)
+                                        .h(px(30.))
+                                        .text_size(px(13.))
+                                        .w_full()
+                                        .bg(rgb(p.input_bg)),
+                                ),
                             )
                             .child(
                                 Button::new("refresh")
@@ -109,56 +110,70 @@ impl Desktop {
                         )),
                     ),
             )
-            .child(field(
-                s.display,
+            .child(
+                // A 0px flex_none sibling in a horizontal flex row forces Taffy's main-axis
+                // pass to assign `field` a definite width so gpui-component `Select` fills it.
                 div()
-                    .w_full()
                     .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        Select::new(&self.display)
-                            .h(px(30.))
-                            .text_size(px(13.))
-                            .flex_1()
-                            .min_w_0()
-                            .bg(rgb(p.input_bg)),
-                    )
-                    .child(
-                        Button::new("refresh-displays")
-                            .ghost()
-                            .small()
-                            .flex_none()
-                            .icon(refresh_icon())
-                            .tooltip(s.refresh)
-                            .on_click(cx.listener(|desktop, _, window, cx| {
-                                desktop.refresh_displays(window, cx)
-                            })),
-                    ),
-                p,
-            ))
+                    .child(field(
+                        s.display,
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div().flex_1().min_w_0().w_full().flex().flex_col().child(
+                                    Select::new(&self.display)
+                                        .h(px(30.))
+                                        .text_size(px(13.))
+                                        .w_full()
+                                        .bg(rgb(p.input_bg)),
+                                ),
+                            )
+                            .child(
+                                Button::new("refresh-displays")
+                                    .ghost()
+                                    .small()
+                                    .flex_none()
+                                    .icon(refresh_icon())
+                                    .tooltip(s.refresh)
+                                    .on_click(cx.listener(|desktop, _, window, cx| {
+                                        desktop.refresh_displays(window, cx)
+                                    })),
+                            ),
+                        p,
+                    ))
+                    .child(div().w(px(0.)).flex_none()),
+            )
             .when(virtual_selected, |form| {
                 let hint = if cfg!(target_os = "windows") {
                     s.virtual_resolution_hint_win
                 } else {
                     s.virtual_resolution_hint
                 };
-                form.child(field(
-                    s.virtual_resolution,
+                form.child(
                     div()
                         .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .child(
-                            Select::new(&self.virtual_resolution)
-                                .h(px(30.))
-                                .text_size(px(13.))
+                        .child(field(
+                            s.virtual_resolution,
+                            div()
                                 .w_full()
-                                .bg(rgb(p.input_bg)),
-                        )
-                        .child(muted(hint, p)),
-                    p,
-                ))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    Select::new(&self.virtual_resolution)
+                                        .h(px(30.))
+                                        .text_size(px(13.))
+                                        .w_full()
+                                        .bg(rgb(p.input_bg)),
+                                )
+                                .child(muted(hint, p)),
+                            p,
+                        ))
+                        .child(div().w(px(0.)).flex_none()),
+                )
             })
             .child(
                 div()

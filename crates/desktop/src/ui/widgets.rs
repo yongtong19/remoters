@@ -1,8 +1,9 @@
 use std::sync::Arc;
 
 use gpui::{
-    Bounds, Context, Div, FontWeight, MouseButton, RenderImage, SharedString, Window, canvas, div,
-    point, prelude::*, px, rgb, rgba, size,
+    BorderStyle, Bounds, Context, Corners, Div, Edges, FontWeight, MouseButton, PaintQuad,
+    RenderImage, SharedString, Window, canvas, div, point, prelude::*, px, rgb, rgba, size,
+    transparent_black,
 };
 use gpui_component::{Icon, IconName, tooltip::Tooltip};
 
@@ -465,6 +466,69 @@ pub(crate) fn screen_preview_card(
                 )
             },
         )
+        .when(has_preview_img, |hero| {
+            let canvas_color = p.canvas;
+            let border_color = p.border;
+            hero.child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, _| {
+                        let pad = px(12.);
+                        window.paint_quad(PaintQuad {
+                            bounds: Bounds::new(
+                                bounds.origin - point(pad, pad),
+                                size(
+                                    bounds.size.width + pad * 2.0,
+                                    bounds.size.height + pad * 2.0,
+                                ),
+                            ),
+                            corner_radii: Corners {
+                                top_left: px(23.),
+                                top_right: px(23.),
+                                bottom_left: px(0.),
+                                bottom_right: px(0.),
+                            },
+                            background: transparent_black().into(),
+                            border_widths: Edges {
+                                top: pad,
+                                right: pad,
+                                bottom: px(0.),
+                                left: pad,
+                            },
+                            border_color: rgb(canvas_color).into(),
+                            border_style: BorderStyle::Solid,
+                        });
+                        let inset = px(1.);
+                        window.paint_quad(PaintQuad {
+                            bounds: Bounds::new(
+                                bounds.origin - point(inset, inset),
+                                size(
+                                    bounds.size.width + inset * 2.0,
+                                    bounds.size.height + inset * 2.0,
+                                ),
+                            ),
+                            corner_radii: Corners {
+                                top_left: px(12.),
+                                top_right: px(12.),
+                                bottom_left: px(0.),
+                                bottom_right: px(0.),
+                            },
+                            background: transparent_black().into(),
+                            border_widths: Edges {
+                                top: inset,
+                                right: inset,
+                                bottom: px(0.),
+                                left: inset,
+                            },
+                            border_color: rgb(border_color).into(),
+                            border_style: BorderStyle::Solid,
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+        })
         .when(can_refresh, |hero| {
             let refresh_tip = s.refresh_preview;
             hero.child(
@@ -583,7 +647,7 @@ pub(crate) fn screen_preview_card(
         .rounded(px(12.))
         .border_1()
         .border_color(rgb(p.border))
-        .bg(rgb(hero_bg))
+        .bg(rgb(p.canvas))
         .shadow_xs()
         .overflow_hidden()
         .flex()
