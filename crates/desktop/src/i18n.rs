@@ -405,6 +405,21 @@ pub struct Strings {
     pub update_opened_dmg: &'static str,
     pub update_launched_installer: &'static str,
     pub update_no_platform_asset: &'static str,
+
+    // v0.4.0: Instant Replay & in-session Instant Rewind (DVR)
+    pub replay_save_clip: &'static str,
+    pub replay_instant_rewind: &'static str,
+    pub replay_buffer: &'static str,
+    pub replay_off: &'static str,
+    pub replay_badge: &'static str,
+    pub replay_live: &'static str,
+    pub replay_active: &'static str,
+    pub replay_show_in_folder: &'static str,
+    pub replay_play: &'static str,
+    pub replay_pause: &'static str,
+    pub replay_no_frames: &'static str,
+    pub replay_buffer_off_notice: &'static str,
+    pub replay_saving: &'static str,
 }
 
 pub fn locale() -> Locale {
@@ -930,6 +945,39 @@ pub fn fmt_update_downloading_pct(pct: u64) -> String {
     }
 }
 
+pub fn fmt_save_instant_replay(secs: u32) -> String {
+    match locale() {
+        Locale::En => format!("Save Instant Replay ({secs}s)"),
+        Locale::ZhCn => format!("保存即时回放 ({secs}秒)"),
+        Locale::Es => format!("Guardar repetición ({secs} s)"),
+        Locale::Fr => format!("Enregistrer rediffusion ({secs} s)"),
+        Locale::Ja => format!("リプレイを保存 ({secs}秒)"),
+        Locale::Ko => format!("인스턴트 리플레이 저장 ({secs}초)"),
+    }
+}
+
+pub fn fmt_saved_replay_clip(secs: u32) -> String {
+    match locale() {
+        Locale::En => format!("Saved {secs}s replay clip"),
+        Locale::ZhCn => format!("已保存 {secs} 秒回放片段"),
+        Locale::Es => format!("Clip de repetición de {secs} s guardado"),
+        Locale::Fr => format!("Clip de rediffusion de {secs} s enregistré"),
+        Locale::Ja => format!("{secs}秒のリプレイを保存しました"),
+        Locale::Ko => format!("{secs}초 리플레이 클립 저장됨"),
+    }
+}
+
+pub fn fmt_replay_save_failed(error: &str) -> String {
+    match locale() {
+        Locale::En => format!("Replay save failed: {error}"),
+        Locale::ZhCn => format!("回放保存失败：{error}"),
+        Locale::Es => format!("Error al guardar repetición: {error}"),
+        Locale::Fr => format!("Échec de l’enregistrement : {error}"),
+        Locale::Ja => format!("リプレイの保存に失敗しました: {error}"),
+        Locale::Ko => format!("리플레이 저장 실패: {error}"),
+    }
+}
+
 #[allow(dead_code)]
 pub fn fmt_main_display_size(width: u32, height: u32) -> String {
     format!("{} · {width} × {height}", tr().main_display)
@@ -1371,6 +1419,19 @@ mod tests {
             update_opened_dmg,
             update_launched_installer,
             update_no_platform_asset,
+            replay_save_clip,
+            replay_instant_rewind,
+            replay_buffer,
+            replay_off,
+            replay_badge,
+            replay_live,
+            replay_active,
+            replay_show_in_folder,
+            replay_play,
+            replay_pause,
+            replay_no_frames,
+            replay_buffer_off_notice,
+            replay_saving,
         } = *s;
 
         vec![
@@ -1646,6 +1707,19 @@ mod tests {
             update_opened_dmg,
             update_launched_installer,
             update_no_platform_asset,
+            replay_save_clip,
+            replay_instant_rewind,
+            replay_buffer,
+            replay_off,
+            replay_badge,
+            replay_live,
+            replay_active,
+            replay_show_in_folder,
+            replay_play,
+            replay_pause,
+            replay_no_frames,
+            replay_buffer_off_notice,
+            replay_saving,
         ]
     }
 

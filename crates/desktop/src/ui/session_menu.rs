@@ -6,13 +6,15 @@ use gpui_component::{Icon, IconName, tooltip::Tooltip};
 use crate::{Desktop, SessionTabStatus, Viewer, i18n, metrics::format_latency};
 
 use super::{
+    replay_overlay::replay_preset_options,
     session::ControlLayout,
     session_overlays::{quality_inset, stats_inset},
     theme::{
         CONTROL_MARGIN, PILL_DOCKED_W, PILL_H, PILL_W, SessionHudPalette, brand_dual_screen_icon,
-        disconnect_icon, mic_icon, mic_off_icon, volume_icon, volume_off_icon,
+        disconnect_icon, mic_icon, mic_off_icon, replay_clip_icon, replay_rewind_icon, volume_icon,
+        volume_off_icon,
     },
-    widgets::quality_summary_label,
+    widgets::{quality_summary_label, segmented_control_themed},
 };
 
 const CONNECTING_AMBER: u32 = 0xD97706;
@@ -328,6 +330,16 @@ impl Desktop {
         } else {
             "Ctrl+Alt+H"
         };
+        let save_replay_shortcut = if cfg!(target_os = "macos") {
+            "⌘⇧S"
+        } else {
+            "Ctrl+Alt+S"
+        };
+        let rewind_shortcut = if cfg!(target_os = "macos") {
+            "⌘⇧R"
+        } else {
+            "Ctrl+Alt+R"
+        };
         let show_session_switcher = self.sessions.len() > 1 || fullscreen;
         let show_display_switcher = viewer.host_displays.len() >= 2;
         let active_display_label = crate::app::active_host_display(
@@ -363,7 +375,7 @@ impl Desktop {
         let menu = div()
             .id("session-control-menu")
             .occlude()
-            .w(px(276.))
+            .w(px(292.))
             .max_h(px(max_menu_h))
             .overflow_y_scroll()
             .when(layout.align_right, |el| el.mr(px(CONTROL_MARGIN)))
@@ -1025,6 +1037,134 @@ impl Desktop {
                         desktop.toggle_remote_privacy_screen(window, cx);
                     })),
                 )
+            })
+            .when(ready, |menu| {
+                let replay_enabled = viewer.replay_preset.is_enabled();
+                let replay_secs = viewer.replay_preset.as_secs().max(60);
+                let save_label = i18n::fmt_save_instant_replay(if replay_enabled {
+                    viewer.replay_preset.as_secs()
+                } else {
+                    replay_secs
+                });
+                let save_disabled = (!replay_enabled && viewer.rewind.is_none())
+                    || viewer.replay_save_job.is_some();
+                let rewound = viewer.rewind.is_some();
+                let rewind_disabled = !replay_enabled && !rewound;
+                let replay_presets = replay_preset_options();
+
+                let rewind_trailing = if rewound {
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgba(if hud.is_dark { 0xD9770633 } else { 0xF59E0B24 }))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(0xF59E0B)))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(if hud.is_dark { 0xFBBF24 } else { 0xB45309 }))
+                                .child(t.replay_active),
+                        )
+                } else {
+                    div()
+                        .text_size(px(11.))
+                        .font_family("monospace")
+                        .text_color(rgba(hud.shortcut))
+                        .child(rewind_shortcut)
+                };
+
+                menu.child(menu_divider(hud))
+                    .child(
+                        menu_row_with_icon(
+                            "session-save-instant-replay",
+                            replay_clip_icon(),
+                            &save_label,
+                            hud.ink,
+                            false,
+                            save_disabled,
+                            div()
+                                .text_size(px(11.))
+                                .font_family("monospace")
+                                .text_color(rgba(hud.shortcut))
+                                .child(save_replay_shortcut),
+                            hud,
+                        )
+                        .when(!save_disabled, |row| {
+                            row.on_click(cx.listener(|desktop, _, window, cx| {
+                                desktop.save_instant_replay(window, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        menu_row_with_icon(
+                            "session-instant-rewind",
+                            replay_rewind_icon(),
+                            t.replay_instant_rewind,
+                            if rewound {
+                                if hud.is_dark { 0xFBBF24 } else { 0xB45309 }
+                            } else {
+                                hud.ink
+                            },
+                            false,
+                            rewind_disabled,
+                            rewind_trailing,
+                            hud,
+                        )
+                        .when(!rewind_disabled, |row| {
+                            row.on_click(cx.listener(|desktop, _, window, cx| {
+                                desktop.toggle_instant_rewind(window, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .pt(px(3.))
+                            .pb(px(5.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgba(hud.muted))
+                                            .child(t.replay_buffer),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .font_family("monospace")
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(rgb(hud.ink))
+                                            .child(if replay_enabled {
+                                                format!("{}s", viewer.replay_preset.as_secs())
+                                            } else {
+                                                t.replay_off.to_owned()
+                                            }),
+                                    ),
+                            )
+                            .child(segmented_control_themed(
+                                "session-replay-buffer-preset",
+                                &replay_presets,
+                                viewer.replay_preset,
+                                true,
+                                hud.is_dark,
+                                |desktop, next, window, cx| {
+                                    desktop.set_active_replay_preset(next, window, cx);
+                                },
+                                cx,
+                            )),
+                    )
             })
             .when(ready, |menu| {
                 menu.child(menu_divider(hud)).child(

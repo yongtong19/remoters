@@ -144,6 +144,11 @@ impl Desktop {
             cx.stop_propagation();
             return;
         }
+        if down && self.handle_replay_hotkey(key, window, cx) {
+            window.prevent_default();
+            cx.stop_propagation();
+            return;
+        }
         if down
             && key.key.eq_ignore_ascii_case("h")
             && key.modifiers.control
@@ -280,6 +285,102 @@ impl Desktop {
             cx,
         );
     }
+
+    pub(crate) fn handle_replay_hotkey(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(tab) = self.active_session() else {
+            return false;
+        };
+        if tab.closed_notice.is_some() || tab.reconnecting.is_some() {
+            return false;
+        }
+        let is_save = is_save_replay_hotkey(key);
+        let is_rewind = is_instant_rewind_hotkey(key);
+        if is_save {
+            self.save_instant_replay(window, cx);
+            return true;
+        }
+        if is_rewind {
+            self.toggle_instant_rewind(window, cx);
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn handle_session_replay_keydown(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.handle_replay_hotkey(key, window, cx) {
+            return true;
+        }
+        let is_rewound = self
+            .active_viewer()
+            .is_some_and(|viewer| viewer.rewind.is_some());
+        if !is_rewound {
+            return false;
+        }
+        if !key.modifiers.control && !key.modifiers.alt && !key.modifiers.platform {
+            match key.key.as_str() {
+                "escape" => {
+                    self.exit_instant_rewind(window, cx);
+                    return true;
+                }
+                "space" | " " => {
+                    self.rewind_toggle_playing(cx);
+                    return true;
+                }
+                "left" => {
+                    self.rewind_step_seconds(-5, cx);
+                    return true;
+                }
+                "right" => {
+                    self.rewind_step_seconds(5, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+}
+
+pub(crate) fn is_save_replay_hotkey(key: &Keystroke) -> bool {
+    if !key.key.eq_ignore_ascii_case("s") {
+        return false;
+    }
+    let ctrl_alt = key.modifiers.control
+        && key.modifiers.alt
+        && !key.modifiers.shift
+        && !key.modifiers.platform;
+    let cmd_shift = cfg!(target_os = "macos")
+        && key.modifiers.platform
+        && key.modifiers.shift
+        && !key.modifiers.control
+        && !key.modifiers.alt;
+    ctrl_alt || cmd_shift
+}
+
+pub(crate) fn is_instant_rewind_hotkey(key: &Keystroke) -> bool {
+    if !key.key.eq_ignore_ascii_case("r") {
+        return false;
+    }
+    let ctrl_alt = key.modifiers.control
+        && key.modifiers.alt
+        && !key.modifiers.shift
+        && !key.modifiers.platform;
+    let cmd_shift = cfg!(target_os = "macos")
+        && key.modifiers.platform
+        && key.modifiers.shift
+        && !key.modifiers.control
+        && !key.modifiers.alt;
+    ctrl_alt || cmd_shift
 }
 
 fn normalized_video_point(

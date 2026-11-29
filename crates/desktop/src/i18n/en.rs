@@ -298,4 +298,19 @@ pub(super) const STRINGS: Strings = Strings {
     update_opened_dmg: "Disk image opened. Drag Remote.rs to Applications to update.",
     update_launched_installer: "Installer launched.",
     update_no_platform_asset: "No matching installer found for this platform.",
+
+    // v0.4.0: Instant Replay & Rewind
+    replay_save_clip: "Save clip",
+    replay_instant_rewind: "Instant Rewind",
+    replay_buffer: "Replay buffer",
+    replay_off: "Off",
+    replay_badge: "REPLAY",
+    replay_live: "Live",
+    replay_active: "Active",
+    replay_show_in_folder: "Show in folder",
+    replay_play: "Play",
+    replay_pause: "Pause",
+    replay_no_frames: "No buffered replay frames yet.",
+    replay_buffer_off_notice: "Enable the replay buffer to save or rewind clips.",
+    replay_saving: "Saving replay clip…",
 };

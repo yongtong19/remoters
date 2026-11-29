@@ -885,6 +885,7 @@ pub struct Connection {
     frame_pacing: Arc<AtomicU8>,
     connected_gamepads: Arc<AtomicU8>,
     last_presented_encoded_bytes: AtomicUsize,
+    replay_dvr: Arc<crate::replay_dvr::ReplayDvr>,
     next_transfer_id: AtomicU64,
     active_transfer_cancel: Mutex<Option<ActiveTransferCancel>>,
     _stop: oneshot::Sender<()>,
@@ -1098,6 +1099,10 @@ impl Connection {
         let worker_wake = wake.clone();
         let connected_gamepads = Arc::new(AtomicU8::new(0));
         let worker_gamepads = connected_gamepads.clone();
+        let replay_dvr = Arc::new(crate::replay_dvr::ReplayDvr::new(
+            remoters_core::replay::ReplayDurationPreset::default(),
+        ));
+        let worker_replay_dvr = replay_dvr.clone();
         let (stop, mut stopped) = oneshot::channel();
         thread::Builder::new()
             .name("lan-viewer".into())
@@ -1148,6 +1153,7 @@ impl Connection {
                                     worker_target_fps,
                                     worker_audio_muted,
                                     worker_frame_pacing,
+                                    worker_replay_dvr,
                                     #[cfg(target_os = "windows")]
                                     device,
                                     #[cfg(target_os = "linux")]
@@ -1175,6 +1181,7 @@ impl Connection {
             frame_pacing,
             connected_gamepads,
             last_presented_encoded_bytes: AtomicUsize::new(0),
+            replay_dvr,
             next_transfer_id: AtomicU64::new(1),
             active_transfer_cancel: Mutex::new(None),
             _stop: stop,
@@ -1198,10 +1205,17 @@ impl Connection {
             frame_pacing: Arc::new(AtomicU8::new(FramePacingMode::default().as_u8())),
             connected_gamepads: Arc::new(AtomicU8::new(0)),
             last_presented_encoded_bytes: AtomicUsize::new(0),
+            replay_dvr: Arc::new(crate::replay_dvr::ReplayDvr::new(
+                remoters_core::replay::ReplayDurationPreset::default(),
+            )),
             next_transfer_id: AtomicU64::new(1),
             active_transfer_cancel: Mutex::new(None),
             _stop: stop,
         }
+    }
+
+    pub fn replay_dvr(&self) -> &Arc<crate::replay_dvr::ReplayDvr> {
+        &self.replay_dvr
     }
 
     #[allow(dead_code)]
@@ -1389,10 +1403,12 @@ async fn run(
     target_fps: Arc<AtomicU16>,
     audio_muted: Arc<AtomicBool>,
     frame_pacing: Arc<AtomicU8>,
+    replay_dvr: Arc<crate::replay_dvr::ReplayDvr>,
     #[cfg(target_os = "windows")] device: gpui::ID3D11Device,
     #[cfg(target_os = "linux")] linux_gpu: Option<gpui::LinuxGpuDevice>,
 ) -> Result<()> {
     let format = session.format();
+    replay_dvr.set_format(format);
     telemetry.set_format(format);
     target_fps.store(format.frames_per_second, Ordering::Relaxed);
     present_queue
@@ -1402,6 +1418,7 @@ async fn run(
     let initial_transport = session.transport_stats();
     rtt_us.store(initial_transport.rtt.as_micros() as u64, Ordering::Relaxed);
     telemetry.record_transport(initial_transport);
+    let audio_replay_dvr = replay_dvr.clone();
     let audio_task = session.take_audio_receiver().map(|mut audio_rx| {
         tokio::spawn(async move {
             // Initialize audio playback off the session setup path so a stalled output device
@@ -1414,6 +1431,7 @@ async fn run(
             };
             while audio_rx.try_recv().is_ok() {}
             while let Some(frame) = audio_rx.recv().await {
+                audio_replay_dvr.record_audio_pcm(&frame);
                 player.push_frame(&frame);
             }
         })
@@ -1938,6 +1956,7 @@ async fn run(
                     Ok(Some(frame)) => {
                         telemetry.record_video_frame(frame.bytes.len());
                         let random_access = is_random_access_frame(frame.codec, &frame.bytes);
+                        replay_dvr.record_video(&frame, random_access, format.width, format.height);
                         let mode = FramePacingMode::from_u8(frame_pacing.load(Ordering::Acquire));
                         let flushed =
                             decode_queue.push((frame, Instant::now()), random_access, mode);
@@ -1953,6 +1972,7 @@ async fn run(
         }
     };
     drop(mic_capture.take());
+    replay_dvr.set_preset(remoters_core::replay::ReplayDurationPreset::Off);
     decode_queue.close();
     if let Some(task) = audio_task {
         task.abort();

@@ -1,6 +1,7 @@
 pub mod account;
 pub mod network;
 pub mod protocol;
+pub mod replay;
 pub mod session;
 pub mod static_frame;
 pub mod ui_tree;

@@ -298,4 +298,19 @@ pub(super) const STRINGS: Strings = Strings {
     update_opened_dmg: "已打开磁盘映像，请将 Remote.rs 拖入应用程序以完成更新。",
     update_launched_installer: "已启动安装程序。",
     update_no_platform_asset: "未找到适配当前系统的安装包。",
+
+    // v0.4.0: 即时回放与会话内回看
+    replay_save_clip: "保存片段",
+    replay_instant_rewind: "即时回看",
+    replay_buffer: "回放缓冲",
+    replay_off: "关闭",
+    replay_badge: "回放",
+    replay_live: "实时",
+    replay_active: "回看中",
+    replay_show_in_folder: "在文件夹中显示",
+    replay_play: "播放",
+    replay_pause: "暂停",
+    replay_no_frames: "暂无可保存的回放画面。",
+    replay_buffer_off_notice: "请先开启回放缓冲以保存或回看片段。",
+    replay_saving: "正在保存回放片段…",
 };

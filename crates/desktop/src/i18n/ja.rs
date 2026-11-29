@@ -298,4 +298,19 @@ pub(super) const STRINGS: Strings = Strings {
     update_opened_dmg: "ディスクイメージを開きました。Remote.rs をアプリケーションへドラッグしてください。",
     update_launched_installer: "インストーラーを起動しました。",
     update_no_platform_asset: "このプラットフォーム用のインストーラーが見つかりません。",
+
+    // v0.4.0: インスタントリプレイと巻き戻し
+    replay_save_clip: "クリップ保存",
+    replay_instant_rewind: "インスタント巻き戻し",
+    replay_buffer: "リプレイバッファ",
+    replay_off: "オフ",
+    replay_badge: "リプレイ",
+    replay_live: "ライブ",
+    replay_active: "再生中",
+    replay_show_in_folder: "フォルダで表示",
+    replay_play: "再生",
+    replay_pause: "一時停止",
+    replay_no_frames: "リプレイ用のフレームがまだありません。",
+    replay_buffer_off_notice: "保存・巻き戻しを行うにはリプレイバッファを有効にしてください。",
+    replay_saving: "リプレイクリップを保存中…",
 };

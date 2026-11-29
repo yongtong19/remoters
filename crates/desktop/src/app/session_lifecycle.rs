@@ -185,6 +185,11 @@ impl Desktop {
             pill_active_at: Instant::now(),
             pill_dimmed: false,
             control_bar_hidden: false,
+            replay_preset: remoters_core::replay::ReplayDurationPreset::default(),
+            rewind: None,
+            replay_save_job: None,
+            replay_saved_toast: None,
+            replay_scrub_bounds: std::rc::Rc::new(std::cell::Cell::new(None)),
         })
     }
 
@@ -324,6 +329,276 @@ impl Desktop {
             window.focus(&self.remote_focus);
         }
         if switched {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn set_active_replay_preset(
+        &mut self,
+        preset: remoters_core::replay::ReplayDurationPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut exited_rewind = false;
+        let mut refocus = false;
+        if let Some(viewer) = self.active_viewer_mut() {
+            viewer.replay_preset = preset;
+            viewer.connection.replay_dvr().set_preset(preset);
+            if !preset.is_enabled() && viewer.rewind.take().is_some() {
+                exited_rewind = true;
+            }
+            refocus = viewer.controlling && viewer.rewind.is_none();
+        }
+        if exited_rewind {
+            self.sync_session_audio_mute();
+            self.sync_native_video_layer(window, cx);
+        }
+        if refocus {
+            window.focus(&self.remote_focus);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_instant_replay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wake = self.wake.clone();
+        let mut refocus = false;
+        if let Some(viewer) = self.active_viewer_mut() {
+            viewer.session_menu_open = false;
+            viewer.pill_active_at = Instant::now();
+            viewer.pill_dimmed = false;
+            if viewer.replay_save_job.is_some() {
+                return;
+            }
+            if !viewer.replay_preset.is_enabled() && viewer.rewind.is_none() {
+                viewer.transfer_notice = Some((
+                    i18n::tr().replay_buffer_off_notice.into(),
+                    false,
+                    false,
+                    Instant::now(),
+                ));
+                cx.notify();
+                return;
+            }
+            let out_dir = crate::replay_dvr::default_replay_dir();
+            if let Some(snap) = viewer.rewind.as_ref().and_then(|r| r.snapshot()) {
+                viewer.replay_save_job = Some(crate::replay_dvr::ReplayDvr::spawn_save_snapshot(
+                    snap, out_dir, wake,
+                ));
+                viewer.transfer_notice =
+                    Some((i18n::tr().replay_saving.into(), false, true, Instant::now()));
+            } else {
+                let dvr = viewer.connection.replay_dvr();
+                if !dvr.status().has_frames() {
+                    viewer.transfer_notice = Some((
+                        i18n::tr().replay_no_frames.into(),
+                        false,
+                        false,
+                        Instant::now(),
+                    ));
+                    cx.notify();
+                    return;
+                }
+                let secs = viewer.replay_preset.as_secs().max(1);
+                viewer.replay_save_job = Some(dvr.spawn_save_last(secs, out_dir, wake));
+                viewer.transfer_notice =
+                    Some((i18n::tr().replay_saving.into(), false, true, Instant::now()));
+            }
+            refocus = viewer.controlling && viewer.rewind.is_none();
+        }
+        if refocus {
+            window.focus(&self.remote_focus);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_instant_rewind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_rewound = self
+            .active_viewer()
+            .is_some_and(|viewer| viewer.rewind.is_some());
+        if is_rewound {
+            self.exit_instant_rewind(window, cx);
+        } else {
+            self.enter_instant_rewind(window, cx);
+        }
+    }
+
+    pub(crate) fn enter_instant_rewind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(viewer) = self.active_viewer() else {
+            return;
+        };
+        if viewer.rewind.is_some() {
+            return;
+        }
+        if !viewer.replay_preset.is_enabled() {
+            if let Some(viewer) = self.active_viewer_mut() {
+                viewer.session_menu_open = false;
+                viewer.transfer_notice = Some((
+                    i18n::tr().replay_buffer_off_notice.into(),
+                    false,
+                    false,
+                    Instant::now(),
+                ));
+            }
+            cx.notify();
+            return;
+        }
+        let dvr = viewer.connection.replay_dvr().clone();
+        let saved_audio_muted = viewer.audio_muted;
+        let synthetic = viewer.synthetic_backdrop && viewer.frame.is_none();
+        let was_controlling = viewer.controlling;
+        let preset_secs = viewer.replay_preset.as_secs().max(30);
+
+        if was_controlling {
+            self.release(window, cx);
+        }
+
+        let rewind_result = if synthetic {
+            Ok(crate::replay_dvr::RewindController::fixture(
+                preset_secs,
+                14_200,
+                false,
+            ))
+        } else {
+            let snapshot = dvr.snapshot_all();
+            let Some(format) = dvr.format() else {
+                if let Some(viewer) = self.active_viewer_mut() {
+                    viewer.session_menu_open = false;
+                    viewer.transfer_notice = Some((
+                        i18n::tr().replay_no_frames.into(),
+                        false,
+                        false,
+                        Instant::now(),
+                    ));
+                }
+                cx.notify();
+                return;
+            };
+            crate::replay_dvr::RewindController::enter(
+                snapshot,
+                format,
+                saved_audio_muted,
+                self.wake.clone(),
+                window,
+            )
+        };
+
+        match rewind_result {
+            Ok(controller) => {
+                if let Some(viewer) = self.active_viewer_mut() {
+                    viewer.session_menu_open = false;
+                    viewer.pill_active_at = Instant::now();
+                    viewer.pill_dimmed = false;
+                    viewer.rewind = Some(controller);
+                }
+                self.sync_session_audio_mute();
+                self.sync_native_video_layer(window, cx);
+                cx.notify();
+            }
+            Err(err) => {
+                if let Some(viewer) = self.active_viewer_mut() {
+                    viewer.session_menu_open = false;
+                    viewer.transfer_notice =
+                        Some((format!("{err:#}"), false, false, Instant::now()));
+                }
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn exit_instant_rewind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut exited = false;
+        if let Some(viewer) = self.active_viewer_mut()
+            && let Some(rewind) = viewer.rewind.take()
+        {
+            viewer.audio_muted = rewind.saved_audio_muted;
+            viewer.pill_active_at = Instant::now();
+            viewer.pill_dimmed = false;
+            exited = true;
+        }
+        if exited {
+            self.sync_session_audio_mute();
+            self.sync_native_video_layer(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn rewind_step_seconds(&mut self, delta_secs: i64, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.active_viewer_mut()
+            && let Some(rewind) = viewer.rewind.as_mut()
+        {
+            rewind.step_seconds(delta_secs);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn rewind_toggle_playing(&mut self, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.active_viewer_mut()
+            && let Some(rewind) = viewer.rewind.as_mut()
+        {
+            rewind.toggle_playing();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn begin_rewind_scrub(
+        &mut self,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(viewer) = self.active_viewer_mut()
+            && let Some(rewind) = viewer.rewind.as_mut()
+        {
+            rewind.scrub_dragging = true;
+        }
+        self.rewind_seek_to_pointer(pos, cx);
+    }
+
+    pub(crate) fn rewind_seek_to_pointer(
+        &mut self,
+        pos: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(viewer) = self.active_viewer_mut()
+            && let Some(bounds) = viewer.replay_scrub_bounds.get()
+            && let Some(rewind) = viewer.rewind.as_mut()
+        {
+            let width = f32::from(bounds.size.width).max(1.0);
+            let frac = (f32::from(pos.x - bounds.origin.x) / width).clamp(0.0, 1.0);
+            rewind.seek_to_fraction(frac);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn finish_rewind_scrub(&mut self, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.active_viewer_mut()
+            && let Some(rewind) = viewer.rewind.as_mut()
+            && rewind.scrub_dragging
+        {
+            rewind.scrub_dragging = false;
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn reveal_saved_replay_clip(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self
+            .active_viewer()
+            .and_then(|v| v.replay_saved_toast.as_ref())
+            .map(|t| t.path.clone())
+        else {
+            return;
+        };
+        if let Err(err) = crate::replay_dvr::reveal_clip_in_folder(&path)
+            && let Some(viewer) = self.active_viewer_mut()
+        {
+            viewer.transfer_notice = Some((format!("{err:#}"), true, false, Instant::now()));
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn dismiss_saved_replay_toast(&mut self, cx: &mut Context<Self>) {
+        if let Some(viewer) = self.active_viewer_mut()
+            && viewer.replay_saved_toast.take().is_some()
+        {
             cx.notify();
         }
     }
@@ -561,7 +836,9 @@ impl Desktop {
             let muted = effective_audio_muted(
                 tab.id,
                 tab.viewer.audio_muted,
-                tab.closed_notice.is_some() || tab.reconnecting.is_some(),
+                tab.closed_notice.is_some()
+                    || tab.reconnecting.is_some()
+                    || tab.viewer.rewind.is_some(),
                 self.active_tab,
             );
             tab.viewer.connection.set_audio_muted(muted);
@@ -1992,10 +2269,10 @@ impl Desktop {
             tab.closed_notice
                 .is_none()
                 .then(|| {
-                    tab.viewer.frame.as_ref().map(|frame| {
+                    tab.viewer.display_frame().map(|frame| {
                         (
                             tab.id,
-                            tab.viewer.frame_seq,
+                            tab.viewer.display_frame_seq(),
                             frame.width,
                             frame.height,
                             frame.surface.clone(),
@@ -2065,9 +2342,9 @@ impl Desktop {
             let tab = &self.sessions[tab_idx];
             if tab.closed_notice.is_some() {
                 Ok(false)
-            } else if let Some(frame) = tab.viewer.frame.as_ref() {
+            } else if let Some(frame) = tab.viewer.display_frame() {
                 let tab_id = tab.id;
-                let key = (tab_id, tab.viewer.frame_seq);
+                let key = (tab_id, tab.viewer.display_frame_seq());
                 if let Some(layer) = self.native_video_layer.as_mut() {
                     let switching_tab = self
                         .native_video_presented_key
@@ -2266,6 +2543,11 @@ impl Desktop {
                         let _ = window.drop_image(old_overlay);
                     })
                     .is_some();
+                if tab.viewer.rewind.is_some() {
+                    // Live stream stays alive and keeps filling the ring buffer, while display
+                    // remains pinned to the rewound frame until the user returns to Live.
+                    continue;
+                }
                 if is_active {
                     #[cfg(any(target_os = "macos", target_os = "windows"))]
                     if native_layer_attached {
@@ -2386,8 +2668,60 @@ impl Desktop {
 
         let mut reconnect_wakes: Vec<Duration> = Vec::new();
         let mut privacy_sync_targets: Vec<(u64, String)> = Vec::new();
+        let mut active_rewind_frame_updated = false;
         for tab in &mut self.sessions {
             let is_active = self.active_tab == ActiveTab::Session(tab.id);
+            if let Some(rewind) = tab.viewer.rewind.as_mut()
+                && rewind.poll_output()
+                && is_active
+            {
+                active_rewind_frame_updated = true;
+                changed = true;
+            }
+            if let Some(job) = tab.viewer.replay_save_job.as_ref()
+                && let Ok(outcome) = job.rx.try_recv()
+            {
+                tab.viewer.replay_save_job = None;
+                if tab
+                    .viewer
+                    .transfer_notice
+                    .as_ref()
+                    .is_some_and(|(_, _, active, _)| *active)
+                {
+                    tab.viewer.transfer_notice = None;
+                }
+                match outcome {
+                    Ok(saved) => {
+                        tab.viewer.replay_saved_toast = Some(crate::replay_dvr::SavedClipToast {
+                            path: saved.path,
+                            duration_secs: saved.duration_secs,
+                            size_bytes: saved.size_bytes,
+                            created_at: Instant::now(),
+                            persist_for_fixture: false,
+                        });
+                    }
+                    Err(err) => {
+                        tab.viewer.transfer_notice = Some((
+                            i18n::fmt_replay_save_failed(&err),
+                            true,
+                            false,
+                            Instant::now(),
+                        ));
+                    }
+                }
+                if is_active {
+                    changed = true;
+                }
+            }
+            if let Some(toast) = tab.viewer.replay_saved_toast.as_ref()
+                && !toast.persist_for_fixture
+                && toast.created_at.elapsed() >= Duration::from_secs(7)
+            {
+                tab.viewer.replay_saved_toast = None;
+                if is_active {
+                    changed = true;
+                }
+            }
             if let Some(rx) = tab.viewer.remote_privacy_rx.as_ref()
                 && let Ok(res) = rx.try_recv()
             {
@@ -2600,6 +2934,11 @@ impl Desktop {
                 if let Some(old_overlay) = tab.viewer.static_overlay.clear_active() {
                     let _ = window.drop_image(old_overlay);
                 }
+                tab.viewer.rewind = None;
+                tab.viewer
+                    .connection
+                    .replay_dvr()
+                    .set_preset(remoters_core::replay::ReplayDurationPreset::Off);
                 let err_msg = match &result {
                     Ok(()) => None,
                     Err(err) => Some(format!("{err:#}")),
@@ -2691,6 +3030,8 @@ impl Desktop {
             self.last_sent_move = None;
             self.last_clipboard_hash = None;
             self.screen_bounds.set(None);
+            self.sync_native_video_layer(window, cx);
+        } else if active_rewind_frame_updated {
             self.sync_native_video_layer(window, cx);
         }
         if mute_dirty {

@@ -298,4 +298,19 @@ pub(super) const STRINGS: Strings = Strings {
     update_opened_dmg: "Imagen abierta. Arrastra Remote.rs a Aplicaciones para actualizar.",
     update_launched_installer: "Instalador iniciado.",
     update_no_platform_asset: "No se encontró un instalador para esta plataforma.",
+
+    // v0.4.0: Repetición instantánea
+    replay_save_clip: "Guardar clip",
+    replay_instant_rewind: "Rebobinado instantáneo",
+    replay_buffer: "Búfer de repetición",
+    replay_off: "No",
+    replay_badge: "REPETICIÓN",
+    replay_live: "En vivo",
+    replay_active: "Activo",
+    replay_show_in_folder: "Mostrar en carpeta",
+    replay_play: "Reproducir",
+    replay_pause: "Pausar",
+    replay_no_frames: "Aún no hay fotogramas en el búfer.",
+    replay_buffer_off_notice: "Activa el búfer de repetición para guardar o rebobinar clips.",
+    replay_saving: "Guardando clip de repetición…",
 };

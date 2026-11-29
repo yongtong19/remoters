@@ -200,6 +200,30 @@ pub(crate) struct Viewer {
     pub(crate) pill_active_at: Instant,
     pub(crate) pill_dimmed: bool,
     pub(crate) control_bar_hidden: bool,
+    pub(crate) replay_preset: remoters_core::replay::ReplayDurationPreset,
+    pub(crate) rewind: Option<crate::replay_dvr::RewindController>,
+    pub(crate) replay_save_job: Option<crate::replay_dvr::ReplaySaveJob>,
+    pub(crate) replay_saved_toast: Option<crate::replay_dvr::SavedClipToast>,
+    pub(crate) replay_scrub_bounds: Rc<Cell<Option<gpui::Bounds<gpui::Pixels>>>>,
+}
+
+impl Viewer {
+    pub(crate) fn display_frame(&self) -> Option<&platform::VideoFrame> {
+        self.rewind
+            .as_ref()
+            .and_then(|r| r.current_frame.as_ref())
+            .or(self.frame.as_ref())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    pub(crate) fn display_frame_seq(&self) -> u64 {
+        if let Some(rewind) = self.rewind.as_ref()
+            && rewind.current_frame.is_some()
+        {
+            return rewind.frame_seq | (1u64 << 63);
+        }
+        self.frame_seq
+    }
 }
 
 pub(crate) struct SessionTab {
@@ -1164,6 +1188,11 @@ impl Desktop {
                 pill_active_at: Instant::now(),
                 pill_dimmed: false,
                 control_bar_hidden: false,
+                replay_preset: remoters_core::replay::ReplayDurationPreset::default(),
+                rewind: None,
+                replay_save_job: None,
+                replay_saved_toast: None,
+                replay_scrub_bounds: Rc::new(Cell::new(None)),
             };
             SessionTab {
                 id,
@@ -1215,6 +1244,24 @@ impl Desktop {
                     file_count: 2,
                     total_bytes: 96_888_422,
                     created_at: Instant::now(),
+                });
+                self.sessions.push(tab);
+                self.active_tab = ActiveTab::Session(1);
+            }
+            "session-replay" => {
+                let mut tab = make_fixture_tab(1, "Studio Mac", self.wake.clone());
+                tab.viewer.session_menu_open = true;
+                tab.viewer.replay_preset = remoters_core::replay::ReplayDurationPreset::Secs60;
+                tab.viewer.rewind = Some(crate::replay_dvr::RewindController::fixture(
+                    60, 14_200, false,
+                ));
+                tab.viewer.replay_saved_toast = Some(crate::replay_dvr::SavedClipToast {
+                    path: crate::replay_dvr::default_replay_dir()
+                        .join("Remote.rs-Replay-20261130-142500.mp4"),
+                    duration_secs: 60,
+                    size_bytes: 44_879_052,
+                    created_at: Instant::now(),
+                    persist_for_fixture: true,
                 });
                 self.sessions.push(tab);
                 self.active_tab = ActiveTab::Session(1);
@@ -1293,7 +1340,7 @@ impl Desktop {
                 && self.active_session().is_some_and(|tab| {
                     tab.closed_notice.is_none()
                         && tab.reconnecting.is_none()
-                        && tab.viewer.frame.is_some()
+                        && tab.viewer.display_frame().is_some()
                 })
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]

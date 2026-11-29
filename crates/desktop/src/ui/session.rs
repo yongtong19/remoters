@@ -11,6 +11,7 @@ use remoters_core::session::CursorShape;
 use crate::{CustomCursorRender, Desktop, SessionTab, i18n};
 
 use super::{
+    replay_overlay::{replay_saved_toast_pill, rewind_scrubber_overlay},
     session_overlays::{large_clipboard_prompt_pill, stats_hud, transfer_progress_pill},
     theme::{
         CONTROL_MARGIN, PILL_H, PILL_W, Palette, SESSION_ACCENT, SESSION_BACKGROUND,
@@ -79,6 +80,15 @@ impl Desktop {
             )
             .on_mouse_move(
                 cx.listener(move |desktop, event: &gpui::MouseMoveEvent, _, cx| {
+                    if desktop
+                        .active_viewer()
+                        .and_then(|v| v.rewind.as_ref())
+                        .is_some_and(|r| r.scrub_dragging)
+                    {
+                        cx.stop_propagation();
+                        desktop.rewind_seek_to_pointer(event.position, cx);
+                        return;
+                    }
                     if let Some(viewer) = desktop.active_viewer_mut()
                         && let Some(mut drag) = viewer.menu_drag
                     {
@@ -107,12 +117,14 @@ impl Desktop {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|desktop, _, window, cx| {
+                    desktop.finish_rewind_scrub(cx);
                     desktop.finish_control_drag(window, cx);
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|desktop, _, window, cx| {
+                    desktop.finish_rewind_scrub(cx);
                     desktop.finish_control_drag(window, cx);
                 }),
             )
@@ -245,7 +257,7 @@ impl Desktop {
                             ),
                     )
                     .into_any_element()
-            } else if let Some(frame) = &viewer.frame {
+            } else if let Some(frame) = viewer.display_frame() {
                 self.video(frame, viewer, cx)
             } else if viewer.synthetic_backdrop {
                 synthetic_remote_desktop_canvas(&tab.title)
@@ -320,7 +332,9 @@ impl Desktop {
                     && tab.reconnecting.is_none()
                     && (viewer.transfer_progress.is_some()
                         || viewer.large_clipboard_prompt.is_some()
-                        || viewer.transfer_notice.is_some()),
+                        || viewer.transfer_notice.is_some()
+                        || viewer.replay_saved_toast.is_some()
+                        || viewer.rewind.is_some()),
                 |panel| {
                     panel.child(
                         div()
@@ -370,6 +384,12 @@ impl Desktop {
                                         )
                                     },
                                 )
+                            })
+                            .when_some(viewer.replay_saved_toast.as_ref(), |col, toast| {
+                                col.child(replay_saved_toast_pill(toast, hud, cx))
+                            })
+                            .when_some(viewer.rewind.as_ref(), |col, rewind| {
+                                col.child(rewind_scrubber_overlay(viewer, rewind, hud, cx))
                             }),
                     )
                 },
@@ -419,8 +439,7 @@ impl Desktop {
     ) -> AnyElement {
         let native_video = self.is_native_video_visible();
         let surface = (!native_video).then(|| frame.surface.clone());
-        let static_overlay_image = viewer
-            .static_full_color_enabled
+        let static_overlay_image = (viewer.static_full_color_enabled && viewer.rewind.is_none())
             .then(|| viewer.static_overlay.active_image())
             .flatten();
         let dimensions = (frame.width as f32, frame.height as f32);
@@ -822,7 +841,7 @@ pub(super) fn sync_linux_video_atlas(viewer: Option<&crate::Viewer>, window: &mu
     }
 
     let current = viewer
-        .and_then(|v| v.frame.as_ref())
+        .and_then(|v| v.display_frame())
         .and_then(|frame| frame.surface.software_image().cloned());
 
     ACTIVE_IMAGE.with(|cell| {

@@ -22,6 +22,7 @@ mod metrics;
 mod platform;
 mod preview;
 mod privacy;
+mod replay_dvr;
 mod sharing;
 mod static_overlay;
 mod tray;

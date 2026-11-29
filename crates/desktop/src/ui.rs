@@ -1,5 +1,6 @@
 mod approval_modal;
 mod connect;
+mod replay_overlay;
 mod session;
 mod session_menu;
 mod session_overlays;
@@ -51,15 +52,21 @@ impl Render for Desktop {
             .flex_col()
             .when(!native_video, |el| el.bg(rgb(p.canvas)))
             .text_color(rgb(p.ink))
-            .on_key_down(cx.listener(|desktop, event: &gpui::KeyDownEvent, _, cx| {
-                if event.keystroke.key == "escape"
-                    && let Some(req) = desktop.pending_approvals().into_iter().next()
-                    && !desktop.is_approval_responding(&req.request_id)
-                {
-                    cx.stop_propagation();
-                    desktop.respond_to_approval(req.request_id, false, false, cx);
-                }
-            }))
+            .on_key_down(
+                cx.listener(|desktop, event: &gpui::KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape"
+                        && let Some(req) = desktop.pending_approvals().into_iter().next()
+                        && !desktop.is_approval_responding(&req.request_id)
+                    {
+                        cx.stop_propagation();
+                        desktop.respond_to_approval(req.request_id, false, false, cx);
+                        return;
+                    }
+                    if desktop.handle_session_replay_keydown(&event.keystroke, window, cx) {
+                        cx.stop_propagation();
+                    }
+                }),
+            )
             .when(has_sidebar || !fullscreen, |root| {
                 root.child(self.title_bar(sidebar_width, has_sidebar, fullscreen, p, cx))
             });

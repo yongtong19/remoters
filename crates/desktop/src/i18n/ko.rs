@@ -298,4 +298,19 @@ pub(super) const STRINGS: Strings = Strings {
     update_opened_dmg: "디스크 이미지를 열었습니다. Remote.rs를 응용 프로그램으로 드래그하세요.",
     update_launched_installer: "설치 프로그램을 실행했습니다.",
     update_no_platform_asset: "이 플랫폼에 맞는 설치 프로그램이 없습니다.",
+
+    // v0.4.0: 인스턴트 리플레이 및 되감기
+    replay_save_clip: "클립 저장",
+    replay_instant_rewind: "즉시 되감기",
+    replay_buffer: "리플레이 버퍼",
+    replay_off: "꺼짐",
+    replay_badge: "리플레이",
+    replay_live: "실시간",
+    replay_active: "활성",
+    replay_show_in_folder: "폴더에서 보기",
+    replay_play: "재생",
+    replay_pause: "일시정지",
+    replay_no_frames: "버퍼된 리플레이 프레임이 아직 없습니다.",
+    replay_buffer_off_notice: "클립을 저장하거나 되감으려면 리플레이 버퍼를 켜세요.",
+    replay_saving: "리플레이 클립 저장 중…",
 };

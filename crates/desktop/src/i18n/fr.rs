@@ -298,4 +298,19 @@ pub(super) const STRINGS: Strings = Strings {
     update_opened_dmg: "Image disque ouverte. Glissez Remote.rs dans Applications.",
     update_launched_installer: "Installeur lancé.",
     update_no_platform_asset: "Aucun installeur compatible pour cette plateforme.",
+
+    // v0.4.0 : Rediffusion instantanée
+    replay_save_clip: "Enregistrer clip",
+    replay_instant_rewind: "Rembobinage instantané",
+    replay_buffer: "Tampon de rediffusion",
+    replay_off: "Non",
+    replay_badge: "REPLAY",
+    replay_live: "Direct",
+    replay_active: "Actif",
+    replay_show_in_folder: "Afficher dans le dossier",
+    replay_play: "Lire",
+    replay_pause: "Pause",
+    replay_no_frames: "Aucune image tamponnée pour le moment.",
+    replay_buffer_off_notice: "Activez le tampon pour enregistrer ou rembobiner des clips.",
+    replay_saving: "Enregistrement du clip…",
 };
