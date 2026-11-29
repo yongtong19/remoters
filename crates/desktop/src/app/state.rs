@@ -1634,7 +1634,7 @@ pub(crate) fn build_reconnect_stream_preference(
 ) -> StreamPreference {
     let display = resolve_display(params.resolution).map(|mut pref| {
         if let Some(fps) = params.fps_cap {
-            pref.frames_per_second = fps.clamp(30, 120);
+            pref.frames_per_second = fps.clamp(30, remoters_core::video::MAX_FPS);
         }
         pref
     });
@@ -1657,7 +1657,7 @@ pub(crate) fn build_stream_preference(
     StreamPreference {
         display,
         codec,
-        max_fps: fps_cap.map(|fps| fps.clamp(30, 120)),
+        max_fps: fps_cap.map(|fps| fps.clamp(30, remoters_core::video::MAX_FPS)),
         target_bitrate_mbps: bitrate_mbps.map(|mbps| mbps.clamp(5, 150)),
         supported_codecs: 0,
         hdr,
@@ -1962,6 +1962,16 @@ mod tests {
         assert_eq!(clamped.max_fps, Some(30));
         assert_eq!(clamped.target_bitrate_mbps, Some(150));
         assert!(clamped.validate().is_ok());
+
+        let high =
+            build_stream_preference(None, CodecPreference::Auto, Some(320), Some(150), false);
+        assert_eq!(high.max_fps, Some(320));
+        assert!(high.validate().is_ok());
+
+        let clamped_high =
+            build_stream_preference(None, CodecPreference::Auto, Some(500), Some(150), false);
+        assert_eq!(clamped_high.max_fps, Some(360));
+        assert!(clamped_high.validate().is_ok());
     }
 
     #[test]

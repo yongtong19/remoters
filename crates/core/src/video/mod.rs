@@ -13,6 +13,8 @@ pub use annex_b::{AnnexBReader, access_units, nal_units};
 /// Maximum capture dimensions for either landscape or portrait displays.
 pub const MAX_LONG_EDGE: u32 = 3840;
 pub const MAX_SHORT_EDGE: u32 = 2160;
+/// Maximum supported stream frame rate (covers 4K 160Hz, 2K 240Hz, 1080p 320/360Hz dual-mode monitors).
+pub const MAX_FPS: u16 = 360;
 pub const MAX_ACCESS_UNIT: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -33,12 +35,13 @@ pub struct Format {
 }
 
 impl Format {
+    pub fn is_valid(self) -> bool {
+        Self::supports_dimensions(self.width.into(), self.height.into())
+            && (1..=MAX_FPS).contains(&self.frames_per_second)
+    }
+
     pub fn validate(self) -> Result<()> {
-        ensure!(
-            Self::supports_dimensions(self.width.into(), self.height.into())
-                && (1..=120).contains(&self.frames_per_second),
-            "Unsupported video format."
-        );
+        ensure!(self.is_valid(), "Unsupported video format.");
         Ok(())
     }
 
@@ -128,4 +131,43 @@ pub struct ReceivedFrame {
     pub host_latency_us: u32,
     pub rfi_recovery: bool,
     pub bytes: Arc<[u8]>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Codec, Format, MAX_FPS};
+
+    #[test]
+    fn format_accepts_dual_mode_high_refresh_rates_and_rejects_out_of_range() {
+        for (width, height, fps) in [
+            (3840, 2160, 160),
+            (2560, 1440, 240),
+            (1920, 1080, 320),
+            (1920, 1080, 360),
+            (3840, 2160, MAX_FPS),
+            (1920, 1080, 1),
+        ] {
+            let format = Format {
+                codec: Codec::Hevc,
+                width,
+                height,
+                frames_per_second: fps,
+                hdr: false,
+            };
+            assert!(format.is_valid(), "{width}x{height}@{fps} should be valid");
+            assert!(format.validate().is_ok());
+        }
+
+        for invalid_fps in [0, 361, MAX_FPS + 1, u16::MAX] {
+            let format = Format {
+                codec: Codec::Hevc,
+                width: 1920,
+                height: 1080,
+                frames_per_second: invalid_fps,
+                hdr: false,
+            };
+            assert!(!format.is_valid(), "fps {invalid_fps} must be rejected");
+            assert!(format.validate().is_err());
+        }
+    }
 }

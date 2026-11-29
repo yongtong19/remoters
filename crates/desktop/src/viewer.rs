@@ -586,7 +586,7 @@ impl<T: FramePayloadSize> PresentQueue<T> {
 
 impl<T> PresentQueue<T> {
     fn new(target_fps: u16) -> Self {
-        let fps = u64::from(target_fps.clamp(1, 120));
+        let fps = u64::from(target_fps.clamp(1, remoters_core::video::MAX_FPS));
         Self {
             queue: VecDeque::with_capacity(PRESENT_QUEUE_CAPACITY + 1),
             cadence: Duration::from_nanos(1_000_000_000 / fps),
@@ -600,7 +600,7 @@ impl<T> PresentQueue<T> {
     }
 
     fn set_target_fps(&mut self, target_fps: u16) {
-        let fps = u64::from(target_fps.clamp(1, 120));
+        let fps = u64::from(target_fps.clamp(1, remoters_core::video::MAX_FPS));
         self.cadence = Duration::from_nanos(1_000_000_000 / fps);
     }
 
@@ -2328,6 +2328,25 @@ mod tests {
         assert_eq!(queue.push(4u32, false, FramePacingMode::Balanced), 0);
         assert_eq!(queue.push(5u32, true, FramePacingMode::Balanced), 0);
         assert_eq!(queue.pop_blocking(&mode_atomic), Some((5, 1)));
+    }
+
+    #[test]
+    fn present_queue_preserves_sub_3ms_cadence_for_high_refresh_streams() {
+        let mut queue = PresentQueue::<u32>::new(160);
+        assert_eq!(queue.cadence, Duration::from_nanos(6_250_000));
+
+        queue.set_target_fps(240);
+        assert_eq!(queue.cadence, Duration::from_nanos(4_166_666));
+
+        queue.set_target_fps(320);
+        assert_eq!(queue.cadence, Duration::from_nanos(3_125_000));
+
+        queue.set_target_fps(360);
+        assert_eq!(queue.cadence, Duration::from_nanos(2_777_777));
+
+        // Values above MAX_FPS clamp cleanly to 360 Hz rather than truncating.
+        queue.set_target_fps(480);
+        assert_eq!(queue.cadence, Duration::from_nanos(2_777_777));
     }
 
     #[test]

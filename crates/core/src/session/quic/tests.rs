@@ -36,19 +36,33 @@ use crate::{
 #[test]
 fn display_preference_validation_and_normalization() {
     assert!(DisplayPreference::new(1920, 1080, 60).is_ok());
+    assert!(DisplayPreference::new(3840, 2160, 160).is_ok());
+    assert!(DisplayPreference::new(2560, 1440, 240).is_ok());
+    assert!(DisplayPreference::new(1920, 1080, 320).is_ok());
+    assert!(DisplayPreference::new(1920, 1080, 360).is_ok());
     assert!(DisplayPreference::new(1921, 1080, 60).is_err());
     assert!(DisplayPreference::new(1920, 1080, 0).is_err());
-    assert!(DisplayPreference::new(1920, 1080, 121).is_err());
+    assert!(DisplayPreference::new(1920, 1080, 361).is_err());
     assert!(DisplayPreference::new(0, 0, 60).is_err());
 
     assert!(DisplayPreference::normalized(1, 1080, 60).is_err());
-    let scaled_landscape = DisplayPreference::normalized(5120, 2880, 144).unwrap();
+    let scaled_landscape = DisplayPreference::normalized(5120, 2880, 160).unwrap();
     assert_eq!(
         scaled_landscape,
         DisplayPreference {
             width: 3840,
             height: 2160,
-            frames_per_second: 120,
+            frames_per_second: 160,
+        }
+    );
+
+    let clamped_high_fps = DisplayPreference::normalized(5120, 2880, 480).unwrap();
+    assert_eq!(
+        clamped_high_fps,
+        DisplayPreference {
+            width: 3840,
+            height: 2160,
+            frames_per_second: 360,
         }
     );
 
@@ -514,13 +528,26 @@ fn codec_preference_and_stream_preference_validation_and_wire_round_trip() {
         bounds_min
     );
     let bounds_max =
-        StreamPreference::new(None, CodecPreference::Auto, Some(120), Some(150)).unwrap();
+        StreamPreference::new(None, CodecPreference::Auto, Some(360), Some(150)).unwrap();
     assert_eq!(
         StreamPreference::decode(bounds_max.encode().unwrap()).unwrap(),
         bounds_max
     );
+    for high_fps in [160, 240, 320, 360] {
+        let high_pref = StreamPreference::new(
+            Some(DisplayPreference::new(1920, 1080, high_fps).unwrap()),
+            CodecPreference::Hevc,
+            Some(high_fps),
+            Some(150),
+        )
+        .unwrap();
+        assert_eq!(
+            StreamPreference::decode(high_pref.encode().unwrap()).unwrap(),
+            high_pref
+        );
+    }
 
-    for invalid_fps in [0, 29, 121] {
+    for invalid_fps in [0, 29, 361] {
         assert!(
             StreamPreference::new(None, CodecPreference::Auto, Some(invalid_fps), None).is_err()
         );
@@ -1102,6 +1129,49 @@ fn min_rtt_tracker_backlog_limit_and_fec_feedback_wire_round_trip() {
     let encoded = encode_fec_feedback(report);
     assert_eq!(decode_fec_feedback(&encoded[1..]).unwrap(), report);
     assert!(decode_fec_feedback(&encoded[1..5]).is_err());
+}
+
+#[test]
+fn default_target_bitrate_scales_for_high_refresh_while_preserving_existing_tiers() {
+    let fmt = |w, h, fps| Format {
+        codec: Codec::Hevc,
+        width: w,
+        height: h,
+        frames_per_second: fps,
+        hdr: false,
+    };
+    assert_eq!(
+        super::transport::default_target_bitrate_bps(fmt(1920, 1080, 60)),
+        30_000_000
+    );
+    assert_eq!(
+        super::transport::default_target_bitrate_bps(fmt(2560, 1440, 60)),
+        50_000_000
+    );
+    assert_eq!(
+        super::transport::default_target_bitrate_bps(fmt(3840, 2160, 60)),
+        80_000_000
+    );
+    assert_eq!(
+        super::transport::default_target_bitrate_bps(fmt(3840, 2160, 120)),
+        120_000_000
+    );
+    assert_eq!(
+        super::transport::default_target_bitrate_bps(fmt(1920, 1080, 320)),
+        120_000_000
+    );
+    assert_eq!(
+        super::transport::default_target_bitrate_bps(fmt(2560, 1440, 240)),
+        120_000_000
+    );
+    assert_eq!(
+        super::transport::default_target_bitrate_bps(fmt(3840, 2160, 160)),
+        160_000_000
+    );
+    assert_eq!(
+        super::transport::default_target_bitrate_bps(fmt(3840, 2160, 240)),
+        200_000_000
+    );
 }
 
 #[tokio::test]

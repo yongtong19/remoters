@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Result, ensure};
 use remoters_core::{
     session::{CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, CodecPreference, negotiate_codec},
-    video::{Codec, Format, MAX_LONG_EDGE, MAX_SHORT_EDGE},
+    video::{Codec, Format, MAX_FPS, MAX_LONG_EDGE, MAX_SHORT_EDGE},
 };
 
 #[cfg(target_os = "macos")]
@@ -30,7 +30,6 @@ pub use macos::{CursorDetector, Encoder};
 pub use windows::{CursorDetector, Decoder, Encoder};
 
 const FPS: u16 = 60;
-const MAX_FPS: u16 = 120;
 
 pub const MIN_BITRATE_MBPS: u16 = 5;
 pub const MAX_BITRATE_MBPS: u16 = 150;
@@ -932,12 +931,9 @@ pub fn desktop_format_with_hdr(
     let mut fps = if new_virtual {
         FPS
     } else {
-        match monitor.frequency() {
-            Ok(hz) if hz.is_finite() && hz >= f32::from(FPS) => {
-                (hz.round() as u16).clamp(FPS, MAX_FPS)
-            }
-            _ => FPS,
-        }
+        crate::platform::display::monitor_refresh_hz(monitor)
+            .map(|hz| hz.clamp(FPS, MAX_FPS))
+            .unwrap_or(FPS)
     };
     if let Some(cap) = max_fps {
         fps = fps.min(cap.clamp(30, MAX_FPS));
@@ -1042,7 +1038,7 @@ pub fn target_bitrate(format: Format) -> u32 {
         // to keep per-frame burst sizes small over Wi-Fi LANs.
         at_sixty + at_sixty * 45 * (fps - 60) / (100 * 60)
     };
-    scaled.max(5_000_000) as u32
+    scaled.clamp(u64::from(MIN_BITRATE_BPS), u64::from(MAX_BITRATE_BPS)) as u32
 }
 
 pub fn effective_bitrate(format: Format, override_mbps: Option<u16>) -> u32 {
@@ -1126,6 +1122,23 @@ mod tests {
             hdr: false,
         };
         assert_eq!(target_bitrate(low_fps), 5_000_000);
+
+        // Dual-mode high-refresh tiers scale smoothly above 120 Hz up to the LAN ceiling.
+        let uhd_160 = virtual_format_with(3840, 2160, 160, Codec::Hevc).unwrap();
+        assert_eq!(uhd_160.frames_per_second, 160);
+        assert_eq!(target_bitrate(uhd_160), 87_500_000);
+
+        let qhd_240 = virtual_format_with(2560, 1440, 240, Codec::Hevc).unwrap();
+        assert_eq!(qhd_240.frames_per_second, 240);
+        assert_eq!(target_bitrate(qhd_240), 82_250_000);
+
+        let fhd_320 = virtual_format_with(1920, 1080, 320, Codec::Hevc).unwrap();
+        assert_eq!(fhd_320.frames_per_second, 320);
+        assert_eq!(target_bitrate(fhd_320), 59_000_000);
+
+        let uhd_360 = virtual_format_with(3840, 2160, 360, Codec::Hevc).unwrap();
+        assert_eq!(uhd_360.frames_per_second, 360);
+        assert_eq!(target_bitrate(uhd_360), super::MAX_BITRATE_BPS);
     }
 
     #[test]

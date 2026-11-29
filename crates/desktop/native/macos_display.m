@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
 #include <math.h>
 #include <stdbool.h>
@@ -275,5 +276,53 @@ bool remoters_macos_fullscreen_pixels(uint32_t *display_id, uint32_t *width, uin
         *width = (uint32_t)llround(usable_w);
         *height = (uint32_t)llround(usable_h);
         return true;
+    }
+}
+
+double remoters_macos_display_refresh_hz(uint32_t display_id) {
+    if (!display_id) return 0.0;
+    @autoreleasepool {
+        CGDisplayModeRef mode = CGDisplayCopyDisplayMode((CGDirectDisplayID)display_id);
+        if (mode) {
+            const double rate = CGDisplayModeGetRefreshRate(mode);
+            CFRelease(mode);
+            if (isfinite(rate) && rate >= 1.0) {
+                return rate;
+            }
+        }
+        // ProMotion and variable-refresh displays often return 0.0 from
+        // CGDisplayModeGetRefreshRate; query NSScreen.maximumFramesPerSecond on
+        // the main thread or CVDisplayLink nominal refresh period on any thread.
+        if ([NSThread isMainThread]) {
+            if (@available(macOS 12.0, *)) {
+                for (NSScreen *screen in NSScreen.screens) {
+                    NSNumber *num = screen.deviceDescription[@"NSScreenNumber"];
+                    if (num && num.unsignedIntValue == display_id) {
+                        const NSInteger max_fps = screen.maximumFramesPerSecond;
+                        if (max_fps >= 1) {
+                            return (double)max_fps;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        CVDisplayLinkRef link = NULL;
+        if (CVDisplayLinkCreateWithCGDisplay((CGDirectDisplayID)display_id, &link) == kCVReturnSuccess &&
+            link != NULL) {
+            const CVTime period = CVDisplayLinkGetNominalOutputVideoRefreshPeriod(link);
+            CVDisplayLinkRelease(link);
+            if ((period.flags & kCVTimeIsIndefinite) == 0 && period.timeValue > 0 &&
+                period.timeScale > 0) {
+                const double rate = (double)period.timeScale / (double)period.timeValue;
+                if (isfinite(rate) && rate >= 1.0) {
+                    return rate;
+                }
+            }
+        }
+#pragma clang diagnostic pop
+        return 0.0;
     }
 }

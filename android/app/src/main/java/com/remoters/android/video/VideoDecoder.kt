@@ -85,7 +85,7 @@ class VideoDecoder {
     }
 
     fun setTargetFps(fps: Int) {
-        val clamped = fps.coerceIn(1, 120)
+        val clamped = fps.coerceIn(1, MAX_TARGET_FPS)
         targetFps = clamped
         val pipeline = synchronized(stateLock) { activePipeline }
         pipeline?.setTargetFps(clamped)
@@ -203,7 +203,7 @@ class VideoDecoder {
         private var presentClosed = false
         private var vsyncPending = false
         private var choreographerScheduled = false
-        private var pipelineTargetFps = initialTargetFps.coerceIn(1, 120)
+        private var pipelineTargetFps = initialTargetFps.coerceIn(1, MAX_TARGET_FPS)
 
         private val mainHandler: Handler? = runCatching {
             Looper.getMainLooper()?.let { Handler(it) }
@@ -245,7 +245,7 @@ class VideoDecoder {
         }
 
         fun setTargetFps(fps: Int) {
-            val clamped = fps.coerceIn(1, 120)
+            val clamped = fps.coerceIn(1, MAX_TARGET_FPS)
             presentLock.withLock {
                 pipelineTargetFps = clamped
                 presentQueue.setTargetFps(clamped)
@@ -1131,7 +1131,7 @@ class VideoDecoder {
         )
 
         private val queue = ArrayList<QueuedFrame<T>>(PRESENT_QUEUE_CAPACITY + 2)
-        private var cadenceNs: Long = 1_000_000_000L / targetFps.coerceIn(1, 120).toLong()
+        private var cadenceNs: Long = 1_000_000_000L / targetFps.coerceIn(1, MAX_TARGET_FPS).toLong()
         private val jitter = ArrivalJitterEstimator()
         private val drift = ClockDriftEstimator()
         private var avgFrameBytes = 0.0
@@ -1142,7 +1142,7 @@ class VideoDecoder {
         fun cadenceNs(): Long = cadenceNs
 
         fun setTargetFps(targetFps: Int) {
-            val fps = targetFps.coerceIn(1, 120).toLong()
+            val fps = targetFps.coerceIn(1, MAX_TARGET_FPS).toLong()
             cadenceNs = 1_000_000_000L / fps
         }
 
@@ -1481,7 +1481,7 @@ class VideoDecoder {
                     return
                 }
                 val dtUs = dtNs / 1_000L
-                val fps = targetFps.coerceIn(1, 120).toLong()
+                val fps = targetFps.coerceIn(1, MAX_TARGET_FPS).toLong()
                 val nominalUs = 1_000_000L / fps
                 val stutterThresholdUs = ((nominalUs * 7L) / 4L).coerceAtLeast(15_000L)
                 // Damage-driven / VFR desktop capture (e.g. Wayland PipeWire on a mostly idle page)
@@ -1702,6 +1702,7 @@ class VideoDecoder {
         internal const val PRESENT_QUEUE_CAPACITY = 6
         internal const val LOWEST_LATENCY_QUEUE_CAPACITY = 2
         internal const val BALANCED_MIN_TARGET_FRAMES = 1
+        internal const val MAX_TARGET_FPS = 360
         internal const val BALANCED_MAX_TARGET_FRAMES = 4
         internal const val BALANCED_MAX_PRIME_WAIT_NS = 36_000_000L
         internal const val BALANCED_TRIM_HYSTERESIS_VSYNCS = 6

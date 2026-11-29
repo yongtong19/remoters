@@ -35,7 +35,9 @@ pub fn build_stream_preference(
     let display = if width > 0 && height > 0 {
         let w = u32::try_from(width).context("Invalid display width.")?;
         let h = u32::try_from(height).context("Invalid display height.")?;
-        let fps = max_fps_cap.unwrap_or(60).clamp(1, 120);
+        let fps = max_fps_cap
+            .unwrap_or(60)
+            .clamp(1, remoters_core::video::MAX_FPS);
         Some(DisplayPreference::normalized(w, h, fps)?)
     } else {
         None
@@ -259,6 +261,17 @@ mod tests {
         assert_eq!(display.height, 1744);
         assert_eq!(display.width % 2, 0);
         assert_eq!(display.height % 2, 0);
+
+        // High-refresh dual-mode targets above 120 Hz pass through without clamping down to 120 Hz.
+        for fps in [160, 240, 320, 360] {
+            let pref = build_stream_preference(1920, 1080, 2, 0b011, false, fps, 100).unwrap();
+            assert_eq!(pref.max_fps, Some(fps as u16));
+            assert_eq!(
+                pref.display,
+                Some(DisplayPreference::new(1920, 1080, fps as u16).unwrap())
+            );
+        }
+        assert!(build_stream_preference(1920, 1080, 2, 0b011, false, 361, 100).is_err());
     }
 
     #[test]

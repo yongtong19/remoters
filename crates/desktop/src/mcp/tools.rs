@@ -71,7 +71,7 @@ pub fn tool_definitions() -> Vec<Value> {
                     "address": { "type": "string", "description": "Optional direct IPv4:port address (for LAN connections without an account server)." },
                     "pairing_code": { "type": "string", "description": "Optional pairing code override." },
                     "display": { "type": "string", "description": "Target display: 'virtual' (default), 'primary', or specific display ID." },
-                    "max_fps": { "type": "integer", "minimum": 30, "maximum": 120 },
+                    "max_fps": { "type": "integer", "minimum": 30, "maximum": 360 },
                     "bitrate_mbps": { "type": "integer", "minimum": 5, "maximum": 150 }
                 }
             }

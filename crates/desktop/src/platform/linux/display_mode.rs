@@ -332,7 +332,7 @@ pub fn linux_primary_display_spec() -> Option<(String, u32, u32, u16)> {
         .find(|m| m.current)
         .or_else(|| display.modes.iter().find(|m| m.preferred))
         .or_else(|| display.modes.first())?;
-    let fps = (mode.fps.round() as u16).clamp(30, 120);
+    let fps = (mode.fps.round() as u16).clamp(30, remoters_core::video::MAX_FPS);
     Some((display.connector.clone(), mode.width, mode.height, fps))
 }
 

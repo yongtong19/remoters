@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use gpui::SharedString;
 use gpui_component::select::SelectItem;
-use remoters_core::{HostDisplayDescriptor, session::DisplayPreference};
+use remoters_core::{HostDisplayDescriptor, session::DisplayPreference, video::MAX_FPS};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::{ffi::c_void, ptr::NonNull};
 #[cfg(target_os = "macos")]
@@ -264,6 +264,37 @@ impl SelectItem for ViewerResolutionChoice {
     }
 }
 
+/// Normalizes a reported monitor refresh rate (in Hz) into the supported `30..=MAX_FPS` range.
+pub(crate) fn clamp_detected_refresh_hz(hz: f64) -> Option<u16> {
+    if hz.is_finite() && hz >= 30.0 {
+        Some((hz.round() as u16).clamp(30, MAX_FPS))
+    } else {
+        None
+    }
+}
+
+/// Detects the current refresh rate of `monitor` up to `MAX_FPS` (360 Hz).
+///
+/// Uses `xcap::Monitor::frequency()` (Windows `EnumDisplaySettingsW`, Linux RandR,
+/// macOS `CGDisplayModeGetRefreshRate`) and falls back on macOS to
+/// `NSScreen.maximumFramesPerSecond` / `CVDisplayLink` when CoreGraphics reports `0.0`
+/// for ProMotion or variable-refresh displays.
+pub fn monitor_refresh_hz(monitor: &Monitor) -> Option<u16> {
+    if let Ok(hz) = monitor.frequency()
+        && let Some(clamped) = clamp_detected_refresh_hz(f64::from(hz))
+    {
+        return Some(clamped);
+    }
+    #[cfg(target_os = "macos")]
+    if let Ok(display_id) = monitor.id() {
+        let hz = unsafe { remoters_macos_display_refresh_hz(display_id) };
+        if let Some(clamped) = clamp_detected_refresh_hz(hz) {
+            return Some(clamped);
+        }
+    }
+    None
+}
+
 pub fn local_display_preference() -> Option<DisplayPreference> {
     #[cfg(target_os = "macos")]
     {
@@ -275,11 +306,12 @@ pub fn local_display_preference() -> Option<DisplayPreference> {
                 .ok()
                 .or_else(|| primary_monitor().ok());
             let fps = monitor
-                .and_then(|monitor| match monitor.frequency() {
-                    Ok(hz) if hz.is_finite() && hz >= 30.0 => {
-                        Some((hz.round() as u16).clamp(30, 120))
-                    }
-                    _ => None,
+                .as_ref()
+                .and_then(monitor_refresh_hz)
+                .or_else(|| {
+                    clamp_detected_refresh_hz(unsafe {
+                        remoters_macos_display_refresh_hz(display_id)
+                    })
                 })
                 .unwrap_or(60);
             if let Ok(pref) = DisplayPreference::normalized(width, height, fps) {
@@ -295,10 +327,7 @@ pub fn local_display_preference() -> Option<DisplayPreference> {
     }
     let monitor = primary_monitor().ok()?;
     let (width, height) = crate::codec::capture_dimensions(&monitor).ok()?;
-    let fps = match monitor.frequency() {
-        Ok(hz) if hz.is_finite() && hz >= 30.0 => (hz.round() as u16).clamp(30, 120),
-        _ => 60,
-    };
+    let fps = monitor_refresh_hz(&monitor).unwrap_or(60);
     DisplayPreference::normalized(width, height, fps).ok()
 }
 
@@ -326,10 +355,12 @@ pub fn viewer_resolution_choices() -> Vec<ViewerResolutionChoice> {
 pub fn resolve_viewer_preference(choice: ViewerResolution) -> Option<DisplayPreference> {
     match choice {
         ViewerResolution::MatchLocal => local_display_preference(),
-        ViewerResolution::Fixed(spec) => {
-            DisplayPreference::normalized(spec.width, spec.height, spec.fps.clamp(1, 120) as u16)
-                .ok()
-        }
+        ViewerResolution::Fixed(spec) => DisplayPreference::normalized(
+            spec.width,
+            spec.height,
+            spec.fps.clamp(1, u32::from(MAX_FPS)) as u16,
+        )
+        .ok(),
         ViewerResolution::HostDefault => None,
     }
 }
@@ -494,13 +525,14 @@ pub fn virtual_display_supported() -> Result<()> {
     anyhow::bail!("Virtual displays are only supported on macOS, Windows, and Linux.")
 }
 
-const MAX_VIRTUAL_REFRESH_HZ: u32 = 120;
+const MAX_VIRTUAL_REFRESH_HZ: u32 = MAX_FPS as u32;
 const DOUBLE_REFRESH_THRESHOLD_FPS: u32 = 60;
 
 /// Computes the Apollo-style virtual display refresh rate for a stream target `fps`.
 ///
-/// Streams running at `<= 60 fps` request `min(fps * 2, 120)` Hz to halve average
-/// compositor capture phase latency while encoding/streaming stays at `stream_fps`.
+/// Streams running at `<= 60 fps` request `min(fps * 2, MAX_VIRTUAL_REFRESH_HZ)` Hz to halve
+/// average compositor capture phase latency while encoding/streaming stays at `stream_fps`.
+/// High-refresh streams (`> 60 fps`) preserve their native target refresh rate up to `360 Hz`.
 pub fn double_refresh_rate(stream_fps: u32) -> u32 {
     if stream_fps <= DOUBLE_REFRESH_THRESHOLD_FPS {
         stream_fps.saturating_mul(2).min(MAX_VIRTUAL_REFRESH_HZ)
@@ -633,6 +665,8 @@ unsafe extern "C" {
         width: *mut u32,
         height: *mut u32,
     ) -> bool;
+    #[cfg(target_os = "macos")]
+    fn remoters_macos_display_refresh_hz(display_id: u32) -> f64;
     #[cfg(target_os = "macos")]
     fn remoters_virtual_display_available() -> bool;
     #[cfg(target_os = "macos")]
@@ -822,15 +856,48 @@ mod tests {
             }
         );
         assert_eq!(
-            VirtualSpec::sanitized(5120, 2880, 144).unwrap(),
+            VirtualSpec::sanitized(5120, 2880, 160).unwrap(),
             VirtualSpec {
                 width: 3840,
                 height: 2160,
-                fps: 120,
+                fps: 160,
+            }
+        );
+        assert_eq!(
+            VirtualSpec::sanitized(1920, 1080, 320).unwrap(),
+            VirtualSpec {
+                width: 1920,
+                height: 1080,
+                fps: 320,
+            }
+        );
+        assert_eq!(
+            VirtualSpec::sanitized(5120, 2880, 480).unwrap(),
+            VirtualSpec {
+                width: 3840,
+                height: 2160,
+                fps: 360,
             }
         );
         assert!(VirtualSpec::sanitized(0, 1080, 60).is_err());
         assert!(VirtualSpec::sanitized(1920, 1, 60).is_err());
+    }
+
+    #[test]
+    fn clamp_detected_refresh_hz_handles_dual_mode_and_invalid_rates() {
+        use super::clamp_detected_refresh_hz;
+
+        assert_eq!(clamp_detected_refresh_hz(0.0), None);
+        assert_eq!(clamp_detected_refresh_hz(f64::NAN), None);
+        assert_eq!(clamp_detected_refresh_hz(f64::INFINITY), None);
+        assert_eq!(clamp_detected_refresh_hz(29.0), None);
+        assert_eq!(clamp_detected_refresh_hz(59.94), Some(60));
+        assert_eq!(clamp_detected_refresh_hz(119.88), Some(120));
+        assert_eq!(clamp_detected_refresh_hz(159.98), Some(160));
+        assert_eq!(clamp_detected_refresh_hz(239.96), Some(240));
+        assert_eq!(clamp_detected_refresh_hz(319.95), Some(320));
+        assert_eq!(clamp_detected_refresh_hz(360.0), Some(360));
+        assert_eq!(clamp_detected_refresh_hz(480.0), Some(360));
     }
 
     #[test]
@@ -946,12 +1013,24 @@ mod tests {
             resolve_viewer_preference(ViewerResolution::Fixed(VirtualSpec {
                 width: 5120,
                 height: 2880,
-                fps: 144,
+                fps: 160,
             })),
             Some(DisplayPreference {
                 width: 3840,
                 height: 2160,
-                frames_per_second: 120,
+                frames_per_second: 160,
+            })
+        );
+        assert_eq!(
+            resolve_viewer_preference(ViewerResolution::Fixed(VirtualSpec {
+                width: 5120,
+                height: 2880,
+                fps: 480,
+            })),
+            Some(DisplayPreference {
+                width: 3840,
+                height: 2160,
+                frames_per_second: 360,
             })
         );
         assert_eq!(
@@ -965,14 +1044,19 @@ mod tests {
     }
 
     #[test]
-    fn double_refresh_rate_doubles_up_to_60fps_and_clamps_to_120hz() {
+    fn double_refresh_rate_doubles_up_to_60fps_and_preserves_high_refresh_up_to_360hz() {
         assert_eq!(double_refresh_rate(30), 60);
         assert_eq!(double_refresh_rate(45), 90);
         assert_eq!(double_refresh_rate(60), 120);
         assert_eq!(double_refresh_rate(61), 61);
         assert_eq!(double_refresh_rate(90), 90);
         assert_eq!(double_refresh_rate(120), 120);
-        assert_eq!(double_refresh_rate(144), 120);
+        assert_eq!(double_refresh_rate(144), 144);
+        assert_eq!(double_refresh_rate(160), 160);
+        assert_eq!(double_refresh_rate(240), 240);
+        assert_eq!(double_refresh_rate(320), 320);
+        assert_eq!(double_refresh_rate(360), 360);
+        assert_eq!(double_refresh_rate(480), 360);
 
         let spec60 = VirtualSpec {
             width: 1920,

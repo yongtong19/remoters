@@ -39,7 +39,7 @@ pub(crate) fn help_text() -> String {
             "      --code <code>                 Pairing code used with --connect\n",
             "      --pacing <mode>               Frame pacing: low-latency | balanced\n",
             "      --bitrate <mbps>              Target video bitrate in Mbps (5-150)\n",
-            "      --fps <fps>                   Target frame rate cap (30-120)\n",
+            "      --fps <fps>                   Target frame rate cap (30-360)\n",
             "      --account-server <url>        Account / Control Tower server URL\n",
             "      --config-dir <path>           Override configuration directory\n",
             "      --debug-log <path>            Write diagnostic logs to a file\n",
@@ -326,7 +326,7 @@ impl StartupOptions {
                     if let Some(value) = args.next()
                         && let Ok(fps) = value.as_ref().parse::<u16>()
                     {
-                        options.fps_cap = Some(fps.clamp(30, 120));
+                        options.fps_cap = Some(fps.clamp(30, remoters_core::video::MAX_FPS));
                     }
                 }
                 "--ui-fixture" => {

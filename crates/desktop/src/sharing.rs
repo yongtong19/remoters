@@ -2694,7 +2694,7 @@ async fn prepare_broadcast_media(
                                 fixed_fmt.frames_per_second,
                             ));
                         let fps = match pref.max_fps {
-                            Some(cap) => base_fps.min(cap.clamp(30, 120)),
+                            Some(cap) => base_fps.min(cap.clamp(30, remoters_core::video::MAX_FPS)),
                             None => base_fps,
                         };
                         let format = codec::virtual_format_with_hdr(
@@ -2719,7 +2719,9 @@ async fn prepare_broadcast_media(
                             }
                         };
                         if let Some(cap) = pref.max_fps {
-                            spec.fps = spec.fps.min(u32::from(cap.clamp(30, 120)));
+                            spec.fps = spec
+                                .fps
+                                .min(u32::from(cap.clamp(30, remoters_core::video::MAX_FPS)));
                         }
                         // Close any active portal session before gdctl mutates monitors so Mutter
                         // does not tear down an active ScreenCast node or crash ClutterActor.
@@ -2780,20 +2782,36 @@ async fn prepare_broadcast_media(
                 HostDisplayTarget::Fixed { display_id, format } => {
                     let monitor = display::monitor_by_id(display_id)
                         .map_err(|err| (err, b"display unavailable".as_slice()))?;
-                    let fps = match pref.max_fps {
-                        Some(cap) => format.frames_per_second.min(cap.clamp(30, 120)),
-                        None => format.frames_per_second,
+                    // Re-query the live monitor mode so dual-mode displays (e.g. 4K160 <-> 1080p320)
+                    // switch resolution and refresh rate automatically without restarting the host.
+                    let format = match codec::desktop_format_with_hdr(
+                        &monitor,
+                        false,
+                        requested_codec,
+                        pref.max_fps,
+                        requested_hdr,
+                    ) {
+                        Ok(live_format) => live_format,
+                        Err(_) => {
+                            let fps = match pref.max_fps {
+                                Some(cap) => format
+                                    .frames_per_second
+                                    .min(cap.clamp(30, remoters_core::video::MAX_FPS)),
+                                None => format.frames_per_second,
+                            };
+                            let fallback = Format {
+                                codec: requested_codec,
+                                width: format.width,
+                                height: format.height,
+                                frames_per_second: fps,
+                                hdr: requested_hdr,
+                            };
+                            fallback
+                                .validate()
+                                .map_err(|err| (err, b"invalid display format".as_slice()))?;
+                            fallback
+                        }
                     };
-                    let format = Format {
-                        codec: requested_codec,
-                        width: format.width,
-                        height: format.height,
-                        frames_per_second: fps,
-                        hdr: requested_hdr,
-                    };
-                    format
-                        .validate()
-                        .map_err(|err| (err, b"invalid display format".as_slice()))?;
                     (format, CaptureSource::Monitor(monitor), None)
                 }
                 HostDisplayTarget::Virtual(resolution) => {
@@ -2808,7 +2826,9 @@ async fn prepare_broadcast_media(
                         }
                     };
                     if let Some(cap) = pref.max_fps {
-                        spec.fps = spec.fps.min(u32::from(cap.clamp(30, 120)));
+                        spec.fps = spec
+                            .fps
+                            .min(u32::from(cap.clamp(30, remoters_core::video::MAX_FPS)));
                     }
                     let format = codec::virtual_format_with_hdr(
                         spec.width,
@@ -3469,12 +3489,13 @@ fn resolve_virtual_stream_fps(
     actual_display_fps: u16,
     max_fps: Option<u16>,
 ) -> u16 {
-    let target = target_spec_fps.clamp(30, 120) as u16;
+    let max_fps_limit = remoters_core::video::MAX_FPS;
+    let target = target_spec_fps.clamp(30, u32::from(max_fps_limit)) as u16;
     let capped = match max_fps {
-        Some(cap) => target.min(cap.clamp(30, 120)),
+        Some(cap) => target.min(cap.clamp(30, max_fps_limit)),
         None => target,
     };
-    actual_display_fps.clamp(30, 120).min(capped)
+    actual_display_fps.clamp(30, max_fps_limit).min(capped)
 }
 
 #[cfg(test)]
@@ -3567,6 +3588,12 @@ mod tests {
         assert_eq!(resolve_virtual_stream_fps(120, 60, None), 60);
         // Explicit viewer max_fps cap still applies.
         assert_eq!(resolve_virtual_stream_fps(120, 120, Some(90)), 90);
+        // Dual-mode high-refresh rates above 120 Hz pass through uncapped up to 360 Hz.
+        assert_eq!(resolve_virtual_stream_fps(160, 160, None), 160);
+        assert_eq!(resolve_virtual_stream_fps(240, 240, None), 240);
+        assert_eq!(resolve_virtual_stream_fps(320, 320, None), 320);
+        assert_eq!(resolve_virtual_stream_fps(320, 320, Some(240)), 240);
+        assert_eq!(resolve_virtual_stream_fps(360, 360, None), 360);
     }
 
     #[test]

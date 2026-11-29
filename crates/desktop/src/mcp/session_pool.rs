@@ -449,7 +449,9 @@ impl SessionPool {
         let stream_pref = StreamPreference {
             display: None,
             codec: CodecPreference::Auto,
-            max_fps: req.max_fps.map(|f| f.clamp(30, 120)),
+            max_fps: req
+                .max_fps
+                .map(|f| f.clamp(30, remoters_core::video::MAX_FPS)),
             target_bitrate_mbps: req.bitrate_mbps.map(|b| b.clamp(5, 150)),
             supported_codecs: codec::viewer_supported_codec_mask(),
             hdr: false,

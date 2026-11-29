@@ -2,7 +2,7 @@ use anyhow::{Context, Result, bail, ensure};
 
 use crate::{
     session::delay_cc::DelayFeedback,
-    video::{Codec, Format, MAX_LONG_EDGE, MAX_SHORT_EDGE},
+    video::{Codec, Format, MAX_FPS, MAX_LONG_EDGE, MAX_SHORT_EDGE},
 };
 
 pub(super) const HELLO_SIZE: usize = 37;
@@ -20,7 +20,7 @@ pub(super) const RFI_REQUEST_SIZE: usize = 16;
 /// Bit 31 of the uni-stream `host_latency_us` header word marks an RFI recovery frame.
 pub(super) const RFI_STREAM_LATENCY_FLAG: u32 = 1 << 31;
 const MIN_FPS_CAP: u16 = 30;
-const MAX_FPS_CAP: u16 = 120;
+const MAX_FPS_CAP: u16 = MAX_FPS;
 const MIN_BITRATE_MBPS: u16 = 5;
 const MAX_BITRATE_MBPS: u16 = 150;
 
@@ -57,7 +57,7 @@ impl DisplayPreference {
     pub fn new(width: u16, height: u16, frames_per_second: u16) -> Result<Self> {
         ensure!(
             Format::supports_dimensions(width.into(), height.into())
-                && (1..=120).contains(&frames_per_second),
+                && (1..=MAX_FPS).contains(&frames_per_second),
             "Unsupported display preference."
         );
         Ok(Self {
@@ -84,7 +84,7 @@ impl DisplayPreference {
         Self::new(
             dimension(width),
             dimension(height),
-            frames_per_second.clamp(1, 120),
+            frames_per_second.clamp(1, MAX_FPS),
         )
     }
 

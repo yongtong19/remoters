@@ -132,6 +132,7 @@ fn segmented_control_inner<T: Copy + Eq + 'static>(
         let active = *value == selected;
         let value = *value;
         let callback = on_select.clone();
+        let dense_compact = compact && options.len() >= 6;
         let wide_last = compact && options.len() > 2 && index == last_index && label.len() > 4;
         let mut pill = div()
             .id((id_prefix, index))
@@ -139,7 +140,13 @@ fn segmented_control_inner<T: Copy + Eq + 'static>(
             .rounded(px(6.))
             .py(px(if compact { 4. } else { 4. }))
             .px(px(if compact {
-                if wide_last { 8. } else { 4. }
+                if wide_last {
+                    if dense_compact { 6. } else { 8. }
+                } else if dense_compact {
+                    3.
+                } else {
+                    4.
+                }
             } else {
                 10.
             }))

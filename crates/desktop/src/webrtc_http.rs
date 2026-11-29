@@ -172,7 +172,7 @@ fn parse_webrtc_offer_with_host_hevc(
     let max_fps = req
         .max_fps
         .filter(|&fps| fps > 0)
-        .map(|fps| fps.clamp(30, 120));
+        .map(|fps| fps.clamp(30, remoters_core::video::MAX_FPS));
     let display = match (req.width, req.height) {
         (Some(w), Some(h)) if w > 0 && h > 0 => {
             let fps = max_fps.unwrap_or(60);

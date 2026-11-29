@@ -306,7 +306,7 @@ impl LiveViewerMetrics {
         }
         let dt_us = dt.as_micros() as u64;
         window.present_interval_ring.push(dt_us);
-        let fps = u64::from(target_fps.clamp(1, 120));
+        let fps = u64::from(target_fps.clamp(1, remoters_core::video::MAX_FPS));
         let nominal_us = 1_000_000 / fps;
         let stutter_threshold_us = (nominal_us * 7 / 4).max(15_000);
         if dt_us > stutter_threshold_us {

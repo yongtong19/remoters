@@ -489,22 +489,26 @@ pub(super) fn dynamic_range_options() -> [(&'static str, bool); 2] {
     [(s.opt_sdr, false), (s.opt_hdr_10bit, true)]
 }
 
-pub(super) fn fps_options() -> [(&'static str, Option<u16>); 4] {
+pub(super) fn fps_options() -> [(&'static str, Option<u16>); 7] {
     [
         (i18n::tr().opt_auto, None),
+        ("30", Some(30)),
         ("60", Some(60)),
-        ("90", Some(90)),
-        ("120 Hz", Some(120)),
+        ("120", Some(120)),
+        ("160", Some(160)),
+        ("240", Some(240)),
+        ("320 Hz", Some(320)),
     ]
 }
 
-pub(super) fn bitrate_options() -> [(&'static str, Option<u16>); 5] {
+pub(super) fn bitrate_options() -> [(&'static str, Option<u16>); 6] {
     [
         (i18n::tr().opt_auto, None),
         ("25", Some(25)),
         ("50", Some(50)),
         ("80", Some(80)),
-        ("100 Mbps", Some(100)),
+        ("100", Some(100)),
+        ("150 Mbps", Some(150)),
     ]
 }
 

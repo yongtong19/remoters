@@ -99,8 +99,12 @@ pub(super) fn default_target_bitrate_bps(format: Format) -> u64 {
         50_000_000
     } else if pixels_per_sec <= 3840 * 2160 * 60 {
         80_000_000
-    } else {
+    } else if pixels_per_sec <= 3840 * 2160 * 120 {
         120_000_000
+    } else if pixels_per_sec <= 3840 * 2160 * 160 {
+        160_000_000
+    } else {
+        200_000_000
     };
     bps.clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS)
 }

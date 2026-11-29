@@ -209,7 +209,7 @@ pub(super) fn wayland_capture_loop(
     }
 
     let mut last_write = Instant::now();
-    let read_timeout_ms = (1000 / u32::from(format.frames_per_second.max(1))).clamp(8, 33);
+    let read_timeout_ms = (1000 / u32::from(format.frames_per_second.max(1))).clamp(2, 33);
 
     while !stop.load(Ordering::Acquire) && !output.is_closed() {
         let want_embed = embed_cursor.load(Ordering::Acquire);
@@ -484,7 +484,7 @@ pub(super) fn capture_loop(
             while !producer_stop_flag.load(Ordering::Acquire) {
                 let now = Instant::now();
                 if now < next_tick {
-                    thread::sleep((next_tick - now).min(Duration::from_millis(4)));
+                    thread::sleep((next_tick - now).min(Duration::from_millis(2)));
                     continue;
                 }
                 next_tick = (next_tick + frame_interval).max(Instant::now());
@@ -507,7 +507,7 @@ pub(super) fn capture_loop(
 
     let mut last_seq = 0u64;
     let mut encode_buf = Vec::new();
-    let wait_timeout = frame_interval.clamp(Duration::from_millis(8), Duration::from_millis(33));
+    let wait_timeout = frame_interval.clamp(Duration::from_millis(2), Duration::from_millis(33));
     let mut encoder = Some(encoder);
 
     let loop_result = (|| -> Result<()> {
