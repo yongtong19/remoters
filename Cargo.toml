@@ -1,5 +1,12 @@
 [workspace]
-members = ["crates/core", "crates/desktop", "crates/server", "crates/android-ffi"]
+members = [
+    "crates/core",
+    "crates/desktop",
+    "crates/desktop-engine",
+    "crates/desktop-ffi",
+    "crates/server",
+    "crates/android-ffi",
+]
 exclude = ["vendor/gpui"]
 resolver = "2"
 
@@ -12,6 +19,7 @@ publish = false
 [workspace.dependencies]
 anyhow = "1.0"
 remoters-core = { path = "crates/core" }
+remoters-desktop-engine = { path = "crates/desktop-engine" }
 
 [patch.crates-io]
 gpui = { path = "vendor/gpui" }

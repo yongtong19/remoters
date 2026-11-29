@@ -7228,6 +7228,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "remoters-desktop-engine"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "if-addrs",
+ "remoters-core",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+ "xcap",
+]
+
+[[package]]
+name = "remoters-desktop-ffi"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "remoters-core",
+ "remoters-desktop-engine",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "remoters-server"
 version = "0.4.0"
 dependencies = [

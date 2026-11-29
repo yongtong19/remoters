@@ -668,6 +668,46 @@ impl Host {
                                     broadcast.add_peer(attached);
                                     broadcast.emit_peers(&event);
                                 }
+                                // Prioritize encoded video fanout ahead of inbound peer input events
+                                // so high-rate mouse-drag bursts never delay `encoder.units` or trigger
+                                // encoder queue overflow / forced IDR keyframes.
+                                encoded = broadcast
+                                    .media
+                                    .as_mut()
+                                    .expect("broadcast media is present while active")
+                                    .encoder
+                                    .units
+                                    .recv() => {
+                                    match encoded {
+                                        Some(Ok(unit)) => {
+                                            broadcast.fanout_video(unit);
+                                        }
+                                        Some(Err(error)) => {
+                                            teardown_broadcast(
+                                                &mut active,
+                                                #[cfg(target_os = "linux")]
+                                                &mut wayland_portal,
+                                            )
+                                            .await;
+                                            emit_empty_peers(&event);
+                                            event(HostEvent::Finished(Err(error)));
+                                            while attached_rx.try_recv().is_ok() {}
+                                        }
+                                        None => {
+                                            teardown_broadcast(
+                                                &mut active,
+                                                #[cfg(target_os = "linux")]
+                                                &mut wayland_portal,
+                                            )
+                                            .await;
+                                            emit_empty_peers(&event);
+                                            event(HostEvent::Finished(Err(anyhow::anyhow!(
+                                                "The desktop encoder stopped."
+                                            ))));
+                                            while attached_rx.try_recv().is_ok() {}
+                                        }
+                                    }
+                                }
                                 Some(peer_event) = broadcast.peer_events_rx.recv() => {
                                     match peer_event {
                                         PeerEvent::Input(peer_id, input) => {
@@ -927,43 +967,6 @@ impl Host {
                                 }
                                 _ = broadcast.abr_tick.tick() => {
                                     broadcast.poll_abr_and_recovery(Instant::now());
-                                }
-                                encoded = broadcast
-                                    .media
-                                    .as_mut()
-                                    .expect("broadcast media is present while active")
-                                    .encoder
-                                    .units
-                                    .recv() => {
-                                    match encoded {
-                                        Some(Ok(unit)) => {
-                                            broadcast.fanout_video(unit);
-                                        }
-                                        Some(Err(error)) => {
-                                            teardown_broadcast(
-                                                &mut active,
-                                                #[cfg(target_os = "linux")]
-                                                &mut wayland_portal,
-                                            )
-                                            .await;
-                                            emit_empty_peers(&event);
-                                            event(HostEvent::Finished(Err(error)));
-                                            while attached_rx.try_recv().is_ok() {}
-                                        }
-                                        None => {
-                                            teardown_broadcast(
-                                                &mut active,
-                                                #[cfg(target_os = "linux")]
-                                                &mut wayland_portal,
-                                            )
-                                            .await;
-                                            emit_empty_peers(&event);
-                                            event(HostEvent::Finished(Err(anyhow::anyhow!(
-                                                "The desktop encoder stopped."
-                                            ))));
-                                            while attached_rx.try_recv().is_ok() {}
-                                        }
-                                    }
                                 }
                             }
                             continue;
