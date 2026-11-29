@@ -2211,12 +2211,19 @@ impl Desktop {
                     HostEvent::FileReceived(file) => {
                         self.status = Some((i18n::fmt_saved_file(&file.relative_path), false));
                     }
-                    HostEvent::Finished(result) => {
-                        if let Err(err) = result {
-                            self.status =
-                                Some((i18n::fmt_session_ended(&format!("{err:#}")), true));
+                    HostEvent::Finished(result) => match result {
+                        Ok(()) => {
+                            if self.status.as_ref().is_some_and(|(_, is_err)| *is_err) {
+                                self.status = None;
+                            }
                         }
-                    }
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            if !crate::headless::is_transient_peer_disconnect(&msg) {
+                                self.status = Some((i18n::fmt_session_ended(&msg), true));
+                            }
+                        }
+                    },
                     HostEvent::Stopped => stopped = true,
                 }
             }

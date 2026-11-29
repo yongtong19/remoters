@@ -13,17 +13,23 @@ use super::theme::{Palette, SESSION_INK, os_icon, refresh_icon};
 impl Desktop {
     pub(crate) fn notice(&self, p: Palette) -> Option<Div> {
         self.status.as_ref().map(|(message, error)| {
+            let accent = if *error { p.danger } else { p.online };
+            let text_color = if *error { p.danger } else { p.muted };
             div()
                 .w_full()
-                .rounded(px(8.))
-                .px_3()
-                .py_2()
-                .text_size(px(13.))
-                .bg(rgb(if *error { p.danger_light } else { p.surface }))
-                .border_1()
-                .border_color(rgb(if *error { p.danger_border() } else { p.border }))
-                .text_color(rgb(if *error { p.danger } else { p.ink }))
-                .child(message.clone())
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .py(px(2.))
+                .child(div().size(px(6.)).rounded_full().flex_none().bg(rgb(accent)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.))
+                        .text_color(rgb(text_color))
+                        .child(message.clone()),
+                )
         })
     }
 }
@@ -186,7 +192,11 @@ fn segmented_control_inner<T: Copy + Eq + 'static>(
         }
         track = track.child(pill);
     }
-    track
+    if compact {
+        track
+    } else {
+        div().w_full().flex().items_start().child(track)
+    }
 }
 
 pub(crate) fn format_bitrate_choice(mbps: Option<u16>) -> String {

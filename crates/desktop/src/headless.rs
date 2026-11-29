@@ -1612,6 +1612,24 @@ fn start_discovery_beacon(
     .ok()
 }
 
+/// Returns `true` when a finished host session error describes a normal or
+/// transient remote peer disconnect rather than a persistent host failure.
+pub(crate) fn is_transient_peer_disconnect(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    [
+        "connection lost",
+        "timed out",
+        "connection closed",
+        "application closed",
+        "aborted by peer",
+        "reset by peer",
+        "broken pipe",
+        "unexpected eof",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn spawn_event_drain_thread(
     events: Receiver<HostEvent>,
     live_peers: Arc<Mutex<LivePeerState>>,
@@ -1651,6 +1669,9 @@ fn spawn_event_drain_thread(
                             let mut guard = live_peers
                                 .lock()
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            if !newly_connected.is_empty() {
+                                guard.last_error = None;
+                            }
                             guard.peers = peers
                                 .into_iter()
                                 .map(|addr: SocketAddr| PeerSessionInfo {
@@ -1687,11 +1708,14 @@ fn spawn_event_drain_thread(
                         }
                     }
                     HostEvent::Finished(Err(err)) => {
-                        eprintln!("Headless session error: {err:#}");
-                        let mut guard = live_peers
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        guard.last_error = Some(format!("{err:#}"));
+                        let msg = format!("{err:#}");
+                        eprintln!("Headless session error: {msg}");
+                        if !is_transient_peer_disconnect(&msg) {
+                            let mut guard = live_peers
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
+                            guard.last_error = Some(msg);
+                        }
                     }
                     HostEvent::Stopped => {
                         if let Some(ctrl) = controller_weak.upgrade() {
@@ -1720,9 +1744,13 @@ fn spawn_event_drain_thread(
                             ctrl.on_peers_updated();
                         }
                     }
-                    HostEvent::Clipboard(_)
-                    | HostEvent::FileReceived(_)
-                    | HostEvent::Finished(Ok(())) => {}
+                    HostEvent::Finished(Ok(())) => {
+                        let mut guard = live_peers
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        guard.last_error = None;
+                    }
+                    HostEvent::Clipboard(_) | HostEvent::FileReceived(_) => {}
                 }
             }
         })
@@ -1752,7 +1780,10 @@ fn write_invite_file(
 mod tests {
     use remoters_core::account::RelayInfoResponse;
 
-    use super::{resolve_iroh_host_config_for_relay_request, service_config_from_startup};
+    use super::{
+        is_transient_peer_disconnect, resolve_iroh_host_config_for_relay_request,
+        service_config_from_startup,
+    };
     use crate::{app::StartupOptions, host_service::ServiceConfig};
 
     #[test]
@@ -1985,5 +2016,24 @@ mod tests {
             other => panic!("unexpected outcome: {other:?}"),
         }
         assert!(fast_ctrl.snapshot().pending_approvals.is_empty());
+    }
+
+    #[test]
+    fn transient_peer_disconnect_classification() {
+        assert!(is_transient_peer_disconnect("connection lost"));
+        assert!(is_transient_peer_disconnect("connection lost: timed out"));
+        assert!(is_transient_peer_disconnect(
+            "Connection Closed by remote endpoint"
+        ));
+        assert!(is_transient_peer_disconnect("application closed: 0"));
+        assert!(is_transient_peer_disconnect(
+            "aborted by peer: certificate expired"
+        ));
+        assert!(!is_transient_peer_disconnect(
+            "Could not open VideoToolbox encoder"
+        ));
+        assert!(!is_transient_peer_disconnect(
+            "Input permission is unavailable"
+        ));
     }
 }
