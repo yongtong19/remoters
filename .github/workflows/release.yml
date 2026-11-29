@@ -15,6 +15,11 @@ on:
         required: false
         default: false
         type: boolean
+      mirror_only:
+        description: 'Skip building and only mirror the existing GitHub Release (e.g. after uploading a local macOS DMG) to CNB.cool'
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -82,6 +87,7 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
   windows:
+    if: github.event_name != 'workflow_dispatch' || inputs.mirror_only != true
     needs: prepare
     runs-on: windows-latest
     steps:
@@ -116,6 +122,7 @@ jobs:
           if-no-files-found: error
 
   linux-desktop:
+    if: github.event_name != 'workflow_dispatch' || inputs.mirror_only != true
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
@@ -141,6 +148,7 @@ jobs:
           if-no-files-found: error
 
   linux-server:
+    if: github.event_name != 'workflow_dispatch' || inputs.mirror_only != true
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
@@ -179,6 +187,7 @@ jobs:
           if-no-files-found: error
 
   docker-server:
+    if: github.event_name != 'workflow_dispatch' || inputs.mirror_only != true
     needs: prepare
     permissions:
       contents: read
@@ -291,6 +300,7 @@ jobs:
           docker buildx imagetools inspect "${IMAGE}:${RELEASE_TAG}"
 
   android:
+    if: github.event_name != 'workflow_dispatch' || inputs.mirror_only != true
     needs: prepare
     runs-on: ubuntu-24.04
     steps:
@@ -356,7 +366,7 @@ jobs:
   macos:
     # Keep macOS CI strictly manually triggered (AGENTS.md).
     # Routine tag releases package and upload the macOS DMG from a local Mac (see docs/INSTALL.md).
-    if: github.event_name == 'workflow_dispatch' && inputs.include_macos == true
+    if: github.event_name == 'workflow_dispatch' && inputs.include_macos == true && inputs.mirror_only != true
     needs: prepare
     runs-on: macos-latest
     steps:
@@ -390,6 +400,7 @@ jobs:
       - macos
     if: |
       always() &&
+      (github.event_name != 'workflow_dispatch' || inputs.mirror_only != true) &&
       needs.prepare.result == 'success' &&
       needs.windows.result == 'success' &&
       needs.linux-desktop.result == 'success' &&
@@ -424,3 +435,48 @@ jobs:
           generate_release_notes: true
           prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
           files: release-assets/*
+
+  mirror-cnb:
+    needs:
+      - prepare
+      - publish-release
+    if: |
+      always() &&
+      needs.prepare.result == 'success' &&
+      (
+        needs.publish-release.result == 'success' ||
+        (github.event_name == 'workflow_dispatch' && inputs.mirror_only == true && needs.publish-release.result == 'skipped')
+      )
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - name: Check CNB_TOKEN availability
+        id: cnb_auth
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          set +x
+          if [ -n "${CNB_TOKEN}" ]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+            echo "CNB_TOKEN secret is not configured; skipping CNB.cool release mirror."
+          fi
+      - name: Checkout repository
+        if: steps.cnb_auth.outputs.configured == 'true'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Mirror release to CNB.cool
+        if: steps.cnb_auth.outputs.configured == 'true'
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          CNB_REPO: ${{ vars.CNB_REPO || 'yongtong.me/remote.rs' }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set +x
+          set -euo pipefail
+          bash scripts/mirror-cnb-release.sh "${RELEASE_TAG}"
