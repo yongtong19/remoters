@@ -1,0 +1,374 @@
+import AppKit
+import CRemotersDesktop
+import SwiftUI
+
+public enum LocalSessionHotkey: Equatable, Sendable {
+    case toggleControlRelease // Ctrl+Opt+Esc
+    case toggleHideControlBar // Ctrl+Opt+H
+    case toggleCoherence      // Cmd+Shift+C
+    case toggleRewind         // Cmd+Shift+R
+    case saveReplayClip       // Cmd+Shift+S
+}
+
+/// Pure keycode & modifier mapping helper with Windows/Linux `Cmd ↔ Ctrl` remapping.
+public enum RemoteKeyMapper {
+    public static let vkControl: UInt16 = 0x11
+    public static let vkShift: UInt16 = 0x10
+    public static let vkMenu: UInt16 = 0x12 // Alt / Option
+    public static let vkLWin: UInt16 = 0x5B // Super / Command
+
+    public static func detectLocalHotkey(
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags
+    ) -> LocalSessionHotkey? {
+        let mods = modifiers.intersection([.command, .control, .option, .shift])
+        if mods == [.control, .option] {
+            if keyCode == 53 { return .toggleControlRelease } // Esc
+            if keyCode == 4 { return .toggleHideControlBar }  // H
+        }
+        if mods == [.command, .shift] {
+            if keyCode == 8 { return .toggleCoherence }       // C
+            if keyCode == 15 { return .toggleRewind }         // R
+            if keyCode == 1 { return .saveReplayClip }        // S
+        }
+        return nil
+    }
+
+    /// Maps macOS virtual keyCode (`NSEvent.keyCode`) to standard Windows/HID VK code,
+    /// swapping Command ↔ Control when targeting Windows or Linux hosts if enabled.
+    public static func mapMacKeyCodeToVK(
+        _ keyCode: UInt16,
+        hostOs: HostOS,
+        swapCmdCtrl: Bool
+    ) -> UInt16? {
+        let shouldSwap = swapCmdCtrl && (hostOs == .windows || hostOs == .linux)
+        switch keyCode {
+        case 55, 54: // Left/Right Command
+            return shouldSwap ? vkControl : vkLWin
+        case 59, 62: // Left/Right Control
+            return shouldSwap ? vkLWin : vkControl
+        case 56, 60: return vkShift
+        case 58, 61: return vkMenu
+        case 36, 76: return 0x0D // Return
+        case 48: return 0x09     // Tab
+        case 49: return 0x20     // Space
+        case 51: return 0x08     // Backspace
+        case 117: return 0x2E    // Forward Delete
+        case 53: return 0x1B     // Escape
+        case 123: return 0x25    // Left
+        case 124: return 0x27    // Right
+        case 125: return 0x28    // Down
+        case 126: return 0x26    // Up
+        case 115: return 0x24    // Home
+        case 119: return 0x23    // End
+        case 116: return 0x21    // Page Up
+        case 121: return 0x22    // Page Down
+        // Letters A-Z (macOS ANSI virtual keycodes)
+        case 0: return 0x41; case 11: return 0x42; case 8: return 0x43; case 2: return 0x44
+        case 14: return 0x45; case 3: return 0x46; case 5: return 0x47; case 4: return 0x48
+        case 34: return 0x49; case 38: return 0x4A; case 40: return 0x4B; case 37: return 0x4C
+        case 46: return 0x4D; case 45: return 0x4E; case 31: return 0x4F; case 35: return 0x50
+        case 12: return 0x51; case 15: return 0x52; case 1: return 0x53; case 17: return 0x54
+        case 32: return 0x55; case 9: return 0x56; case 13: return 0x57; case 7: return 0x58
+        case 16: return 0x59; case 6: return 0x5A
+        // Digits 0-9
+        case 29: return 0x30; case 18: return 0x31; case 19: return 0x32; case 20: return 0x33
+        case 21: return 0x34; case 23: return 0x35; case 22: return 0x36; case 26: return 0x37
+        case 28: return 0x38; case 25: return 0x39
+        // Function keys F1-F12
+        case 122: return 0x70; case 120: return 0x71; case 99: return 0x72; case 118: return 0x73
+        case 96: return 0x74; case 97: return 0x75; case 98: return 0x76; case 100: return 0x77
+        case 101: return 0x78; case 109: return 0x79; case 103: return 0x7A; case 111: return 0x7B
+        default:
+            return nil
+        }
+    }
+
+    public static func normalizePoint(_ point: NSPoint, in rect: CGRect) -> (UInt16, UInt16)? {
+        guard rect.width > 0, rect.height > 0 else { return nil }
+        let nx = max(0.0, min(1.0, (point.x - rect.origin.x) / rect.width))
+        // AppKit origin is bottom-left; remote protocol origin is top-left.
+        let ny = max(0.0, min(1.0, 1.0 - (point.y - rect.origin.y) / rect.height))
+        return (UInt16((nx * 65535.0).rounded()), UInt16((ny * 65535.0).rounded()))
+    }
+}
+
+/// Transparent AppKit input capture & IME (`NSTextInputClient`) overlay placed above
+/// `VideoSurfaceNSView` to forward pointer, scroll, keyboard, IME text, and file drops directly
+/// to `EngineBridge` without SwiftUI round-trips.
+public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient {
+    public weak var bridge: EngineBridge?
+    public var sessionId: UInt64 = 0
+    public var hostOs: HostOS = .macos
+    public var frameSize: CGSize = CGSize(width: 2560, height: 1440)
+    public var canControl: Bool = true
+    public var controlling: Bool = true
+    public var swapCmdCtrl: Bool = true
+    public var onLocalHotkey: ((LocalSessionHotkey) -> Void)?
+
+    private var markedTextStorage = NSMutableAttributedString()
+    private var lastModifiers: NSEvent.ModifierFlags = []
+    private var trackingAreaRef: NSTrackingArea?
+
+    public override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    public override var acceptsFirstResponder: Bool { true }
+
+    public override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    private func activeVideoRect() -> CGRect {
+        VideoColorAndGeometry.aspectFitRect(
+            in: bounds,
+            frameWidth: Int(frameSize.width),
+            frameHeight: Int(frameSize.height)
+        )
+    }
+
+    private func normalizedPoint(for event: NSEvent) -> (UInt16, UInt16)? {
+        let local = convert(event.locationInWindow, from: nil)
+        return RemoteKeyMapper.normalizePoint(local, in: activeVideoRect())
+    }
+
+    public override func mouseMoved(with event: NSEvent) {
+        guard canControl, controlling, let (x, y) = normalizedPoint(for: event) else { return }
+        bridge?.sendPointerMove(sessionId: sessionId, x: x, y: y)
+    }
+
+    public override func mouseDragged(with event: NSEvent) { mouseMoved(with: event) }
+    public override func rightMouseDragged(with event: NSEvent) { mouseMoved(with: event) }
+    public override func otherMouseDragged(with event: NSEvent) { mouseMoved(with: event) }
+
+    public override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok && canControl && controlling {
+            NSEvent.isMouseCoalescingEnabled = false
+        }
+        return ok
+    }
+
+    public override func resignFirstResponder() -> Bool {
+        NSEvent.isMouseCoalescingEnabled = true
+        return super.resignFirstResponder()
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            NSEvent.isMouseCoalescingEnabled = true
+        }
+    }
+
+    public override func mouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        guard canControl, controlling, let (x, y) = normalizedPoint(for: event) else { return }
+        NSEvent.isMouseCoalescingEnabled = false
+        bridge?.sendPointerButton(sessionId: sessionId, x: x, y: y, button: UInt8(REMOTERS_MOUSE_LEFT), down: true)
+    }
+
+    public override func mouseUp(with event: NSEvent) {
+        if !(canControl && controlling) {
+            NSEvent.isMouseCoalescingEnabled = true
+        }
+        guard canControl, controlling, let (x, y) = normalizedPoint(for: event) else { return }
+        bridge?.sendPointerButton(sessionId: sessionId, x: x, y: y, button: UInt8(REMOTERS_MOUSE_LEFT), down: false)
+    }
+
+    public override func rightMouseDown(with event: NSEvent) {
+        window?.makeFirstResponder(self)
+        guard canControl, controlling, let (x, y) = normalizedPoint(for: event) else { return }
+        bridge?.sendPointerButton(sessionId: sessionId, x: x, y: y, button: UInt8(REMOTERS_MOUSE_RIGHT), down: true)
+    }
+
+    public override func rightMouseUp(with event: NSEvent) {
+        guard canControl, controlling, let (x, y) = normalizedPoint(for: event) else { return }
+        bridge?.sendPointerButton(sessionId: sessionId, x: x, y: y, button: UInt8(REMOTERS_MOUSE_RIGHT), down: false)
+    }
+
+    public override func otherMouseDown(with event: NSEvent) {
+        guard canControl, controlling, let (x, y) = normalizedPoint(for: event) else { return }
+        bridge?.sendPointerButton(sessionId: sessionId, x: x, y: y, button: UInt8(REMOTERS_MOUSE_MIDDLE), down: true)
+    }
+
+    public override func otherMouseUp(with event: NSEvent) {
+        guard canControl, controlling, let (x, y) = normalizedPoint(for: event) else { return }
+        bridge?.sendPointerButton(sessionId: sessionId, x: x, y: y, button: UInt8(REMOTERS_MOUSE_MIDDLE), down: false)
+    }
+
+    public override func scrollWheel(with event: NSEvent) {
+        guard canControl, controlling, let (x, y) = normalizedPoint(for: event) else { return }
+        let scale: CGFloat = event.hasPreciseScrollingDeltas ? 4.0 : 120.0
+        let v = Int16(max(-32000, min(32000, Int((event.scrollingDeltaY * scale).rounded()))))
+        let h = Int16(max(-32000, min(32000, Int((-event.scrollingDeltaX * scale).rounded()))))
+        bridge?.sendScroll(sessionId: sessionId, x: x, y: y, vertical: v, horizontal: h)
+    }
+
+    public override func keyDown(with event: NSEvent) {
+        if let hotkey = RemoteKeyMapper.detectLocalHotkey(keyCode: event.keyCode, modifiers: event.modifierFlags) {
+            onLocalHotkey?(hotkey)
+            return
+        }
+        guard canControl, controlling else { return }
+
+        // Route through macOS IME inputContext when no command/control shortcut modifier is active
+        // so CJK / dead-key composition works natively.
+        let shortcutMods = event.modifierFlags.intersection([.command, .control, .option])
+        if shortcutMods.isEmpty, let ctx = inputContext, ctx.handleEvent(event) {
+            return
+        }
+
+        if let vk = RemoteKeyMapper.mapMacKeyCodeToVK(event.keyCode, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl) {
+            bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: true)
+        }
+    }
+
+    public override func keyUp(with event: NSEvent) {
+        guard canControl, controlling else { return }
+        if let vk = RemoteKeyMapper.mapMacKeyCodeToVK(event.keyCode, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl) {
+            bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: false)
+        }
+    }
+
+    public override func flagsChanged(with event: NSEvent) {
+        guard canControl, controlling else { return }
+        let current = event.modifierFlags
+        let shouldSwap = swapCmdCtrl && (hostOs == .windows || hostOs == .linux)
+        let mappings: [(NSEvent.ModifierFlags, UInt16)] = [
+            (.command, shouldSwap ? RemoteKeyMapper.vkControl : RemoteKeyMapper.vkLWin),
+            (.control, shouldSwap ? RemoteKeyMapper.vkLWin : RemoteKeyMapper.vkControl),
+            (.shift, RemoteKeyMapper.vkShift),
+            (.option, RemoteKeyMapper.vkMenu),
+        ]
+        for (flag, vk) in mappings {
+            let wasDown = lastModifiers.contains(flag)
+            let isDown = current.contains(flag)
+            if wasDown != isDown {
+                bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: isDown)
+            }
+        }
+        lastModifiers = current
+    }
+
+    // MARK: - NSTextInputClient (Native macOS IME Support)
+
+    public func insertText(_ string: Any, replacementRange: NSRange) {
+        markedTextStorage = NSMutableAttributedString()
+        let text: String
+        if let attr = string as? NSAttributedString {
+            text = attr.string
+        } else if let str = string as? String {
+            text = str
+        } else {
+            return
+        }
+        guard !text.isEmpty, canControl, controlling else { return }
+        bridge?.sendTextInput(sessionId: sessionId, text: text)
+    }
+
+    public func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
+        if let attr = string as? NSAttributedString {
+            markedTextStorage = NSMutableAttributedString(attributedString: attr)
+        } else if let str = string as? String {
+            markedTextStorage = NSMutableAttributedString(string: str)
+        }
+    }
+
+    public func unmarkText() {
+        markedTextStorage = NSMutableAttributedString()
+    }
+
+    public func selectedRange() -> NSRange { NSRange(location: NSNotFound, length: 0) }
+    public func markedRange() -> NSRange {
+        markedTextStorage.length > 0
+            ? NSRange(location: 0, length: markedTextStorage.length)
+            : NSRange(location: NSNotFound, length: 0)
+    }
+    public func hasMarkedText() -> Bool { markedTextStorage.length > 0 }
+    public func attributedSubstring(forProposedRange range: NSRange, actualRange: NSRangePointer?) -> NSAttributedString? { nil }
+    public func validAttributesForMarkedText() -> [NSAttributedString.Key] { [] }
+    public func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+        window?.convertToScreen(convert(NSRect(x: bounds.midX, y: bounds.midY, width: 1, height: 18), to: nil)) ?? .zero
+    }
+    public func characterIndex(for point: NSPoint) -> Int { 0 }
+
+    public override func doCommand(by selector: Selector) {
+        // Non-text control keys (Enter, Tab, Escape, Arrows) fall back to raw VK events.
+        if let currentEvent = NSApp.currentEvent,
+           let vk = RemoteKeyMapper.mapMacKeyCodeToVK(currentEvent.keyCode, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl) {
+            bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: true)
+        }
+    }
+
+    // MARK: - NSDraggingDestination (Drag-and-Drop File Transfer)
+
+    public override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        canControl ? .copy : []
+    }
+
+    public override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        guard canControl else { return false }
+        let urls = sender.draggingPasteboard.readObjects(forClasses: [NSURL.self]) as? [URL] ?? []
+        let paths = urls.filter(\.isFileURL).map(\.path)
+        guard !paths.isEmpty else { return false }
+        let local = convert(sender.draggingLocation, from: nil)
+        let videoRect = activeVideoRect()
+        let dropPt: CGPoint?
+        if videoRect.width > 0 && videoRect.height > 0 {
+            let nx = max(0, min(1, (local.x - videoRect.origin.x) / videoRect.width))
+            let ny = max(0, min(1, 1.0 - (local.y - videoRect.origin.y) / videoRect.height))
+            dropPt = CGPoint(x: nx, y: ny)
+        } else {
+            dropPt = nil
+        }
+        bridge?.sendFiles(sessionId: sessionId, paths: paths, dropPoint: dropPt)
+        return true
+    }
+}
+
+public struct RemoteInputRepresentable: NSViewRepresentable {
+    public let bridge: EngineBridge
+    public let sessionId: UInt64
+    public let hostOs: HostOS
+    public let frameSize: CGSize
+    public let canControl: Bool
+    public let controlling: Bool
+    public let swapCmdCtrl: Bool
+    public let onLocalHotkey: (LocalSessionHotkey) -> Void
+
+    public func makeNSView(context: Context) -> RemoteInputNSView {
+        let view = RemoteInputNSView(frame: .zero)
+        updateNSView(view, context: context)
+        return view
+    }
+
+    public func updateNSView(_ nsView: RemoteInputNSView, context: Context) {
+        nsView.bridge = bridge
+        nsView.sessionId = sessionId
+        nsView.hostOs = hostOs
+        nsView.frameSize = frameSize
+        nsView.canControl = canControl
+        nsView.controlling = controlling
+        nsView.swapCmdCtrl = swapCmdCtrl
+        nsView.onLocalHotkey = onLocalHotkey
+    }
+}

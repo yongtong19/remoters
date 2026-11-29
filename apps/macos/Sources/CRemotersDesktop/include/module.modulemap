@@ -1,0 +1,4 @@
+module CRemotersDesktop {
+    header "remoters_desktop.h"
+    export *
+}

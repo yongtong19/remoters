@@ -1,0 +1,873 @@
+import SwiftUI
+
+// MARK: - Device Detail View
+
+public struct DeviceDetailView: View {
+    @Bindable public var store: AppStore
+    public let device: DeviceRecord
+    public let palette: AppPalette
+
+    private var s: L10nStrings { store.strings }
+
+    public var body: some View {
+        let p = palette
+        let canConnect = device.online && device.sharing && device.hostAddress != nil
+        let statusLabel = device.online ? (device.sharing ? s.statusSharing : s.statusOnline) : s.statusOffline
+
+        VStack(alignment: .leading, spacing: 18) {
+            // Header
+            HStack(spacing: 10) {
+                Image(systemName: osSymbolName(for: device.platform))
+                    .font(.system(size: 18, weight: .medium))
+                    .foregroundStyle(p.muted)
+                Text(device.name)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                    .lineLimit(1)
+
+                statusBadge(
+                    label: statusLabel,
+                    dotColor: device.online ? p.online : p.subtle,
+                    p: p
+                )
+                if let group = device.groupName {
+                    tagBadge(group, p: p)
+                }
+                if device.isShared {
+                    tagBadge(device.viewOnly ? s.viewOnly : s.sharedBadge, p: p)
+                }
+                Spacer()
+            }
+
+            // Meta line
+            HStack(spacing: 6) {
+                Text(metaLine)
+                    .font(.system(size: 12, design: .monospaced))
+                    .foregroundStyle(p.muted)
+                    .lineLimit(1)
+            }
+
+            // Screen preview card
+            VStack(spacing: 0) {
+                ZStack {
+                    if device.online && device.sharing {
+                        SyntheticDesktopView(
+                            hostTitle: device.name,
+                            hostAddress: device.hostAddress ?? "198.51.100.14:47821",
+                            isDark: p.isDark,
+                            compactPreview: true
+                        )
+                        .allowsHitTesting(false)
+                    } else {
+                        p.surface
+                        VStack(spacing: 8) {
+                            Image(systemName: "display.trianglebadge.exclamationmark")
+                                .font(.system(size: 24))
+                                .foregroundStyle(p.subtle)
+                            Text(device.online ? s.statusOnline : s.statusOffline)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(p.muted)
+                        }
+                    }
+                }
+                .frame(height: 224)
+                .clipped()
+
+                Divider().overlay(p.border)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(device.displayLabel.isEmpty ? device.platform.uppercased() : device.displayLabel)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.ink)
+                        if let encoder = device.encoderHint {
+                            Text(encoder)
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(p.subtle)
+                        }
+                    }
+                    Spacer()
+
+                    if let addr = device.hostAddress {
+                        Button {
+                            store.copyToClipboard(addr, feedback: s.addressCopied)
+                        } label: {
+                            Label(s.copyAddress, systemImage: "doc.on.doc")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.muted)
+                                .padding(.horizontal, 10)
+                                .frame(height: 30)
+                                .background(p.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    if canConnect {
+                        Button {
+                            let hostOs: HostOS = device.platform.lowercased().contains("win") ? .windows
+                                : (device.platform.lowercased().contains("lin") ? .linux : .macos)
+                            store.openNewSession(
+                                title: device.name,
+                                address: device.hostAddress ?? "",
+                                hostOs: hostOs
+                            )
+                        } label: {
+                            Label(s.enterDesktop, systemImage: "arrow.up.right.square")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(p.ctaText)
+                                .padding(.horizontal, 14)
+                                .frame(height: 30)
+                                .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(p.canvas)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 11, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(p.border, lineWidth: 1))
+
+            // Offline Wake-on-LAN card
+            if !device.online, let mac = device.macAddress {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(s.wakeOnLan)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(p.ink)
+                            Text(mac)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(p.subtle)
+                        }
+                        Spacer()
+                        Button {
+                            store.wakeOfflineDevice(device)
+                        } label: {
+                            Label(s.wakeDevice, systemImage: "power")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(p.ctaText)
+                                .padding(.horizontal, 12)
+                                .frame(height: 30)
+                                .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    if let fb = store.wolFeedback, fb.deviceId == device.deviceId {
+                        HStack(spacing: 6) {
+                            Image(systemName: "checkmark.circle.fill")
+                                .foregroundStyle(p.online)
+                            Text(fb.message)
+                                .font(.system(size: 12))
+                                .foregroundStyle(p.ink)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(p.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                }
+                .padding(14)
+                .background(p.inputBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.border, lineWidth: 1))
+            }
+
+            // Secondary actions
+            HStack(spacing: 10) {
+                if canConnect {
+                    Button {
+                        store.homeSection = .kvmSidecar
+                        store.kvmSidecar.sidecarTargetId = device.deviceId
+                    } label: {
+                        Label(s.sidecarQuickBtn, systemImage: "rectangle.split.2x1")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.muted)
+                            .padding(.horizontal, 11)
+                            .frame(height: 30)
+                            .background(p.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+                if !device.isShared {
+                    let confirming = store.pendingRemoveDeviceId == device.deviceId
+                    Button {
+                        if confirming {
+                            store.devices.removeAll { $0.deviceId == device.deviceId }
+                            store.pendingRemoveDeviceId = nil
+                            store.homeSection = .connect
+                        } else {
+                            store.pendingRemoveDeviceId = device.deviceId
+                        }
+                    } label: {
+                        Text(confirming ? s.confirmRemove : s.remove)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(confirming ? p.danger : p.muted)
+                            .padding(.horizontal, 10)
+                            .frame(height: 28)
+                            .background(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(confirming ? p.dangerBg : Color.clear)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+        .frame(maxWidth: 640, alignment: .leading)
+    }
+
+    private var metaLine: String {
+        var parts = [device.platform, device.hostAddress ?? "—"]
+        if device.isThisDevice { parts.append(s.thisDevice) }
+        if let owner = device.ownerName { parts.append("\(s.sharedByPrefix) \(owner)") }
+        if let enc = device.encoderHint { parts.append(enc) }
+        return parts.joined(separator: " · ")
+    }
+}
+
+// MARK: - Connect View
+
+public struct ConnectView: View {
+    @Bindable public var store: AppStore
+    public let palette: AppPalette
+    public var selectedNearbyAddress: String? = nil
+
+    private var s: L10nStrings { store.strings }
+
+    public var body: some View {
+        let p = palette
+        let nearby = selectedNearbyAddress.flatMap { addr in
+            store.nearbyHosts.first { $0.address == addr }
+        }
+
+        VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    if let nearby {
+                        Image(systemName: osSymbolName(for: nearby.platform))
+                            .font(.system(size: 17))
+                            .foregroundStyle(p.muted)
+                    }
+                    Text(nearby?.hostName ?? s.titleConnectToDevice)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                }
+                if let nearby {
+                    Text("\(nearby.platform) · \(nearby.address)")
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(p.muted)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 14) {
+                labeledField(s.hostAddress, p: p) {
+                    TextField("198.51.100.14:47821", text: $store.connectAddress)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(p.inputBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
+                }
+
+                labeledField(s.pairingCode, p: p) {
+                    TextField(s.pairingCodePlaceholder, text: $store.connectCode)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .frame(height: 32)
+                        .background(p.inputBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
+                }
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    store.openNewSession(
+                        title: nearby?.hostName ?? store.connectAddress,
+                        address: store.connectAddress
+                    )
+                } label: {
+                    Text(s.connectBtn)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(p.ctaText)
+                        .padding(.horizontal, 16)
+                        .frame(height: 32)
+                        .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    store.homeSection = .kvmSidecar
+                } label: {
+                    Text(s.sidecarQuickBtn)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(p.muted)
+                        .padding(.horizontal, 12)
+                        .frame(height: 32)
+                        .background(p.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+            }
+
+            Divider().overlay(p.border)
+
+            // Collapsible Advanced Stream Options
+            VStack(alignment: .leading, spacing: 14) {
+                Button {
+                    store.advancedOptionsOpen.toggle()
+                } label: {
+                    HStack {
+                        Text(s.advancedOptions)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(store.advancedOptionsOpen ? p.ink : p.muted)
+                        Image(systemName: store.advancedOptionsOpen ? "chevron.up" : "chevron.down")
+                            .font(.system(size: 11))
+                            .foregroundStyle(p.subtle)
+                        Spacer()
+                        if !store.advancedOptionsOpen {
+                            Text("\(store.defaultResolution.label(s)) · \(store.defaultCodec.label) · \(store.defaultHdrEnabled ? "HDR" : "SDR")")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(p.subtle)
+                        }
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                if store.advancedOptionsOpen {
+                    labeledField(s.displayResolution, p: p) {
+                        Picker("", selection: $store.defaultResolution) {
+                            ForEach(ViewerResolutionOption.allCases) { opt in
+                                Text(opt.label(s)).tag(opt)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(maxWidth: 260, alignment: .leading)
+                        Text(s.displayResolutionHint)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(p.subtle)
+                    }
+
+                    labeledField(s.codec, p: p) {
+                        Picker("", selection: $store.defaultCodec) {
+                            ForEach(CodecPreference.allCases) { codec in
+                                Text(codec == .auto ? s.optAuto : codec.label).tag(codec)
+                            }
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+
+                    labeledField(s.dynamicRange, p: p) {
+                        Picker("", selection: $store.defaultHdrEnabled) {
+                            Text(s.optSdr).tag(false)
+                            Text(s.optHdr10Bit).tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+
+                    labeledField(s.frameRate, p: p) {
+                        let fpsChoices: [(String, Int?)] = [(s.optAuto, nil), ("60", 60), ("120", 120), ("144", 144), ("240", 240), ("360", 360)]
+                        HStack(spacing: 4) {
+                            ForEach(fpsChoices, id: \.0) { label, val in
+                                segmentedPill(label, selected: store.defaultMaxFps == val, p: p) {
+                                    store.defaultMaxFps = val
+                                }
+                            }
+                        }
+                    }
+
+                    labeledField(s.framePacing, p: p) {
+                        Picker("", selection: $store.defaultFramePacing) {
+                            Text(s.lowLatency).tag(FramePacingMode.lowestLatency)
+                            Text(s.balanced).tag(FramePacingMode.balanced)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: 520, alignment: .leading)
+    }
+}
+
+// MARK: - Share View
+
+public struct ShareView: View {
+    @Bindable public var store: AppStore
+    public let palette: AppPalette
+
+    private var s: L10nStrings { store.strings }
+
+    public var body: some View {
+        let p = palette
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(s.titleShareThisDevice)
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                    if store.share.serviceManaged {
+                        statusBadge(label: s.serviceManagedBadge, dotColor: p.online, p: p)
+                    }
+                }
+                if store.share.serviceManaged {
+                    Text(s.serviceReadyHint)
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.muted)
+                }
+            }
+
+            if store.share.isSharing {
+                // Active Invitation Card
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack {
+                        HStack(spacing: 7) {
+                            Circle().fill(p.online).frame(width: 8, height: 8)
+                            Text(s.invitation)
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(p.ink)
+                        }
+                        Spacer()
+                        tagBadge(s.discoverableOnLan, p: p)
+                    }
+
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(s.hostAddress).font(.system(size: 11)).foregroundStyle(p.subtle)
+                            Text(store.share.invitationAddress)
+                                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(p.ink)
+                        }
+                        Spacer()
+                        Button {
+                            store.copyToClipboard(store.share.invitationAddress, feedback: s.addressCopied)
+                        } label: {
+                            Label(s.copy, systemImage: "doc.on.doc")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.ink)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Divider().overlay(p.border)
+
+                    HStack(spacing: 10) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(s.pairingCode).font(.system(size: 11)).foregroundStyle(p.subtle)
+                            Text(store.share.revealCode ? store.share.invitationCode : "••••-••••-••••")
+                                .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(p.ink)
+                        }
+                        Spacer()
+                        Button {
+                            store.share.revealCode.toggle()
+                        } label: {
+                            Text(store.share.revealCode ? s.hide : s.show)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.muted)
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            store.copyToClipboard(store.share.invitationCode, feedback: s.pairingCodeCopied)
+                        } label: {
+                            Text(s.copy)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.ink)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    HStack {
+                        Button {
+                            store.toggleShare()
+                        } label: {
+                            Text(s.stopSharing)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(p.danger)
+                                .padding(.horizontal, 12)
+                                .frame(height: 30)
+                                .background(p.dangerBg, in: RoundedRectangle(cornerRadius: 7))
+                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.dangerBorder, lineWidth: 1))
+                        }
+                        .buttonStyle(.plain)
+                        Spacer()
+                    }
+                }
+                .padding(14)
+                .background(p.inputBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.border, lineWidth: 1))
+            }
+
+            // Network & Display config
+            HStack(spacing: 12) {
+                labeledField(s.localOrVpnIp, p: p) {
+                    Picker("", selection: $store.share.selectedIp) {
+                        ForEach(store.share.availableIps, id: \.self) { ip in
+                            Text(ip).tag(ip)
+                        }
+                    }
+                    .labelsHidden()
+                }
+                labeledField(s.port, p: p) {
+                    TextField("47821", text: $store.share.port)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13, design: .monospaced))
+                        .padding(.horizontal, 10)
+                        .frame(width: 90, height: 30)
+                        .background(p.inputBg, in: RoundedRectangle(cornerRadius: 7))
+                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
+                }
+            }
+
+            labeledField(s.display, p: p) {
+                Picker("", selection: $store.share.selectedDisplayId) {
+                    ForEach(store.share.availableDisplays) { disp in
+                        Text("\(disp.label) · \(disp.width) × \(disp.height)").tag(disp.id)
+                    }
+                }
+                .labelsHidden()
+            }
+
+            Toggle(isOn: $store.share.viewOnly) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(s.viewOnly).font(.system(size: 13, weight: .medium)).foregroundStyle(p.ink)
+                    Text(s.viewOnlyHint).font(.system(size: 11.5)).foregroundStyle(p.subtle)
+                }
+            }
+            .toggleStyle(.checkbox)
+
+            Toggle(isOn: $store.share.privacyScreen) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(s.privacyScreen).font(.system(size: 13, weight: .medium)).foregroundStyle(p.ink)
+                    Text(s.privacyScreenHint).font(.system(size: 11.5)).foregroundStyle(p.subtle)
+                }
+            }
+            .toggleStyle(.checkbox)
+
+            if !store.share.viewOnly {
+                labeledField(s.multiControlMode, p: p) {
+                    Picker("", selection: $store.share.controlMode) {
+                        Text(s.controlCollaborative).tag(HostControlMode.collaborative)
+                        Text(s.controlSingle).tag(HostControlMode.singleController)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    Text(s.controlModeHint).font(.system(size: 11.5)).foregroundStyle(p.subtle)
+                }
+            }
+
+            if !store.share.isSharing {
+                Button {
+                    store.toggleShare()
+                } label: {
+                    Text(s.startSharing)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(p.ctaText)
+                        .padding(.horizontal, 16)
+                        .frame(height: 32)
+                        .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            // Unattended Background Service Card
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text(s.serviceTitle)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(p.ink)
+                    Spacer()
+                    statusBadge(
+                        label: store.share.serviceStatus == .running ? s.serviceRunning : s.serviceInstalled,
+                        dotColor: store.share.serviceStatus == .running ? p.online : p.subtle,
+                        p: p
+                    )
+                }
+                Text(s.serviceHintMacos)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(p.muted)
+                HStack(spacing: 8) {
+                    Button {} label: {
+                        Text(store.share.serviceStatus == .notInstalled ? s.serviceInstall : s.serviceUpdate)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.ink)
+                            .padding(.horizontal, 11)
+                            .frame(height: 28)
+                            .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(p.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+
+                    if store.share.serviceStatus != .notInstalled {
+                        Button {} label: {
+                            Text(s.serviceUninstall)
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.danger)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+            .padding(14)
+            .background(p.inputBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.border, lineWidth: 1))
+        }
+        .frame(maxWidth: 500, alignment: .leading)
+    }
+}
+
+// MARK: - Account Auth View
+
+public struct AuthView: View {
+    @Bindable public var store: AppStore
+    public let palette: AppPalette
+    private var s: L10nStrings { store.strings }
+
+    public var body: some View {
+        let p = palette
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(store.authRegisterMode ? s.titleCreateAccount : s.titleSignInRemoters)
+                    .font(.system(size: 20, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                Text(s.authSubtitle)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(p.muted)
+            }
+
+            Picker("", selection: $store.authRegisterMode) {
+                Text(s.signIn).tag(false)
+                Text(s.newAccount).tag(true)
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            labeledField(s.serverUrl, p: p) {
+                styledTextField("https://tower.example.invalid", text: $store.authServerUrl, mono: true, p: p)
+            }
+            labeledField(s.username, p: p) {
+                styledTextField("alex", text: $store.authUsername, mono: false, p: p)
+            }
+            if store.authRegisterMode {
+                labeledField(s.displayName, p: p) {
+                    styledTextField("Alex Chen", text: $store.authDisplayName, mono: false, p: p)
+                }
+            }
+            labeledField(s.password, p: p) {
+                SecureField("••••••••", text: $store.authPassword)
+                    .textFieldStyle(.plain)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(p.inputBg, in: RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
+            }
+            if !store.authRegisterMode {
+                labeledField(s.totpCode, p: p) {
+                    styledTextField(s.totpPlaceholder, text: $store.authTotpCode, mono: true, p: p)
+                }
+            }
+
+            Button {
+                store.user = AccountUser(
+                    id: "user-local",
+                    username: store.authUsername.isEmpty ? "alex" : store.authUsername,
+                    displayName: store.authDisplayName.isEmpty ? "Alex Chen" : store.authDisplayName,
+                    totpEnabled: !store.authTotpCode.isEmpty,
+                    serverUrl: store.authServerUrl
+                )
+                store.homeSection = .connect
+            } label: {
+                Text(store.authRegisterMode ? s.createAccount : s.signIn)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.ctaText)
+                    .padding(.horizontal, 16)
+                    .frame(height: 32)
+                    .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+            }
+            .buttonStyle(.plain)
+        }
+        .frame(maxWidth: 420, alignment: .leading)
+    }
+}
+
+// MARK: - Settings View
+
+public struct SettingsView: View {
+    @Bindable public var store: AppStore
+    public let palette: AppPalette
+    private var s: L10nStrings { store.strings }
+
+    public var body: some View {
+        let p = palette
+        VStack(alignment: .leading, spacing: 20) {
+            Text(s.titleSettings)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(p.ink)
+
+            settingsCard(title: s.settingsAppearance, p: p) {
+                HStack {
+                    Text(s.settingsAppearance)
+                        .font(.system(size: 13))
+                        .foregroundStyle(p.ink)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { store.themePreference },
+                        set: { store.setTheme($0) }
+                    )) {
+                        Text(s.settingsSystem).tag(ThemePreference.system)
+                        Text(s.settingsLight).tag(ThemePreference.light)
+                        Text(s.settingsDark).tag(ThemePreference.dark)
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 240)
+                }
+
+                Divider().overlay(p.border)
+
+                HStack {
+                    Text(s.language)
+                        .font(.system(size: 13))
+                        .foregroundStyle(p.ink)
+                    Spacer()
+                    Picker("", selection: Binding(
+                        get: { store.locale },
+                        set: { store.setLocale($0) }
+                    )) {
+                        ForEach(AppLocale.allCases) { loc in
+                            Text(loc.nativeName).tag(loc)
+                        }
+                    }
+                    .frame(width: 160)
+                }
+            }
+
+            settingsCard(title: s.settingsInputTitle, p: p) {
+                Toggle(isOn: $store.swapCmdCtrlForNonMac) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(s.settingsCmdCtrlRemap)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(p.ink)
+                        Text(s.settingsCmdCtrlRemapHint)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(p.subtle)
+                    }
+                }
+                .toggleStyle(.checkbox)
+            }
+
+            settingsCard(title: s.settingsColorTitle, p: p) {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "sparkles.tv")
+                        .font(.system(size: 15))
+                        .foregroundStyle(p.accent)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("AVSampleBufferDisplayLayer · Zero-Copy IOSurface")
+                            .font(.system(size: 12.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(p.ink)
+                        Text(s.settingsXdrColorHint)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(p.muted)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: 560, alignment: .leading)
+    }
+
+    private func settingsCard<Content: View>(title: String, p: AppPalette, @ViewBuilder content: () -> Content) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(p.muted)
+            VStack(alignment: .leading, spacing: 12) {
+                content()
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(p.inputBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.border, lineWidth: 1))
+        }
+    }
+}
+
+// MARK: - Shared UI Helpers
+
+func labeledField<Content: View>(_ title: String, p: AppPalette, @ViewBuilder content: () -> Content) -> some View {
+    VStack(alignment: .leading, spacing: 5) {
+        Text(title)
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(p.muted)
+        content()
+    }
+}
+
+func styledTextField(_ placeholder: String, text: Binding<String>, mono: Bool, p: AppPalette) -> some View {
+    TextField(placeholder, text: text)
+        .textFieldStyle(.plain)
+        .font(mono ? .system(size: 13, design: .monospaced) : .system(size: 13))
+        .padding(.horizontal, 10)
+        .frame(height: 32)
+        .background(p.inputBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
+}
+
+func statusBadge(label: String, dotColor: Color, p: AppPalette) -> some View {
+    HStack(spacing: 5) {
+        Circle().fill(dotColor).frame(width: 6, height: 6)
+        Text(label)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(p.ink)
+    }
+    .padding(.horizontal, 8)
+    .frame(height: 22)
+    .background(p.surface, in: Capsule())
+    .overlay(Capsule().stroke(p.border, lineWidth: 1))
+}
+
+func tagBadge(_ label: String, p: AppPalette) -> some View {
+    Text(label)
+        .font(.system(size: 11, weight: .medium))
+        .foregroundStyle(p.muted)
+        .padding(.horizontal, 8)
+        .frame(height: 22)
+        .background(p.surface, in: Capsule())
+        .overlay(Capsule().stroke(p.border, lineWidth: 1))
+}
+
+@MainActor
+func segmentedPill(_ label: String, selected: Bool, p: AppPalette, action: @escaping () -> Void) -> some View {
+    Button(action: action) {
+        Text(label)
+            .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
+            .foregroundStyle(selected ? p.ink : p.muted)
+            .padding(.horizontal, 10)
+            .frame(height: 26)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(selected ? p.surfaceActive : p.surface.opacity(0.6))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .stroke(selected ? p.border : Color.clear, lineWidth: 1)
+            )
+    }
+    .buttonStyle(.plain)
+}

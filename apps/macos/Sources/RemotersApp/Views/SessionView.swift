@@ -1,0 +1,364 @@
+import SwiftUI
+
+public struct SessionView: View {
+    @Bindable public var store: AppStore
+    public let sessionIndex: Int
+    public let palette: AppPalette
+
+    private var s: L10nStrings { store.strings }
+
+    public var body: some View {
+        let tab = store.sessions[sessionIndex]
+        let p = palette
+        let coherenceManager = store.coherenceManager(for: tab.id)
+
+        ZStack {
+            // Layer 0: Coherence workspace OR Live AVSampleBufferDisplayLayer / Synthetic Fixture Backdrop
+            if let coherence = tab.coherence {
+                CoherenceWorkspaceView(
+                    store: store,
+                    sessionIndex: sessionIndex,
+                    coherence: coherence,
+                    palette: p
+                )
+            } else {
+                ZStack {
+                    Color.black
+
+                    if tab.syntheticBackdrop {
+                        SyntheticDesktopView(
+                            hostTitle: tab.title,
+                            hostAddress: tab.hostAddress,
+                            isDark: p.isDark
+                        )
+                    } else {
+                        NativeVideoLayerRepresentable(
+                            bridge: store.bridge,
+                            sessionId: tab.id,
+                            rewindMode: tab.rewind != nil,
+                            onPresentedPixelBuffer: { buffer, _, _, isHdr in
+                                // Zero-copy fan-out directly to borderless Coherence NSWindows on .commonModes
+                                coherenceManager.broadcastFrame(buffer, isHdr: isHdr)
+                            }
+                        )
+                    }
+
+                    // Transparent native AppKit input + IME + drag-and-drop overlay
+                    if tab.status == .live && !tab.syntheticBackdrop {
+                        RemoteInputRepresentable(
+                            bridge: store.bridge,
+                            sessionId: tab.id,
+                            hostOs: tab.hostOs,
+                            frameSize: CGSize(width: tab.telemetry.width, height: tab.telemetry.height),
+                            canControl: tab.canControl,
+                            controlling: tab.controlling,
+                            swapCmdCtrl: store.swapCmdCtrlForNonMac,
+                            onLocalHotkey: { handleHotkey($0) }
+                        )
+                    }
+                }
+            }
+
+            // Reconnecting overlay
+            if let reconn = tab.reconnecting {
+                reconnectingOverlay(tab: tab, reconn: reconn, p: p)
+            }
+
+            // Pinned Stats HUD (top-left)
+            if tab.statsHudPinned && tab.coherence == nil && tab.reconnecting == nil {
+                VStack {
+                    HStack {
+                        StatsHudCard(telemetry: tab.telemetry, palette: p, strings: s)
+                            .padding(.top, 12)
+                            .padding(.leading, 12)
+                        Spacer()
+                    }
+                    Spacer()
+                }
+            }
+
+            // Top-right floating Control Pill & Control Center Popover
+            if tab.coherence == nil {
+                VStack {
+                    HStack(alignment: .top) {
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 6) {
+                            controlPillBar(tab: tab, p: p)
+                            if tab.controlMenuOpen && !tab.controlBarHidden {
+                                ControlCenterPopover(
+                                    store: store,
+                                    sessionIndex: sessionIndex,
+                                    palette: p
+                                )
+                            }
+                        }
+                        .padding(.top, 10)
+                        .padding(.trailing, 10)
+                    }
+                    Spacer()
+                }
+            }
+
+            // Bottom-left Transfer Progress Toast & Saved Replay Clip Toast
+            VStack {
+                Spacer()
+                HStack(alignment: .bottom) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        if let saved = tab.savedClipToast {
+                            SavedReplayToastView(
+                                toast: saved,
+                                palette: p,
+                                strings: s,
+                                onDismiss: {
+                                    store.updateActiveSession { $0.savedClipToast = nil }
+                                }
+                            )
+                        }
+                        if let transfer = tab.transferProgress {
+                            TransferProgressToastView(
+                                progress: transfer,
+                                palette: p,
+                                strings: s,
+                                onCancel: {
+                                    store.updateActiveSession { $0.transferProgress = nil }
+                                }
+                            )
+                        }
+                    }
+                    .padding(.leading, 14)
+                    .padding(.bottom, tab.rewind != nil ? 104 : (tab.largeClipboardPrompt != nil ? 58 : 14))
+                    Spacer()
+                }
+            }
+
+            // Bottom-center Large Clipboard Prompt & Replay DVR Scrubber
+            VStack(spacing: 8) {
+                Spacer()
+                if let prompt = tab.largeClipboardPrompt {
+                    LargeClipboardPromptPill(
+                        prompt: prompt,
+                        palette: p,
+                        strings: s,
+                        onSendAnyway: {
+                            store.updateActiveSession { $0.largeClipboardPrompt = nil }
+                        },
+                        onDismiss: {
+                            store.updateActiveSession { $0.largeClipboardPrompt = nil }
+                        }
+                    )
+                }
+                if let rewind = tab.rewind {
+                    RewindScrubberOverlay(
+                        rewind: rewind,
+                        palette: p,
+                        strings: s,
+                        onStep: { delta in store.stepRewind(seconds: delta) },
+                        onTogglePlay: {
+                            store.updateActiveSession { $0.rewind?.playing.toggle() }
+                        },
+                        onSeekFraction: { frac in
+                            store.updateActiveSession {
+                                guard var rw = $0.rewind else { return }
+                                rw.behindLiveSecs = max(0, rw.durationSecs * (1.0 - frac))
+                                $0.rewind = rw
+                            }
+                        },
+                        onSaveClip: { store.saveActiveReplayClip() },
+                        onReturnLive: { store.toggleActiveRewind() }
+                    )
+                }
+            }
+            .padding(.bottom, 14)
+        }
+        .onAppear {
+            coherenceManager.configure(bridge: store.bridge, sessionId: tab.id)
+            coherenceManager.syncSnapshot(tab.coherence)
+        }
+        .onChange(of: tab.coherence) { _, next in
+            coherenceManager.syncSnapshot(next)
+        }
+        .onDisappear {
+            coherenceManager.teardownAll()
+        }
+    }
+
+    private func handleHotkey(_ hotkey: LocalSessionHotkey) {
+        switch hotkey {
+        case .toggleControlRelease:
+            store.updateActiveSession { $0.controlling.toggle() }
+        case .toggleHideControlBar:
+            store.updateActiveSession {
+                $0.controlBarHidden.toggle()
+                if $0.controlBarHidden { $0.controlMenuOpen = false }
+            }
+        case .toggleCoherence:
+            store.toggleActiveCoherence()
+        case .toggleRewind:
+            store.toggleActiveRewind()
+        case .saveReplayClip:
+            store.saveActiveReplayClip()
+        }
+    }
+
+    @ViewBuilder
+    private func controlPillBar(tab: SessionTabState, p: AppPalette) -> some View {
+        if tab.controlBarHidden {
+            Button {
+                store.updateActiveSession { $0.controlBarHidden = false }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 11.5))
+                    Text(s.showControlBar)
+                        .font(.system(size: 11, weight: .medium))
+                }
+                .foregroundStyle(p.ink)
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(p.hudBg, in: Capsule())
+                .overlay(Capsule().stroke(p.hudBorder, lineWidth: 1))
+                .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
+            }
+            .buttonStyle(.plain)
+        } else {
+            HStack(spacing: 6) {
+                // Quick Mic Pill
+                Button {
+                    store.toggleActiveMic()
+                } label: {
+                    ZStack(alignment: .topTrailing) {
+                        Image(systemName: tab.micEnabled ? "mic.fill" : "mic.slash")
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(tab.micEnabled ? p.online : p.ink)
+                            .frame(width: 30, height: 30)
+                            .background(p.hudBg, in: Circle())
+                            .overlay(
+                                Circle().stroke(tab.micEnabled ? p.online : p.hudBorder, lineWidth: 1)
+                            )
+                        if tab.micEnabled {
+                            Circle().fill(p.online).frame(width: 6, height: 6).offset(x: -2, y: 2)
+                        }
+                    }
+                    .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
+                }
+                .buttonStyle(.plain)
+                .opacity(tab.canControl ? 1.0 : 0.45)
+
+                // Control Center Toggle Pill
+                Button {
+                    store.updateActiveSession { $0.controlMenuOpen.toggle() }
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(p.ink)
+                        .frame(width: 30, height: 30)
+                        .background(p.hudBg, in: Circle())
+                        .overlay(Circle().stroke(p.hudBorder, lineWidth: 1))
+                        .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
+                }
+                .buttonStyle(.plain)
+                .help(s.sessionControls)
+            }
+        }
+    }
+
+    private func reconnectingOverlay(tab: SessionTabState, reconn: ReconnectingState, p: AppPalette) -> some View {
+        ZStack {
+            Color.black.opacity(0.84)
+            VStack(spacing: 12) {
+                Image(systemName: "wifi.exclamationmark")
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(p.amber)
+                Text(tab.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text(s.fmtReconnecting(reconn.attempt, reconn.maxAttempts))
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .foregroundStyle(p.amber)
+                Text(reconn.lastError)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.white.opacity(0.72))
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 380)
+                HStack(spacing: 10) {
+                    Button {
+                        store.bridge.reconnectSession(tab.id)
+                    } label: {
+                        Text(s.retryNow)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                            .background(.white, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        store.closeSession(tab.id)
+                    } label: {
+                        Text(s.cancel)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 4)
+            }
+            .padding(28)
+        }
+    }
+}
+
+public struct StatsHudCard: View {
+    public let telemetry: SessionTelemetry
+    public let palette: AppPalette
+    public let strings: L10nStrings
+
+    public var body: some View {
+        let p = palette
+        let s = strings
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Circle().fill(p.online).frame(width: 6, height: 6)
+                Text(s.liveStats)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                Spacer()
+                Text("\(telemetry.width)×\(telemetry.height)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(p.subtle)
+            }
+            Divider().overlay(p.hudDivider)
+            row(s.codec, "\(telemetry.codec)\(telemetry.hdr ? " HDR10" : " SDR")", p)
+            row(s.frameRate, String(format: "%.1f fps", telemetry.fps), p)
+            row(s.bitrate, Formatters.bitrate(telemetry.videoBps), p)
+            row(s.network, "↓ \(Formatters.byteRate(telemetry.netRxBytesPerSec)) · ↑ \(Formatters.byteRate(telemetry.netTxBytesPerSec))", p)
+            row(s.e2eLatency, String(format: "%.1f · p95 %.1f ms", telemetry.e2eMs, telemetry.e2eP95Ms), p)
+            row(s.encodeDecode, "\(Formatters.latency(telemetry.encodeMs)) / \(Formatters.latency(telemetry.decodeMs))", p)
+            row(s.queueJitter, "\(Formatters.latency(telemetry.queueMs)) · ±\(String(format: "%.1f", telemetry.jitterMs)) ms", p)
+            row(s.rttLoss, "\(Formatters.latency(telemetry.rttMs)) · \(telemetry.lostPackets) loss", p)
+            row(s.frameDrops, "\(telemetry.droppedFrames)", p)
+        }
+        .padding(10)
+        .frame(width: 244)
+        .background(p.hudBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.hudBorder, lineWidth: 1))
+        .shadow(color: .black.opacity(0.28), radius: 14, y: 4)
+    }
+
+    private func row(_ label: String, _ value: String, _ p: AppPalette) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 10.5))
+                .foregroundStyle(p.muted)
+            Spacer(minLength: 8)
+            Text(value)
+                .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
+                .foregroundStyle(p.ink)
+                .lineLimit(1)
+        }
+    }
+}
