@@ -112,6 +112,7 @@ export const App: React.FC = () => {
       return '';
     }
   });
+  const [authHydrating, setAuthHydrating] = useState<boolean>(() => Boolean(token && !guestCode));
   const [user, setUser] = useState<AccountUser | null>(null);
   const [devices, setDevices] = useState<DeviceRecord[]>([]);
   const [devicesError, setDevicesError] = useState<string>('');
@@ -223,32 +224,42 @@ export const App: React.FC = () => {
       const params = new URLSearchParams(window.location.search);
       if (!health.serverMode) {
         setHomeSection('connect');
+        setAuthHydrating(false);
         return;
-      }
-
-      const rInfo = await fetchRelayInfo();
-      if (!cancelled) {
-        const enabled = Boolean(rInfo.enabled || health.relay_enabled);
-        setRelayEnabled(enabled);
-        setRelayMode(rInfo.mode || (enabled ? 'iroh' : 'disabled'));
-        setRelayAddr(rInfo.iroh_relay_url ?? rInfo.relay_addr ?? null);
       }
 
       if (params.get('address') || params.get('code')) {
         setHomeSection('connect');
       }
 
-      if (token && !guestCode) {
-        try {
-          const me = await fetchMe(token);
-          if (cancelled) return;
-          setUser(me);
+      const [rInfo, meResult] = await Promise.all([
+        fetchRelayInfo(),
+        token && !guestCode
+          ? fetchMe(token)
+              .then((me) => ({ ok: true as const, me }))
+              .catch((err: unknown) => ({ ok: false as const, err }))
+          : Promise.resolve(null),
+      ]);
+      if (cancelled) return;
+
+      const enabled = Boolean(rInfo.enabled || health.relay_enabled);
+      setRelayEnabled(enabled);
+      setRelayMode(rInfo.mode || (enabled ? 'iroh' : 'disabled'));
+      setRelayAddr(rInfo.iroh_relay_url ?? rInfo.relay_addr ?? null);
+
+      if (meResult) {
+        if (meResult.ok) {
+          setUser(meResult.me);
+          setAuthHydrating(false);
           await refreshDevicesList(token);
-        } catch (err) {
-          if (!cancelled && err instanceof ApiError && err.status === 401) {
+        } else {
+          if (meResult.err instanceof ApiError && meResult.err.status === 401) {
             clearAuth();
           }
+          setAuthHydrating(false);
         }
+      } else {
+        setAuthHydrating(false);
       }
     })();
     return () => {
@@ -582,6 +593,10 @@ export const App: React.FC = () => {
           inputMode={inputMode}
           onChangeInputMode={handleChangeInputMode}
           onSaveQualityPref={(patch) => handleUpdateConnectForm(patch)}
+          onSelectHome={() => {
+            activeSession.sendRelease();
+            setActiveTab('home');
+          }}
           onCloseTab={() => handleCloseSession(activeSession.id)}
         />
       ) : guestCode ? (
@@ -604,6 +619,7 @@ export const App: React.FC = () => {
           section={homeSection}
           selectedDeviceId={selectedDeviceId}
           token={token}
+          authHydrating={authHydrating}
           user={user}
           devices={devices}
           devicesError={devicesError}

@@ -14,6 +14,7 @@ import {
   updateDevice,
 } from '../api';
 import { StringKey } from '../i18n';
+import { ConfirmDialog } from './ConfirmDialog';
 
 function formatShortDate(unixMs: number | null | undefined): string {
   if (!unixMs) return '—';
@@ -261,6 +262,7 @@ export const GuestInvitesModal: React.FC<GuestInvitesModalProps> = ({
   const [label, setLabel] = useState('');
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [createdInvite, setCreatedInvite] = useState<GuestInviteRecord | null>(null);
+  const [pendingRevokeInvite, setPendingRevokeInvite] = useState<GuestInviteRecord | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -482,7 +484,7 @@ export const GuestInvitesModal: React.FC<GuestInvitesModalProps> = ({
                       <button
                         type="button"
                         className="btn-text-danger btn-sm"
-                        onClick={() => void handleRevoke(inv.id)}
+                        onClick={() => setPendingRevokeInvite(inv)}
                       >
                         {t('revoke')}
                       </button>
@@ -494,6 +496,21 @@ export const GuestInvitesModal: React.FC<GuestInvitesModalProps> = ({
           </div>
         )}
       </div>
+
+      {pendingRevokeInvite && (
+        <ConfirmDialog
+          title={t('confirmRevokeInviteTitle')}
+          description={`${pendingRevokeInvite.label || pendingRevokeInvite.code} — ${t('confirmRevokeInviteDesc')}`}
+          confirmLabel={t('revoke')}
+          cancelLabel={t('cancel')}
+          onCancel={() => setPendingRevokeInvite(null)}
+          onConfirm={() => {
+            const targetId = pendingRevokeInvite.id;
+            setPendingRevokeInvite(null);
+            void handleRevoke(targetId);
+          }}
+        />
+      )}
     </ModalShell>
   );
 };
@@ -525,6 +542,7 @@ export const DeviceSharesModal: React.FC<DeviceSharesModalProps> = ({
   const [allowFileTransfer, setAllowFileTransfer] = useState(false);
   const [requireApproval, setRequireApproval] = useState(false);
   const [expiresInSecs, setExpiresInSecs] = useState<number | null>(null);
+  const [pendingRevokeShare, setPendingRevokeShare] = useState<DeviceShareRecord | null>(null);
 
   const load = async () => {
     setLoading(true);
@@ -597,21 +615,16 @@ export const DeviceSharesModal: React.FC<DeviceSharesModalProps> = ({
           <label className="field-label" htmlFor="share-target-user">
             {t('targetUsernameLabel')}
           </label>
-          <div className="input-row">
-            <input
-              id="share-target-user"
-              className="text-input"
-              type="text"
-              autoCapitalize="none"
-              autoCorrect="off"
-              placeholder={t('targetUsernamePlaceholder')}
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-            />
-            <button type="submit" className="btn btn-primary" disabled={busy}>
-              {t('create')}
-            </button>
-          </div>
+          <input
+            id="share-target-user"
+            className="text-input"
+            type="text"
+            autoCapitalize="none"
+            autoCorrect="off"
+            placeholder={t('targetUsernamePlaceholder')}
+            value={username}
+            onChange={(e) => setUsername(e.target.value)}
+          />
         </div>
 
         <div className="quality-row">
@@ -675,6 +688,12 @@ export const DeviceSharesModal: React.FC<DeviceSharesModalProps> = ({
 
         {notice && <div className="notice">{notice}</div>}
         {error && <div className="notice error">{error}</div>}
+
+        <div className="actions-start">
+          <button type="submit" className="btn btn-primary" disabled={busy}>
+            {t('actionShareAccess')}
+          </button>
+        </div>
       </form>
 
       <div className="modal-section">
@@ -709,7 +728,7 @@ export const DeviceSharesModal: React.FC<DeviceSharesModalProps> = ({
                 <button
                   type="button"
                   className="btn-text-danger btn-sm"
-                  onClick={() => void handleRevoke(s.grantee_user_id)}
+                  onClick={() => setPendingRevokeShare(s)}
                 >
                   {t('revoke')}
                 </button>
@@ -718,6 +737,21 @@ export const DeviceSharesModal: React.FC<DeviceSharesModalProps> = ({
           </div>
         )}
       </div>
+
+      {pendingRevokeShare && (
+        <ConfirmDialog
+          title={t('confirmRevokeShareTitle')}
+          description={`@${pendingRevokeShare.grantee_username} — ${t('confirmRevokeShareDesc')}`}
+          confirmLabel={t('revoke')}
+          cancelLabel={t('cancel')}
+          onCancel={() => setPendingRevokeShare(null)}
+          onConfirm={() => {
+            const targetId = pendingRevokeShare.grantee_user_id;
+            setPendingRevokeShare(null);
+            void handleRevoke(targetId);
+          }}
+        />
+      )}
     </ModalShell>
   );
 };

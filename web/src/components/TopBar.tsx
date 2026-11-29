@@ -47,7 +47,7 @@ export const TopBar: React.FC<TopBarProps> = ({
 
   return (
     <header className="topbar">
-      <div className="topbar-left">
+      <div className={`topbar-left ${sessions.length > 0 ? 'has-sessions' : ''}`}>
         <div
           className={`topbar-brand-slot ${activeTab === 'home' && !guestMode ? 'with-sidebar' : 'compact'} ${sessions.length > 0 ? 'has-sessions' : ''}`}
         >

@@ -15,6 +15,7 @@ import {
   setupTotp,
 } from '../api';
 import { StringKey } from '../i18n';
+import { ConfirmDialog } from './ConfirmDialog';
 
 interface AccountSecurityViewProps {
   t: (key: StringKey) => string;
@@ -82,6 +83,12 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps> = ({
   const [regError, setRegError] = useState('');
   const [regMaxUses, setRegMaxUses] = useState<number>(1);
   const [regExpiresSecs, setRegExpiresSecs] = useState<number | null>(604800);
+
+  // Destructive action confirmations
+  const [pendingRevokeSession, setPendingRevokeSession] = useState<UserSessionRecord | null>(null);
+  const [pendingRevokeInvite, setPendingRevokeInvite] = useState<RegistrationInviteRecord | null>(
+    null
+  );
 
   const loadSessions = async () => {
     setSessionsLoading(true);
@@ -276,7 +283,7 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps> = ({
                 {isAdmin ? t('badgeAdmin') : t('badgeMember')}
               </span>
               {user.totp_enabled && (
-                <span className="meta-chip online">2FA {t('totpEnabledBadge')}</span>
+                <span className="meta-chip online">{t('totpShortBadge')}</span>
               )}
             </div>
             <button type="button" className="btn-text-danger" onClick={onSignOut}>
@@ -344,7 +351,7 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps> = ({
                     <div className="compact-row-main">
                       <div className="compact-row-title-line">
                         <span className="compact-row-title">
-                          {s.device_label || 'Web / Desktop Client'}
+                          {s.device_label || t('clientFallbackLabel')}
                         </span>
                         {s.current && (
                           <span className="meta-chip online">{t('currentSessionBadge')}</span>
@@ -358,7 +365,7 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps> = ({
                     <button
                       type="button"
                       className="btn-text-danger btn-sm"
-                      onClick={() => void handleRevokeSession(s.session_id, s.current)}
+                      onClick={() => setPendingRevokeSession(s)}
                     >
                       {t('revoke')}
                     </button>
@@ -670,7 +677,7 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps> = ({
                           <button
                             type="button"
                             className="btn-text-danger btn-sm"
-                            onClick={() => void handleRevokeRegInvite(inv.id)}
+                            onClick={() => setPendingRevokeInvite(inv)}
                           >
                             {t('revoke')}
                           </button>
@@ -684,6 +691,40 @@ export const AccountSecurityView: React.FC<AccountSecurityViewProps> = ({
           </div>
         )}
       </div>
+
+      {pendingRevokeSession && (
+        <ConfirmDialog
+          title={t('confirmRevokeSessionTitle')}
+          description={
+            pendingRevokeSession.current
+              ? t('confirmRevokeCurrentSessionDesc')
+              : `${pendingRevokeSession.device_label || t('clientFallbackLabel')} — ${t('confirmRevokeOtherSessionDesc')}`
+          }
+          confirmLabel={t('revoke')}
+          cancelLabel={t('cancel')}
+          onCancel={() => setPendingRevokeSession(null)}
+          onConfirm={() => {
+            const target = pendingRevokeSession;
+            setPendingRevokeSession(null);
+            void handleRevokeSession(target.session_id, target.current);
+          }}
+        />
+      )}
+
+      {pendingRevokeInvite && (
+        <ConfirmDialog
+          title={t('confirmRevokeInviteTitle')}
+          description={`${pendingRevokeInvite.code} — ${t('confirmRevokeInviteDesc')}`}
+          confirmLabel={t('revoke')}
+          cancelLabel={t('cancel')}
+          onCancel={() => setPendingRevokeInvite(null)}
+          onConfirm={() => {
+            const targetId = pendingRevokeInvite.id;
+            setPendingRevokeInvite(null);
+            void handleRevokeRegInvite(targetId);
+          }}
+        />
+      )}
     </div>
   );
 };

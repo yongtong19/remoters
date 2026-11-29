@@ -125,7 +125,7 @@ export const GuestLanding: React.FC<GuestLandingProps> = ({
 
             {loading ? (
               <div className="calm-head">
-                <h1 className="calm-title">{t('statusConnecting')}…</h1>
+                <h1 className="calm-title">{t('loading')}</h1>
               </div>
             ) : !info ? (
               <>

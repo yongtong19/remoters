@@ -16,6 +16,7 @@ import {
 } from '../webrtc/protocol';
 import { AccountSecurityView } from './AccountSecurityView';
 import { AuditLogView } from './AuditLogView';
+import { ConfirmDialog } from './ConfirmDialog';
 import {
   DeviceSettingsModal,
   DeviceSharesModal,
@@ -66,6 +67,7 @@ interface HomeWorkspaceProps {
   section: HomeSection;
   selectedDeviceId: string | null;
   token: string;
+  authHydrating: boolean;
   user: AccountUser | null;
   devices: DeviceRecord[];
   devicesError: string;
@@ -169,6 +171,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   section,
   selectedDeviceId,
   token,
+  authHydrating,
   user,
   devices,
   devicesError,
@@ -193,6 +196,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | 'online'>('all');
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [wolTargetDevice, setWolTargetDevice] = useState<DeviceRecord | null>(null);
+  const [confirmRemoveDevice, setConfirmRemoveDevice] = useState<DeviceRecord | null>(null);
   const [cmdBusy, setCmdBusy] = useState<string | null>(null);
   const [cmdNotice, setCmdNotice] = useState<{ text: string; isError: boolean } | null>(null);
   const [liveSnapshots, setLiveSnapshots] = useState<Record<string, HostControlSnapshot>>({});
@@ -208,6 +212,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     setCopiedIroh(false);
     setCmdNotice(null);
     setActiveModal(null);
+    setConfirmRemoveDevice(null);
   }, [selectedDeviceId]);
 
   const filteredDevices = useMemo(() => {
@@ -670,9 +675,19 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     );
   };
 
+  const renderAuthHydrating = () => (
+    <div className="calm-stage">
+      <div className="calm-block">
+        <div className="calm-head">
+          <h1 className="calm-title">{t('loading')}</h1>
+        </div>
+      </div>
+    </div>
+  );
+
   const renderMainContent = () => {
     if (section === 'devices') {
-      if (!user) return renderAuthView();
+      if (!user) return authHydrating ? renderAuthHydrating() : renderAuthView();
       return (
         <div className="calm-stage">
           <div className="calm-block wide">
@@ -718,6 +733,19 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
               <div className="flat-empty">
                 <div className="flat-empty-title">{t('noDevicesYet')}</div>
                 <div className="field-hint">{t('noDevicesHint')}</div>
+              </div>
+            ) : filteredDevices.length === 0 ? (
+              <div className="flat-empty">
+                <div className="flat-empty-title">{t('noOnlineDevices')}</div>
+                <div className="actions-start" style={{ marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => setStatusFilter('all')}
+                  >
+                    {t('showAllDevices')}
+                  </button>
+                </div>
               </div>
             ) : (
               <div className="device-groups">
@@ -827,6 +855,14 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
       return (
         <div className="calm-stage">
           <div className="calm-block wide">
+            <button
+              type="button"
+              className="mobile-back-btn"
+              onClick={() => onSelectSection('devices')}
+            >
+              ← {t('myDevices')}
+            </button>
+
             <div className="detail-header">
               <div className="detail-title-row">
                 <h1 className="detail-title">{dev.name}</h1>
@@ -932,7 +968,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                   <button
                     type="button"
                     className="btn-text-danger"
-                    onClick={() => onDeleteDevice(dev.device_id)}
+                    onClick={() => setConfirmRemoveDevice(dev)}
                   >
                     {t('remove')}
                   </button>
@@ -1073,12 +1109,12 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     }
 
     if (section === 'audit') {
-      if (!user || !token) return renderAuthView();
+      if (!user || !token) return authHydrating ? renderAuthHydrating() : renderAuthView();
       return <AuditLogView t={t} token={token} devices={devices} />;
     }
 
     if (section === 'account') {
-      if (!user || !token) return renderAuthView();
+      if (!user || !token) return authHydrating ? renderAuthHydrating() : renderAuthView();
       return (
         <AccountSecurityView
           t={t}
@@ -1391,6 +1427,21 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
             setWolTargetDevice(null);
           }}
           onSent={(msg) => setCmdNotice({ text: msg, isError: false })}
+        />
+      )}
+
+      {confirmRemoveDevice && (
+        <ConfirmDialog
+          title={t('confirmRemoveDeviceTitle')}
+          description={`${confirmRemoveDevice.name} — ${t('confirmRemoveDeviceDesc')}`}
+          confirmLabel={t('remove')}
+          cancelLabel={t('cancel')}
+          onCancel={() => setConfirmRemoveDevice(null)}
+          onConfirm={() => {
+            const targetId = confirmRemoveDevice.device_id;
+            setConfirmRemoveDevice(null);
+            onDeleteDevice(targetId);
+          }}
         />
       )}
     </div>

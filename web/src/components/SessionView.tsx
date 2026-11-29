@@ -61,12 +61,21 @@ const PC_SPECIAL_KEYS: { label: string; vk: number }[] = [
   { label: 'PgDn', vk: 0x22 },
 ];
 
-const ARROW_KEYS: { label: string; vk: number; title: string }[] = [
-  { label: '←', vk: 0x25, title: 'Left' },
-  { label: '↑', vk: 0x26, title: 'Up' },
-  { label: '↓', vk: 0x28, title: 'Down' },
-  { label: '→', vk: 0x27, title: 'Right' },
+const ARROW_KEYS: { label: string; vk: number; titleKey: StringKey }[] = [
+  { label: '←', vk: 0x25, titleKey: 'keyLeft' },
+  { label: '↑', vk: 0x26, titleKey: 'keyUp' },
+  { label: '↓', vk: 0x28, titleKey: 'keyDown' },
+  { label: '→', vk: 0x27, titleKey: 'keyRight' },
 ];
+
+const VK_BACKSPACE = 0x08;
+const VK_RETURN = 0x0d;
+const VK_SPACE = 0x20;
+
+const IS_MAC_PLATFORM =
+  typeof navigator !== 'undefined' &&
+  /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);
+const HIDE_BAR_SHORTCUT = IS_MAC_PLATFORM ? '⌃⌥H' : 'Ctrl+Alt+H';
 
 const F_KEYS: { label: string; vk: number }[] = Array.from({ length: 12 }, (_, idx) => ({
   label: `F${idx + 1}`,
@@ -86,6 +95,7 @@ interface SessionViewProps {
     maxFps?: number | null;
     bitrateMbps?: number | null;
   }) => void;
+  onSelectHome: () => void;
   onCloseTab: () => void;
 }
 
@@ -104,6 +114,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
   inputMode,
   onChangeInputMode,
   onSaveQualityPref,
+  onSelectHome,
   onCloseTab,
 }) => {
   const stageRef = useRef<HTMLElement>(null);
@@ -118,6 +129,8 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const [dragLocked, setDragLocked] = useState(false);
   const [copiedLog, setCopiedLog] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fsBarRevealed, setFsBarRevealed] = useState(false);
+  const fsRevealTimerRef = useRef<number | null>(null);
 
   // Minimal auto-dimming & hideable control center
   const [controlBarHidden, setControlBarHidden] = useState(false);
@@ -427,17 +440,40 @@ export const SessionView: React.FC<SessionViewProps> = ({
   }, [releaseAllStickyModifiers, session.id]);
 
   useEffect(() => {
-    if (session.status !== 'live') {
+    if (session.status !== 'live' || !session.canControl) {
       releaseAllStickyModifiers();
+      if (!session.canControl) {
+        setPcKbdOpen(false);
+        if (dragLockedRef.current) {
+          applyDragLock(false);
+        }
+        if (document.activeElement === kbdProxyRef.current) {
+          kbdProxyRef.current?.blur();
+        }
+      }
     }
-  }, [releaseAllStickyModifiers, session.status]);
+  }, [applyDragLock, releaseAllStickyModifiers, session.canControl, session.status]);
 
   useEffect(() => {
     return () => {
       if (longPressTimerRef.current !== null) {
         window.clearTimeout(longPressTimerRef.current);
       }
+      if (fsRevealTimerRef.current !== null) {
+        window.clearTimeout(fsRevealTimerRef.current);
+      }
     };
+  }, []);
+
+  const revealFsBarTemporarily = useCallback(() => {
+    setFsBarRevealed(true);
+    if (fsRevealTimerRef.current !== null) {
+      window.clearTimeout(fsRevealTimerRef.current);
+    }
+    fsRevealTimerRef.current = window.setTimeout(() => {
+      setFsBarRevealed(false);
+      fsRevealTimerRef.current = null;
+    }, 4000);
   }, []);
 
   // Reposition virtual cursor on window resize or inputMode switch
@@ -504,9 +540,11 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
     const onTouchStart = (e: TouchEvent) => {
       if (session.status !== 'live') return;
-      e.preventDefault();
       void session.audio.unlock();
       setDrawerOpen(false);
+      setFsBarRevealed(false);
+      if (!session.canControl) return;
+      e.preventDefault();
 
       const g = gestureRef.current;
       const touches = e.touches;
@@ -552,7 +590,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
     };
 
     const onTouchMove = (e: TouchEvent) => {
-      if (session.status !== 'live') return;
+      if (session.status !== 'live' || !session.canControl) return;
       e.preventDefault();
       const touches = e.touches;
       if (touches.length === 0) return;
@@ -659,7 +697,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
     const onTouchEnd = (e: TouchEvent) => {
       const g = gestureRef.current;
-      if (session.status !== 'live') {
+      if (session.status !== 'live' || !session.canControl) {
         g.mode = 'NONE';
         return;
       }
@@ -732,7 +770,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
     const mapBtn = (b: number) => (b === 2 ? BTN_RIGHT : b === 1 ? BTN_MIDDLE : BTN_LEFT);
 
     const onMouseMove = (e: MouseEvent) => {
-      if (isRecentTouch() || session.status !== 'live') return;
+      if (isRecentTouch() || session.status !== 'live' || !session.canControl) return;
       const pt = mapClientToHost(e.clientX, e.clientY);
       const c = cursorRefState.current;
       c.x = c.xf = pt.x;
@@ -743,9 +781,11 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
     const onMouseDown = (e: MouseEvent) => {
       if (isRecentTouch() || session.status !== 'live') return;
-      e.preventDefault();
       void session.audio.unlock();
       setDrawerOpen(false);
+      setFsBarRevealed(false);
+      if (!session.canControl) return;
+      e.preventDefault();
       const pt = mapClientToHost(e.clientX, e.clientY);
       const c = cursorRefState.current;
       c.x = c.xf = pt.x;
@@ -754,14 +794,14 @@ export const SessionView: React.FC<SessionViewProps> = ({
     };
 
     const onMouseUp = (e: MouseEvent) => {
-      if (isRecentTouch() || session.status !== 'live') return;
+      if (isRecentTouch() || session.status !== 'live' || !session.canControl) return;
       e.preventDefault();
       const pt = mapClientToHost(e.clientX, e.clientY);
       session.sendButton(pt.x, pt.y, mapBtn(e.button), false);
     };
 
     const onWheel = (e: WheelEvent) => {
-      if (session.status !== 'live') return;
+      if (session.status !== 'live' || !session.canControl) return;
       e.preventDefault();
       const pt = mapClientToHost(e.clientX, e.clientY);
       const mult = e.deltaMode === 1 ? 40 : e.deltaMode === 2 ? 240 : 1.5;
@@ -819,7 +859,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
         return;
       }
 
-      if (session.status !== 'live') return;
+      if (session.status !== 'live' || !session.canControl) return;
       const active = document.activeElement;
       if (active === kbdProxyRef.current) {
         if (e.key === 'Backspace') {
@@ -858,7 +898,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
         suppressKeyHUpRef.current = false;
         return;
       }
-      if (session.status !== 'live') return;
+      if (session.status !== 'live' || !session.canControl) return;
       const active = document.activeElement;
       if (active === kbdProxyRef.current) {
         if (e.key === 'Backspace' || e.key === 'Enter') return;
@@ -971,20 +1011,23 @@ export const SessionView: React.FC<SessionViewProps> = ({
     }
   };
 
+  const canControl = session.canControl;
+  const isViewOnly = session.status === 'live' && !canControl;
   const isMouse = inputMode === 'mouse';
   const isMuted = session.audio.muted;
   const dotCls =
     session.status === 'live'
-      ? session.canControl
+      ? canControl
         ? 'live'
-        : 'connecting'
+        : 'view-only'
       : session.status === 'closed'
         ? 'closed'
         : 'connecting';
   const hasStickyMods = MODIFIER_META.some((m) => stickyMods[m.id] !== 'off');
   const vw = videoRef.current?.videoWidth || session.stats.width;
   const vh = videoRef.current?.videoHeight || session.stats.height;
-  const showMouseUi = isMouse && session.status === 'live';
+  const showMouseUi = isMouse && session.status === 'live' && canControl;
+  const imeCompact = kbdViewportInset > 0;
   const needsAudioUnlock =
     session.status === 'live' &&
     session.audio.receivedAudio &&
@@ -1059,13 +1102,30 @@ export const SessionView: React.FC<SessionViewProps> = ({
         />
       </svg>
 
-      {/* Fullscreen Top-Edge Hover HUD Bar */}
+      {/* Fullscreen Top-Edge Hover / Tap HUD Bar */}
       {isFullscreen && (
-        <div className="fullscreen-hover-zone">
+        <div
+          className={`fullscreen-hover-zone ${fsBarRevealed ? 'revealed' : ''}`}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              revealFsBarTemporarily();
+            }
+          }}
+        >
+          <button
+            type="button"
+            className="fullscreen-tap-handle"
+            aria-label={t('showControlBar')}
+            onClick={(e) => {
+              e.stopPropagation();
+              revealFsBarTemporarily();
+            }}
+          />
           <div className="fullscreen-hover-bar">
             <div className="fullscreen-bar-left">
               <span className={`tab-dot ${dotCls}`} />
               <span className="fullscreen-bar-title">{session.title}</span>
+              {isViewOnly && <span className="pill-view-only-badge">{t('viewOnly')}</span>}
               <span className="fullscreen-bar-meta">
                 {vw > 0 ? `${session.stats.codec} / ${vw}×${vh}` : session.stats.codec}
               </span>
@@ -1077,6 +1137,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 onClick={() => {
                   bumpPillActivity();
                   setControlBarHidden(false);
+                  setFsBarRevealed(false);
                   setDrawerOpen((v) => !v);
                 }}
               >
@@ -1150,7 +1211,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
         <button
           type="button"
           className="control-restore-tab"
-          title={`${t('showControlBar')} (⌃⌥H)`}
+          title={`${t('showControlBar')} (${HIDE_BAR_SHORTCUT})`}
           aria-label={t('showControlBar')}
           onClick={() => {
             setControlBarHidden(false);
@@ -1222,6 +1283,7 @@ export const SessionView: React.FC<SessionViewProps> = ({
               <line x1="17" y1="16" x2="23" y2="16" />
             </svg>
             <span className={`tab-dot ${dotCls}`} />
+            {isViewOnly && <span className="pill-view-only-badge">{t('viewOnly')}</span>}
             <svg
               className={`control-pill-chevron ${drawerOpen ? 'open' : ''}`}
               viewBox="0 0 24 24"
@@ -1242,32 +1304,37 @@ export const SessionView: React.FC<SessionViewProps> = ({
       {!controlBarHidden && drawerOpen && (
         <div className="session-drawer">
           <div className="drawer-head">
-            <span className="drawer-title">{t('controlCenter')}</span>
+            <span className="drawer-title-group">
+              <span className="drawer-title">{t('controlCenter')}</span>
+              {isViewOnly && <span className="pill-view-only-badge">{t('viewOnly')}</span>}
+            </span>
             <span className="drawer-stream-meta">
               {vw > 0 ? `${session.stats.codec} / ${vw}×${vh}` : session.stats.codec}
             </span>
           </div>
 
           <div className="drawer-quick-grid">
-            <button
-              type="button"
-              className={`dark-chip ${pcKbdOpen ? 'active' : ''}`}
-              onClick={() => {
-                setPcKbdOpen((prev) => {
-                  const next = !prev;
-                  if (!next) {
-                    releaseAllStickyModifiers();
-                    if (document.activeElement === kbdProxyRef.current) {
-                      kbdProxyRef.current?.blur();
+            {canControl && (
+              <button
+                type="button"
+                className={`dark-chip ${pcKbdOpen ? 'active' : ''}`}
+                onClick={() => {
+                  setPcKbdOpen((prev) => {
+                    const next = !prev;
+                    if (!next) {
+                      releaseAllStickyModifiers();
+                      if (document.activeElement === kbdProxyRef.current) {
+                        kbdProxyRef.current?.blur();
+                      }
                     }
-                  }
-                  return next;
-                });
-                setDrawerOpen(false);
-              }}
-            >
-              {t('pcKeyboard')}
-            </button>
+                    return next;
+                  });
+                  setDrawerOpen(false);
+                }}
+              >
+                {t('pcKeyboard')}
+              </button>
+            )}
 
             <button
               type="button"
@@ -1277,13 +1344,21 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 session.audio.setMuted(!session.audio.muted);
               }}
             >
-              {isMuted ? t('muteAudio') : t('audio')}
+              {isMuted ? t('unmuteAudio') : t('muteAudio')}
             </button>
 
             <button
               type="button"
               className={`dark-chip ${debugOpen ? 'active' : ''}`}
-              onClick={() => setDebugOpen((v) => !v)}
+              onClick={() => {
+                setDebugOpen((prev) => {
+                  const next = !prev;
+                  if (next && typeof window !== 'undefined' && window.innerWidth <= 767) {
+                    setDrawerOpen(false);
+                  }
+                  return next;
+                });
+              }}
             >
               {t('debug')}
             </button>
@@ -1300,28 +1375,30 @@ export const SessionView: React.FC<SessionViewProps> = ({
             </button>
           </div>
 
-          <div className="drawer-group">
-            <div className="drawer-group-head">
-              <span className="drawer-label">{t('inputMode')}</span>
-              <span className="drawer-val">{isMouse ? t('modeMouse') : t('modeTouch')}</span>
+          {canControl && (
+            <div className="drawer-group">
+              <div className="drawer-group-head">
+                <span className="drawer-label">{t('inputMode')}</span>
+                <span className="drawer-val">{isMouse ? t('modeMouse') : t('modeTouch')}</span>
+              </div>
+              <div className="dark-chips two-col">
+                <button
+                  type="button"
+                  className={`dark-chip ${!isMouse ? 'active' : ''}`}
+                  onClick={() => handleSetInputMode('touch')}
+                >
+                  {t('modeTouch')}
+                </button>
+                <button
+                  type="button"
+                  className={`dark-chip ${isMouse ? 'active' : ''}`}
+                  onClick={() => handleSetInputMode('mouse')}
+                >
+                  {t('modeMouse')}
+                </button>
+              </div>
             </div>
-            <div className="dark-chips two-col">
-              <button
-                type="button"
-                className={`dark-chip ${!isMouse ? 'active' : ''}`}
-                onClick={() => handleSetInputMode('touch')}
-              >
-                {t('modeTouch')}
-              </button>
-              <button
-                type="button"
-                className={`dark-chip ${isMouse ? 'active' : ''}`}
-                onClick={() => handleSetInputMode('mouse')}
-              >
-                {t('modeMouse')}
-              </button>
-            </div>
-          </div>
+          )}
 
           <div className="drawer-group">
             <div className="drawer-group-head">
@@ -1403,23 +1480,34 @@ export const SessionView: React.FC<SessionViewProps> = ({
 
           <div className="drawer-actions-col">
             <div className="drawer-actions">
+              <button
+                type="button"
+                className="dark-chip"
+                onClick={() => {
+                  releaseAllStickyModifiers();
+                  setDrawerOpen(false);
+                  onSelectHome();
+                }}
+              >
+                {t('homeTab')}
+              </button>
               {canFullscreen && (
                 <button type="button" className="dark-chip" onClick={toggleFullscreen}>
                   {isFullscreen ? t('exitFullscreen') : t('fullscreen')}
                 </button>
               )}
-              <button
-                type="button"
-                className="dark-chip drawer-hide-btn"
-                onClick={() => {
-                  setControlBarHidden(true);
-                  setDrawerOpen(false);
-                }}
-              >
-                <span>{t('hideControlBar')}</span>
-                <kbd className="drawer-kbd">⌃⌥H</kbd>
-              </button>
             </div>
+            <button
+              type="button"
+              className="dark-chip drawer-hide-btn"
+              onClick={() => {
+                setControlBarHidden(true);
+                setDrawerOpen(false);
+              }}
+            >
+              <span>{t('hideControlBar')}</span>
+              <kbd className="drawer-kbd">{HIDE_BAR_SHORTCUT}</kbd>
+            </button>
             <button
               type="button"
               className="dark-chip danger"
@@ -1439,9 +1527,20 @@ export const SessionView: React.FC<SessionViewProps> = ({
         <div className="debug-panel">
           <div className="debug-head">
             <span className="debug-title">{t('debugTitle')}</span>
-            <button type="button" className="debug-copy-btn" onClick={handleCopyLog}>
-              {copiedLog ? t('debugCopied') : t('debugCopyLog')}
-            </button>
+            <div className="debug-head-actions">
+              <button type="button" className="debug-copy-btn" onClick={handleCopyLog}>
+                {copiedLog ? t('debugCopied') : t('debugCopyLog')}
+              </button>
+              <button
+                type="button"
+                className="debug-close-btn"
+                aria-label={t('close')}
+                title={t('close')}
+                onClick={() => setDebugOpen(false)}
+              >
+                ×
+              </button>
+            </div>
           </div>
           <div className="debug-row">
             <span className="debug-key">{t('debugIce')}</span>
@@ -1493,12 +1592,12 @@ export const SessionView: React.FC<SessionViewProps> = ({
       )}
 
       {/* Mobile PC Virtual Keyboard & Sticky Modifier Bar */}
-      {pcKbdOpen && (
+      {pcKbdOpen && canControl && (
         <div
-          className="pc-kbd-dock"
+          className={`pc-kbd-dock ${imeCompact ? 'ime-compact' : ''}`}
           style={
             kbdViewportInset > 0
-              ? { bottom: `calc(${kbdViewportInset}px + 8px)` }
+              ? { bottom: `min(calc(${kbdViewportInset}px + 6px), calc(100% - 92px))` }
               : undefined
           }
           onPointerDown={(e) => e.preventDefault()}
@@ -1527,20 +1626,24 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 </svg>
                 <span>{t('softKeyboard')}</span>
               </button>
-              <button
-                type="button"
-                className={`pc-kbd-chip ${fnRowOpen ? 'active' : ''}`}
-                onClick={() => setFnRowOpen((v) => !v)}
-              >
-                {t('fnKeys')}
-              </button>
-              <button
-                type="button"
-                className={`pc-kbd-chip ${combosOpen ? 'active' : ''}`}
-                onClick={() => setCombosOpen((v) => !v)}
-              >
-                {t('shortcuts')}
-              </button>
+              {!imeCompact && (
+                <>
+                  <button
+                    type="button"
+                    className={`pc-kbd-chip ${fnRowOpen ? 'active' : ''}`}
+                    onClick={() => setFnRowOpen((v) => !v)}
+                  >
+                    {t('fnKeys')}
+                  </button>
+                  <button
+                    type="button"
+                    className={`pc-kbd-chip ${combosOpen ? 'active' : ''}`}
+                    onClick={() => setCombosOpen((v) => !v)}
+                  >
+                    {t('shortcuts')}
+                  </button>
+                </>
+              )}
             </div>
 
             <div className="pc-kbd-head-right">
@@ -1575,51 +1678,15 @@ export const SessionView: React.FC<SessionViewProps> = ({
             </div>
           </div>
 
-          {combosOpen && (
+          {imeCompact ? (
             <div className="pc-kbd-row scroll-row">
-              {QUICK_COMBOS.map((combo) => (
-                <button
-                  key={combo.label}
-                  type="button"
-                  className="pc-key combo"
-                  onClick={() => {
-                    void session.audio.unlock();
-                    sendQuickCombo(combo.mods, combo.keyVk);
-                  }}
-                >
-                  {combo.label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          {fnRowOpen && (
-            <div className="pc-kbd-row scroll-row">
-              {F_KEYS.map((fk) => (
-                <button
-                  key={fk.label}
-                  type="button"
-                  className="pc-key fn"
-                  onClick={() => {
-                    void session.audio.unlock();
-                    sendVirtualKey(fk.vk);
-                  }}
-                >
-                  {fk.label}
-                </button>
-              ))}
-            </div>
-          )}
-
-          <div className="pc-kbd-row">
-            <div className="pc-kbd-group">
               {MODIFIER_META.map((mod) => {
                 const st = stickyMods[mod.id];
                 return (
                   <button
                     key={mod.id}
                     type="button"
-                    className={`pc-key mod ${st !== 'off' ? st : ''}`}
+                    className={`pc-key mod compact-key ${st !== 'off' ? st : ''}`}
                     aria-pressed={st !== 'off'}
                     onPointerDown={(e) => {
                       e.preventDefault();
@@ -1659,16 +1726,12 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   </button>
                 );
               })}
-            </div>
-
-            <span className="pc-kbd-sep" />
-
-            <div className="pc-kbd-group">
-              {PC_SPECIAL_KEYS.slice(0, 3).map((k) => (
+              <span className="pc-kbd-sep" />
+              {PC_SPECIAL_KEYS.map((k) => (
                 <button
                   key={k.label}
                   type="button"
-                  className="pc-key"
+                  className="pc-key compact-key"
                   onClick={() => {
                     void session.audio.unlock();
                     sendVirtualKey(k.vk);
@@ -1677,36 +1740,14 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   {k.label}
                 </button>
               ))}
-            </div>
-          </div>
-
-          <div className="pc-kbd-row">
-            <div className="pc-kbd-group">
-              {PC_SPECIAL_KEYS.slice(3).map((k) => (
-                <button
-                  key={k.label}
-                  type="button"
-                  className="pc-key"
-                  onClick={() => {
-                    void session.audio.unlock();
-                    sendVirtualKey(k.vk);
-                  }}
-                >
-                  {k.label}
-                </button>
-              ))}
-            </div>
-
-            <span className="pc-kbd-sep" />
-
-            <div className="pc-kbd-group">
+              <span className="pc-kbd-sep" />
               {ARROW_KEYS.map((ak) => (
                 <button
-                  key={ak.title}
+                  key={ak.titleKey}
                   type="button"
-                  className="pc-key arrow"
-                  title={ak.title}
-                  aria-label={ak.title}
+                  className="pc-key arrow compact-key"
+                  title={t(ak.titleKey)}
+                  aria-label={t(ak.titleKey)}
                   onClick={() => {
                     void session.audio.unlock();
                     sendVirtualKey(ak.vk);
@@ -1715,8 +1756,206 @@ export const SessionView: React.FC<SessionViewProps> = ({
                   {ak.label}
                 </button>
               ))}
+              <span className="pc-kbd-sep" />
+              {QUICK_COMBOS.map((combo) => (
+                <button
+                  key={combo.label}
+                  type="button"
+                  className="pc-key combo"
+                  onClick={() => {
+                    void session.audio.unlock();
+                    sendQuickCombo(combo.mods, combo.keyVk);
+                  }}
+                >
+                  {combo.label}
+                </button>
+              ))}
             </div>
-          </div>
+          ) : (
+            <>
+              {combosOpen && (
+                <div className="pc-kbd-row scroll-row">
+                  {QUICK_COMBOS.map((combo) => (
+                    <button
+                      key={combo.label}
+                      type="button"
+                      className="pc-key combo"
+                      onClick={() => {
+                        void session.audio.unlock();
+                        sendQuickCombo(combo.mods, combo.keyVk);
+                      }}
+                    >
+                      {combo.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {fnRowOpen && (
+                <div className="pc-kbd-row scroll-row">
+                  {F_KEYS.map((fk) => (
+                    <button
+                      key={fk.label}
+                      type="button"
+                      className="pc-key fn"
+                      onClick={() => {
+                        void session.audio.unlock();
+                        sendVirtualKey(fk.vk);
+                      }}
+                    >
+                      {fk.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="pc-kbd-row">
+                <div className="pc-kbd-group">
+                  {MODIFIER_META.map((mod) => {
+                    const st = stickyMods[mod.id];
+                    return (
+                      <button
+                        key={mod.id}
+                        type="button"
+                        className={`pc-key mod ${st !== 'off' ? st : ''}`}
+                        aria-pressed={st !== 'off'}
+                        onPointerDown={(e) => {
+                          e.preventDefault();
+                          if (longPressTimerRef.current !== null) {
+                            window.clearTimeout(longPressTimerRef.current);
+                          }
+                          longPressFiredRef.current = null;
+                          longPressTimerRef.current = window.setTimeout(() => {
+                            longPressFiredRef.current = mod.id;
+                            setModifierState(mod.id, 'locked');
+                          }, LONG_PRESS_MS);
+                        }}
+                        onPointerUp={() => {
+                          if (longPressTimerRef.current !== null) {
+                            window.clearTimeout(longPressTimerRef.current);
+                            longPressTimerRef.current = null;
+                          }
+                        }}
+                        onPointerCancel={() => {
+                          if (longPressTimerRef.current !== null) {
+                            window.clearTimeout(longPressTimerRef.current);
+                            longPressTimerRef.current = null;
+                          }
+                        }}
+                        onClick={() => {
+                          void session.audio.unlock();
+                          if (longPressFiredRef.current === mod.id) {
+                            longPressFiredRef.current = null;
+                            return;
+                          }
+                          cycleModifier(mod.id);
+                        }}
+                      >
+                        {st === 'locked' && <span className="mod-lock-bar" aria-hidden="true" />}
+                        {st === 'latched' && <span className="mod-state-dot" aria-hidden="true" />}
+                        <span>{mod.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <span className="pc-kbd-sep" />
+
+                <div className="pc-kbd-group">
+                  {PC_SPECIAL_KEYS.slice(0, 3).map((k) => (
+                    <button
+                      key={k.label}
+                      type="button"
+                      className="pc-key"
+                      onClick={() => {
+                        void session.audio.unlock();
+                        sendVirtualKey(k.vk);
+                      }}
+                    >
+                      {k.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pc-kbd-row">
+                <div className="pc-kbd-group">
+                  {PC_SPECIAL_KEYS.slice(3).map((k) => (
+                    <button
+                      key={k.label}
+                      type="button"
+                      className="pc-key"
+                      onClick={() => {
+                        void session.audio.unlock();
+                        sendVirtualKey(k.vk);
+                      }}
+                    >
+                      {k.label}
+                    </button>
+                  ))}
+                </div>
+
+                <span className="pc-kbd-sep" />
+
+                <div className="pc-kbd-group">
+                  {ARROW_KEYS.map((ak) => (
+                    <button
+                      key={ak.titleKey}
+                      type="button"
+                      className="pc-key arrow"
+                      title={t(ak.titleKey)}
+                      aria-label={t(ak.titleKey)}
+                      onClick={() => {
+                        void session.audio.unlock();
+                        sendVirtualKey(ak.vk);
+                      }}
+                    >
+                      {ak.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="pc-kbd-row">
+                <button
+                  type="button"
+                  className="pc-key action-key"
+                  title={t('keyBackspace')}
+                  aria-label={t('keyBackspace')}
+                  onClick={() => {
+                    void session.audio.unlock();
+                    sendVirtualKey(VK_BACKSPACE);
+                  }}
+                >
+                  ⌫ {t('keyBackspace')}
+                </button>
+                <button
+                  type="button"
+                  className="pc-key space-key"
+                  title={t('keySpace')}
+                  aria-label={t('keySpace')}
+                  onClick={() => {
+                    void session.audio.unlock();
+                    sendVirtualKey(VK_SPACE);
+                  }}
+                >
+                  {t('keySpace')}
+                </button>
+                <button
+                  type="button"
+                  className="pc-key action-key"
+                  title={t('keyEnter')}
+                  aria-label={t('keyEnter')}
+                  onClick={() => {
+                    void session.audio.unlock();
+                    sendVirtualKey(VK_RETURN);
+                  }}
+                >
+                  ↵ {t('keyEnter')}
+                </button>
+              </div>
+            </>
+          )}
         </div>
       )}
 
@@ -1727,7 +1966,8 @@ export const SessionView: React.FC<SessionViewProps> = ({
             <button
               type="button"
               className="mouse-bar-toggle"
-              title="Expand"
+              title={t('expandMouseBar')}
+              aria-label={t('expandMouseBar')}
               onClick={() => setMouseBarMin(false)}
             >
               <svg
@@ -1809,7 +2049,8 @@ export const SessionView: React.FC<SessionViewProps> = ({
               <button
                 type="button"
                 className="mouse-bar-toggle"
-                title="Minimize"
+                title={t('minimizeMouseBar')}
+                aria-label={t('minimizeMouseBar')}
                 onClick={() => setMouseBarMin(true)}
               >
                 <svg
