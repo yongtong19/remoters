@@ -12,11 +12,19 @@
 //! - Direct LAN/VPN `quinn` + raw UDP GSO/FEC sessions remain a completely separate
 //!   zero-overhead fast path.
 
-use std::{net::SocketAddr, str::FromStr, time::Duration};
+use std::{
+    future::Future,
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
+    pin::Pin,
+    str::FromStr,
+    sync::OnceLock,
+    time::Duration,
+};
 
 use anyhow::{Context, Result, ensure};
 use iroh::{
     Endpoint, EndpointAddr, EndpointId, RelayConfig, RelayMap, RelayMode, RelayUrl, SecretKey,
+    dns::{BoxIter, DNS_TIMEOUT, DnsError, DnsResolver, Resolver, TxtRecordData},
     endpoint::{QuicTransportConfig, presets},
 };
 use serde::{Deserialize, Serialize};
@@ -267,6 +275,152 @@ pub fn parse_relay_url(raw: &str) -> Result<RelayUrl> {
     RelayUrl::from_str(trimmed).with_context(|| format!("Invalid iroh relay URL `{trimmed}`."))
 }
 
+/// OS-backed `iroh` DNS resolver using `tokio::net::lookup_host` (`getaddrinfo`) for
+/// `A`/`AAAA` lookups and lazily delegating `TXT` lookups to `iroh`'s default resolver
+/// only when `use_n0_txt_fallback` is enabled.
+///
+/// Using the OS resolver avoids two production failure modes of `iroh`'s default
+/// `n0_dns_resolver`:
+/// 1. On Android without JNI context (or in regions where public `1.1.1.1`/`8.8.8.8`
+///    fallbacks are blocked/throttled on cellular), OS `getaddrinfo` uses the device's
+///    active carrier/VPN DNS natively.
+/// 2. On hosts with VPN/corporate search domains where a relay hostname has an `A` record
+///    but no `AAAA` record, `n0_dns_resolver` appends search domains for `AAAA` and can
+///    stall past `net_report`'s 3s HTTPS probe timeout, leaving `ep.online()` stuck with
+///    no home relay.
+#[derive(Debug)]
+struct SystemDnsResolver {
+    use_n0_txt_fallback: bool,
+    txt_fallback: OnceLock<DnsResolver>,
+}
+
+impl SystemDnsResolver {
+    fn new(use_n0_txt_fallback: bool) -> Self {
+        Self {
+            use_n0_txt_fallback,
+            txt_fallback: OnceLock::new(),
+        }
+    }
+}
+
+impl Resolver for SystemDnsResolver {
+    fn lookup_ipv4(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<BoxIter<Ipv4Addr>, DnsError>> + Send>>
+    {
+        Box::pin(async move {
+            let trimmed = host.trim().trim_end_matches('.');
+            if trimmed.is_empty() {
+                return Err(n0_error::e!(DnsError::MissingHost));
+            }
+            if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
+                return Ok(Box::new(std::iter::once(v4)) as BoxIter<Ipv4Addr>);
+            }
+            if trimmed.parse::<Ipv6Addr>().is_ok() {
+                return Ok(Box::new(std::iter::empty()) as BoxIter<Ipv4Addr>);
+            }
+            let resolved = tokio::net::lookup_host((trimmed, 0u16))
+                .await
+                .map_err(|err| {
+                    n0_error::e!(DnsError::Resolve, n0_error::AnyError::from_std(err))
+                })?;
+            let mut addrs: Vec<Ipv4Addr> = Vec::new();
+            for sock in resolved {
+                if let SocketAddr::V4(v4) = sock
+                    && !addrs.contains(v4.ip())
+                {
+                    addrs.push(*v4.ip());
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as BoxIter<Ipv4Addr>)
+        })
+    }
+
+    fn lookup_ipv6(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<BoxIter<Ipv6Addr>, DnsError>> + Send>>
+    {
+        Box::pin(async move {
+            let trimmed = host.trim().trim_end_matches('.');
+            if trimmed.is_empty() {
+                return Err(n0_error::e!(DnsError::MissingHost));
+            }
+            if let Ok(v6) = trimmed.parse::<Ipv6Addr>() {
+                return Ok(Box::new(std::iter::once(v6)) as BoxIter<Ipv6Addr>);
+            }
+            if trimmed.parse::<Ipv4Addr>().is_ok() {
+                return Ok(Box::new(std::iter::empty()) as BoxIter<Ipv6Addr>);
+            }
+            let resolved = tokio::net::lookup_host((trimmed, 0u16))
+                .await
+                .map_err(|err| {
+                    n0_error::e!(DnsError::Resolve, n0_error::AnyError::from_std(err))
+                })?;
+            let mut addrs: Vec<Ipv6Addr> = Vec::new();
+            for sock in resolved {
+                if let SocketAddr::V6(v6) = sock
+                    && !addrs.contains(v6.ip())
+                {
+                    addrs.push(*v6.ip());
+                }
+            }
+            Ok(Box::new(addrs.into_iter()) as BoxIter<Ipv6Addr>)
+        })
+    }
+
+    fn lookup_txt(
+        &self,
+        host: String,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<BoxIter<TxtRecordData>, DnsError>> + Send>>
+    {
+        if !self.use_n0_txt_fallback {
+            return Box::pin(async { Ok(Box::new(std::iter::empty()) as BoxIter<TxtRecordData>) });
+        }
+        let fallback = self.txt_fallback.get_or_init(DnsResolver::new).clone();
+        Box::pin(async move {
+            let records: Vec<TxtRecordData> =
+                fallback.lookup_txt(host, DNS_TIMEOUT).await?.collect();
+            Ok(Box::new(records.into_iter()) as BoxIter<TxtRecordData>)
+        })
+    }
+
+    fn clear_cache(&self) {
+        if let Some(fallback) = self.txt_fallback.get() {
+            fallback.clear_cache();
+        }
+    }
+
+    fn reset(&self) -> Box<dyn Resolver> {
+        Box::new(Self::new(self.use_n0_txt_fallback))
+    }
+}
+
+/// Builds an OS-backed `iroh::dns::DnsResolver` suitable for desktop and mobile networks.
+pub fn build_system_iroh_dns_resolver(use_n0_txt_fallback: bool) -> DnsResolver {
+    DnsResolver::custom(SystemDnsResolver::new(use_n0_txt_fallback))
+}
+
+/// Exposes the Android `JavaVM` and `Application` context to `iroh`'s DNS resolver so
+/// optional n0 `TXT` fallback lookups can read Android's configured nameservers.
+///
+/// # Safety
+/// Both `java_vm` and `application_context` pointers must remain valid until the process
+/// exits (pass a JNI global reference for `application_context`).
+#[cfg(any(target_os = "android", doc))]
+pub unsafe fn install_android_jni_context(
+    java_vm: *mut std::ffi::c_void,
+    application_context: *mut std::ffi::c_void,
+) {
+    #[cfg(target_os = "android")]
+    unsafe {
+        iroh::dns::install_android_jni_context(java_vm, application_context);
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (java_vm, application_context);
+}
+
 /// Builds and binds an `iroh::Endpoint` with the requested relay mode, ALPNs, and QUIC config.
 pub async fn build_iroh_endpoint(
     relay_url: Option<&str>,
@@ -282,7 +436,8 @@ pub async fn build_iroh_endpoint(
         .map(parse_relay_url)
         .transpose()?;
 
-    let mut builder = if custom_relay.is_none() && use_n0_defaults {
+    let using_n0_defaults = custom_relay.is_none() && use_n0_defaults;
+    let mut builder = if using_n0_defaults {
         Endpoint::builder(presets::N0)
     } else {
         let relay_mode = match custom_relay {
@@ -292,6 +447,7 @@ pub async fn build_iroh_endpoint(
         Endpoint::builder(presets::Minimal).relay_mode(relay_mode)
     };
 
+    builder = builder.dns_resolver(build_system_iroh_dns_resolver(using_n0_defaults));
     if force_relay_only {
         builder = builder.clear_ip_transports();
     }
@@ -525,5 +681,53 @@ mod tests {
             super::format_error_chain_dedup(&repeated),
             "Failed to dial iroh endpoint: aborted by peer: the cryptographic handshake failed: error 120: peer doesn't support any known protocol"
         );
+    }
+
+    #[tokio::test]
+    async fn system_dns_resolver_resolves_ip_literals_localhost_and_skips_txt_when_disabled() {
+        let resolver = super::build_system_iroh_dns_resolver(false);
+        let timeout = Duration::from_secs(2);
+
+        let v4_lit: Vec<_> = resolver
+            .lookup_ipv4("127.0.0.1", timeout)
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(v4_lit, vec![std::net::IpAddr::V4(Ipv4Addr::LOCALHOST)]);
+
+        // IPv4 literal queried for IPv6 returns empty immediately (no stall/error).
+        let v6_for_v4: Vec<_> = resolver
+            .lookup_ipv6("127.0.0.1", timeout)
+            .await
+            .unwrap()
+            .collect();
+        assert!(v6_for_v4.is_empty());
+
+        let v6_lit: Vec<_> = resolver
+            .lookup_ipv6("::1", timeout)
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(
+            v6_lit,
+            vec![std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST)]
+        );
+
+        let both_localhost: Vec<_> = resolver
+            .lookup_ipv4_ipv6("localhost", timeout)
+            .await
+            .unwrap()
+            .collect();
+        assert!(
+            both_localhost.iter().any(|ip| ip.is_loopback()),
+            "expected loopback addr for localhost, got {both_localhost:?}"
+        );
+
+        let txt: Vec<_> = resolver
+            .lookup_txt("_iroh.example.invalid", timeout)
+            .await
+            .unwrap()
+            .collect();
+        assert!(txt.is_empty());
     }
 }

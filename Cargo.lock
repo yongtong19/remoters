@@ -7203,6 +7203,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "iroh",
+ "n0-error",
  "quinn",
  "quinn-proto",
  "rcgen",

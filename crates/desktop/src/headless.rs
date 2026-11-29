@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{Receiver, channel},
     },
     thread::{self, JoinHandle},
@@ -167,7 +167,14 @@ struct LiveAccountState {
     relay_info: RelayInfoResponse,
 }
 
+static NEXT_HOST_SLOT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_host_slot_id() -> u64 {
+    NEXT_HOST_SLOT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 struct ActiveHostSlot {
+    slot_id: u64,
     address: SocketAddrV4,
     pairing_code: String,
     display_summary: String,
@@ -231,8 +238,10 @@ impl ActiveHostSlot {
             &display_summary,
             config.view_only,
         );
+        let slot_id = next_host_slot_id();
         let live_peers = Arc::new(Mutex::new(LivePeerState::default()));
         let events_thread = Some(spawn_event_drain_thread(
+            slot_id,
             events,
             live_peers.clone(),
             controller_weak,
@@ -244,6 +253,7 @@ impl ActiveHostSlot {
         );
 
         Ok(Self {
+            slot_id,
             address: bound_address,
             pairing_code,
             display_summary,
@@ -621,18 +631,98 @@ impl HeadlessServiceController {
         }
     }
 
+    fn on_host_slot_exited(&self, slot_id: u64) {
+        let mut stale = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if guard.active.as_ref().is_some_and(|s| s.slot_id == slot_id) {
+                let mut slot = guard.active.take();
+                if let Some(slot) = slot.as_mut() {
+                    // We are executing on this slot's `events_thread`; never self-join.
+                    slot.events_thread = None;
+                }
+                if let Some(account) = guard.account.as_ref() {
+                    account.update_sharing(idle_service_sharing_snapshot());
+                    account.notify_control_snapshot();
+                }
+                slot
+            } else {
+                None
+            }
+        };
+        drop(stale.take());
+    }
+
+    fn restart_active_slot(
+        &self,
+        old_active: Option<ActiveHostSlot>,
+        headless_cfg: HeadlessConfig,
+        initial_iroh: Option<IrohHostConfig>,
+        self_weak: Weak<HeadlessServiceController>,
+    ) -> ServiceResponse {
+        // Drop the previous slot outside `self.inner` so `events_thread.join()` can
+        // safely call `record_audit_event` / `on_peers_updated` without deadlocking.
+        drop(old_active);
+        let started = ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak);
+        let mut replaced: Option<ActiveHostSlot> = None;
+        let resp = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match started {
+                Ok(slot) => {
+                    let sharing_snap = slot.local_sharing_snapshot();
+                    guard.last_error = None;
+                    replaced = guard.active.replace(slot);
+                    if let Some(account) = guard.account.as_ref() {
+                        account.update_sharing(sharing_snap);
+                        account.notify_control_snapshot();
+                    }
+                    ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    guard.last_error = Some(msg.clone());
+                    if let Some(account) = guard.account.as_ref() {
+                        account.update_sharing(idle_service_sharing_snapshot());
+                        account.notify_control_snapshot();
+                    }
+                    ServiceResponse::err(msg, Some(build_snapshot(&guard, &self.pending_approvals)))
+                }
+            }
+        };
+        drop(replaced);
+        resp
+    }
+
     pub(crate) fn shutdown(&self) {
         self.pending_approvals
             .clear_all("Host service is shutting down.");
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(account) = guard.account.as_ref() {
-            account.update_sharing(idle_service_sharing_snapshot());
-        }
-        guard.active = None;
-        guard.account = None;
+        // Extract and drop `active` before tearing down `account` and while NOT holding
+        // `self.inner` so `events_thread.join()` can flush `session_disconnected` audit
+        // events without deadlocking on `self.inner`.
+        let old_active = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(account) = guard.account.as_ref() {
+                account.update_sharing(idle_service_sharing_snapshot());
+            }
+            guard.active.take()
+        };
+        drop(old_active);
+        let old_account = {
+            let mut guard = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.account.take()
+        };
+        drop(old_account);
     }
 
     pub(crate) fn execute_remote_command(
@@ -919,42 +1009,24 @@ impl HeadlessServiceController {
                         &self.pending_approvals,
                     ));
                 }
-                guard.active = None;
+                let old_active = guard.active.take();
                 let headless_cfg = guard.config.to_headless_config();
                 let initial_iroh = initial_iroh_from_account(guard.account.as_ref());
-                match ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak) {
-                    Ok(slot) => {
-                        let sharing_snap = slot.local_sharing_snapshot();
-                        guard.last_error = None;
-                        guard.active = Some(slot);
-                        if let Some(account) = guard.account.as_ref() {
-                            account.update_sharing(sharing_snap);
-                        }
-                        ServiceResponse::ok_snapshot(build_snapshot(
-                            &guard,
-                            &self.pending_approvals,
-                        ))
-                    }
-                    Err(err) => {
-                        let msg = format!("{err:#}");
-                        guard.last_error = Some(msg.clone());
-                        if let Some(account) = guard.account.as_ref() {
-                            account.update_sharing(idle_service_sharing_snapshot());
-                        }
-                        ServiceResponse::err(
-                            msg,
-                            Some(build_snapshot(&guard, &self.pending_approvals)),
-                        )
-                    }
-                }
+                drop(guard);
+                self.restart_active_slot(old_active, headless_cfg, initial_iroh, self_weak)
             }
             ServiceRequest::StopShare => {
-                guard.active = None;
+                let old_active = guard.active.take();
                 guard.last_error = None;
                 if let Some(account) = guard.account.as_ref() {
                     account.update_sharing(idle_service_sharing_snapshot());
+                    account.notify_control_snapshot();
                 }
-                ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
+                let resp =
+                    ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals));
+                drop(guard);
+                drop(old_active);
+                resp
             }
             ServiceRequest::RotatePairingCode => {
                 if guard.active.is_none() {
@@ -963,34 +1035,11 @@ impl HeadlessServiceController {
                         Some(build_snapshot(&guard, &self.pending_approvals)),
                     );
                 }
-                guard.active = None;
+                let old_active = guard.active.take();
                 let headless_cfg = guard.config.to_headless_config();
                 let initial_iroh = initial_iroh_from_account(guard.account.as_ref());
-                match ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak) {
-                    Ok(slot) => {
-                        let sharing_snap = slot.local_sharing_snapshot();
-                        guard.last_error = None;
-                        guard.active = Some(slot);
-                        if let Some(account) = guard.account.as_ref() {
-                            account.update_sharing(sharing_snap);
-                        }
-                        ServiceResponse::ok_snapshot(build_snapshot(
-                            &guard,
-                            &self.pending_approvals,
-                        ))
-                    }
-                    Err(err) => {
-                        let msg = format!("{err:#}");
-                        guard.last_error = Some(msg.clone());
-                        if let Some(account) = guard.account.as_ref() {
-                            account.update_sharing(idle_service_sharing_snapshot());
-                        }
-                        ServiceResponse::err(
-                            msg,
-                            Some(build_snapshot(&guard, &self.pending_approvals)),
-                        )
-                    }
-                }
+                drop(guard);
+                self.restart_active_slot(old_active, headless_cfg, initial_iroh, self_weak)
             }
             ServiceRequest::SetControlMode { mode } => {
                 let parsed = parse_control_mode(Some(&mode));
@@ -1055,31 +1104,11 @@ impl HeadlessServiceController {
                     ));
                 }
                 // Cycle host listener cleanly so active peer session(s) are disconnected immediately.
-                guard.active = None;
+                let old_active = guard.active.take();
                 let headless_cfg = guard.config.to_headless_config();
                 let initial_iroh = initial_iroh_from_account(guard.account.as_ref());
-                match ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak) {
-                    Ok(slot) => {
-                        let sharing_snap = slot.local_sharing_snapshot();
-                        guard.last_error = None;
-                        guard.active = Some(slot);
-                        if let Some(account) = guard.account.as_ref() {
-                            account.update_sharing(sharing_snap);
-                        }
-                        ServiceResponse::ok_snapshot(build_snapshot(
-                            &guard,
-                            &self.pending_approvals,
-                        ))
-                    }
-                    Err(err) => {
-                        let msg = format!("{err:#}");
-                        guard.last_error = Some(msg.clone());
-                        ServiceResponse::err(
-                            msg,
-                            Some(build_snapshot(&guard, &self.pending_approvals)),
-                        )
-                    }
-                }
+                drop(guard);
+                self.restart_active_slot(old_active, headless_cfg, initial_iroh, self_weak)
             }
             ServiceRequest::UpdateConfig {
                 config,
@@ -1097,30 +1126,42 @@ impl HeadlessServiceController {
                 guard.config = config;
                 persist_config_best_effort(&guard.config, guard.config_path.as_deref());
 
-                if guard.active.is_some() {
-                    if needs_restart {
-                        guard.active = None;
-                        let headless_cfg = guard.config.to_headless_config();
-                        let initial_iroh = initial_iroh_from_account(guard.account.as_ref());
-                        match ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak.clone())
-                        {
-                            Ok(slot) => {
-                                guard.last_error = None;
-                                guard.active = Some(slot);
-                            }
-                            Err(err) => {
-                                let msg = format!("{err:#}");
-                                guard.last_error = Some(msg.clone());
-                                if let Some(account) = guard.account.as_ref() {
-                                    account.update_sharing(idle_service_sharing_snapshot());
-                                }
-                                return ServiceResponse::err(
-                                    msg,
-                                    Some(build_snapshot(&guard, &self.pending_approvals)),
-                                );
-                            }
+                let mut replaced_active: Option<ActiveHostSlot> = None;
+                let mut guard = if guard.active.is_some() && needs_restart {
+                    let old_active = guard.active.take();
+                    let headless_cfg = guard.config.to_headless_config();
+                    let initial_iroh = initial_iroh_from_account(guard.account.as_ref());
+                    drop(guard);
+                    drop(old_active);
+                    let started =
+                        ActiveHostSlot::start(&headless_cfg, initial_iroh, self_weak.clone());
+                    let mut guard = self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match started {
+                        Ok(slot) => {
+                            guard.last_error = None;
+                            replaced_active = guard.active.replace(slot);
                         }
-                    } else {
+                        Err(err) => {
+                            let msg = format!("{err:#}");
+                            guard.last_error = Some(msg.clone());
+                            if let Some(account) = guard.account.as_ref() {
+                                account.update_sharing(idle_service_sharing_snapshot());
+                                account.notify_control_snapshot();
+                            }
+                            let resp = ServiceResponse::err(
+                                msg,
+                                Some(build_snapshot(&guard, &self.pending_approvals)),
+                            );
+                            drop(guard);
+                            return resp;
+                        }
+                    }
+                    guard
+                } else {
+                    if guard.active.is_some() {
                         let next_mode = guard.config.control_mode_enum();
                         let next_privacy = guard.config.privacy_screen;
                         if let Some(slot) = guard.active.as_mut() {
@@ -1132,27 +1173,36 @@ impl HeadlessServiceController {
                             }
                         }
                     }
-                }
+                    guard
+                };
 
                 let sharing_snap = guard
                     .active
                     .as_ref()
                     .map(ActiveHostSlot::local_sharing_snapshot)
                     .unwrap_or_else(idle_service_sharing_snapshot);
+                let mut old_account: Option<AccountHolder> = None;
                 if account_changed {
+                    let account_server = guard.config.account_server.clone();
                     let control_handler: Arc<dyn HostControlHandler> =
                         Arc::new(WeakControllerControlHandler(self_weak.clone()));
-                    guard.account = Some(AccountHolder::start(
-                        guard.config.account_server.clone(),
+                    old_account = guard.account.replace(AccountHolder::start(
+                        account_server,
                         sharing_snap,
                         Some(control_handler),
                         self_weak,
                     ));
                 } else if let Some(account) = guard.account.as_ref() {
                     account.update_sharing(sharing_snap);
+                    account.notify_control_snapshot();
                 }
 
-                ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
+                let resp =
+                    ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals));
+                drop(guard);
+                drop(replaced_active);
+                drop(old_account);
+                resp
             }
             ServiceRequest::ReloadAccount => {
                 let sharing_snap = guard
@@ -1160,15 +1210,20 @@ impl HeadlessServiceController {
                     .as_ref()
                     .map(ActiveHostSlot::local_sharing_snapshot)
                     .unwrap_or_else(idle_service_sharing_snapshot);
+                let account_server = guard.config.account_server.clone();
                 let control_handler: Arc<dyn HostControlHandler> =
                     Arc::new(WeakControllerControlHandler(self_weak.clone()));
-                guard.account = Some(AccountHolder::start(
-                    guard.config.account_server.clone(),
+                let old_account = guard.account.replace(AccountHolder::start(
+                    account_server,
                     sharing_snap,
                     Some(control_handler),
                     self_weak,
                 ));
-                ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
+                let resp =
+                    ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals));
+                drop(guard);
+                drop(old_account);
+                resp
             }
             ServiceRequest::RespondApproval {
                 request_id,
@@ -1636,6 +1691,7 @@ pub(crate) fn is_transient_peer_disconnect(message: &str) -> bool {
 }
 
 fn spawn_event_drain_thread(
+    slot_id: u64,
     events: Receiver<HostEvent>,
     live_peers: Arc<Mutex<LivePeerState>>,
     controller_weak: Weak<HeadlessServiceController>,
@@ -1723,19 +1779,6 @@ fn spawn_event_drain_thread(
                         }
                     }
                     HostEvent::Stopped => {
-                        if let Some(ctrl) = controller_weak.upgrade() {
-                            for (addr, started) in connected_at.drain() {
-                                ctrl.record_audit_event(RecordAuditEventRequest {
-                                    event_type: "session_disconnected".to_owned(),
-                                    protocol: Some("quic".to_owned()),
-                                    duration_ms: Some(started.elapsed().as_millis() as u64),
-                                    details: Some(serde_json::json!({
-                                        "peer_address": addr.to_string(),
-                                        "reason": "host_stopped",
-                                    })),
-                                });
-                            }
-                        }
                         break;
                     }
                     HostEvent::IrohReady(info) => {
@@ -1762,6 +1805,22 @@ fn spawn_event_drain_thread(
                     | HostEvent::FileReceived(_)
                     | HostEvent::FileDropDelivered(_) => {}
                 }
+            }
+            if let Some(ctrl) = controller_weak.upgrade() {
+                for (addr, started) in connected_at.drain() {
+                    ctrl.record_audit_event(RecordAuditEventRequest {
+                        event_type: "session_disconnected".to_owned(),
+                        protocol: Some("quic".to_owned()),
+                        duration_ms: Some(started.elapsed().as_millis() as u64),
+                        details: Some(serde_json::json!({
+                            "peer_address": addr.to_string(),
+                            "reason": "host_stopped",
+                        })),
+                    });
+                }
+                // If the host thread exited unexpectedly while this slot is still registered as
+                // active, clear stale state so heartbeats never advertise a dead iroh endpoint.
+                ctrl.on_host_slot_exited(slot_id);
             }
         })
         .expect("spawn headless host event thread")
@@ -2046,5 +2105,153 @@ mod tests {
         assert!(!is_transient_peer_disconnect(
             "Input permission is unavailable"
         ));
+    }
+
+    fn install_synthetic_active_slot(
+        ctrl: &std::sync::Arc<super::HeadlessServiceController>,
+    ) -> std::sync::mpsc::Sender<super::HostEvent> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let slot_id = super::next_host_slot_id();
+        let live_peers =
+            std::sync::Arc::new(std::sync::Mutex::new(super::LivePeerState::default()));
+        let weak = std::sync::Arc::downgrade(ctrl);
+        let events_thread = super::spawn_event_drain_thread(slot_id, rx, live_peers.clone(), weak);
+        let slot = super::ActiveHostSlot {
+            slot_id,
+            address: std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 47821),
+            pairing_code: "TEST-PAIR-CODE".to_owned(),
+            display_summary: "Test Display".to_owned(),
+            view_only: false,
+            control_mode: super::HostControlMode::Collaborative,
+            privacy_screen: false,
+            host: None,
+            beacon: None,
+            events_thread: Some(events_thread),
+            live_peers,
+        };
+        let mut guard = ctrl
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.active = Some(slot);
+        tx
+    }
+
+    #[test]
+    fn stop_share_and_shutdown_with_connected_peer_do_not_deadlock() {
+        use crate::host_service::ServiceRequest;
+
+        // 1. StopShare while a peer is connected: previously deadlocked because
+        // `guard.active = None` joined `events_thread` while holding `self.inner`,
+        // and `events_thread` acquired `self.inner` inside `record_audit_event`.
+        let ctrl = test_controller(std::time::Duration::from_secs(5));
+        let tx = install_synthetic_active_slot(&ctrl);
+        let peer: std::net::SocketAddr = "192.0.2.10:50000".parse().unwrap();
+        tx.send(super::HostEvent::PeersChanged {
+            peers: vec![peer],
+            controller: Some(peer),
+            active_format: Some((1920, 1080, 60)),
+        })
+        .unwrap();
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ctrl.snapshot().peers.is_empty() {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "events thread did not ingest PeersChanged in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let ctrl_stop = ctrl.clone();
+        std::thread::spawn(move || {
+            let resp = ctrl_stop.handle_request(ServiceRequest::StopShare);
+            let _ = done_tx.send(resp.ok);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        tx.send(super::HostEvent::Stopped).unwrap();
+        drop(tx);
+
+        let ok = done_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("StopShare deadlocked waiting on events_thread while holding inner mutex");
+        assert!(ok);
+        assert!(!ctrl.snapshot().sharing);
+
+        // 2. Controller shutdown while a peer is connected must also never deadlock.
+        let tx2 = install_synthetic_active_slot(&ctrl);
+        tx2.send(super::HostEvent::PeersChanged {
+            peers: vec![peer],
+            controller: Some(peer),
+            active_format: Some((1920, 1080, 60)),
+        })
+        .unwrap();
+        let wait_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while ctrl.snapshot().peers.is_empty() {
+            assert!(
+                std::time::Instant::now() < wait_deadline,
+                "events thread did not ingest second PeersChanged in time"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let (shut_tx, shut_rx) = std::sync::mpsc::channel();
+        let ctrl_shut = ctrl.clone();
+        std::thread::spawn(move || {
+            ctrl_shut.shutdown();
+            let _ = shut_tx.send(());
+        });
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        tx2.send(super::HostEvent::Stopped).unwrap();
+        drop(tx2);
+
+        shut_rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("shutdown() deadlocked waiting on events_thread while holding inner mutex");
+        assert!(!ctrl.snapshot().sharing);
+    }
+
+    #[test]
+    fn unexpected_host_exit_clears_stale_active_slot_and_iroh_info() {
+        for send_stopped_event in [false, true] {
+            let ctrl = test_controller(std::time::Duration::from_secs(5));
+            let tx = install_synthetic_active_slot(&ctrl);
+            tx.send(super::HostEvent::IrohReady(super::HostIrohInfo {
+                endpoint_id: "stale-endpoint-id".to_owned(),
+                relay_url: Some("https://relay.example.invalid".to_owned()),
+                direct_addrs: vec!["192.0.2.10:49436".to_owned()],
+            }))
+            .unwrap();
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while ctrl.control_snapshot("dev-1").iroh_endpoint_id.as_deref()
+                != Some("stale-endpoint-id")
+            {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "events thread did not publish IrohReady in time"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            assert!(ctrl.snapshot().sharing);
+
+            if send_stopped_event {
+                tx.send(super::HostEvent::Stopped).unwrap();
+            }
+            drop(tx);
+
+            let clear_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while ctrl.snapshot().sharing {
+                assert!(
+                    std::time::Instant::now() < clear_deadline,
+                    "stale active slot was not cleared after unexpected host exit (send_stopped={send_stopped_event})"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let snap = ctrl.control_snapshot("dev-1");
+            assert!(!snap.sharing);
+            assert!(snap.iroh_endpoint_id.is_none());
+            assert!(snap.iroh_relay_url.is_none());
+        }
     }
 }

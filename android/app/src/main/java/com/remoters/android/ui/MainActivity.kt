@@ -85,6 +85,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        NativeBridge.initAndroidContext(applicationContext)
         AppLocaleManager.resolveLocale(this)
         val deepLinkAddress = intent?.data?.getQueryParameter("address").orEmpty()
         val deepLinkCode = intent?.data?.getQueryParameter("code").orEmpty()

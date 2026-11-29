@@ -1,5 +1,7 @@
 package com.remoters.android.nativebridge
 
+import android.content.Context
+
 interface SessionCallback {
     fun onReady(viewOnly: Boolean, hdr: Boolean)
     fun onVideoFrame(
@@ -20,6 +22,8 @@ object NativeBridge {
     init {
         System.loadLibrary("remoters_android_ffi")
     }
+
+    external fun initAndroidContext(context: Context)
 
     external fun accountLogin(serverUrl: String, username: String, password: String): String
     external fun accountLoginWithTotp(

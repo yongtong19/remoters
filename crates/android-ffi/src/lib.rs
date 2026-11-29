@@ -51,3 +51,41 @@ pub use session::{
     Java_com_remoters_android_nativebridge_NativeBridge_sessionStartWithRelay,
     Java_com_remoters_android_nativebridge_NativeBridge_sessionStop,
 };
+
+#[cfg(target_os = "android")]
+static ANDROID_APP_CONTEXT: std::sync::OnceLock<jni::objects::GlobalRef> =
+    std::sync::OnceLock::new();
+#[cfg(target_os = "android")]
+static ANDROID_JNI_INIT: std::sync::Once = std::sync::Once::new();
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_com_remoters_android_nativebridge_NativeBridge_initAndroidContext(
+    env: jni::JNIEnv<'_>,
+    _class: jni::objects::JClass<'_>,
+    context: jni::objects::JObject<'_>,
+) {
+    #[cfg(target_os = "android")]
+    {
+        if context.is_null() {
+            return;
+        }
+        ANDROID_JNI_INIT.call_once(|| {
+            let Ok(vm) = env.get_java_vm() else {
+                return;
+            };
+            let Ok(global_ctx) = env.new_global_ref(&context) else {
+                return;
+            };
+            let ctx_ptr = global_ctx.as_raw().cast::<std::ffi::c_void>();
+            let vm_ptr = vm.get_java_vm_pointer().cast::<std::ffi::c_void>();
+            // Keep the GlobalRef alive for the lifetime of the process as required by
+            // `iroh::dns::install_android_jni_context` / `ndk_context`.
+            let _ = ANDROID_APP_CONTEXT.set(global_ctx);
+            unsafe {
+                remoters_core::network::nat_relay::install_android_jni_context(vm_ptr, ctx_ptr);
+            }
+        });
+    }
+    #[cfg(not(target_os = "android"))]
+    let _ = (env, context);
+}
