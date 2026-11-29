@@ -271,6 +271,17 @@ pub trait HostControlHandler: Send + Sync + 'static {
         request_id: &str,
         command: ServerToHostCommand,
     ) -> HostCommandOutcome;
+
+    fn start_approval(
+        &self,
+        _device_id: &str,
+        _request_id: String,
+        _viewer_label: String,
+        _permission: String,
+        _source_ip: Option<String>,
+    ) -> Option<oneshot::Receiver<HostCommandOutcome>> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -520,7 +531,13 @@ impl AccountRuntime {
     }
 }
 
-fn current_control_credentials(storage: &AccountStorage) -> Option<ControlCredentials> {
+fn current_control_credentials(
+    storage: &AccountStorage,
+    suppress_control_ws: bool,
+) -> Option<ControlCredentials> {
+    if suppress_control_ws {
+        return None;
+    }
     storage.session.as_ref().map(|session| ControlCredentials {
         server_url: storage.server_url.clone(),
         token: session.token.clone(),
@@ -530,6 +547,7 @@ fn current_control_credentials(storage: &AccountStorage) -> Option<ControlCreden
 
 fn sync_shared_credentials(
     storage: &AccountStorage,
+    suppress_control_ws: bool,
     auth_credentials: &Arc<Mutex<Option<(String, String)>>>,
     ws_creds_tx: &watch::Sender<Option<ControlCredentials>>,
 ) {
@@ -540,7 +558,7 @@ fn sync_shared_credentials(
     *auth_credentials
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = pair;
-    let next = current_control_credentials(storage);
+    let next = current_control_credentials(storage, suppress_control_ws);
     if *ws_creds_tx.borrow() != next {
         let _ = ws_creds_tx.send(next);
     }
@@ -559,7 +577,9 @@ async fn run_account_loop(
     mut stop: oneshot::Receiver<()>,
     wake: Arc<Notify>,
 ) {
-    let (ws_creds_tx, ws_creds_rx) = watch::channel(current_control_credentials(&storage));
+    let initial_suppress = snapshot_sharing(&sharing_state).suppress_heartbeat;
+    let (ws_creds_tx, ws_creds_rx) =
+        watch::channel(current_control_credentials(&storage, initial_suppress));
     let (ws_stop_tx, ws_stop_rx) = watch::channel(false);
 
     let ws_task = control_handler.map(|handler| {
@@ -718,7 +738,12 @@ async fn handle_command(
             *relay_info
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner()) = RelayInfoResponse::default();
-            sync_shared_credentials(storage, auth_credentials, ws_creds_tx);
+            sync_shared_credentials(
+                storage,
+                snapshot_sharing(sharing_state).suppress_heartbeat,
+                auth_credentials,
+                ws_creds_tx,
+            );
             emit(
                 events_tx,
                 wake,
@@ -782,6 +807,12 @@ async fn handle_command(
             }
         }
         AccountCommand::SendHeartbeatNow => {
+            sync_shared_credentials(
+                storage,
+                snapshot_sharing(sharing_state).suppress_heartbeat,
+                auth_credentials,
+                ws_creds_tx,
+            );
             if storage.session.is_some() {
                 sync_heartbeat_and_devices(
                     storage,
@@ -898,7 +929,12 @@ async fn authenticate(
                     )),
                 );
             }
-            sync_shared_credentials(storage, auth_credentials, ws_creds_tx);
+            sync_shared_credentials(
+                storage,
+                snapshot_sharing(sharing_state).suppress_heartbeat,
+                auth_credentials,
+                ws_creds_tx,
+            );
             emit(events_tx, wake, AccountEvent::AuthBusy(false));
             emit(
                 events_tx,
@@ -1124,7 +1160,7 @@ fn expire_session(
 ) {
     storage.clear_session();
     let _ = storage.save();
-    sync_shared_credentials(storage, auth_credentials, ws_creds_tx);
+    sync_shared_credentials(storage, false, auth_credentials, ws_creds_tx);
     emit(
         events_tx,
         wake,
@@ -1538,41 +1574,59 @@ async fn serve_control_ws_session(
                             let handler = handler.clone();
                             let device_id = creds.device_id.clone();
                             let out_tx = out_tx.clone();
-                            tokio::task::spawn_blocking(move || {
-                                let request_id = envelope.request_id;
-                                let outcome = handler.execute_command(
+                            let async_approval_rx = match &envelope.command {
+                                ServerToHostCommand::RequestApproval {
+                                    request_id: approval_id,
+                                    viewer_label,
+                                    permission,
+                                    source_ip,
+                                } => handler.start_approval(
                                     &device_id,
-                                    &request_id,
-                                    envelope.command,
-                                );
-                                let reply = match outcome {
-                                    HostCommandOutcome::CommandResult { ok, message, snapshot } => {
-                                        HostToServerEvent::CommandResult {
-                                            request_id,
-                                            ok,
-                                            message,
-                                            snapshot,
-                                        }
-                                    }
-                                    HostCommandOutcome::ApprovalDecision {
-                                        request_id: approval_id,
-                                        approved,
-                                        reason,
-                                    } => HostToServerEvent::ApprovalDecision {
-                                        request_id: approval_id,
-                                        approved,
-                                        reason,
-                                    },
-                                };
-                                if let Ok(json) = serde_json::to_string(&reply) {
-                                    let frame = encode_ws_frame(
-                                        WS_OPCODE_TEXT,
-                                        json.as_bytes(),
-                                        Some(random_mask_key()),
+                                    approval_id.clone(),
+                                    viewer_label.clone(),
+                                    permission.clone(),
+                                    source_ip.clone(),
+                                ),
+                                _ => None,
+                            };
+                            if let Some(rx) = async_approval_rx {
+                                let envelope_request_id = envelope.request_id;
+                                tokio::spawn(async move {
+                                    let Ok(outcome) = rx.await else {
+                                        return;
+                                    };
+                                    let reply = host_outcome_to_ws_event(
+                                        envelope_request_id,
+                                        outcome,
                                     );
-                                    let _ = out_tx.blocking_send(frame);
-                                }
-                            });
+                                    if let Ok(json) = serde_json::to_string(&reply) {
+                                        let frame = encode_ws_frame(
+                                            WS_OPCODE_TEXT,
+                                            json.as_bytes(),
+                                            Some(random_mask_key()),
+                                        );
+                                        let _ = out_tx.send(frame).await;
+                                    }
+                                });
+                            } else {
+                                tokio::task::spawn_blocking(move || {
+                                    let request_id = envelope.request_id;
+                                    let outcome = handler.execute_command(
+                                        &device_id,
+                                        &request_id,
+                                        envelope.command,
+                                    );
+                                    let reply = host_outcome_to_ws_event(request_id, outcome);
+                                    if let Ok(json) = serde_json::to_string(&reply) {
+                                        let frame = encode_ws_frame(
+                                            WS_OPCODE_TEXT,
+                                            json.as_bytes(),
+                                            Some(random_mask_key()),
+                                        );
+                                        let _ = out_tx.blocking_send(frame);
+                                    }
+                                });
+                            }
                         }
                     }
                     Some(WsFrameMessage::Binary(_)) => {
@@ -1584,6 +1638,33 @@ async fn serve_control_ws_session(
     }
 
     Ok(())
+}
+
+fn host_outcome_to_ws_event(
+    request_id: String,
+    outcome: HostCommandOutcome,
+) -> HostToServerEvent {
+    match outcome {
+        HostCommandOutcome::CommandResult {
+            ok,
+            message,
+            snapshot,
+        } => HostToServerEvent::CommandResult {
+            request_id,
+            ok,
+            message,
+            snapshot,
+        },
+        HostCommandOutcome::ApprovalDecision {
+            request_id: approval_id,
+            approved,
+            reason,
+        } => HostToServerEvent::ApprovalDecision {
+            request_id: approval_id,
+            approved,
+            reason,
+        },
+    }
 }
 
 async fn send_ws_json<W: AsyncWrite + Unpin>(

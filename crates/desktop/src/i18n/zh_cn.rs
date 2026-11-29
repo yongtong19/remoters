@@ -225,4 +225,22 @@ pub(super) const STRINGS: Strings = Strings {
     shared_badge: "共享",
     shared_devices: "共享给我的设备",
     shared_by_prefix: "共享者",
+
+    // Interactive host approval prompt
+    approval_title: "远程连接请求",
+    approval_subtitle: "请在允许访问屏幕前确认请求者信息。",
+    approval_requester_label: "请求者",
+    approval_guest_label: "访客",
+    approval_source_ip_label: "来源 IP",
+    approval_source_ip_unknown: "未知",
+    approval_access_label: "请求权限",
+    approval_access_control: "完全控制",
+    approval_access_view_only: "仅观看",
+    approval_allow_control: "允许控制",
+    approval_allow_view_only: "仅允许观看",
+    approval_deny: "拒绝",
+    approval_timeout_hint: "拒绝或倒计时结束后将自动拒绝本次连接请求。",
+    approval_approved_control: "已批准远程控制连接。",
+    approval_approved_view_only: "已批准为仅观看模式。",
+    approval_denied: "已拒绝该连接请求。",
 };

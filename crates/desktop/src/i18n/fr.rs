@@ -225,4 +225,22 @@ pub(super) const STRINGS: Strings = Strings {
     shared_badge: "Partagé",
     shared_devices: "Partagés avec moi",
     shared_by_prefix: "Partagé par",
+
+    // Interactive host approval prompt
+    approval_title: "Demande de connexion",
+    approval_subtitle: "Vérifiez l’identité du demandeur avant de partager votre écran.",
+    approval_requester_label: "Demandeur",
+    approval_guest_label: "Invité",
+    approval_source_ip_label: "IP source",
+    approval_source_ip_unknown: "Inconnue",
+    approval_access_label: "Accès demandé",
+    approval_access_control: "Contrôle complet",
+    approval_access_view_only: "Lecture seule",
+    approval_allow_control: "Autoriser le contrôle",
+    approval_allow_view_only: "Autoriser en lecture seule",
+    approval_deny: "Refuser",
+    approval_timeout_hint: "Refuser ou laisser le délai expirer rejette automatiquement la connexion.",
+    approval_approved_control: "Connexion approuvée avec contrôle complet.",
+    approval_approved_view_only: "Connexion approuvée en lecture seule.",
+    approval_denied: "Demande de connexion refusée.",
 };

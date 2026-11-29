@@ -1,3 +1,4 @@
+mod approval_modal;
 mod connect;
 mod session;
 mod session_menu;
@@ -42,6 +43,7 @@ impl Render for Desktop {
         let narrow = f32::from(window.viewport_size().width) < 915.0;
         let sidebar_width = if narrow { 196. } else { 224. };
         let root = div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -50,9 +52,12 @@ impl Render for Desktop {
             .when(active_session.is_none() || !fullscreen, |root| {
                 root.child(self.title_bar(sidebar_width, p, cx))
             });
+        let approval_overlay = self.approval_modal_overlay(p, cx);
 
         if let Some(tab) = active_session {
-            return root.child(self.session_panel(tab, window, fullscreen, p, cx));
+            return root
+                .child(self.session_panel(tab, window, fullscreen, p, cx))
+                .children(approval_overlay);
         }
 
         let padding = if narrow { 20. } else { 32. };
@@ -85,5 +90,6 @@ impl Render for Desktop {
                         .child(content),
                 ),
         )
+        .children(approval_overlay)
     }
 }

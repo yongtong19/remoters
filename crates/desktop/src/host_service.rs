@@ -6,11 +6,11 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -316,6 +316,357 @@ pub struct PeerSessionInfo {
     pub is_controller: bool,
 }
 
+pub const DEFAULT_HOST_APPROVAL_TIMEOUT: Duration = Duration::from_secs(28);
+pub const APPROVAL_TIMEOUT_REASON: &str = "Timed out waiting for host approval";
+pub const APPROVAL_DENIED_REASON: &str = "Host denied the connection request.";
+pub const APPROVAL_VIEW_ONLY_REASON: &str = "Approved (view only)";
+
+pub fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PendingApprovalRequest {
+    pub request_id: String,
+    pub requester: String,
+    pub access_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_ip: Option<String>,
+    pub requested_view_only: bool,
+    pub expires_at_unix_ms: u64,
+}
+
+impl PendingApprovalRequest {
+    pub fn remaining_ms_at(&self, now_unix_ms: u64) -> u64 {
+        self.expires_at_unix_ms.saturating_sub(now_unix_ms)
+    }
+
+    pub fn remaining_secs_at(&self, now_unix_ms: u64) -> u64 {
+        let rem = self.remaining_ms_at(now_unix_ms);
+        if rem == 0 { 0 } else { rem.div_ceil(1000) }
+    }
+
+    pub fn is_expired_at(&self, now_unix_ms: u64) -> bool {
+        self.expires_at_unix_ms <= now_unix_ms
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApprovalResolution {
+    pub approved: bool,
+    pub view_only: bool,
+    pub reason: Option<String>,
+}
+
+struct PendingApprovalEntry {
+    request: PendingApprovalRequest,
+    tx: tokio::sync::oneshot::Sender<ApprovalResolution>,
+}
+
+pub struct PendingApprovalRegistry {
+    entries: Mutex<Vec<PendingApprovalEntry>>,
+    on_change: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
+impl Default for PendingApprovalRegistry {
+    fn default() -> Self {
+        Self::new(None)
+    }
+}
+
+impl PendingApprovalRegistry {
+    pub fn new(on_change: Option<Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self {
+            entries: Mutex::new(Vec::new()),
+            on_change,
+        }
+    }
+
+    fn notify_change(&self) {
+        if let Some(cb) = self.on_change.as_ref() {
+            cb();
+        }
+    }
+
+    fn prune_expired_locked(entries: &mut Vec<PendingApprovalEntry>, now_ms: u64) -> bool {
+        let before = entries.len();
+        entries.retain(|entry| !entry.request.is_expired_at(now_ms));
+        entries.len() != before
+    }
+
+    pub fn register(
+        &self,
+        request_id: String,
+        viewer_label: String,
+        permission: String,
+        source_ip: Option<String>,
+        timeout: Duration,
+    ) -> (
+        PendingApprovalRequest,
+        tokio::sync::oneshot::Receiver<ApprovalResolution>,
+    ) {
+        let now_ms = unix_now_ms();
+        let expires_at_unix_ms = now_ms.saturating_add(timeout.as_millis() as u64);
+        let requester = {
+            let trimmed = viewer_label.trim();
+            if trimmed.is_empty() {
+                "Guest".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let requested_view_only = permission.trim().eq_ignore_ascii_case("view_only");
+        let access_role = {
+            let trimmed = permission.trim();
+            if requested_view_only {
+                "view_only".to_owned()
+            } else if trimmed.is_empty() {
+                "control".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let source_ip = source_ip
+            .map(|ip| ip.trim().to_owned())
+            .filter(|ip| !ip.is_empty());
+
+        let request = PendingApprovalRequest {
+            request_id: request_id.clone(),
+            requester,
+            access_role,
+            source_ip,
+            requested_view_only,
+            expires_at_unix_ms,
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Self::prune_expired_locked(&mut guard, now_ms);
+            guard.retain(|entry| entry.request.request_id != request_id);
+            guard.push(PendingApprovalEntry {
+                request: request.clone(),
+                tx,
+            });
+        }
+        self.notify_change();
+        (request, rx)
+    }
+
+    pub fn respond(
+        &self,
+        request_id: &str,
+        approved: bool,
+        view_only: bool,
+    ) -> std::result::Result<(PendingApprovalRequest, ApprovalResolution), String> {
+        let now_ms = unix_now_ms();
+        let entry = {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            Self::prune_expired_locked(&mut guard, now_ms);
+            let Some(pos) = guard
+                .iter()
+                .position(|entry| entry.request.request_id == request_id)
+            else {
+                return Err(format!(
+                    "Approval request {request_id} not found or already expired."
+                ));
+            };
+            guard.remove(pos)
+        };
+        let effective_view_only = entry.request.requested_view_only || view_only;
+        let resolution = if !approved {
+            ApprovalResolution {
+                approved: false,
+                view_only: effective_view_only,
+                reason: Some(APPROVAL_DENIED_REASON.to_owned()),
+            }
+        } else if effective_view_only {
+            ApprovalResolution {
+                approved: true,
+                view_only: true,
+                reason: Some(APPROVAL_VIEW_ONLY_REASON.to_owned()),
+            }
+        } else {
+            ApprovalResolution {
+                approved: true,
+                view_only: false,
+                reason: None,
+            }
+        };
+        let _ = entry.tx.send(resolution.clone());
+        self.notify_change();
+        Ok((entry.request, resolution))
+    }
+
+    pub fn remove(&self, request_id: &str) -> bool {
+        let removed = {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let before = guard.len();
+            guard.retain(|entry| entry.request.request_id != request_id);
+            guard.len() != before
+        };
+        if removed {
+            self.notify_change();
+        }
+        removed
+    }
+
+    pub fn pending_requests(&self) -> Vec<PendingApprovalRequest> {
+        let now_ms = unix_now_ms();
+        let (list, pruned) = {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let pruned = Self::prune_expired_locked(&mut guard, now_ms);
+            let list = guard.iter().map(|entry| entry.request.clone()).collect();
+            (list, pruned)
+        };
+        if pruned {
+            self.notify_change();
+        }
+        list
+    }
+
+    pub fn clear_all(&self, reason: &str) {
+        let entries = {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::mem::take(&mut *guard)
+        };
+        let had_entries = !entries.is_empty();
+        for entry in entries {
+            let _ = entry.tx.send(ApprovalResolution {
+                approved: false,
+                view_only: entry.request.requested_view_only,
+                reason: Some(reason.to_owned()),
+            });
+        }
+        if had_entries {
+            self.notify_change();
+        }
+    }
+
+    pub fn start_approval_oneshot(
+        self: &Arc<Self>,
+        request_id: String,
+        viewer_label: String,
+        permission: String,
+        source_ip: Option<String>,
+        timeout: Duration,
+    ) -> tokio::sync::oneshot::Receiver<crate::account::HostCommandOutcome> {
+        let (_req, rx) = self.register(
+            request_id.clone(),
+            viewer_label,
+            permission,
+            source_ip,
+            timeout,
+        );
+        let (out_tx, out_rx) = tokio::sync::oneshot::channel();
+        let registry = Arc::clone(self);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let outcome = resolve_approval_wait(&registry, request_id, rx, timeout).await;
+                let _ = out_tx.send(outcome);
+            });
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("approval-waiter".into())
+                .spawn(move || {
+                    let outcome = match tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                    {
+                        Ok(rt) => rt.block_on(resolve_approval_wait(
+                            &registry,
+                            request_id,
+                            rx,
+                            timeout,
+                        )),
+                        Err(_) => {
+                            registry.remove(&request_id);
+                            crate::account::HostCommandOutcome::ApprovalDecision {
+                                request_id,
+                                approved: false,
+                                reason: Some(APPROVAL_TIMEOUT_REASON.to_owned()),
+                            }
+                        }
+                    };
+                    let _ = out_tx.send(outcome);
+                });
+        }
+        out_rx
+    }
+
+    pub fn wait_for_approval_blocking(
+        self: &Arc<Self>,
+        request_id: String,
+        viewer_label: String,
+        permission: String,
+        source_ip: Option<String>,
+        timeout: Duration,
+    ) -> crate::account::HostCommandOutcome {
+        let rx = self.start_approval_oneshot(
+            request_id.clone(),
+            viewer_label,
+            permission,
+            source_ip,
+            timeout,
+        );
+        rx.blocking_recv()
+            .unwrap_or_else(|_| crate::account::HostCommandOutcome::ApprovalDecision {
+                request_id,
+                approved: false,
+                reason: Some(APPROVAL_DENIED_REASON.to_owned()),
+            })
+    }
+}
+
+async fn resolve_approval_wait(
+    registry: &Arc<PendingApprovalRegistry>,
+    request_id: String,
+    rx: tokio::sync::oneshot::Receiver<ApprovalResolution>,
+    timeout: Duration,
+) -> crate::account::HostCommandOutcome {
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(resolution)) => crate::account::HostCommandOutcome::ApprovalDecision {
+            request_id,
+            approved: resolution.approved,
+            reason: resolution.reason,
+        },
+        Ok(Err(_)) => {
+            registry.remove(&request_id);
+            crate::account::HostCommandOutcome::ApprovalDecision {
+                request_id,
+                approved: false,
+                reason: Some(APPROVAL_DENIED_REASON.to_owned()),
+            }
+        }
+        Err(_) => {
+            registry.remove(&request_id);
+            crate::account::HostCommandOutcome::ApprovalDecision {
+                request_id,
+                approved: false,
+                reason: Some(APPROVAL_TIMEOUT_REASON.to_owned()),
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct HostServiceSnapshot {
@@ -341,6 +692,8 @@ pub struct HostServiceSnapshot {
     pub service_pid: u32,
     pub ipc_endpoint: String,
     pub config: ServiceConfig,
+    #[serde(default)]
+    pub pending_approvals: Vec<PendingApprovalRequest>,
 }
 
 impl HostServiceSnapshot {
@@ -376,6 +729,12 @@ pub enum ServiceRequest {
         restart_if_sharing: bool,
     },
     ReloadAccount,
+    RespondApproval {
+        request_id: String,
+        approved: bool,
+        #[serde(default)]
+        view_only: bool,
+    },
     Shutdown,
 }
 
@@ -851,6 +1210,19 @@ impl HostServiceClient {
 
     pub fn reload_account(&self) -> Result<HostServiceSnapshot> {
         self.expect_snapshot(ServiceRequest::ReloadAccount)
+    }
+
+    pub fn respond_approval(
+        &self,
+        request_id: String,
+        approved: bool,
+        view_only: bool,
+    ) -> Result<HostServiceSnapshot> {
+        self.expect_snapshot(ServiceRequest::RespondApproval {
+            request_id,
+            approved,
+            view_only,
+        })
     }
 
     pub fn shutdown(&self) -> Result<()> {
@@ -1577,10 +1949,12 @@ mod tests {
     };
 
     use super::{
+        APPROVAL_DENIED_REASON, APPROVAL_TIMEOUT_REASON, APPROVAL_VIEW_ONLY_REASON,
         DEFAULT_LINUX_SYSTEM_IPC_SOCKET, DEFAULT_MACOS_DAEMON_IPC_SOCKET, DEFAULT_WINDOWS_IPC_PIPE,
-        IpcEndpoint, PROTOCOL_VERSION, ServiceConfig, ServiceRequest, ServiceRequestEnvelope,
-        build_windows_pipe_sddl, decode_request_line, decode_response_line, encode_json_line,
-        peer_uid_allowed, read_bounded_line, resolve_user_ipc_endpoint_from, server_uid_trusted,
+        IpcEndpoint, PROTOCOL_VERSION, PendingApprovalRegistry, ServiceConfig, ServiceRequest,
+        ServiceRequestEnvelope, build_windows_pipe_sddl, decode_request_line,
+        decode_response_line, encode_json_line, peer_uid_allowed, read_bounded_line,
+        resolve_user_ipc_endpoint_from, server_uid_trusted,
     };
     #[cfg(any(unix, windows))]
     use super::{
@@ -1915,5 +2289,261 @@ mod tests {
 
         // Absent pipe returns None quickly from try_get_snapshot.
         assert!(client.try_get_snapshot().is_none());
+    }
+
+    #[test]
+    fn pending_approval_registry_lifecycle_approve_downgrade_deny_and_timeout() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let registry = Arc::new(PendingApprovalRegistry::default());
+
+        // 1. Approve full control
+        let rx_ctrl = rt.block_on(async {
+            registry.start_approval_oneshot(
+                "req-ctrl".into(),
+                "@bob".into(),
+                "control".into(),
+                Some("192.0.2.42".into()),
+                Duration::from_secs(5),
+            )
+        });
+        let pending = registry.pending_requests();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].request_id, "req-ctrl");
+        assert_eq!(pending[0].requester, "@bob");
+        assert_eq!(pending[0].access_role, "control");
+        assert_eq!(pending[0].source_ip.as_deref(), Some("192.0.2.42"));
+        assert!(!pending[0].requested_view_only);
+
+        let (_, res_ctrl) = registry.respond("req-ctrl", true, false).unwrap();
+        assert!(res_ctrl.approved);
+        assert!(!res_ctrl.view_only);
+        assert!(res_ctrl.reason.is_none());
+        assert!(registry.pending_requests().is_empty());
+
+        let outcome_ctrl = rt.block_on(rx_ctrl).unwrap();
+        match outcome_ctrl {
+            crate::account::HostCommandOutcome::ApprovalDecision {
+                request_id,
+                approved,
+                reason,
+            } => {
+                assert_eq!(request_id, "req-ctrl");
+                assert!(approved);
+                assert!(reason.is_none());
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        // 2. Downgrade control request to view_only
+        let rx_down = rt.block_on(async {
+            registry.start_approval_oneshot(
+                "req-down".into(),
+                "@alice".into(),
+                "control".into(),
+                Some("192.0.2.43".into()),
+                Duration::from_secs(5),
+            )
+        });
+        let (_, res_down) = registry.respond("req-down", true, true).unwrap();
+        assert!(res_down.approved);
+        assert!(res_down.view_only);
+        assert_eq!(res_down.reason.as_deref(), Some(APPROVAL_VIEW_ONLY_REASON));
+        let outcome_down = rt.block_on(rx_down).unwrap();
+        match outcome_down {
+            crate::account::HostCommandOutcome::ApprovalDecision {
+                approved, reason, ..
+            } => {
+                assert!(approved);
+                assert_eq!(reason.as_deref(), Some(APPROVAL_VIEW_ONLY_REASON));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        // 3. View-only requester cannot be upgraded to control
+        let rx_vo = rt.block_on(async {
+            registry.start_approval_oneshot(
+                "req-vo".into(),
+                "Guest".into(),
+                "view_only".into(),
+                None,
+                Duration::from_secs(5),
+            )
+        });
+        assert!(registry.pending_requests()[0].requested_view_only);
+        let (_, res_vo) = registry.respond("req-vo", true, false).unwrap();
+        assert!(res_vo.approved);
+        assert!(res_vo.view_only);
+        let _ = rt.block_on(rx_vo).unwrap();
+
+        // 4. Deny request
+        let rx_deny = rt.block_on(async {
+            registry.start_approval_oneshot(
+                "req-deny".into(),
+                "@mallory".into(),
+                "control".into(),
+                Some("198.51.100.7".into()),
+                Duration::from_secs(5),
+            )
+        });
+        let (_, res_deny) = registry.respond("req-deny", false, false).unwrap();
+        assert!(!res_deny.approved);
+        let outcome_deny = rt.block_on(rx_deny).unwrap();
+        match outcome_deny {
+            crate::account::HostCommandOutcome::ApprovalDecision {
+                approved, reason, ..
+            } => {
+                assert!(!approved);
+                assert_eq!(reason.as_deref(), Some(APPROVAL_DENIED_REASON));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        // 5. Timeout fails closed with exact message and clears pending list
+        let outcome_timeout = rt.block_on(async {
+            let rx = registry.start_approval_oneshot(
+                "req-timeout".into(),
+                "@charlie".into(),
+                "control".into(),
+                Some("203.0.113.5".into()),
+                Duration::from_millis(40),
+            );
+            rx.await.unwrap()
+        });
+        match outcome_timeout {
+            crate::account::HostCommandOutcome::ApprovalDecision {
+                request_id,
+                approved,
+                reason,
+            } => {
+                assert_eq!(request_id, "req-timeout");
+                assert!(!approved);
+                assert_eq!(reason.as_deref(), Some(APPROVAL_TIMEOUT_REASON));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(registry.pending_requests().is_empty());
+        assert!(registry.respond("req-timeout", true, false).is_err());
+    }
+
+    #[test]
+    fn respond_approval_ipc_json_roundtrip_and_snapshot_default() {
+        let req_env = ServiceRequestEnvelope {
+            version: PROTOCOL_VERSION,
+            request: ServiceRequest::RespondApproval {
+                request_id: "apr-123".into(),
+                approved: true,
+                view_only: true,
+            },
+        };
+        let encoded = encode_json_line(&req_env).unwrap();
+        let decoded = decode_request_line(std::str::from_utf8(&encoded).unwrap()).unwrap();
+        assert_eq!(decoded, req_env);
+
+        // Missing `view_only` defaults to false for wire compatibility.
+        let bare = decode_request_line(
+            r#"{"type":"respond_approval","request_id":"apr-456","approved":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            bare.request,
+            ServiceRequest::RespondApproval {
+                request_id: "apr-456".into(),
+                approved: false,
+                view_only: false,
+            }
+        );
+
+        // Snapshot without `pending_approvals` deserializes cleanly with empty vec.
+        let legacy_snap: HostServiceSnapshot =
+            serde_json::from_str(r#"{"protocol_version":1,"running":true,"sharing":true}"#)
+                .unwrap();
+        assert!(legacy_snap.pending_approvals.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_ipc_approval_request_and_respond_roundtrip() {
+        let dir = format!(
+            "/tmp/remoters-apr-ipc-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = PathBuf::from(&dir).join("approval.sock");
+        let endpoint = IpcEndpoint::UnixSocket(sock);
+
+        let registry = Arc::new(PendingApprovalRegistry::default());
+        let (_req, decision_rx) = registry.register(
+            "req-ipc-1".into(),
+            "@bob".into(),
+            "control".into(),
+            Some("192.0.2.42".into()),
+            Duration::from_secs(28),
+        );
+
+        let handler_reg = registry.clone();
+        let ep_str = endpoint.display_string();
+        let server = HostServiceServer::start(
+            endpoint.clone(),
+            Arc::new(move |req: ServiceRequest| match req {
+                ServiceRequest::GetSnapshot => ServiceResponse::ok_snapshot(HostServiceSnapshot {
+                    protocol_version: PROTOCOL_VERSION,
+                    running: true,
+                    sharing: true,
+                    ipc_endpoint: ep_str.clone(),
+                    pending_approvals: handler_reg.pending_requests(),
+                    ..Default::default()
+                }),
+                ServiceRequest::RespondApproval {
+                    request_id,
+                    approved,
+                    view_only,
+                } => match handler_reg.respond(&request_id, approved, view_only) {
+                    Ok((_, res)) => ServiceResponse::ok_snapshot(HostServiceSnapshot {
+                        protocol_version: PROTOCOL_VERSION,
+                        running: true,
+                        sharing: true,
+                        view_only: res.approved && res.view_only,
+                        ipc_endpoint: ep_str.clone(),
+                        pending_approvals: handler_reg.pending_requests(),
+                        ..Default::default()
+                    }),
+                    Err(err) => ServiceResponse::err(err, None),
+                },
+                _ => ServiceResponse::ok_empty(),
+            }),
+        )
+        .unwrap();
+
+        let client = HostServiceClient::with_timeouts(
+            endpoint,
+            Duration::from_millis(300),
+            Duration::from_millis(500),
+        );
+        let snap = client.get_snapshot().unwrap();
+        assert_eq!(snap.pending_approvals.len(), 1);
+        assert_eq!(snap.pending_approvals[0].requester, "@bob");
+        assert_eq!(
+            snap.pending_approvals[0].source_ip.as_deref(),
+            Some("192.0.2.42")
+        );
+
+        let after = client
+            .respond_approval("req-ipc-1".into(), true, true)
+            .unwrap();
+        assert!(after.pending_approvals.is_empty());
+        assert!(after.view_only);
+
+        let decision = decision_rx.blocking_recv().unwrap();
+        assert!(decision.approved);
+        assert!(decision.view_only);
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

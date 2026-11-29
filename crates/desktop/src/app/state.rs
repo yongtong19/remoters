@@ -251,6 +251,11 @@ pub(crate) struct Desktop {
     pub(crate) service_cmd_busy: bool,
     pub(crate) service_cmd_rxs: Vec<std::sync::mpsc::Receiver<ServiceCommandOutcome>>,
     pub(crate) last_account_signed_in: bool,
+    pub(crate) local_approvals: Arc<crate::host_service::PendingApprovalRegistry>,
+    pub(crate) local_control_sharing: Arc<std::sync::Mutex<crate::account::LocalSharingSnapshot>>,
+    pub(crate) approval_seen_ids: HashSet<String>,
+    pub(crate) approval_responding_ids: HashSet<String>,
+    pub(crate) approval_last_countdown_sec: Option<u64>,
     #[cfg(target_os = "macos")]
     pub(crate) native_video_layer: Option<platform::macos_video_layer::MacosVideoLayer>,
     #[cfg(target_os = "windows")]
@@ -263,6 +268,74 @@ pub(crate) struct Desktop {
     pub(crate) native_video_presented_key: Option<(u64, u64)>,
     #[cfg(target_os = "windows")]
     pub(crate) native_video_viewport_px: Option<(i32, i32, u32, u32)>,
+}
+
+struct DesktopHostControlHandler {
+    sharing: Arc<std::sync::Mutex<crate::account::LocalSharingSnapshot>>,
+    approvals: Arc<crate::host_service::PendingApprovalRegistry>,
+    approval_timeout: Duration,
+}
+
+impl crate::account::HostControlHandler for DesktopHostControlHandler {
+    fn current_snapshot(&self, device_id: &str) -> remoters_core::account::HostControlSnapshot {
+        self.sharing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .to_control_snapshot(device_id)
+    }
+
+    fn execute_command(
+        &self,
+        device_id: &str,
+        _request_id: &str,
+        command: remoters_core::account::ServerToHostCommand,
+    ) -> crate::account::HostCommandOutcome {
+        match command {
+            remoters_core::account::ServerToHostCommand::GetSnapshot => {
+                crate::account::HostCommandOutcome::CommandResult {
+                    ok: true,
+                    message: None,
+                    snapshot: Some(self.current_snapshot(device_id)),
+                }
+            }
+            remoters_core::account::ServerToHostCommand::RequestApproval {
+                request_id,
+                viewer_label,
+                permission,
+                source_ip,
+            } => self.approvals.wait_for_approval_blocking(
+                request_id,
+                viewer_label,
+                permission,
+                source_ip,
+                self.approval_timeout,
+            ),
+            _ => crate::account::HostCommandOutcome::CommandResult {
+                ok: false,
+                message: Some(
+                    "Remote host control commands require the background host service.".to_owned(),
+                ),
+                snapshot: Some(self.current_snapshot(device_id)),
+            },
+        }
+    }
+
+    fn start_approval(
+        &self,
+        _device_id: &str,
+        request_id: String,
+        viewer_label: String,
+        permission: String,
+        source_ip: Option<String>,
+    ) -> Option<tokio::sync::oneshot::Receiver<crate::account::HostCommandOutcome>> {
+        Some(self.approvals.start_approval_oneshot(
+            request_id,
+            viewer_label,
+            permission,
+            source_ip,
+            self.approval_timeout,
+        ))
+    }
 }
 
 impl Desktop {
@@ -377,11 +450,31 @@ impl Desktop {
                 .map(|(client, snapshot)| ServiceIpcState { client, snapshot });
         let suppress_idle_heartbeat =
             resolve_suppress_idle_heartbeat(service_ipc.is_some(), service_status);
+        let approval_wake = wake.clone();
+        let local_approvals = Arc::new(crate::host_service::PendingApprovalRegistry::new(Some(
+            Arc::new(move || {
+                approval_wake.notify_one();
+            }),
+        )));
+        let local_control_sharing = Arc::new(std::sync::Mutex::new(
+            crate::account::LocalSharingSnapshot {
+                suppress_heartbeat: suppress_idle_heartbeat,
+                service_mode: Some("desktop".to_owned()),
+                ..Default::default()
+            },
+        ));
+        let control_handler: Arc<dyn crate::account::HostControlHandler> =
+            Arc::new(DesktopHostControlHandler {
+                sharing: local_control_sharing.clone(),
+                approvals: local_approvals.clone(),
+                approval_timeout: crate::host_service::DEFAULT_HOST_APPROVAL_TIMEOUT,
+            });
         let account = AccountState::new(
             window,
             startup.account_server.clone(),
             suppress_idle_heartbeat,
             wake.clone(),
+            Some(control_handler),
             cx,
         );
         let last_account_signed_in = account.user.is_some();
@@ -445,7 +538,11 @@ impl Desktop {
                     {
                         changed = true;
                     }
-                    let poll_stride = if desktop.active_tab == ActiveTab::Home
+                    let poll_stride = if desktop.service_ipc.is_some()
+                        && (desktop.is_sharing_active() || desktop.has_pending_approvals())
+                    {
+                        2
+                    } else if desktop.active_tab == ActiveTab::Home
                         && desktop.role == Role::Share
                     {
                         4
@@ -454,6 +551,13 @@ impl Desktop {
                     };
                     if ticks.is_multiple_of(poll_stride) {
                         desktop.trigger_service_poll();
+                    }
+                    let next_countdown = desktop
+                        .active_pending_approval()
+                        .map(|req| req.remaining_secs_at(crate::host_service::unix_now_ms()));
+                    if next_countdown != desktop.approval_last_countdown_sec {
+                        desktop.approval_last_countdown_sec = next_countdown;
+                        changed = true;
                     }
                     if changed {
                         cx.notify();
@@ -589,6 +693,11 @@ impl Desktop {
             service_cmd_busy: false,
             service_cmd_rxs: Vec::new(),
             last_account_signed_in,
+            local_approvals,
+            local_control_sharing,
+            approval_seen_ids: HashSet::new(),
+            approval_responding_ids: HashSet::new(),
+            approval_last_countdown_sec: None,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             native_video_layer,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1434,5 +1543,86 @@ mod tests {
         assert!(!resolve_effective_sharing_active(false, None));
         assert_eq!(resolve_tray_sharing_state(Some(1), None), (true, 1));
         assert_eq!(resolve_tray_sharing_state(None, None), (false, 0));
+    }
+
+    #[test]
+    fn desktop_host_control_handler_supports_in_process_approvals_and_timeout() {
+        use std::sync::{Arc, Mutex};
+        use crate::{
+            account::{HostCommandOutcome, HostControlHandler, LocalSharingSnapshot},
+            host_service::{APPROVAL_TIMEOUT_REASON, PendingApprovalRegistry},
+        };
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let sharing = Arc::new(Mutex::new(LocalSharingSnapshot {
+            sharing: true,
+            pairing_code: Some("MASK-1234".into()),
+            ..Default::default()
+        }));
+        let approvals = Arc::new(PendingApprovalRegistry::default());
+        let handler = super::DesktopHostControlHandler {
+            sharing: sharing.clone(),
+            approvals: approvals.clone(),
+            approval_timeout: std::time::Duration::from_secs(5),
+        };
+
+        let snap = handler.current_snapshot("dev-local");
+        assert!(snap.sharing);
+        assert_eq!(snap.pairing_code.as_deref(), Some("MASK-1234"));
+
+        // Interactive approval via in-process handler.
+        let rx = rt.block_on(async {
+            handler
+                .start_approval(
+                    "dev-local",
+                    "local-req-1".into(),
+                    "@bob".into(),
+                    "control".into(),
+                    Some("192.0.2.42".into()),
+                )
+                .expect("start_approval returns oneshot")
+        });
+        assert_eq!(approvals.pending_requests().len(), 1);
+        approvals.respond("local-req-1", true, false).unwrap();
+        let outcome = rt.block_on(rx).unwrap();
+        assert!(matches!(
+            outcome,
+            HostCommandOutcome::ApprovalDecision {
+                approved: true,
+                reason: None,
+                ..
+            }
+        ));
+
+        // Fail-closed timeout in in-process handler.
+        let fast_handler = super::DesktopHostControlHandler {
+            sharing,
+            approvals: approvals.clone(),
+            approval_timeout: std::time::Duration::from_millis(40),
+        };
+        let timeout_outcome = rt.block_on(async {
+            let rx = fast_handler
+                .start_approval(
+                    "dev-local",
+                    "local-req-timeout".into(),
+                    "Guest".into(),
+                    "view_only".into(),
+                    None,
+                )
+                .unwrap();
+            rx.await.unwrap()
+        });
+        match timeout_outcome {
+            HostCommandOutcome::ApprovalDecision {
+                approved, reason, ..
+            } => {
+                assert!(!approved);
+                assert_eq!(reason.as_deref(), Some(APPROVAL_TIMEOUT_REASON));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
     }
 }

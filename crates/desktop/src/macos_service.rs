@@ -527,6 +527,7 @@ mod unix_runtime {
             service_pid: std::process::id(),
             ipc_endpoint: ipc_endpoint.to_owned(),
             config: cfg,
+            pending_approvals: Vec::new(),
         }
     }
 

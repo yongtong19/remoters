@@ -113,6 +113,7 @@ pub struct Host {
     pub address: SocketAddrV4,
     pub code: String,
     clipboard: mpsc::Sender<ClipboardData>,
+    view_only: Arc<AtomicBool>,
     control_mode: Arc<AtomicU8>,
     privacy_screen: Arc<AtomicBool>,
     privacy_notify: Arc<Notify>,
@@ -169,6 +170,10 @@ impl Host {
     #[allow(dead_code)]
     pub fn set_control_mode(&self, mode: HostControlMode) {
         self.control_mode.store(mode.as_u8(), Ordering::Release);
+    }
+
+    pub fn set_view_only(&self, enabled: bool) {
+        self.view_only.store(enabled, Ordering::Release);
     }
 
     pub fn set_privacy_screen(&self, enabled: bool) {
@@ -249,6 +254,8 @@ impl Host {
             crate::webrtc_http::start_signaling_server(address, code.clone(), preview_display_id)
         };
         let (clipboard, mut outgoing_clipboard) = mpsc::channel::<ClipboardData>(16);
+        let view_only_state = Arc::new(AtomicBool::new(view_only));
+        let worker_view_only = view_only_state.clone();
         let control_mode_state = Arc::new(AtomicU8::new(control_mode.as_u8()));
         let worker_control_mode = control_mode_state.clone();
         let privacy_screen_state = Arc::new(AtomicBool::new(privacy_screen));
@@ -422,9 +429,11 @@ impl Host {
                                             let mode = HostControlMode::from_u8(
                                                 worker_control_mode.load(Ordering::Acquire),
                                             );
+                                            let effective_view_only =
+                                                worker_view_only.load(Ordering::Acquire);
                                             let (can_control, becomes_controller) =
                                                 resolve_new_peer_access(
-                                                    view_only,
+                                                    effective_view_only,
                                                     mode,
                                                     broadcast.controller_id.is_some(),
                                                 );
@@ -484,7 +493,7 @@ impl Host {
                                                 broadcast,
                                                 *address.ip(),
                                                 &webrtc_candidates,
-                                                view_only,
+                                                worker_view_only.load(Ordering::Acquire),
                                                 mode,
                                                 &mut next_peer_id,
                                                 &event,
@@ -511,7 +520,7 @@ impl Host {
                                                 .get(&peer_id)
                                                 .is_some_and(|peer| peer.can_control);
                                             let allow_control = allows_peer_input(
-                                                view_only,
+                                                worker_view_only.load(Ordering::Acquire),
                                                 mode,
                                                 broadcast.controller_id,
                                                 peer_id,
@@ -607,7 +616,7 @@ impl Host {
                                         }
                                     }
                                 }
-                                Some(data) = outgoing_clipboard.recv(), if !view_only => {
+                                Some(data) = outgoing_clipboard.recv(), if !worker_view_only.load(Ordering::Acquire) => {
                                     broadcast.send_clipboard(data);
                                 }
                                 _ = broadcast.abr_tick.tick() => {
@@ -703,7 +712,7 @@ impl Host {
                                         pending,
                                         peer_id,
                                         target,
-                                        view_only,
+                                        worker_view_only.load(Ordering::Acquire),
                                         mode,
                                         privacy_enabled,
                                         #[cfg(target_os = "linux")]
@@ -753,7 +762,7 @@ impl Host {
                                         &webrtc_candidates,
                                         peer_id,
                                         target,
-                                        view_only,
+                                        worker_view_only.load(Ordering::Acquire),
                                         mode,
                                         privacy_enabled,
                                         #[cfg(target_os = "linux")]
@@ -793,6 +802,7 @@ impl Host {
             address,
             code,
             clipboard,
+            view_only: view_only_state,
             control_mode: control_mode_state,
             privacy_screen: privacy_screen_state,
             privacy_notify,

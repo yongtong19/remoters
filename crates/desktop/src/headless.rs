@@ -37,10 +37,10 @@ use crate::{
     app::{StartupOptions, host_platform, local_interface_addresses},
     codec,
     host_service::{
-        HostServiceHandler, HostServiceServer, HostServiceSnapshot, IpcEndpoint,
-        PROTOCOL_VERSION, PeerSessionInfo, ServiceConfig, ServiceRequest, ServiceResponse,
-        control_mode_str, default_user_ipc_endpoint, parse_control_mode,
-        resolve_server_ipc_endpoint,
+        DEFAULT_HOST_APPROVAL_TIMEOUT, HostServiceHandler, HostServiceServer, HostServiceSnapshot,
+        IpcEndpoint, PROTOCOL_VERSION, PeerSessionInfo, PendingApprovalRegistry, ServiceConfig,
+        ServiceRequest, ServiceResponse, control_mode_str, default_user_ipc_endpoint,
+        parse_control_mode, resolve_server_ipc_endpoint,
     },
     i18n,
     platform::{
@@ -443,6 +443,8 @@ struct ManagedHostInner {
 
 pub(crate) struct HeadlessServiceController {
     inner: Mutex<ManagedHostInner>,
+    pending_approvals: Arc<PendingApprovalRegistry>,
+    approval_timeout: Duration,
     shutdown_requested: AtomicBool,
 }
 
@@ -474,6 +476,18 @@ impl HostControlHandler for WeakControllerControlHandler {
         };
         ctrl.execute_remote_command(device_id, request_id, command)
     }
+
+    fn start_approval(
+        &self,
+        _device_id: &str,
+        request_id: String,
+        viewer_label: String,
+        permission: String,
+        source_ip: Option<String>,
+    ) -> Option<tokio::sync::oneshot::Receiver<HostCommandOutcome>> {
+        let ctrl = self.0.upgrade()?;
+        Some(ctrl.start_approval(request_id, viewer_label, permission, source_ip))
+    }
 }
 
 impl HeadlessServiceController {
@@ -493,6 +507,8 @@ impl HeadlessServiceController {
                 last_error: None,
                 self_weak: weak.clone(),
             }),
+            pending_approvals: Arc::new(PendingApprovalRegistry::default()),
+            approval_timeout: DEFAULT_HOST_APPROVAL_TIMEOUT,
             shutdown_requested: AtomicBool::new(false),
         });
 
@@ -540,7 +556,23 @@ impl HeadlessServiceController {
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        build_snapshot(&guard)
+        build_snapshot(&guard, &self.pending_approvals)
+    }
+
+    pub(crate) fn start_approval(
+        &self,
+        request_id: String,
+        viewer_label: String,
+        permission: String,
+        source_ip: Option<String>,
+    ) -> tokio::sync::oneshot::Receiver<HostCommandOutcome> {
+        self.pending_approvals.start_approval_oneshot(
+            request_id,
+            viewer_label,
+            permission,
+            source_ip,
+            self.approval_timeout,
+        )
     }
 
     pub(crate) fn control_snapshot(&self, device_id: &str) -> HostControlSnapshot {
@@ -591,6 +623,8 @@ impl HeadlessServiceController {
     }
 
     pub(crate) fn shutdown(&self) {
+        self.pending_approvals
+            .clear_all("Host service is shutting down.");
         let mut guard = self
             .inner
             .lock()
@@ -701,16 +735,18 @@ impl HeadlessServiceController {
                     snapshot: Some(self.control_snapshot(device_id)),
                 },
             },
-            ServerToHostCommand::RequestApproval { request_id, .. } => {
-                HostCommandOutcome::ApprovalDecision {
-                    request_id,
-                    approved: false,
-                    reason: Some(
-                        "Host is running unattended without an interactive approval prompt."
-                            .to_owned(),
-                    ),
-                }
-            }
+            ServerToHostCommand::RequestApproval {
+                request_id,
+                viewer_label,
+                permission,
+                source_ip,
+            } => self.pending_approvals.wait_for_approval_blocking(
+                request_id,
+                viewer_label,
+                permission,
+                source_ip,
+                self.approval_timeout,
+            ),
             ServerToHostCommand::RequestRelaySession {
                 session_id,
                 relay_addr,
@@ -801,13 +837,18 @@ impl HeadlessServiceController {
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let self_weak = guard.self_weak.clone();
         match req {
-            ServiceRequest::GetSnapshot => ServiceResponse::ok_snapshot(build_snapshot(&guard)),
+            ServiceRequest::GetSnapshot => {
+                ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
+            }
             ServiceRequest::StartShare { config } => {
                 if let Some(next_cfg) = config {
                     guard.config = next_cfg;
                     persist_config_best_effort(&guard.config, guard.config_path.as_deref());
                 } else if guard.active.is_some() {
-                    return ServiceResponse::ok_snapshot(build_snapshot(&guard));
+                    return ServiceResponse::ok_snapshot(build_snapshot(
+                        &guard,
+                        &self.pending_approvals,
+                    ));
                 }
                 guard.active = None;
                 let headless_cfg = guard.config.to_headless_config();
@@ -820,7 +861,7 @@ impl HeadlessServiceController {
                         if let Some(account) = guard.account.as_ref() {
                             account.update_sharing(sharing_snap);
                         }
-                        ServiceResponse::ok_snapshot(build_snapshot(&guard))
+                        ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
                     }
                     Err(err) => {
                         let msg = format!("{err:#}");
@@ -828,7 +869,10 @@ impl HeadlessServiceController {
                         if let Some(account) = guard.account.as_ref() {
                             account.update_sharing(idle_service_sharing_snapshot());
                         }
-                        ServiceResponse::err(msg, Some(build_snapshot(&guard)))
+                        ServiceResponse::err(
+                            msg,
+                            Some(build_snapshot(&guard, &self.pending_approvals)),
+                        )
                     }
                 }
             }
@@ -838,13 +882,13 @@ impl HeadlessServiceController {
                 if let Some(account) = guard.account.as_ref() {
                     account.update_sharing(idle_service_sharing_snapshot());
                 }
-                ServiceResponse::ok_snapshot(build_snapshot(&guard))
+                ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
             }
             ServiceRequest::RotatePairingCode => {
                 if guard.active.is_none() {
                     return ServiceResponse::err(
                         "Host is not currently sharing",
-                        Some(build_snapshot(&guard)),
+                        Some(build_snapshot(&guard, &self.pending_approvals)),
                     );
                 }
                 guard.active = None;
@@ -858,7 +902,7 @@ impl HeadlessServiceController {
                         if let Some(account) = guard.account.as_ref() {
                             account.update_sharing(sharing_snap);
                         }
-                        ServiceResponse::ok_snapshot(build_snapshot(&guard))
+                        ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
                     }
                     Err(err) => {
                         let msg = format!("{err:#}");
@@ -866,7 +910,10 @@ impl HeadlessServiceController {
                         if let Some(account) = guard.account.as_ref() {
                             account.update_sharing(idle_service_sharing_snapshot());
                         }
-                        ServiceResponse::err(msg, Some(build_snapshot(&guard)))
+                        ServiceResponse::err(
+                            msg,
+                            Some(build_snapshot(&guard, &self.pending_approvals)),
+                        )
                     }
                 }
             }
@@ -883,7 +930,7 @@ impl HeadlessServiceController {
                 if let Some(account) = guard.account.as_ref() {
                     account.notify_control_snapshot();
                 }
-                ServiceResponse::ok_snapshot(build_snapshot(&guard))
+                ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
             }
             ServiceRequest::SetPrivacyScreen { enabled } => {
                 guard.config.privacy_screen = enabled;
@@ -902,13 +949,13 @@ impl HeadlessServiceController {
                 if let Some(account) = guard.account.as_ref() {
                     account.update_sharing(sharing_snap);
                 }
-                ServiceResponse::ok_snapshot(build_snapshot(&guard))
+                ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
             }
             ServiceRequest::DisconnectPeer { address } => {
                 let Some(slot) = guard.active.as_ref() else {
                     return ServiceResponse::err(
                         "Host is not currently sharing",
-                        Some(build_snapshot(&guard)),
+                        Some(build_snapshot(&guard, &self.pending_approvals)),
                     );
                 };
                 let peers_snapshot = slot
@@ -922,11 +969,14 @@ impl HeadlessServiceController {
                 {
                     return ServiceResponse::err(
                         format!("Connected peer {target_addr} not found"),
-                        Some(build_snapshot(&guard)),
+                        Some(build_snapshot(&guard, &self.pending_approvals)),
                     );
                 }
                 if peers_snapshot.is_empty() {
-                    return ServiceResponse::ok_snapshot(build_snapshot(&guard));
+                    return ServiceResponse::ok_snapshot(build_snapshot(
+                        &guard,
+                        &self.pending_approvals,
+                    ));
                 }
                 // Cycle host listener cleanly so active peer session(s) are disconnected immediately.
                 guard.active = None;
@@ -940,12 +990,15 @@ impl HeadlessServiceController {
                         if let Some(account) = guard.account.as_ref() {
                             account.update_sharing(sharing_snap);
                         }
-                        ServiceResponse::ok_snapshot(build_snapshot(&guard))
+                        ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
                     }
                     Err(err) => {
                         let msg = format!("{err:#}");
                         guard.last_error = Some(msg.clone());
-                        ServiceResponse::err(msg, Some(build_snapshot(&guard)))
+                        ServiceResponse::err(
+                            msg,
+                            Some(build_snapshot(&guard, &self.pending_approvals)),
+                        )
                     }
                 }
             }
@@ -981,7 +1034,10 @@ impl HeadlessServiceController {
                                 if let Some(account) = guard.account.as_ref() {
                                     account.update_sharing(idle_service_sharing_snapshot());
                                 }
-                                return ServiceResponse::err(msg, Some(build_snapshot(&guard)));
+                                return ServiceResponse::err(
+                                    msg,
+                                    Some(build_snapshot(&guard, &self.pending_approvals)),
+                                );
                             }
                         }
                     } else {
@@ -1016,7 +1072,7 @@ impl HeadlessServiceController {
                     account.update_sharing(sharing_snap);
                 }
 
-                ServiceResponse::ok_snapshot(build_snapshot(&guard))
+                ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
             }
             ServiceRequest::ReloadAccount => {
                 let sharing_snap = guard
@@ -1032,11 +1088,45 @@ impl HeadlessServiceController {
                     Some(control_handler),
                     self_weak,
                 ));
-                ServiceResponse::ok_snapshot(build_snapshot(&guard))
+                ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
             }
+            ServiceRequest::RespondApproval {
+                request_id,
+                approved,
+                view_only,
+            } => match self
+                .pending_approvals
+                .respond(&request_id, approved, view_only)
+            {
+                Ok((_req, resolution)) => {
+                    if resolution.approved && resolution.view_only {
+                        if let Some(slot) = guard.active.as_mut() {
+                            slot.view_only = true;
+                            if let Some(host) = slot.host.as_ref() {
+                                host.set_view_only(true);
+                            }
+                            let sharing_snap = slot.local_sharing_snapshot();
+                            if let Some(account) = guard.account.as_ref() {
+                                account.update_sharing(sharing_snap);
+                                account.notify_control_snapshot();
+                            }
+                        } else {
+                            guard.config.view_only = true;
+                            if let Some(account) = guard.account.as_ref() {
+                                account.notify_control_snapshot();
+                            }
+                        }
+                    }
+                    ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
+                }
+                Err(err) => ServiceResponse::err(
+                    err,
+                    Some(build_snapshot(&guard, &self.pending_approvals)),
+                ),
+            },
             ServiceRequest::Shutdown => {
                 self.shutdown_requested.store(true, Ordering::Release);
-                ServiceResponse::ok_snapshot(build_snapshot(&guard))
+                ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals))
             }
         }
     }
@@ -1129,7 +1219,10 @@ fn build_control_snapshot(state: &ManagedHostInner, device_id: &str) -> HostCont
     }
 }
 
-fn build_snapshot(state: &ManagedHostInner) -> HostServiceSnapshot {
+fn build_snapshot(
+    state: &ManagedHostInner,
+    pending_approvals: &PendingApprovalRegistry,
+) -> HostServiceSnapshot {
     let lan_addresses: Vec<String> = local_interface_addresses()
         .into_iter()
         .map(|iface| iface.ip.to_string())
@@ -1139,6 +1232,7 @@ fn build_snapshot(state: &ManagedHostInner) -> HostServiceSnapshot {
         .as_ref()
         .map(AccountHolder::snapshot_state)
         .unwrap_or((false, None, state.config.account_server.clone(), None));
+    let pending_approvals = pending_approvals.pending_requests();
 
     match &state.active {
         Some(slot) => {
@@ -1172,6 +1266,7 @@ fn build_snapshot(state: &ManagedHostInner) -> HostServiceSnapshot {
                 service_pid: std::process::id(),
                 ipc_endpoint: state.ipc_endpoint.clone(),
                 config: state.config.clone(),
+                pending_approvals,
             }
         }
         None => HostServiceSnapshot {
@@ -1197,6 +1292,7 @@ fn build_snapshot(state: &ManagedHostInner) -> HostServiceSnapshot {
             service_pid: std::process::id(),
             ipc_endpoint: state.ipc_endpoint.clone(),
             config: state.config.clone(),
+            pending_approvals,
         },
     }
 }
@@ -1665,5 +1761,161 @@ mod tests {
         assert_eq!(merged.config_dir.as_deref(), Some("/var/lib/remoters"));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn test_controller(timeout: std::time::Duration) -> std::sync::Arc<super::HeadlessServiceController> {
+        std::sync::Arc::new_cyclic(|weak| super::HeadlessServiceController {
+            inner: std::sync::Mutex::new(super::ManagedHostInner {
+                config: ServiceConfig::default(),
+                config_path: None,
+                ipc_endpoint: "test".to_owned(),
+                active: None,
+                account: None,
+                last_error: None,
+                self_weak: weak.clone(),
+            }),
+            pending_approvals: std::sync::Arc::new(crate::host_service::PendingApprovalRegistry::default()),
+            approval_timeout: timeout,
+            shutdown_requested: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    #[test]
+    fn headless_controller_approval_approve_downgrade_deny_timeout_and_nonblocking() {
+        use crate::{
+            account::HostCommandOutcome,
+            host_service::{APPROVAL_TIMEOUT_REASON, APPROVAL_VIEW_ONLY_REASON, ServiceRequest},
+        };
+        use remoters_core::account::ServerToHostCommand;
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let ctrl = test_controller(std::time::Duration::from_secs(5));
+
+        // 1. Register approval asynchronously; verify snapshot exposes it and other commands are NOT blocked.
+        let rx_ctrl = rt.block_on(async {
+            ctrl.start_approval(
+                "req-1".into(),
+                "@bob".into(),
+                "control".into(),
+                Some("192.0.2.42".into()),
+            )
+        });
+        let snap = ctrl.snapshot();
+        assert_eq!(snap.pending_approvals.len(), 1);
+        assert_eq!(snap.pending_approvals[0].requester, "@bob");
+        assert_eq!(
+            snap.pending_approvals[0].source_ip.as_deref(),
+            Some("192.0.2.42")
+        );
+
+        // Concurrent GetSnapshot remote command completes immediately while approval is pending.
+        let non_blocking = ctrl.execute_remote_command(
+            "dev-1",
+            "env-snap",
+            ServerToHostCommand::GetSnapshot,
+        );
+        assert!(matches!(
+            non_blocking,
+            HostCommandOutcome::CommandResult { ok: true, .. }
+        ));
+
+        // Approve control via ServiceRequest::RespondApproval.
+        let resp = ctrl.handle_request(ServiceRequest::RespondApproval {
+            request_id: "req-1".into(),
+            approved: true,
+            view_only: false,
+        });
+        assert!(resp.ok);
+        assert!(resp.snapshot.unwrap().pending_approvals.is_empty());
+        let outcome = rt.block_on(rx_ctrl).unwrap();
+        assert!(matches!(
+            outcome,
+            HostCommandOutcome::ApprovalDecision {
+                approved: true,
+                reason: None,
+                ..
+            }
+        ));
+
+        // 2. Downgrade to view_only updates controller view_only flag.
+        let rx_vo = rt.block_on(async {
+            ctrl.start_approval(
+                "req-2".into(),
+                "@alice".into(),
+                "control".into(),
+                Some("192.0.2.43".into()),
+            )
+        });
+        let resp = ctrl.handle_request(ServiceRequest::RespondApproval {
+            request_id: "req-2".into(),
+            approved: true,
+            view_only: true,
+        });
+        assert!(resp.ok);
+        let snap_after = resp.snapshot.unwrap();
+        assert!(snap_after.view_only);
+        assert!(snap_after.pending_approvals.is_empty());
+        let outcome_vo = rt.block_on(rx_vo).unwrap();
+        match outcome_vo {
+            HostCommandOutcome::ApprovalDecision {
+                approved, reason, ..
+            } => {
+                assert!(approved);
+                assert_eq!(reason.as_deref(), Some(APPROVAL_VIEW_ONLY_REASON));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        // 3. Deny via ServiceRequest::RespondApproval.
+        let rx_deny = rt.block_on(async {
+            ctrl.start_approval(
+                "req-3".into(),
+                "Guest".into(),
+                "view_only".into(),
+                None,
+            )
+        });
+        let resp = ctrl.handle_request(ServiceRequest::RespondApproval {
+            request_id: "req-3".into(),
+            approved: false,
+            view_only: false,
+        });
+        assert!(resp.ok);
+        let outcome_deny = rt.block_on(rx_deny).unwrap();
+        assert!(matches!(
+            outcome_deny,
+            HostCommandOutcome::ApprovalDecision {
+                approved: false,
+                ..
+            }
+        ));
+
+        // 4. Timeout fails closed with exact reason.
+        let fast_ctrl = test_controller(std::time::Duration::from_millis(40));
+        let outcome_timeout = rt.block_on(async {
+            let rx = fast_ctrl.start_approval(
+                "req-timeout".into(),
+                "@bob".into(),
+                "control".into(),
+                Some("192.0.2.42".into()),
+            );
+            rx.await.unwrap()
+        });
+        match outcome_timeout {
+            HostCommandOutcome::ApprovalDecision {
+                request_id,
+                approved,
+                reason,
+            } => {
+                assert_eq!(request_id, "req-timeout");
+                assert!(!approved);
+                assert_eq!(reason.as_deref(), Some(APPROVAL_TIMEOUT_REASON));
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+        assert!(fast_ctrl.snapshot().pending_approvals.is_empty());
     }
 }

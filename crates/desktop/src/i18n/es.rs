@@ -225,4 +225,22 @@ pub(super) const STRINGS: Strings = Strings {
     shared_badge: "Compartido",
     shared_devices: "Compartidos conmigo",
     shared_by_prefix: "Compartido por",
+
+    // Interactive host approval prompt
+    approval_title: "Solicitud de conexión",
+    approval_subtitle: "Revisa quién solicita acceso antes de compartir tu pantalla.",
+    approval_requester_label: "Solicitante",
+    approval_guest_label: "Invitado",
+    approval_source_ip_label: "IP de origen",
+    approval_source_ip_unknown: "Desconocida",
+    approval_access_label: "Acceso solicitado",
+    approval_access_control: "Control total",
+    approval_access_view_only: "Solo visualización",
+    approval_allow_control: "Permitir control",
+    approval_allow_view_only: "Solo ver",
+    approval_deny: "Rechazar",
+    approval_timeout_hint: "Si rechazas o expira el temporizador, la conexión se denegará automáticamente.",
+    approval_approved_control: "Conexión aprobada con control total.",
+    approval_approved_view_only: "Conexión aprobada en modo solo visualización.",
+    approval_denied: "Solicitud de conexión rechazada.",
 };

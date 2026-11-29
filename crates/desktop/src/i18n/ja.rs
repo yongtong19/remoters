@@ -225,4 +225,22 @@ pub(super) const STRINGS: Strings = Strings {
     shared_badge: "共有",
     shared_devices: "共有されたデバイス",
     shared_by_prefix: "共有元",
+
+    // Interactive host approval prompt
+    approval_title: "接続リクエスト",
+    approval_subtitle: "画面へのアクセスを許可する前に接続元を確認してください。",
+    approval_requester_label: "リクエスト元",
+    approval_guest_label: "ゲスト",
+    approval_source_ip_label: "接続元 IP",
+    approval_source_ip_unknown: "不明",
+    approval_access_label: "要求された権限",
+    approval_access_control: "フル操作",
+    approval_access_view_only: "閲覧のみ",
+    approval_allow_control: "操作を許可",
+    approval_allow_view_only: "閲覧のみ許可",
+    approval_deny: "拒否",
+    approval_timeout_hint: "拒否するかタイムアウトすると、接続は自動的に拒否されます。",
+    approval_approved_control: "フル操作での接続を承認しました。",
+    approval_approved_view_only: "閲覧のみでの接続を承認しました。",
+    approval_denied: "接続リクエストを拒否しました。",
 };

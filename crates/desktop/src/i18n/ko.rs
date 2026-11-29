@@ -225,4 +225,22 @@ pub(super) const STRINGS: Strings = Strings {
     shared_badge: "공유됨",
     shared_devices: "공유된 기기",
     shared_by_prefix: "공유자",
+
+    // Interactive host approval prompt
+    approval_title: "연결 요청",
+    approval_subtitle: "화면 접근을 허용하기 전에 요청자 정보를 확인하세요.",
+    approval_requester_label: "요청자",
+    approval_guest_label: "게스트",
+    approval_source_ip_label: "원본 IP",
+    approval_source_ip_unknown: "알 수 없음",
+    approval_access_label: "요청된 권한",
+    approval_access_control: "전체 제어",
+    approval_access_view_only: "보기 전용",
+    approval_allow_control: "제어 허용",
+    approval_allow_view_only: "보기 전용 허용",
+    approval_deny: "거부",
+    approval_timeout_hint: "거부하거나 제한 시간이 만료되면 연결이 자동으로 차단됩니다.",
+    approval_approved_control: "전체 제어 연결을 승인했습니다.",
+    approval_approved_view_only: "보기 전용 연결을 승인했습니다.",
+    approval_denied: "연결 요청을 거부했습니다.",
 };

@@ -1,5 +1,6 @@
 use std::{
     cell::RefCell,
+    collections::HashSet,
     net::{Ipv4Addr, SocketAddrV4},
     sync::{Arc, mpsc::channel},
     thread,
@@ -720,7 +721,139 @@ impl Desktop {
                 ..Default::default()
             },
         };
+        *self
+            .local_control_sharing
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = snapshot.clone();
         self.account.sync_sharing(snapshot);
+    }
+
+    pub(crate) fn pending_approvals(&self) -> Vec<crate::host_service::PendingApprovalRequest> {
+        let now_ms = crate::host_service::unix_now_ms();
+        let mut list: Vec<crate::host_service::PendingApprovalRequest> =
+            if let Some(ipc) = self.service_ipc.as_ref() {
+                ipc.snapshot
+                    .pending_approvals
+                    .iter()
+                    .filter(|req| !req.is_expired_at(now_ms))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        for local in self.local_approvals.pending_requests() {
+            if !local.is_expired_at(now_ms)
+                && !list.iter().any(|existing| existing.request_id == local.request_id)
+            {
+                list.push(local);
+            }
+        }
+        list
+    }
+
+    pub(crate) fn has_pending_approvals(&self) -> bool {
+        !self.pending_approvals().is_empty()
+    }
+
+    pub(crate) fn active_pending_approval(&self) -> Option<crate::host_service::PendingApprovalRequest> {
+        self.pending_approvals().into_iter().next()
+    }
+
+    pub(crate) fn is_approval_responding(&self, request_id: &str) -> bool {
+        self.approval_responding_ids.contains(request_id)
+    }
+
+    pub(crate) fn respond_to_approval(
+        &mut self,
+        request_id: String,
+        approved: bool,
+        view_only: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.approval_responding_ids.contains(&request_id) {
+            return;
+        }
+        let s = i18n::tr();
+        let notice_msg = if !approved {
+            s.approval_denied.to_owned()
+        } else if view_only {
+            s.approval_approved_view_only.to_owned()
+        } else {
+            s.approval_approved_control.to_owned()
+        };
+
+        let is_ipc_request = self.service_ipc.as_ref().is_some_and(|ipc| {
+            ipc.snapshot
+                .pending_approvals
+                .iter()
+                .any(|req| req.request_id == request_id)
+        });
+
+        if is_ipc_request {
+            self.approval_responding_ids.insert(request_id.clone());
+            let req_id_for_ipc = request_id.clone();
+            self.spawn_service_ipc_command(cx, move |client| {
+                match client.respond_approval(req_id_for_ipc, approved, view_only) {
+                    Ok(snapshot) => (Some(snapshot), Some((notice_msg, false)), false),
+                    Err(err) => (None, Some((format!("{err:#}"), true)), true),
+                }
+            });
+            return;
+        }
+
+        match self
+            .local_approvals
+            .respond(&request_id, approved, view_only)
+        {
+            Ok((_req, resolution)) => {
+                if resolution.approved && resolution.view_only {
+                    self.view_only = true;
+                    if let Some(sharing) = self.sharing.as_ref() {
+                        sharing.host.set_view_only(true);
+                    }
+                    self.sync_account_sharing();
+                }
+                self.approval_seen_ids.remove(&request_id);
+                self.approval_responding_ids.remove(&request_id);
+                self.status = Some((notice_msg, false));
+            }
+            Err(err) => {
+                self.approval_seen_ids.remove(&request_id);
+                self.approval_responding_ids.remove(&request_id);
+                self.status = Some((err, true));
+            }
+        }
+        cx.notify();
+    }
+
+    fn sync_pending_approval_attention(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let current = self.pending_approvals();
+        let current_ids: HashSet<&str> = current.iter().map(|r| r.request_id.as_str()).collect();
+        self.approval_seen_ids
+            .retain(|id| current_ids.contains(id.as_str()));
+        self.approval_responding_ids
+            .retain(|id| current_ids.contains(id.as_str()));
+
+        let mut newly_arrived = false;
+        for req in &current {
+            if self.approval_seen_ids.insert(req.request_id.clone()) {
+                newly_arrived = true;
+            }
+        }
+        let next_countdown = current
+            .first()
+            .map(|req| req.remaining_secs_at(crate::host_service::unix_now_ms()));
+        let countdown_changed = next_countdown != self.approval_last_countdown_sec;
+        self.approval_last_countdown_sec = next_countdown;
+
+        if newly_arrived && !window.is_window_active() {
+            crate::tray::show_main_window(window, cx);
+        }
+        newly_arrived || countdown_changed
     }
 
     pub(crate) fn sync_tray(&mut self) {
@@ -1788,6 +1921,8 @@ impl Desktop {
                 crate::tray::TrayCommand::Quit => {
                     self.allow_quit
                         .store(true, std::sync::atomic::Ordering::Release);
+                    self.local_approvals
+                        .clear_all("Host desktop app is shutting down.");
                     self.release_active_input();
                     self.sharing = None;
                     self.sessions.clear();
@@ -2180,6 +2315,9 @@ impl Desktop {
                     self.status = Some((err, true));
                 }
             }
+            changed = true;
+        }
+        if self.sync_pending_approval_attention(window, cx) {
             changed = true;
         }
         self.sync_tray();

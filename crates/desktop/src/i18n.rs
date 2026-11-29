@@ -332,6 +332,24 @@ pub struct Strings {
     pub shared_badge: &'static str,
     pub shared_devices: &'static str,
     pub shared_by_prefix: &'static str,
+
+    // Interactive host approval prompt
+    pub approval_title: &'static str,
+    pub approval_subtitle: &'static str,
+    pub approval_requester_label: &'static str,
+    pub approval_guest_label: &'static str,
+    pub approval_source_ip_label: &'static str,
+    pub approval_source_ip_unknown: &'static str,
+    pub approval_access_label: &'static str,
+    pub approval_access_control: &'static str,
+    pub approval_access_view_only: &'static str,
+    pub approval_allow_control: &'static str,
+    pub approval_allow_view_only: &'static str,
+    pub approval_deny: &'static str,
+    pub approval_timeout_hint: &'static str,
+    pub approval_approved_control: &'static str,
+    pub approval_approved_view_only: &'static str,
+    pub approval_denied: &'static str,
 }
 
 pub fn locale() -> Locale {
@@ -388,6 +406,30 @@ pub fn frame_pacing_label(mode: FramePacingMode) -> &'static str {
     match mode {
         FramePacingMode::LowestLatency => s.low_latency,
         FramePacingMode::Balanced => s.balanced,
+    }
+}
+
+#[allow(dead_code)]
+pub fn fmt_approval_countdown(secs: u64) -> String {
+    match locale() {
+        Locale::En => format!("{secs}s"),
+        Locale::ZhCn => format!("{secs} 秒"),
+        Locale::Es => format!("{secs} s"),
+        Locale::Fr => format!("{secs} s"),
+        Locale::Ja => format!("{secs}秒"),
+        Locale::Ko => format!("{secs}초"),
+    }
+}
+
+#[allow(dead_code)]
+pub fn fmt_approval_more_pending(extra: usize) -> String {
+    match locale() {
+        Locale::En => format!("+{extra} more"),
+        Locale::ZhCn => format!("另有 {extra} 个待处理"),
+        Locale::Es => format!("+{extra} más"),
+        Locale::Fr => format!("+{extra} autre(s)"),
+        Locale::Ja => format!("他 {extra} 件"),
+        Locale::Ko => format!("+{extra}건 대기"),
     }
 }
 
@@ -948,6 +990,22 @@ mod tests {
             shared_badge,
             shared_devices,
             shared_by_prefix,
+            approval_title,
+            approval_subtitle,
+            approval_requester_label,
+            approval_guest_label,
+            approval_source_ip_label,
+            approval_source_ip_unknown,
+            approval_access_label,
+            approval_access_control,
+            approval_access_view_only,
+            approval_allow_control,
+            approval_allow_view_only,
+            approval_deny,
+            approval_timeout_hint,
+            approval_approved_control,
+            approval_approved_view_only,
+            approval_denied,
         } = *s;
 
         vec![
@@ -1156,6 +1214,22 @@ mod tests {
             shared_badge,
             shared_devices,
             shared_by_prefix,
+            approval_title,
+            approval_subtitle,
+            approval_requester_label,
+            approval_guest_label,
+            approval_source_ip_label,
+            approval_source_ip_unknown,
+            approval_access_label,
+            approval_access_control,
+            approval_access_view_only,
+            approval_allow_control,
+            approval_allow_view_only,
+            approval_deny,
+            approval_timeout_hint,
+            approval_approved_control,
+            approval_approved_view_only,
+            approval_denied,
         ]
     }
 
@@ -1334,6 +1408,10 @@ mod tests {
                 assert_ne!(table.service_install, en.service_install);
                 assert_ne!(table.service_managed_badge, en.service_managed_badge);
                 assert_ne!(table.rotate_pairing_code, en.rotate_pairing_code);
+                assert_ne!(table.approval_title, en.approval_title);
+                assert_ne!(table.approval_allow_control, en.approval_allow_control);
+                assert_ne!(table.approval_allow_view_only, en.approval_allow_view_only);
+                assert_ne!(table.approval_deny, en.approval_deny);
             }
         }
 

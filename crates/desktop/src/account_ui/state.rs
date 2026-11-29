@@ -67,9 +67,10 @@ impl AccountState {
         cli_server_override: Option<String>,
         suppress_idle_heartbeat: bool,
         wake: std::sync::Arc<tokio::sync::Notify>,
+        control_handler: Option<std::sync::Arc<dyn crate::account::HostControlHandler>>,
         cx: &mut Context<Desktop>,
     ) -> Self {
-        let runtime = AccountRuntime::start_with_snapshot(
+        let runtime = AccountRuntime::start_with_control(
             cli_server_override,
             LocalSharingSnapshot {
                 suppress_heartbeat: suppress_idle_heartbeat,
@@ -77,6 +78,7 @@ impl AccountState {
                 ..Default::default()
             },
             wake,
+            control_handler,
         );
         let initial_server = runtime.initial_server_url().to_owned();
         let initial_user = runtime.initial_user().cloned();
