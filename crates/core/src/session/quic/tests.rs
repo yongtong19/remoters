@@ -7,9 +7,11 @@ use anyhow::Result;
 use socket2::Socket;
 use tokio::time::timeout;
 
+#[cfg(unix)]
+use super::aux_types::create_safe_destination;
 use super::{
     aux_stream::{AUX_AUDIO, AUX_FILE_BATCH, AUX_MIC_AUDIO, AUX_MIC_STATE},
-    aux_types::{AudioSendQueue, FileBatchTracker, MicFrameQueue, create_safe_destination},
+    aux_types::{AudioSendQueue, FileBatchTracker, MicFrameQueue},
     protocol::{
         BITRATE_REQUEST, FecFeedbackReport, decode_bitrate_mbps, decode_fec_feedback,
         encode_bitrate_mbps, encode_fec_feedback, format_packet, parse_format,
