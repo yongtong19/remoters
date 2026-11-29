@@ -115,6 +115,8 @@ pub(super) const STRINGS: Strings = Strings {
     hide_control_bar: "コントロールバーを隠す",
     show_control_bar: "コントロールバーを表示",
     switch_session: "セッションを切り替え",
+    switch_display: "ディスプレイを切り替え",
+    display_virtual_badge: "仮想",
     take_control: "操作を開始",
     release_input: "入力を解放",
     stats: "ストリーム統計",

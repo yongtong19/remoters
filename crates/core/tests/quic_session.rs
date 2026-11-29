@@ -1028,6 +1028,106 @@ async fn quic_delivers_live_cursor_mode_and_custom_cursor_updates() -> Result<()
 }
 
 #[tokio::test]
+async fn quic_delivers_host_displays_and_gates_switch_display_on_view_only() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, FORMAT, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+        assert!(receiver.can_control());
+
+        let mut viewer_aux = receiver
+            .take_aux_receiver()
+            .expect("viewer should receive aux messages");
+        let displays = vec![
+            remoters_core::HostDisplayDescriptor {
+                id: "1".into(),
+                label: "Display 1".into(),
+                width: 3840,
+                height: 2160,
+                is_primary: true,
+                is_virtual: false,
+            },
+            remoters_core::HostDisplayDescriptor {
+                id: "2".into(),
+                label: "Display 2".into(),
+                width: 2560,
+                height: 1440,
+                is_primary: false,
+                is_virtual: false,
+            },
+        ];
+        sender
+            .aux_sender()
+            .send_host_displays(displays.clone(), "1".into())
+            .await?;
+        match viewer_aux.recv().await {
+            Some(remoters_core::session::SessionAuxiliary::Control(
+                remoters_core::Control::HostDisplays {
+                    displays: got_displays,
+                    active_id,
+                },
+            )) => {
+                assert_eq!(got_displays, displays);
+                assert_eq!(active_id, "1");
+            }
+            other => anyhow::bail!("Expected HostDisplays control message, got {other:?}"),
+        }
+
+        // Controllable viewer can send SwitchDisplay to the host.
+        receiver
+            .aux_sender()
+            .send_switch_display("2".into())
+            .await?;
+        assert!(matches!(
+            sender.next_input().await?,
+            Some(HostInput::Control(remoters_core::Control::SwitchDisplay {
+                display_id
+            })) if display_id == "2"
+        ));
+
+        // View-only viewer still receives HostDisplays, but SwitchDisplay is rejected cleanly.
+        let ro_host = SessionHost::bind("127.0.0.1:0".parse()?, FORMAT, true)?;
+        let ro_addr = ro_host.address()?;
+        let ro_ticket = Pairing::parse(&ro_host.pairing_code())?;
+        let (mut ro_sender, mut ro_receiver) =
+            tokio::try_join!(ro_host.accept(), ViewerSession::connect(ro_addr, ro_ticket))?;
+        let mut ro_aux = ro_receiver
+            .take_aux_receiver()
+            .expect("view-only viewer should receive aux messages");
+        ro_sender
+            .aux_sender()
+            .send_host_displays(displays.clone(), "1".into())
+            .await?;
+        assert!(matches!(
+            ro_aux.recv().await,
+            Some(remoters_core::session::SessionAuxiliary::Control(
+                remoters_core::Control::HostDisplays { .. }
+            ))
+        ));
+        assert!(
+            ro_receiver
+                .aux_sender()
+                .send_switch_display("2".into())
+                .await
+                .is_err()
+        );
+        assert!(
+            timeout(Duration::from_millis(80), ro_sender.next_input())
+                .await
+                .is_err()
+        );
+
+        ro_receiver.disconnect().await;
+        receiver.disconnect().await;
+        assert!(sender.next_input().await?.is_none());
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
 async fn quic_exposes_host_and_viewer_transport_telemetry_without_breaking_stats() -> Result<()> {
     timeout(Duration::from_secs(6), async {
         let host = SessionHost::bind("127.0.0.1:0".parse()?, FORMAT, false)?;

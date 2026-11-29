@@ -115,6 +115,8 @@ pub(super) const STRINGS: Strings = Strings {
     hide_control_bar: "제어 막대 숨기기",
     show_control_bar: "제어 막대 표시",
     switch_session: "세션 전환",
+    switch_display: "디스플레이 전환",
+    display_virtual_badge: "가상",
     take_control: "제어 시작",
     release_input: "입력 해제",
     stats: "스트림 통계",

@@ -115,6 +115,8 @@ pub(super) const STRINGS: Strings = Strings {
     hide_control_bar: "Hide control bar",
     show_control_bar: "Show control bar",
     switch_session: "Switch session",
+    switch_display: "Switch display",
+    display_virtual_badge: "Virtual",
     take_control: "Take control",
     release_input: "Release input",
     stats: "Stream statistics",

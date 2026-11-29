@@ -24,12 +24,15 @@ use super::{
     transport::{normal_close, normal_read_close},
 };
 
+use crate::protocol::{Control, HostDisplayDescriptor, MAX_CONTROL_JSON_BYTES};
+
 const AUX_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const AUX_CLIPBOARD: u8 = 1;
 const AUX_FILE: u8 = 2;
 const AUX_CURSOR: u8 = 3;
 pub(super) const AUX_AUDIO: u8 = 4;
 const AUX_CURSOR_MODE: u8 = 5;
+const AUX_CONTROL: u8 = 6;
 const AUX_FILE_CHUNK_SIZE: usize = 128 * 1024;
 
 #[derive(Clone)]
@@ -70,6 +73,39 @@ impl AuxSender {
         timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
         ensure!(ack[0] == 0, "Remote host cursor mode update was rejected.");
         Ok(())
+    }
+
+    pub async fn send_control(&self, control: &Control) -> Result<()> {
+        let payload = control.encode_json()?;
+        let (mut send, mut recv) = self.connection.open_bi().await?;
+        send.set_priority(4)?;
+        let mut header = [0u8; 5];
+        header[0] = AUX_CONTROL;
+        header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        send.write_all(&header).await?;
+        send.write_all(&payload).await?;
+        send.finish()?;
+        let mut ack = [0u8; 1];
+        timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
+        ensure!(ack[0] == 0, "Remote control message was rejected.");
+        Ok(())
+    }
+
+    pub async fn send_host_displays(
+        &self,
+        displays: Vec<HostDisplayDescriptor>,
+        active_id: String,
+    ) -> Result<()> {
+        self.send_control(&Control::HostDisplays {
+            displays,
+            active_id,
+        })
+        .await
+    }
+
+    pub async fn send_switch_display(&self, display_id: String) -> Result<()> {
+        self.send_control(&Control::SwitchDisplay { display_id })
+            .await
     }
 
     pub async fn send_clipboard(&self, data: &ClipboardData) -> Result<()> {
@@ -512,6 +548,28 @@ async fn handle_aux_stream(
                 recv.read_exact(&mut flag).await?;
                 ensure!(flag[0] <= 1, "Invalid host cursor mode flag: {}.", flag[0]);
                 tx.send(SessionAuxiliary::HostCursorEmbedded(flag[0] == 1))
+                    .await
+                    .context("Auxiliary receiver closed.")?;
+                Ok(())
+            }
+        }
+        AUX_CONTROL => {
+            let mut len_bytes = [0u8; 4];
+            recv.read_exact(&mut len_bytes).await?;
+            let len = u32::from_be_bytes(len_bytes) as usize;
+            ensure!(
+                (1..=MAX_CONTROL_JSON_BYTES).contains(&len),
+                "Control message length out of range."
+            );
+            let mut payload = vec![0u8; len];
+            recv.read_exact(&mut payload).await?;
+            let control = Control::decode_json(&payload)?;
+            if !allow_incoming && matches!(control, Control::SwitchDisplay { .. }) {
+                Err(anyhow::anyhow!(
+                    "Display switching is disabled for view-only sessions."
+                ))
+            } else {
+                tx.send(SessionAuxiliary::Control(control))
                     .await
                     .context("Auxiliary receiver closed.")?;
                 Ok(())

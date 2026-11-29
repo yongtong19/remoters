@@ -365,12 +365,15 @@ impl Drop for AudioQueueGuard {
     }
 }
 
+use crate::protocol::Control;
+
 #[derive(Debug)]
 pub enum SessionAuxiliary {
     Clipboard(ClipboardData),
     FileReceived(ReceivedFile),
     Cursor(CursorUpdate),
     HostCursorEmbedded(bool),
+    Control(Control),
 }
 
 pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {

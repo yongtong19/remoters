@@ -51,6 +51,7 @@ impl Desktop {
             panel_w,
             panel_h,
             viewer.sessions_expanded,
+            viewer.host_displays.len() >= 2 && viewer.displays_expanded,
             viewer.stats_section_open,
             viewer.quality_expanded,
         );
@@ -543,12 +544,14 @@ fn snap_control_dock(x: f32, y: f32, panel_w: f32, panel_h: f32) -> crate::Contr
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn layout_control_pill(
     dock: Option<crate::ControlDock>,
     drag_pos: Option<(f32, f32)>,
     panel_w: f32,
     panel_h: f32,
     sessions_open: bool,
+    displays_open: bool,
     stats_open: bool,
     quality_open: bool,
 ) -> ControlLayout {
@@ -571,6 +574,7 @@ fn layout_control_pill(
     };
     let estimated_menu_h = 260.0
         + if sessions_open { 140.0 } else { 0.0 }
+        + if displays_open { 96.0 } else { 0.0 }
         + if stats_open { 160.0 } else { 0.0 }
         + if quality_open { 340.0 } else { 0.0 };
     let open_above = pill_y + PILL_H + 6.0 + estimated_menu_h > panel_h - CONTROL_MARGIN
@@ -740,7 +744,7 @@ mod tests {
 
     #[test]
     fn control_pill_layout_defaults_clamps_and_flips_by_quadrant() {
-        let def = layout_control_pill(None, None, 1110.0, 665.0, false, true, false);
+        let def = layout_control_pill(None, None, 1110.0, 665.0, false, false, true, false);
         assert!((def.pill_x - (1110.0 - PILL_W - CONTROL_MARGIN)).abs() < 0.01);
         assert_eq!(def.pill_y, CONTROL_MARGIN);
         assert!(def.align_right);
@@ -750,8 +754,16 @@ mod tests {
             right: true,
             y: 120.0,
         };
-        let resized =
-            layout_control_pill(Some(right_dock), None, 1600.0, 900.0, false, false, false);
+        let resized = layout_control_pill(
+            Some(right_dock),
+            None,
+            1600.0,
+            900.0,
+            false,
+            false,
+            false,
+            false,
+        );
         assert!((resized.pill_x - (1600.0 - PILL_W - CONTROL_MARGIN)).abs() < 0.01);
         assert_eq!(resized.pill_y, 120.0);
         assert!(resized.align_right);
@@ -775,18 +787,35 @@ mod tests {
         assert_eq!(clamped.0, CONTROL_MARGIN);
         assert!((clamped.1 - (665.0 - PILL_H - CONTROL_MARGIN)).abs() < 0.01);
 
-        let left_bottom =
-            layout_control_pill(None, Some((24.0, 600.0)), 1110.0, 665.0, true, true, true);
+        let left_bottom = layout_control_pill(
+            None,
+            Some((24.0, 600.0)),
+            1110.0,
+            665.0,
+            true,
+            true,
+            true,
+            true,
+        );
         assert!(!left_bottom.align_right);
         assert!(left_bottom.open_above);
 
-        let expanded_sessions =
-            layout_control_pill(None, Some((24.0, 445.0)), 1110.0, 760.0, true, false, false);
+        let expanded_sessions = layout_control_pill(
+            None,
+            Some((24.0, 445.0)),
+            1110.0,
+            760.0,
+            true,
+            false,
+            false,
+            false,
+        );
         let collapsed_sessions = layout_control_pill(
             None,
             Some((24.0, 445.0)),
             1110.0,
             760.0,
+            false,
             false,
             false,
             false,

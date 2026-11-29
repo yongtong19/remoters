@@ -115,6 +115,8 @@ pub(super) const STRINGS: Strings = Strings {
     hide_control_bar: "Masquer la barre de contrôle",
     show_control_bar: "Afficher la barre de contrôle",
     switch_session: "Changer de session",
+    switch_display: "Changer d’écran",
+    display_virtual_badge: "Virtuel",
     take_control: "Prendre le contrôle",
     release_input: "Libérer la saisie",
     stats: "Statistiques du flux",

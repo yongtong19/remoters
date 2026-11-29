@@ -225,6 +225,14 @@ impl LiveViewerMetrics {
         window.published.hdr = format.hdr;
     }
 
+    pub fn set_dimensions(&self, width: u16, height: u16) {
+        let mut window = self.window.lock().unwrap();
+        if window.published.width != width || window.published.height != height {
+            window.published.width = width;
+            window.published.height = height;
+        }
+    }
+
     pub fn record_video_frame(&self, bytes: usize) {
         self.video_bytes.fetch_add(bytes as u64, Ordering::Relaxed);
     }

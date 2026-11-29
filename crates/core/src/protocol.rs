@@ -1,5 +1,7 @@
 use std::io;
 
+use serde::{Deserialize, Serialize};
+
 pub(crate) const READY: u8 = 2;
 pub(crate) const POINTER: u8 = 5;
 pub(crate) const KEY: u8 = 6;
@@ -7,6 +9,53 @@ pub(crate) const SCROLL: u8 = 7;
 pub(crate) const RELEASE: u8 = 8;
 pub(crate) const DISCONNECT: u8 = 10;
 pub(crate) const GAMEPAD: u8 = 11;
+
+pub const MAX_CONTROL_JSON_BYTES: usize = 64 * 1024;
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HostDisplayDescriptor {
+    pub id: String,
+    pub label: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+    pub is_virtual: bool,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Control {
+    HostDisplays {
+        #[serde(default)]
+        displays: Vec<HostDisplayDescriptor>,
+        #[serde(default)]
+        active_id: String,
+    },
+    SwitchDisplay {
+        #[serde(default)]
+        display_id: String,
+    },
+}
+
+impl Control {
+    pub fn encode_json(&self) -> io::Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(self)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if bytes.len() > MAX_CONTROL_JSON_BYTES {
+            return Err(invalid("Control message exceeds maximum size"));
+        }
+        Ok(bytes)
+    }
+
+    pub fn decode_json(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.is_empty() || bytes.len() > MAX_CONTROL_JSON_BYTES {
+            return Err(invalid("Control message payload length out of range"));
+        }
+        serde_json::from_slice(bytes)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct GamepadState {
@@ -289,5 +338,99 @@ mod tests {
         let mut longer = bytes.clone();
         longer.push(0);
         assert!(Input::parse(&longer).is_err());
+    }
+
+    #[test]
+    fn control_host_displays_and_switch_display_roundtrip() {
+        let displays = vec![
+            HostDisplayDescriptor {
+                id: "1".into(),
+                label: "Display 1".into(),
+                width: 3840,
+                height: 2160,
+                is_primary: true,
+                is_virtual: false,
+            },
+            HostDisplayDescriptor {
+                id: "2".into(),
+                label: "Display 2".into(),
+                width: 2560,
+                height: 1440,
+                is_primary: false,
+                is_virtual: false,
+            },
+            HostDisplayDescriptor {
+                id: "99".into(),
+                label: "Virtual display".into(),
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+                is_virtual: true,
+            },
+        ];
+        let msg = Control::HostDisplays {
+            displays: displays.clone(),
+            active_id: "1".into(),
+        };
+        let encoded = msg.encode_json().expect("encode HostDisplays");
+        let decoded = Control::decode_json(&encoded).expect("decode HostDisplays");
+        assert_eq!(decoded, msg);
+
+        let switch = Control::SwitchDisplay {
+            display_id: "2".into(),
+        };
+        let encoded_switch = switch.encode_json().expect("encode SwitchDisplay");
+        let decoded_switch = Control::decode_json(&encoded_switch).expect("decode SwitchDisplay");
+        assert_eq!(decoded_switch, switch);
+    }
+
+    #[test]
+    fn control_deserialization_is_backward_and_forward_compatible() {
+        // Missing optional/new fields default cleanly via #[serde(default)].
+        let sparse_host_displays = br#"{"type":"host_displays","displays":[{"id":"1","width":1920,"height":1080}]}"#;
+        let parsed = Control::decode_json(sparse_host_displays).expect("sparse HostDisplays");
+        assert_eq!(
+            parsed,
+            Control::HostDisplays {
+                displays: vec![HostDisplayDescriptor {
+                    id: "1".into(),
+                    label: String::new(),
+                    width: 1920,
+                    height: 1080,
+                    is_primary: false,
+                    is_virtual: false,
+                }],
+                active_id: String::new(),
+            }
+        );
+
+        // Unknown future fields in JSON are ignored cleanly.
+        let future_fields = br#"{"type":"host_displays","displays":[{"id":"1","label":"Studio","width":3840,"height":2160,"is_primary":true,"refresh_hz":120}],"active_id":"1","generation":42}"#;
+        let parsed_future = Control::decode_json(future_fields).expect("future fields");
+        assert_eq!(
+            parsed_future,
+            Control::HostDisplays {
+                displays: vec![HostDisplayDescriptor {
+                    id: "1".into(),
+                    label: "Studio".into(),
+                    width: 3840,
+                    height: 2160,
+                    is_primary: true,
+                    is_virtual: false,
+                }],
+                active_id: "1".into(),
+            }
+        );
+
+        // Sparse SwitchDisplay and invalid/empty payloads.
+        let sparse_switch = br#"{"type":"switch_display","extra":true}"#;
+        assert_eq!(
+            Control::decode_json(sparse_switch).expect("sparse SwitchDisplay"),
+            Control::SwitchDisplay {
+                display_id: String::new()
+            }
+        );
+        assert!(Control::decode_json(b"").is_err());
+        assert!(Control::decode_json(&vec![b' '; MAX_CONTROL_JSON_BYTES + 1]).is_err());
     }
 }

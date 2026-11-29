@@ -155,6 +155,9 @@ impl Desktop {
             audio_muted,
             quality_expanded: false,
             sessions_expanded: false,
+            displays_expanded: true,
+            host_displays: Vec::new(),
+            active_display_id: None,
             resolution: reconnect.resolution,
             fps_cap: reconnect.fps_cap,
             active_bitrate_mbps: bitrate_mbps,
@@ -277,6 +280,37 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) {
         self.reconnect_active_session_with_preferences(None, Some(fps_cap), window, cx);
+    }
+
+    pub(crate) fn switch_active_display(
+        &mut self,
+        display_id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut refocus = false;
+        let mut switched = false;
+        if let Some(viewer) = self.active_viewer_mut() {
+            if let Some(target_id) = super::state::select_display_request(
+                &viewer.host_displays,
+                viewer.active_display_id.as_deref(),
+                viewer.can_control,
+                &display_id,
+            ) {
+                viewer.connection.switch_display(target_id.clone());
+                viewer.active_display_id = Some(target_id);
+                viewer.pill_active_at = Instant::now();
+                viewer.pill_dimmed = false;
+                switched = true;
+            }
+            refocus = viewer.controlling;
+        }
+        if refocus {
+            window.focus(&self.remote_focus);
+        }
+        if switched {
+            cx.notify();
+        }
     }
 
     fn reconnect_active_session_with_preferences(
@@ -1987,6 +2021,20 @@ impl Desktop {
                     viewer::Event::Clipboard(data) => {
                         if is_active {
                             viewer_clipboard = Some(data);
+                            changed = true;
+                        }
+                    }
+                    viewer::Event::HostDisplays {
+                        displays,
+                        active_id,
+                    } => {
+                        if super::state::apply_host_displays(
+                            &mut tab.viewer.host_displays,
+                            &mut tab.viewer.active_display_id,
+                            displays,
+                            active_id,
+                        ) && is_active
+                        {
                             changed = true;
                         }
                     }

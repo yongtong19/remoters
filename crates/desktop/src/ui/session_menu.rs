@@ -8,7 +8,9 @@ use crate::{Desktop, SessionTabStatus, Viewer, i18n, metrics::format_latency};
 use super::{
     session::ControlLayout,
     session_overlays::{quality_inset, stats_inset},
-    theme::{CONTROL_MARGIN, PILL_DOCKED_W, PILL_H, PILL_W, SessionHudPalette},
+    theme::{
+        CONTROL_MARGIN, PILL_DOCKED_W, PILL_H, PILL_W, SessionHudPalette, brand_dual_screen_icon,
+    },
     widgets::quality_summary_label,
 };
 
@@ -235,6 +237,13 @@ impl Desktop {
             "Ctrl+Alt+H"
         };
         let show_session_switcher = self.sessions.len() > 1 || fullscreen;
+        let show_display_switcher = viewer.host_displays.len() >= 2;
+        let active_display_label = crate::app::active_host_display(
+            &viewer.host_displays,
+            viewer.active_display_id.as_deref(),
+        )
+        .map(|d| d.label.clone())
+        .unwrap_or_default();
         let summary_latency = if viewer.telemetry.e2e_ms > 0.0 {
             viewer.telemetry.e2e_ms
         } else {
@@ -260,7 +269,7 @@ impl Desktop {
         let menu = div()
             .id("session-control-menu")
             .occlude()
-            .w(px(264.))
+            .w(px(276.))
             .max_h(px(max_menu_h))
             .overflow_y_scroll()
             .when(layout.align_right, |el| el.mr(px(CONTROL_MARGIN)))
@@ -471,6 +480,156 @@ impl Desktop {
                         .flex()
                         .flex_col()
                         .gap(px(1.))
+                        .children(rows),
+                )
+            })
+            .when(show_display_switcher, |menu| {
+                menu.child(
+                    menu_row_with_icon(
+                        "session-display-toggle",
+                        brand_dual_screen_icon()
+                            .size(px(13.))
+                            .text_color(rgb(hud.ink)),
+                        t.switch_display,
+                        false,
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .text_size(px(11.))
+                            .text_color(rgba(hud.subtle))
+                            .child(
+                                div()
+                                    .max_w(px(110.))
+                                    .truncate()
+                                    .child(active_display_label),
+                            )
+                            .child(
+                                Icon::new(if viewer.displays_expanded {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(px(11.))
+                                .text_color(rgba(hud.subtle)),
+                            ),
+                        hud,
+                    )
+                    .on_click(cx.listener(|desktop, _, _, cx| {
+                        if let Some(viewer) = desktop.active_viewer_mut() {
+                            viewer.displays_expanded = !viewer.displays_expanded;
+                        }
+                        cx.notify();
+                    })),
+                )
+            })
+            .when(show_display_switcher && viewer.displays_expanded, |menu| {
+                let active_id = viewer.active_display_id.as_deref();
+                let can_control = viewer.can_control;
+                let rows: Vec<_> = viewer
+                    .host_displays
+                    .iter()
+                    .enumerate()
+                    .map(|(index, display)| {
+                        let is_active = active_id == Some(display.id.as_str());
+                        let target_id = display.id.clone();
+                        let res_text = format!("{}×{}", display.width, display.height);
+                        div()
+                            .id(("switch-display-item", index))
+                            .h(px(28.))
+                            .px(px(8.))
+                            .rounded(px(5.))
+                            .when(is_active, |row| row.bg(rgba(hud.badge_bg)))
+                            .when(can_control, |row| {
+                                row.cursor_pointer()
+                                    .hover(move |style| style.bg(rgba(hud.row_hover)))
+                                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                                        desktop.switch_active_display(
+                                            target_id.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                            })
+                            .when(!can_control, |row| row.opacity(0.75))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .mx(px(2.))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(if is_active {
+                                                rgb(hud.online).into()
+                                            } else {
+                                                rgba(hud.subtle)
+                                            })
+                                            .when(!is_active, |dot| dot.opacity(0.45)),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(12.))
+                                            .font_weight(if is_active {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(rgb(hud.ink))
+                                            .truncate()
+                                            .child(display.label.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            .text_size(px(11.))
+                                            .font_family("monospace")
+                                            .text_color(rgba(hud.subtle))
+                                            .child(format!("· {res_text}")),
+                                    )
+                                    .when(display.is_virtual, |row| {
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                .px(px(4.))
+                                                .py(px(1.))
+                                                .rounded(px(3.))
+                                                .bg(rgba(hud.badge_bg))
+                                                .text_size(px(10.))
+                                                .text_color(rgba(hud.muted))
+                                                .child(t.display_virtual_badge),
+                                        )
+                                    }),
+                            )
+                            .when(is_active, |row| {
+                                row.child(
+                                    Icon::new(IconName::Check)
+                                        .size(px(12.))
+                                        .text_color(rgb(hud.ink)),
+                                )
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+                menu.child(
+                    div()
+                        .pl(px(10.))
+                        .pr(px(2.))
+                        .pt(px(2.))
+                        .pb(px(4.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
                         .children(rows),
                 )
             })
@@ -821,6 +980,25 @@ fn menu_row(
     hud: SessionHudPalette,
 ) -> gpui::Stateful<Div> {
     let tint = if destructive { hud.danger } else { hud.ink };
+    menu_row_with_icon(
+        id,
+        Icon::new(icon).size(px(13.)).text_color(rgb(tint)),
+        label,
+        destructive,
+        trailing,
+        hud,
+    )
+}
+
+fn menu_row_with_icon(
+    id: &'static str,
+    icon: impl IntoElement,
+    label: &str,
+    destructive: bool,
+    trailing: impl IntoElement,
+    hud: SessionHudPalette,
+) -> gpui::Stateful<Div> {
+    let tint = if destructive { hud.danger } else { hud.ink };
     let hover_bg = if destructive {
         hud.danger_hover
     } else {
@@ -842,7 +1020,7 @@ fn menu_row(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(Icon::new(icon).size(px(13.)).text_color(rgb(tint)))
+                .child(icon)
                 .child(
                     div()
                         .text_size(px(12.))

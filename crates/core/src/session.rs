@@ -6,6 +6,7 @@ mod quic;
 pub(crate) mod udp_video;
 pub mod webrtc;
 
+pub use crate::protocol::{Control, HostDisplayDescriptor};
 pub use delay_cc::DelayFeedback;
 pub use quic::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioFrame, AuxSender, CODEC_BIT_AV1, CODEC_BIT_H264,

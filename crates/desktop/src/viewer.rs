@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use remoters_core::{
-    GamepadState, Input, Point,
+    Control, GamepadState, HostDisplayDescriptor, Input, Point,
     account::{AccountClient, RelayTicketRequest, RelayTicketResponse},
     network::{Pairing, nat_relay::IrohConnectConfig},
     session::{
@@ -85,6 +85,10 @@ pub enum Event {
     Ready(bool),
     Cursor(CursorUpdate),
     Clipboard(ClipboardData),
+    HostDisplays {
+        displays: Vec<HostDisplayDescriptor>,
+        active_id: String,
+    },
     Transfer {
         message: String,
         error: bool,
@@ -98,6 +102,7 @@ enum Command {
     Input(Input),
     SetBitrate(Option<u16>),
     SetHostCursorEmbedded(bool),
+    SwitchDisplay(String),
     Clipboard(ClipboardData),
     SendFiles(Vec<(String, PathBuf)>),
 }
@@ -1192,6 +1197,10 @@ impl Connection {
     pub fn set_host_cursor_embedded(&self, embedded: bool) {
         let _ = self.sink.send(Command::SetHostCursorEmbedded(embedded));
     }
+
+    pub fn switch_display(&self, display_id: String) {
+        let _ = self.sink.send(Command::SwitchDisplay(display_id));
+    }
 }
 
 struct ViewerDebugClearGuard;
@@ -1271,6 +1280,12 @@ async fn run(
                                        encoded_bytes: usize,
                                        elapsed: Duration| {
                     decode_telemetry.record_decode(elapsed);
+                    if let (Ok(w), Ok(h)) = (
+                        u16::try_from(decoded.width),
+                        u16::try_from(decoded.height),
+                    ) {
+                        decode_telemetry.set_dimensions(w, h);
+                    }
                     let now = Instant::now();
                     let presented = PresentedFrame {
                         frame: decoded,
@@ -1479,6 +1494,12 @@ async fn run(
                             let _ = aux.send_cursor_mode(embedded).await;
                         });
                     }
+                    Some(Command::SwitchDisplay(display_id)) => {
+                        let aux = aux_tx.clone();
+                        tokio::spawn(async move {
+                            let _ = aux.send_switch_display(display_id).await;
+                        });
+                    }
                     Some(Command::Clipboard(data)) => {
                         let aux = aux_tx.clone();
                         tokio::spawn(async move {
@@ -1562,6 +1583,17 @@ async fn run(
                             wake.notify_one();
                         }
                     }
+                    Some(SessionAuxiliary::Control(Control::HostDisplays {
+                        displays,
+                        active_id,
+                    })) => {
+                        let _ = events.send(Event::HostDisplays {
+                            displays,
+                            active_id,
+                        });
+                        wake.notify_one();
+                    }
+                    Some(SessionAuxiliary::Control(Control::SwitchDisplay { .. })) => {}
                     Some(SessionAuxiliary::FileReceived(_) | SessionAuxiliary::HostCursorEmbedded(_)) => {}
                     None => aux_open = false,
                 }

@@ -115,6 +115,8 @@ pub(super) const STRINGS: Strings = Strings {
     hide_control_bar: "隐藏控制中心",
     show_control_bar: "显示控制中心",
     switch_session: "切换会话",
+    switch_display: "切换显示器",
+    display_virtual_badge: "虚拟",
     take_control: "接管控制",
     release_input: "释放输入",
     stats: "串流统计",

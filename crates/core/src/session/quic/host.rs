@@ -674,6 +674,7 @@ pub enum HostInput {
     Clipboard(ClipboardData),
     FileReceived(ReceivedFile),
     HostCursorEmbedded(bool),
+    Control(crate::Control),
 }
 
 enum ControlInput {
@@ -968,6 +969,10 @@ impl HostVideoSender {
         self.telemetry
             .target_bitrate_bps
             .store(clamped, Ordering::Relaxed);
+    }
+
+    pub fn set_format(&mut self, format: Format) {
+        self.format = format;
     }
 
     #[cfg(windows)]
@@ -1266,6 +1271,9 @@ impl HostInputReceiver {
                             }
                             SessionAuxiliary::HostCursorEmbedded(embedded) => {
                                 return Ok(Some(HostInput::HostCursorEmbedded(embedded)));
+                            }
+                            SessionAuxiliary::Control(control) => {
+                                return Ok(Some(HostInput::Control(control)));
                             }
                             SessionAuxiliary::Cursor(_) => continue,
                         }

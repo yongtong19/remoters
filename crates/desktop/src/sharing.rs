@@ -11,7 +11,7 @@ use std::{
 
 use anyhow::{Context, Result};
 use remoters_core::{
-    Input,
+    Control, HostDisplayDescriptor, Input,
     network::nat_relay::IrohHostConfig,
     session::{
         AudioFrame, AuxSender, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, ClipboardData,
@@ -656,6 +656,28 @@ impl Host {
                                                         );
                                                     }
                                                 }
+                                                HostInput::Control(Control::SwitchDisplay {
+                                                    display_id,
+                                                }) => {
+                                                    if allows_display_switch(
+                                                        worker_view_only.load(Ordering::Acquire),
+                                                        mode,
+                                                        broadcast.controller_id,
+                                                        peer_id,
+                                                        peer_can_control,
+                                                    ) {
+                                                        let privacy_enabled = worker_privacy_screen
+                                                            .load(Ordering::Acquire);
+                                                        broadcast.switch_display(
+                                                            &display_id,
+                                                            privacy_enabled,
+                                                            &event,
+                                                        );
+                                                    }
+                                                }
+                                                HostInput::Control(Control::HostDisplays {
+                                                    ..
+                                                }) => {}
                                             }
                                         }
                                         PeerEvent::Recovery(peer_id, req) => {
@@ -1013,6 +1035,12 @@ impl PeerAux {
                     aux.send_clipboard_text(text.clone());
                 }
             }
+        }
+    }
+
+    async fn send_control(&self, control: &Control) {
+        if let Self::Quic(aux) = self {
+            let _ = aux.send_control(control).await;
         }
     }
 }
@@ -1378,6 +1406,12 @@ struct BroadcastMedia {
 
 struct ActiveBroadcast {
     format: Format,
+    view_only: bool,
+    stream_pref: StreamPreference,
+    active_display_id: String,
+    virtual_display_id: Option<u32>,
+    sequence_offset: u64,
+    last_sequence: Option<u64>,
     media: Option<BroadcastMedia>,
     virtual_display: Option<display::VirtualDisplay>,
     privacy_target: PrivacyTarget,
@@ -1393,6 +1427,7 @@ struct ActiveBroadcast {
     abr: AbrController,
     abr_tick: Interval,
     pacer_bitrate_tx: watch::Sender<u64>,
+    format_tx: watch::Sender<Format>,
     keyframes: KeyframeCoalescer,
     latest_max_rtt: Duration,
     stats: HostStats,
@@ -1698,8 +1733,10 @@ impl ActiveBroadcast {
                 }
                 let (mut video, mut inputs) = session.split();
                 let mut bitrate_rx = self.pacer_bitrate_tx.subscribe();
+                let mut format_rx = self.format_tx.subscribe();
                 let initial_pacer_bps = *bitrate_rx.borrow_and_update();
                 video.set_target_bitrate_bps(initial_pacer_bps);
+                let _ = *format_rx.borrow_and_update();
                 let initial_snapshot = sample_quic_transport(&video);
                 let transport_abr =
                     PeerTransportAbrState::from_initial(initial_snapshot, Instant::now());
@@ -1716,6 +1753,7 @@ impl ActiveBroadcast {
                         tick
                     });
                     let mut bitrate_watch_open = true;
+                    let mut format_watch_open = true;
                     loop {
                         tokio::select! {
                             biased;
@@ -1727,6 +1765,17 @@ impl ActiveBroadcast {
                                     }
                                     Err(_) => {
                                         bitrate_watch_open = false;
+                                    }
+                                }
+                            }
+                            changed = format_rx.changed(), if format_watch_open => {
+                                match changed {
+                                    Ok(()) => {
+                                        let next_format = *format_rx.borrow_and_update();
+                                        video.set_format(next_format);
+                                    }
+                                    Err(_) => {
+                                        format_watch_open = false;
                                     }
                                 }
                             }
@@ -1845,12 +1894,248 @@ impl ActiveBroadcast {
             },
         );
         self.sync_aux_peers();
+        self.send_host_displays_to_peer(peer_id);
         crate::debug::record_event(
             "peer_join",
             format!("peer_id={peer_id} addr={addr} can_control={can_control}"),
         );
         // New viewer join always requires a full random-access IDR immediately.
         self.trigger_immediate_idr(Instant::now(), "peer_join");
+    }
+
+    fn enumerate_host_displays(&self) -> (Vec<HostDisplayDescriptor>, String) {
+        let displays = display::list_displays(self.virtual_display_id);
+        let active_id = resolve_active_display_id(&displays, &self.active_display_id);
+        (displays, active_id)
+    }
+
+    fn send_host_displays_to_peer(&self, peer_id: u64) {
+        let Some(peer) = self.peers.get(&peer_id) else {
+            return;
+        };
+        let (displays, active_id) = self.enumerate_host_displays();
+        if displays.is_empty() {
+            return;
+        }
+        let aux = peer.aux.clone();
+        let control = Control::HostDisplays {
+            displays,
+            active_id,
+        };
+        tokio::spawn(async move {
+            aux.send_control(&control).await;
+        });
+    }
+
+    fn broadcast_host_displays(&self) {
+        let (displays, active_id) = self.enumerate_host_displays();
+        if displays.is_empty() {
+            return;
+        }
+        let control = Control::HostDisplays {
+            displays,
+            active_id,
+        };
+        for peer_id in &self.peer_order {
+            if let Some(peer) = self.peers.get(peer_id) {
+                let aux = peer.aux.clone();
+                let payload = control.clone();
+                tokio::spawn(async move {
+                    aux.send_control(&payload).await;
+                });
+            }
+        }
+    }
+
+    fn switch_display(
+        &mut self,
+        requested_id: &str,
+        privacy_enabled: bool,
+        event: &impl Fn(HostEvent),
+    ) {
+        let displays = display::list_displays(self.virtual_display_id);
+        match plan_display_switch(&displays, &self.active_display_id, requested_id) {
+            DisplaySwitchPlan::AlreadyActive => {
+                self.broadcast_host_displays();
+                return;
+            }
+            DisplaySwitchPlan::NotFound => {
+                eprintln!(
+                    "Ignoring display switch request to unknown display '{requested_id}'."
+                );
+                self.broadcast_host_displays();
+                return;
+            }
+            DisplaySwitchPlan::SwitchTo {
+                target_id,
+                is_virtual,
+            } => {
+                let Some(monitor_id) = display::parse_display_id(&target_id) else {
+                    eprintln!("Ignoring non-numeric display switch id '{target_id}'.");
+                    self.broadcast_host_displays();
+                    return;
+                };
+                let monitor = match display::monitor_by_id(monitor_id) {
+                    Ok(monitor) => monitor,
+                    Err(error) => {
+                        eprintln!("Could not open target display {monitor_id}: {error:#}");
+                        self.broadcast_host_displays();
+                        return;
+                    }
+                };
+                let next_format = match codec::desktop_format_with_hdr(
+                    &monitor,
+                    false,
+                    self.format.codec,
+                    self.stream_pref.max_fps,
+                    self.format.hdr,
+                ) {
+                    Ok(fmt) => fmt,
+                    Err(error) => {
+                        eprintln!("Could not compute format for display {monitor_id}: {error:#}");
+                        self.broadcast_host_displays();
+                        return;
+                    }
+                };
+
+                let embedded_cursor = self
+                    .media
+                    .as_ref()
+                    .is_some_and(|m| m.encoder.cursor_control().is_embedded());
+                let start_bitrate_mbps = self.abr.manual_override_mbps().or_else(|| {
+                    let initial_bps = codec::abr_initial_bitrate(next_format, None);
+                    (initial_bps < codec::target_bitrate(next_format))
+                        .then(|| ((initial_bps + 500_000) / 1_000_000) as u16)
+                });
+
+                #[cfg(target_os = "macos")]
+                let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(8);
+
+                let new_encoder = {
+                    #[cfg(target_os = "macos")]
+                    {
+                        Encoder::start_with_stream(
+                            next_format,
+                            &monitor,
+                            Some(audio_tx),
+                            start_bitrate_mbps,
+                        )
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        Encoder::start_with_bitrate(next_format, &monitor, start_bitrate_mbps)
+                    }
+                };
+                let new_encoder = match new_encoder {
+                    Ok(encoder) => encoder,
+                    Err(error) => {
+                        eprintln!(
+                            "Could not restart encoder on display {monitor_id}: {error:#}"
+                        );
+                        self.broadcast_host_displays();
+                        return;
+                    }
+                };
+                new_encoder.cursor_control().set_embedded(embedded_cursor);
+
+                let new_desktop = match NativeDesktop::new(self.view_only, monitor) {
+                    Ok(desktop) => desktop,
+                    Err(error) => {
+                        eprintln!(
+                            "Could not switch input target to display {monitor_id}: {error:#}"
+                        );
+                        drop(new_encoder);
+                        self.broadcast_host_displays();
+                        return;
+                    }
+                };
+
+                let _ = self.apply_remote_input(Input::Release);
+                let old_media = self
+                    .media
+                    .take()
+                    .expect("broadcast media is present while active");
+                let BroadcastMedia {
+                    encoder: old_encoder,
+                    desktop: old_desktop,
+                    virtual_gamepads,
+                    cursor_watcher,
+                    _audio_capture: old_audio_capture,
+                } = old_media;
+                drop(old_encoder);
+                drop(old_desktop);
+
+                #[cfg(target_os = "macos")]
+                let audio_capture = {
+                    drop(old_audio_capture);
+                    let audio_peers = self.aux_peers.clone();
+                    let audio_sink: AudioSink = Arc::new(move |frame| {
+                        let senders = audio_peers
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone();
+                        for aux in senders {
+                            aux.send_audio(frame.clone());
+                        }
+                    });
+                    HostAudioCapture::start_macos(audio_sink, audio_rx)
+                };
+                #[cfg(not(target_os = "macos"))]
+                let audio_capture = old_audio_capture;
+
+                self.media = Some(BroadcastMedia {
+                    encoder: new_encoder,
+                    desktop: new_desktop,
+                    virtual_gamepads,
+                    cursor_watcher,
+                    _audio_capture: audio_capture,
+                });
+
+                if let Some(last) = self.last_sequence {
+                    self.sequence_offset = last.saturating_add(1);
+                }
+                self.format = next_format;
+                let _ = self.format_tx.send(next_format);
+                self.active_display_id = target_id.clone();
+
+                let manual_mbps = self.abr.manual_override_mbps();
+                self.abr = AbrController::new(next_format, manual_mbps, Instant::now());
+                self.apply_target_bitrate(self.abr.applied_bps());
+                crate::debug::set_host_broadcast_started(
+                    next_format,
+                    self.abr.applied_bps(),
+                    self.abr.ceiling_bps(),
+                    self.abr.floor_bps(),
+                    manual_mbps,
+                );
+
+                let next_privacy_target = PrivacyTarget {
+                    is_virtual_display: is_virtual,
+                    captured_display_id: Some(monitor_id),
+                };
+                if self.privacy_target != next_privacy_target {
+                    self.privacy_target = next_privacy_target;
+                    if self.privacy_screen.take().is_some() && privacy_enabled {
+                        self.privacy_screen =
+                            Some(PrivacyScreenGuard::activate(self.privacy_target));
+                    }
+                }
+
+                for peer in self.peers.values_mut() {
+                    peer.awaiting_keyframe = true;
+                }
+                self.trigger_immediate_idr(Instant::now(), "display_switch");
+                crate::debug::record_event(
+                    "display_switch",
+                    format!(
+                        "display_id={target_id} width={} height={} fps={}",
+                        next_format.width, next_format.height, next_format.frames_per_second
+                    ),
+                );
+                self.broadcast_host_displays();
+                self.emit_peers(event);
+            }
+        }
     }
 
     fn remove_peer(&mut self, peer_id: u64) -> Option<(usize, bool)> {
@@ -1906,9 +2191,14 @@ impl ActiveBroadcast {
         });
     }
 
-    fn fanout_video(&mut self, unit: AccessUnit) {
+    fn fanout_video(&mut self, mut unit: AccessUnit) {
         let now = Instant::now();
         self.flush_coalesced_keyframe(now);
+
+        if self.sequence_offset > 0 {
+            unit.sequence = unit.sequence.saturating_add(self.sequence_offset);
+        }
+        self.last_sequence = Some(unit.sequence);
 
         let bytes = unit.bytes().len();
         let is_keyframe = unit.is_random_access();
@@ -2027,6 +2317,7 @@ async fn teardown_broadcast(
 
 struct PreparedBroadcastMedia {
     format: Format,
+    stream_pref: StreamPreference,
     initial_bitrate_mbps: Option<u16>,
     capture_source: CaptureSource,
     virtual_display: Option<display::VirtualDisplay>,
@@ -2312,6 +2603,7 @@ async fn prepare_broadcast_media(
 
     Ok(PreparedBroadcastMedia {
         format,
+        stream_pref: pref,
         initial_bitrate_mbps: pref.target_bitrate_mbps,
         capture_source,
         virtual_display,
@@ -2334,6 +2626,7 @@ fn finalize_broadcast(
 ) -> Result<ActiveBroadcast> {
     let PreparedBroadcastMedia {
         format,
+        stream_pref,
         initial_bitrate_mbps,
         capture_source,
         virtual_display,
@@ -2347,6 +2640,10 @@ fn finalize_broadcast(
         #[cfg(target_os = "linux")]
         CaptureSource::Wayland(_) => None,
     };
+    let virtual_display_id = virtual_display.as_ref().and(captured_display_id);
+    let active_display_id = captured_display_id
+        .map(display::format_display_id)
+        .unwrap_or_else(|| "wayland-primary".to_owned());
     let privacy_target = PrivacyTarget {
         is_virtual_display: virtual_display.is_some(),
         captured_display_id,
@@ -2392,6 +2689,7 @@ fn finalize_broadcast(
     let abr = AbrController::new(format, initial_bitrate_mbps, Instant::now());
     encoder.bitrate_control().set_bps(Some(abr.applied_bps()));
     let (pacer_bitrate_tx, _) = watch::channel(u64::from(abr.applied_bps()));
+    let (format_tx, _) = watch::channel(format);
     crate::debug::set_host_broadcast_started(
         format,
         abr.applied_bps(),
@@ -2401,6 +2699,12 @@ fn finalize_broadcast(
     );
     let mut broadcast = ActiveBroadcast {
         format,
+        view_only,
+        stream_pref,
+        active_display_id,
+        virtual_display_id,
+        sequence_offset: 0,
+        last_sequence: None,
         media: Some(BroadcastMedia {
             encoder,
             desktop,
@@ -2422,6 +2726,7 @@ fn finalize_broadcast(
         abr,
         abr_tick,
         pacer_bitrate_tx,
+        format_tx,
         keyframes: KeyframeCoalescer::default(),
         latest_max_rtt: Duration::ZERO,
         stats: HostStats::new(),
@@ -2676,6 +2981,59 @@ pub(crate) fn allows_peer_input(
     match mode {
         HostControlMode::Collaborative => true,
         HostControlMode::SingleController => controller_id == Some(peer_id),
+    }
+}
+
+pub(crate) fn allows_display_switch(
+    host_view_only: bool,
+    mode: HostControlMode,
+    controller_id: Option<u64>,
+    peer_id: u64,
+    peer_can_control: bool,
+) -> bool {
+    allows_peer_input(host_view_only, mode, controller_id, peer_id, peer_can_control)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum DisplaySwitchPlan {
+    AlreadyActive,
+    NotFound,
+    SwitchTo { target_id: String, is_virtual: bool },
+}
+
+pub(crate) fn resolve_active_display_id(
+    displays: &[HostDisplayDescriptor],
+    current_id: &str,
+) -> String {
+    if displays.iter().any(|d| d.id == current_id) {
+        return current_id.to_owned();
+    }
+    displays
+        .iter()
+        .find(|d| d.is_primary)
+        .or_else(|| displays.first())
+        .map(|d| d.id.clone())
+        .unwrap_or_else(|| current_id.to_owned())
+}
+
+pub(crate) fn plan_display_switch(
+    displays: &[HostDisplayDescriptor],
+    current_id: &str,
+    requested_id: &str,
+) -> DisplaySwitchPlan {
+    let requested = requested_id.trim();
+    if requested.is_empty() {
+        return DisplaySwitchPlan::NotFound;
+    }
+    let Some(target) = displays.iter().find(|d| d.id == requested) else {
+        return DisplaySwitchPlan::NotFound;
+    };
+    if target.id == current_id {
+        return DisplaySwitchPlan::AlreadyActive;
+    }
+    DisplaySwitchPlan::SwitchTo {
+        target_id: target.id.clone(),
+        is_virtual: target.is_virtual,
     }
 }
 
@@ -3423,5 +3781,127 @@ mod tests {
         tracker.observe(snap4, threshold, t4, &mut signal);
         assert_eq!(signal.fec_erased_delta, 2);
         assert_eq!(abr.update(signal, t4), Some(57_800_000));
+    }
+
+    #[test]
+    fn switch_display_permission_gating_and_planning_respect_modes_and_targets() {
+        use remoters_core::HostDisplayDescriptor;
+
+        use super::{
+            DisplaySwitchPlan, HostControlMode, allows_display_switch, plan_display_switch,
+            resolve_active_display_id,
+        };
+
+        // Host view-only blocks every peer regardless of mode.
+        assert!(!allows_display_switch(
+            true,
+            HostControlMode::Collaborative,
+            Some(1),
+            1,
+            true
+        ));
+        assert!(!allows_display_switch(
+            true,
+            HostControlMode::SingleController,
+            Some(1),
+            1,
+            true
+        ));
+
+        // Collaborative mode allows any controllable peer, rejects view-only peers.
+        assert!(allows_display_switch(
+            false,
+            HostControlMode::Collaborative,
+            Some(1),
+            2,
+            true
+        ));
+        assert!(!allows_display_switch(
+            false,
+            HostControlMode::Collaborative,
+            Some(1),
+            2,
+            false
+        ));
+
+        // SingleController mode allows only the active controller.
+        assert!(allows_display_switch(
+            false,
+            HostControlMode::SingleController,
+            Some(1),
+            1,
+            true
+        ));
+        assert!(!allows_display_switch(
+            false,
+            HostControlMode::SingleController,
+            Some(1),
+            2,
+            true
+        ));
+        assert!(!allows_display_switch(
+            false,
+            HostControlMode::SingleController,
+            Some(1),
+            2,
+            false
+        ));
+
+        let displays = vec![
+            HostDisplayDescriptor {
+                id: "1".into(),
+                label: "Display 1".into(),
+                width: 3840,
+                height: 2160,
+                is_primary: true,
+                is_virtual: false,
+            },
+            HostDisplayDescriptor {
+                id: "2".into(),
+                label: "Display 2".into(),
+                width: 2560,
+                height: 1440,
+                is_primary: false,
+                is_virtual: false,
+            },
+            HostDisplayDescriptor {
+                id: "99".into(),
+                label: "Virtual display".into(),
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+                is_virtual: true,
+            },
+        ];
+
+        assert_eq!(resolve_active_display_id(&displays, "2"), "2");
+        assert_eq!(resolve_active_display_id(&displays, "missing"), "1");
+
+        assert_eq!(
+            plan_display_switch(&displays, "1", "1"),
+            DisplaySwitchPlan::AlreadyActive
+        );
+        assert_eq!(
+            plan_display_switch(&displays, "1", "2"),
+            DisplaySwitchPlan::SwitchTo {
+                target_id: "2".into(),
+                is_virtual: false,
+            }
+        );
+        assert_eq!(
+            plan_display_switch(&displays, "1", " 99 "),
+            DisplaySwitchPlan::SwitchTo {
+                target_id: "99".into(),
+                is_virtual: true,
+            }
+        );
+        assert_eq!(
+            plan_display_switch(&displays, "1", "unknown"),
+            DisplaySwitchPlan::NotFound
+        );
+        assert_eq!(
+            plan_display_switch(&displays, "1", ""),
+            DisplaySwitchPlan::NotFound
+        );
     }
 }

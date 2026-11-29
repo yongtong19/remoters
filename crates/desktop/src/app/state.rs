@@ -10,7 +10,7 @@ use std::{
 use gpui::{Bounds, Context, Entity, FocusHandle, Pixels, SharedString, Window, prelude::*};
 use gpui_component::{IndexPath, input::InputState, select::SelectState};
 use remoters_core::{
-    Button, DEFAULT_PORT, Point,
+    Button, DEFAULT_PORT, HostDisplayDescriptor, Point,
     network::{
         Pairing,
         discovery::{DiscoveredHost, DiscoveryBeacon, DiscoveryScanner},
@@ -145,6 +145,9 @@ pub(crate) struct Viewer {
     pub(crate) audio_muted: bool,
     pub(crate) quality_expanded: bool,
     pub(crate) sessions_expanded: bool,
+    pub(crate) displays_expanded: bool,
+    pub(crate) host_displays: Vec<HostDisplayDescriptor>,
+    pub(crate) active_display_id: Option<String>,
     pub(crate) resolution: ViewerResolution,
     pub(crate) fps_cap: Option<u16>,
     pub(crate) active_bitrate_mbps: Option<u16>,
@@ -182,6 +185,63 @@ impl SessionTab {
             SessionTabStatus::Connecting
         }
     }
+}
+
+pub(crate) fn apply_host_displays(
+    host_displays: &mut Vec<HostDisplayDescriptor>,
+    active_display_id: &mut Option<String>,
+    incoming: Vec<HostDisplayDescriptor>,
+    active_id: String,
+) -> bool {
+    let resolved_active = if incoming.is_empty() {
+        None
+    } else if incoming.iter().any(|d| d.id == active_id) {
+        Some(active_id)
+    } else {
+        incoming
+            .iter()
+            .find(|d| d.is_primary)
+            .or_else(|| incoming.first())
+            .map(|d| d.id.clone())
+    };
+    let changed = *host_displays != incoming || *active_display_id != resolved_active;
+    if changed {
+        *host_displays = incoming;
+        *active_display_id = resolved_active;
+    }
+    changed
+}
+
+pub(crate) fn select_display_request(
+    host_displays: &[HostDisplayDescriptor],
+    active_display_id: Option<&str>,
+    can_control: bool,
+    target_id: &str,
+) -> Option<String> {
+    if !can_control {
+        return None;
+    }
+    let target = target_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if active_display_id == Some(target) {
+        return None;
+    }
+    host_displays
+        .iter()
+        .find(|d| d.id == target)
+        .map(|d| d.id.clone())
+}
+
+pub(crate) fn active_host_display<'a>(
+    host_displays: &'a [HostDisplayDescriptor],
+    active_display_id: Option<&str>,
+) -> Option<&'a HostDisplayDescriptor> {
+    active_display_id
+        .and_then(|id| host_displays.iter().find(|d| d.id == id))
+        .or_else(|| host_displays.iter().find(|d| d.is_primary))
+        .or_else(|| host_displays.first())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1637,5 +1697,102 @@ mod tests {
             }
             other => panic!("unexpected outcome: {other:?}"),
         }
+    }
+
+    #[test]
+    fn viewer_display_selection_state_machine_tracks_and_gates_switches() {
+        use remoters_core::HostDisplayDescriptor;
+
+        use super::{active_host_display, apply_host_displays, select_display_request};
+
+        let displays = vec![
+            HostDisplayDescriptor {
+                id: "1".into(),
+                label: "Display 1".into(),
+                width: 3840,
+                height: 2160,
+                is_primary: true,
+                is_virtual: false,
+            },
+            HostDisplayDescriptor {
+                id: "2".into(),
+                label: "Display 2".into(),
+                width: 2560,
+                height: 1440,
+                is_primary: false,
+                is_virtual: false,
+            },
+        ];
+
+        let mut stored = Vec::new();
+        let mut active = None;
+
+        // Initial HostDisplays populates state and marks changed.
+        assert!(apply_host_displays(
+            &mut stored,
+            &mut active,
+            displays.clone(),
+            "1".into()
+        ));
+        assert_eq!(stored.len(), 2);
+        assert_eq!(active.as_deref(), Some("1"));
+        assert_eq!(
+            active_host_display(&stored, active.as_deref()).map(|d| d.label.as_str()),
+            Some("Display 1")
+        );
+
+        // Identical update is a no-op.
+        assert!(!apply_host_displays(
+            &mut stored,
+            &mut active,
+            displays.clone(),
+            "1".into()
+        ));
+
+        // Controllable viewer can request switch to another valid display, not the already-active one.
+        assert_eq!(
+            select_display_request(&stored, active.as_deref(), true, "1"),
+            None
+        );
+        assert_eq!(
+            select_display_request(&stored, active.as_deref(), true, "2"),
+            Some("2".into())
+        );
+        assert_eq!(
+            select_display_request(&stored, active.as_deref(), true, "999"),
+            None
+        );
+
+        // View-only viewer cannot issue switch requests.
+        assert_eq!(
+            select_display_request(&stored, active.as_deref(), false, "2"),
+            None
+        );
+
+        // Unknown active_id from host falls back to primary display cleanly.
+        assert!(apply_host_displays(
+            &mut stored,
+            &mut active,
+            displays.clone(),
+            "2".into()
+        ));
+        assert_eq!(active.as_deref(), Some("2"));
+        assert!(apply_host_displays(
+            &mut stored,
+            &mut active,
+            displays,
+            "missing".into()
+        ));
+        assert_eq!(active.as_deref(), Some("1"));
+
+        // Empty list clears active display cleanly.
+        assert!(apply_host_displays(
+            &mut stored,
+            &mut active,
+            Vec::new(),
+            "".into()
+        ));
+        assert!(stored.is_empty());
+        assert_eq!(active, None);
     }
 }

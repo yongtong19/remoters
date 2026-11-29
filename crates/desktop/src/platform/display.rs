@@ -1,7 +1,7 @@
 use anyhow::{Context, Result};
 use gpui::SharedString;
 use gpui_component::select::SelectItem;
-use remoters_core::session::DisplayPreference;
+use remoters_core::{HostDisplayDescriptor, session::DisplayPreference};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::{ffi::c_void, ptr::NonNull};
 #[cfg(target_os = "macos")]
@@ -332,6 +332,110 @@ pub fn resolve_viewer_preference(choice: ViewerResolution) -> Option<DisplayPref
         }
         ViewerResolution::HostDefault => None,
     }
+}
+
+pub fn format_display_id(id: u32) -> String {
+    id.to_string()
+}
+
+pub fn parse_display_id(id: &str) -> Option<u32> {
+    id.trim().parse().ok()
+}
+
+/// Normalizes labels and orders host display descriptors deterministically:
+/// primary physical display first, remaining physical displays next, virtual display last.
+pub fn normalize_host_displays(mut displays: Vec<HostDisplayDescriptor>) -> Vec<HostDisplayDescriptor> {
+    let mut physical_index = 0usize;
+    for display in &mut displays {
+        let trimmed = display.label.trim();
+        if trimmed.is_empty() {
+            if display.is_virtual {
+                display.label = "Virtual display".to_owned();
+            } else {
+                physical_index += 1;
+                display.label = format!("Display {physical_index}");
+            }
+        } else {
+            display.label = trimmed.to_owned();
+            if !display.is_virtual {
+                physical_index += 1;
+            }
+        }
+    }
+    displays.sort_by_key(|display| (!display.is_primary, display.is_virtual));
+    displays
+}
+
+/// Enumerates all currently available displays on the host (physical monitors plus
+/// any active virtual display) as protocol descriptors for remote multi-monitor switching.
+pub fn list_displays(active_virtual_display_id: Option<u32>) -> Vec<HostDisplayDescriptor> {
+    #[cfg(target_os = "linux")]
+    if super::wayland_portal::is_wayland_session() {
+        let (label, width, height) = super::linux::linux_primary_display_spec()
+            .map(|(name, w, h, _)| (name, w, h))
+            .unwrap_or_else(|| ("Display 1".to_owned(), 1920, 1080));
+        return vec![HostDisplayDescriptor {
+            id: active_virtual_display_id
+                .map(format_display_id)
+                .unwrap_or_else(|| "wayland-primary".to_owned()),
+            label,
+            width,
+            height,
+            is_primary: active_virtual_display_id.is_none(),
+            is_virtual: active_virtual_display_id.is_some(),
+        }];
+    }
+
+    let Ok(monitors) = Monitor::all() else {
+        return Vec::new();
+    };
+    let primary_id = monitors
+        .iter()
+        .find(|monitor| {
+            monitor.is_primary().unwrap_or(false)
+                && monitor.id().ok() != active_virtual_display_id
+        })
+        .or_else(|| {
+            monitors
+                .iter()
+                .find(|monitor| monitor.id().ok() != active_virtual_display_id)
+        })
+        .or_else(|| monitors.first())
+        .and_then(|monitor| monitor.id().ok());
+
+    let mut descriptors = Vec::with_capacity(monitors.len());
+    for (index, monitor) in monitors.into_iter().enumerate() {
+        let Ok(mon_id) = monitor.id() else {
+            continue;
+        };
+        let (width, height) = crate::codec::capture_dimensions(&monitor)
+            .or_else(|_| -> Result<(u32, u32)> { Ok((monitor.width()?, monitor.height()?)) })
+            .unwrap_or((1920, 1080));
+        let is_virtual = active_virtual_display_id == Some(mon_id);
+        let is_primary = !is_virtual && Some(mon_id) == primary_id;
+        let raw_name = monitor.name().unwrap_or_default();
+        let trimmed = raw_name.trim();
+        let label = if is_virtual {
+            if trimmed.is_empty() {
+                "Virtual display".to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        } else if trimmed.is_empty() {
+            format!("Display {}", index + 1)
+        } else {
+            trimmed.to_owned()
+        };
+        descriptors.push(HostDisplayDescriptor {
+            id: format_display_id(mon_id),
+            label,
+            width,
+            height,
+            is_primary,
+            is_virtual,
+        });
+    }
+    normalize_host_displays(descriptors)
 }
 
 pub fn monitor_by_id(id: u32) -> Result<Monitor> {
@@ -978,5 +1082,50 @@ mod tests {
         );
         assert_eq!(super::macos_virtual_hidpi_logical_size(1920, 1080), None);
         assert_eq!(super::macos_virtual_hidpi_logical_size(2400, 1080), None);
+    }
+
+    #[test]
+    fn host_displays_normalize_labels_order_primary_first_and_parse_ids() {
+        use remoters_core::HostDisplayDescriptor;
+
+        assert_eq!(super::format_display_id(42), "42");
+        assert_eq!(super::parse_display_id(" 42 "), Some(42));
+        assert_eq!(super::parse_display_id("not-a-number"), None);
+
+        let normalized = super::normalize_host_displays(vec![
+            HostDisplayDescriptor {
+                id: "99".into(),
+                label: "   ".into(),
+                width: 1920,
+                height: 1080,
+                is_primary: false,
+                is_virtual: true,
+            },
+            HostDisplayDescriptor {
+                id: "2".into(),
+                label: "  Studio Side  ".into(),
+                width: 2560,
+                height: 1440,
+                is_primary: false,
+                is_virtual: false,
+            },
+            HostDisplayDescriptor {
+                id: "1".into(),
+                label: "".into(),
+                width: 3840,
+                height: 2160,
+                is_primary: true,
+                is_virtual: false,
+            },
+        ]);
+        assert_eq!(normalized.len(), 3);
+        assert_eq!(normalized[0].id, "1");
+        assert!(normalized[0].is_primary);
+        assert_eq!(normalized[0].label, "Display 2");
+        assert_eq!(normalized[1].id, "2");
+        assert_eq!(normalized[1].label, "Studio Side");
+        assert_eq!(normalized[2].id, "99");
+        assert!(normalized[2].is_virtual);
+        assert_eq!(normalized[2].label, "Virtual display");
     }
 }
