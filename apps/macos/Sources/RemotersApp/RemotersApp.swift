@@ -1,0 +1,188 @@
+import AppKit
+import SwiftUI
+
+public struct CliLaunchOptions: Equatable, Sendable {
+    public var uiFixture: String?
+    public var theme: ThemePreference?
+    public var locale: AppLocale?
+    public var screenshotOut: String?
+    public var windowWidth: CGFloat = 1180
+    public var windowHeight: CGFloat = 760
+
+    public static func parse(_ args: [String]) -> CliLaunchOptions {
+        var opts = CliLaunchOptions()
+        var idx = 1
+        while idx < args.count {
+            let arg = args[idx]
+            func nextVal() -> String? {
+                guard idx + 1 < args.count else { return nil }
+                idx += 1
+                return args[idx]
+            }
+            if arg == "--ui-fixture" {
+                opts.uiFixture = nextVal()
+            } else if arg.hasPrefix("--ui-fixture=") {
+                opts.uiFixture = String(arg.dropFirst("--ui-fixture=".count))
+            } else if arg == "--theme" {
+                if let v = nextVal() { opts.theme = ThemePreference(rawValue: v.lowercased()) }
+            } else if arg.hasPrefix("--theme=") {
+                let v = String(arg.dropFirst("--theme=".count)).lowercased()
+                opts.theme = ThemePreference(rawValue: v)
+            } else if arg == "--lang" {
+                if let v = nextVal() { opts.locale = AppLocale.parse(v) }
+            } else if arg.hasPrefix("--lang=") {
+                opts.locale = AppLocale.parse(String(arg.dropFirst("--lang=".count)))
+            } else if arg == "--screenshot-out" {
+                opts.screenshotOut = nextVal()
+            } else if arg.hasPrefix("--screenshot-out=") {
+                opts.screenshotOut = String(arg.dropFirst("--screenshot-out=".count))
+            }
+            idx += 1
+        }
+        return opts
+    }
+}
+
+@MainActor
+final class RemotersAppDelegate: NSObject, NSApplicationDelegate {
+    private var mainWindow: NSWindow?
+    private var statusItem: NSStatusItem?
+    private let store: AppStore
+    private let launchOptions: CliLaunchOptions
+
+    init(store: AppStore, launchOptions: CliLaunchOptions) {
+        self.store = store
+        self.launchOptions = launchOptions
+        super.init()
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+
+        if let theme = launchOptions.theme {
+            store.setTheme(theme)
+        }
+        if let locale = launchOptions.locale {
+            store.setLocale(locale)
+        }
+        if let scene = launchOptions.uiFixture {
+            store.applyFixture(scene: scene)
+        }
+
+        setupMainWindow()
+        setupStatusBarItem()
+        NSApp.activate(ignoringOtherApps: true)
+
+        if let outPath = launchOptions.screenshotOut, !outPath.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+                self?.captureMainWindowPNG(to: outPath)
+                NSApp.terminate(nil)
+            }
+        }
+    }
+
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // Keep running in menu bar when hosting/background service is active; exit cleanly in fixture mode.
+        launchOptions.uiFixture != nil || !store.share.isSharing
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        store.bridge.shutdown()
+    }
+
+    private func setupMainWindow() {
+        let contentRect = NSRect(
+            x: 0,
+            y: 0,
+            width: launchOptions.windowWidth,
+            height: launchOptions.windowHeight
+        )
+        let window = NSWindow(
+            contentRect: contentRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "Remote.rs"
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = false
+        window.minSize = NSSize(width: 860, height: 560)
+        window.appearance = store.themePreference.nsAppearance
+        window.center()
+
+        let hosting = NSHostingController(rootView: MainWindowView(store: store))
+        hosting.sizingOptions = []
+        window.contentViewController = hosting
+        window.setContentSize(NSSize(width: launchOptions.windowWidth, height: launchOptions.windowHeight))
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        self.mainWindow = window
+    }
+
+    private func setupStatusBarItem() {
+        guard launchOptions.screenshotOut == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "Remote.rs")
+        let menu = NSMenu()
+        let openItem = NSMenuItem(title: "Open Remote.rs", action: #selector(handleOpenWindow), keyEquivalent: "")
+        openItem.target = self
+        menu.addItem(openItem)
+        menu.addItem(.separator())
+        let quitItem = NSMenuItem(title: "Quit Remote.rs", action: #selector(handleQuit), keyEquivalent: "q")
+        quitItem.target = self
+        menu.addItem(quitItem)
+        item.menu = menu
+        self.statusItem = item
+    }
+
+    @objc private func handleOpenWindow() {
+        mainWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    @objc private func handleQuit() {
+        NSApp.terminate(nil)
+    }
+
+    /// Captures the full live `NSWindow` content (including traffic lights & native AppKit surfaces)
+    /// into a deterministic Retina PNG for visual verification.
+    private func captureMainWindowPNG(to path: String) {
+        guard let window = mainWindow, let frameView = window.contentView?.superview else { return }
+        window.displayIfNeeded()
+        frameView.layoutSubtreeIfNeeded()
+        let bounds = frameView.bounds
+        guard let rep = frameView.bitmapImageRepForCachingDisplay(in: bounds) else { return }
+        frameView.cacheDisplay(in: bounds, to: rep)
+        guard let png = rep.representation(using: .png, properties: [:]) else { return }
+        let url = URL(fileURLWithPath: path)
+        try? FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try? png.write(to: url)
+    }
+}
+
+@main
+struct RemotersAppMain {
+    static func main() {
+        let args = CommandLine.arguments
+        // 1. Handle non-GUI helper/daemon/service modes BEFORE booting AppKit.
+        if let exitCode = EngineBridge.tryRunCliMode(arguments: args) {
+            exit(exitCode)
+        }
+
+        // 2. Boot native AppKit + SwiftUI shell on MainActor.
+        let options = CliLaunchOptions.parse(args)
+        MainActor.assumeIsolated {
+            let app = NSApplication.shared
+            let store = AppStore()
+            let delegate = RemotersAppDelegate(store: store, launchOptions: options)
+            app.delegate = delegate
+            withExtendedLifetime(delegate) {
+                app.run()
+            }
+        }
+    }
+}

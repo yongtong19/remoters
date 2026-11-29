@@ -1,0 +1,291 @@
+import SwiftUI
+
+public struct MainWindowView: View {
+    @Bindable public var store: AppStore
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(store: AppStore) {
+        self.store = store
+    }
+
+    private var palette: AppPalette {
+        AppPalette.resolved(for: colorScheme)
+    }
+
+    private var s: L10nStrings { store.strings }
+
+    public var body: some View {
+        let p = palette
+        ZStack {
+            VStack(spacing: 0) {
+                titleBar(p: p)
+                Divider().overlay(p.border)
+
+                Group {
+                    switch store.activeTab {
+                    case .home:
+                        homeWorkspace(p: p)
+                    case .session(let sid):
+                        if let idx = store.sessions.firstIndex(where: { $0.id == sid }) {
+                            SessionView(store: store, sessionIndex: idx, palette: p)
+                        } else {
+                            homeWorkspace(p: p)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(p.canvas)
+
+            // Update popover overlay (top-right anchored below titlebar)
+            if store.updatePopoverOpen {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .onTapGesture { store.updatePopoverOpen = false }
+                VStack {
+                    HStack {
+                        Spacer()
+                        UpdatePopoverView(store: store, palette: p)
+                            .padding(.top, 46)
+                            .padding(.trailing, 14)
+                    }
+                    Spacer()
+                }
+            }
+
+            // Host interactive approval modal
+            if let approval = store.pendingApprovals.first {
+                ApprovalModalView(
+                    request: approval,
+                    totalPending: store.pendingApprovals.count,
+                    palette: p,
+                    strings: s,
+                    onRespond: { approved, viewOnly in
+                        store.respondToApproval(
+                            requestId: approval.requestId,
+                            approved: approved,
+                            viewOnly: viewOnly
+                        )
+                    }
+                )
+            }
+        }
+        .preferredColorScheme(store.themePreference.preferredColorScheme)
+    }
+
+    private func titleBar(p: AppPalette) -> some View {
+        let hasSidebar = store.activeTab == .home
+        return HStack(spacing: 0) {
+            // Left brand slot aligned with sidebar (leaving 78pt for macOS traffic lights)
+            HStack(spacing: 7) {
+                Spacer().frame(width: 72)
+                Image(systemName: "rectangle.on.rectangle")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                Text(s.appName)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                Spacer(minLength: 0)
+            }
+            .frame(width: hasSidebar ? 248 : 196, height: 40)
+            .background(hasSidebar ? p.sidebar : p.canvas)
+            .overlay(alignment: .trailing) {
+                if hasSidebar {
+                    Rectangle().fill(p.border).frame(width: 1)
+                }
+            }
+
+            // Tab strip
+            HStack(spacing: 4) {
+                tabPill(
+                    title: s.homeTab,
+                    dotColor: nil,
+                    active: store.activeTab == .home,
+                    p: p,
+                    onSelect: { store.activeTab = .home },
+                    onClose: nil
+                )
+
+                ForEach(store.sessions) { tab in
+                    let dotColor: Color = switch tab.status {
+                    case .live: p.online
+                    case .connecting, .reconnecting: p.amber
+                    case .closed: p.danger
+                    }
+                    tabPill(
+                        title: tab.title,
+                        dotColor: dotColor,
+                        active: store.activeTab == .session(tab.id),
+                        p: p,
+                        onSelect: { store.activeTab = .session(tab.id) },
+                        onClose: { store.closeSession(tab.id) }
+                    )
+                }
+
+                Button {
+                    store.activeTab = .home
+                    store.homeSection = .connect
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(p.muted)
+                        .frame(width: 24, height: 24)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(s.newSession)
+
+                Spacer(minLength: 8)
+
+                // Update pill when available
+                if case .available(let version, _, _, _) = store.updatePhase {
+                    Button {
+                        store.updatePopoverOpen.toggle()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle().fill(p.accent).frame(width: 6, height: 6)
+                            Text("v\(version)")
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(p.ink)
+                        }
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(p.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .stroke(p.border, lineWidth: 1)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // Theme toggle button
+                Button {
+                    store.toggleLightDark(currentIsDark: p.isDark)
+                } label: {
+                    Image(systemName: p.isDark ? "sun.max" : "moon")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(p.muted)
+                        .frame(width: 26, height: 24)
+                        .background(p.surface.opacity(0.001))
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(p.isDark ? s.switchToLight : s.switchToDark)
+
+                // Locale menu
+                Menu {
+                    ForEach(AppLocale.allCases) { loc in
+                        Button {
+                            store.setLocale(loc)
+                        } label: {
+                            HStack {
+                                Text(loc.nativeName)
+                                if loc == store.locale {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "globe")
+                            .font(.system(size: 11.5))
+                        Text(store.locale.shortLabel)
+                            .font(.system(size: 11, weight: .medium))
+                    }
+                    .foregroundStyle(p.muted)
+                    .padding(.horizontal, 7)
+                    .frame(height: 24)
+                    .background(p.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+            }
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, maxHeight: 40)
+            .background(p.canvas)
+        }
+        .frame(height: 40)
+    }
+
+    private func tabPill(
+        title: String,
+        dotColor: Color?,
+        active: Bool,
+        p: AppPalette,
+        onSelect: @escaping () -> Void,
+        onClose: (() -> Void)?
+    ) -> some View {
+        HStack(spacing: 6) {
+            if let dotColor {
+                Circle().fill(dotColor).frame(width: 6, height: 6)
+            }
+            Text(title)
+                .font(.system(size: 12, weight: active ? .semibold : .medium))
+                .foregroundStyle(active ? p.ink : p.muted)
+                .lineLimit(1)
+            if let onClose {
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(p.subtle)
+                        .frame(width: 15, height: 15)
+                }
+                .buttonStyle(.plain)
+                .help(s.closeTab)
+            }
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, onClose == nil ? 10 : 6)
+        .frame(height: 26)
+        .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(active ? p.surface : Color.clear)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .stroke(active ? p.border : Color.clear, lineWidth: 1)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onSelect)
+    }
+
+    private func homeWorkspace(p: AppPalette) -> some View {
+        HStack(spacing: 0) {
+            SidebarView(store: store, palette: p)
+                .frame(width: 248)
+            Divider().overlay(p.border)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 0) {
+                    switch store.homeSection {
+                    case .device(let deviceId):
+                        if let dev = store.devices.first(where: { $0.deviceId == deviceId }) {
+                            DeviceDetailView(store: store, device: dev, palette: p)
+                        } else {
+                            ConnectView(store: store, palette: p)
+                        }
+                    case .nearby(let addr):
+                        ConnectView(store: store, palette: p, selectedNearbyAddress: addr)
+                    case .connect:
+                        ConnectView(store: store, palette: p)
+                    case .share:
+                        ShareView(store: store, palette: p)
+                    case .kvmSidecar:
+                        KvmSidecarView(store: store, palette: p)
+                    case .auth:
+                        AuthView(store: store, palette: p)
+                    case .settings:
+                        SettingsView(store: store, palette: p)
+                    }
+                }
+                .padding(.horizontal, 28)
+                .padding(.vertical, 24)
+                .frame(maxWidth: .infinity)
+            }
+            .background(p.canvas)
+        }
+    }
+}
