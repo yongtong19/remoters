@@ -55,6 +55,8 @@ unsafe extern "C" {
     fn remoters_macos_audio_player_create_for_device(device_uid: *const c_char) -> *mut c_void;
     fn remoters_macos_audio_player_push(player: *mut c_void, samples: *const i16, count: usize);
     fn remoters_macos_audio_player_destroy(player: *mut c_void);
+    #[cfg(test)]
+    fn remoters_macos_audio_player_simulate_device_change(player: *mut c_void);
     fn remoters_macos_list_output_devices(
         callback: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char),
         ctx: *mut c_void,
@@ -1560,5 +1562,93 @@ mod tests {
         sink.push_frame(&mono);
         sink.push_frame(&stereo);
         let _ = sink.selection();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_default_player_always_returns_valid_handle_and_survives_stress_lifecycle() {
+        use std::ffi::CString;
+
+        use super::{
+            remoters_macos_audio_player_create, remoters_macos_audio_player_create_for_device,
+            remoters_macos_audio_player_destroy, remoters_macos_audio_player_push,
+            remoters_macos_audio_player_simulate_device_change,
+        };
+
+        // Explicit nonexistent device UID must still return NULL so MicSink can fall back.
+        let invalid_uid = CString::new("com.remoters.nonexistent-audio-device-uid").unwrap();
+        let explicit_null =
+            unsafe { remoters_macos_audio_player_create_for_device(invalid_uid.as_ptr()) };
+        assert!(explicit_null.is_null());
+
+        // Rust AudioPlayer::new_for_device falls back cleanly to default mode (always available).
+        let fallback = AudioPlayer::new_for_device(
+            Some("com.remoters.nonexistent-audio-device-uid"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(fallback.is_available());
+        let frame = AudioFrame::new(SAMPLE_RATE, CHANNELS, vec![123_i16; CHUNK_SAMPLES]).unwrap();
+        fallback.push_frame(&frame);
+        drop(fallback);
+
+        // Stress create / concurrent push / simulated hot-plug device change / immediate destroy
+        // cycles to verify zero use-after-free and zero deadlock when destroy races control_queue.
+        let sample_buf = vec![321_i16; CHUNK_SAMPLES];
+        for iter in 0..20 {
+            let handle = unsafe { remoters_macos_audio_player_create() };
+            assert!(
+                !handle.is_null(),
+                "default player returned NULL on iter {iter}"
+            );
+
+            for _ in 0..4 {
+                unsafe {
+                    remoters_macos_audio_player_push(handle, sample_buf.as_ptr(), sample_buf.len());
+                }
+            }
+            // Queue one or more async device-change rebuilds right before destroy.
+            unsafe {
+                remoters_macos_audio_player_simulate_device_change(handle);
+                if iter % 2 == 0 {
+                    remoters_macos_audio_player_simulate_device_change(handle);
+                }
+                remoters_macos_audio_player_push(handle, sample_buf.as_ptr(), sample_buf.len());
+                remoters_macos_audio_player_destroy(handle);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_audio_player_handles_concurrent_push_threads_during_hotplug() {
+        let player = Arc::new(AudioPlayer::new(Arc::new(AtomicBool::new(false))));
+        assert!(player.is_available());
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut workers = Vec::new();
+        for _ in 0..2 {
+            let p = Arc::clone(&player);
+            let s = Arc::clone(&stop);
+            workers.push(std::thread::spawn(move || {
+                let frame =
+                    AudioFrame::new(SAMPLE_RATE, CHANNELS, vec![42_i16; CHUNK_SAMPLES]).unwrap();
+                while !s.load(std::sync::atomic::Ordering::Acquire) {
+                    p.push_frame(&frame);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }));
+        }
+
+        for _ in 0..5 {
+            unsafe {
+                super::remoters_macos_audio_player_simulate_device_change(player.handle);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        for w in workers {
+            w.join().unwrap();
+        }
+        drop(player);
     }
 }

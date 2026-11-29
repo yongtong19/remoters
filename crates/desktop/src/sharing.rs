@@ -167,6 +167,47 @@ impl WebRtcOfferSubmitter {
     }
 }
 
+/// Thread-safe slot holding the active [`Host`]'s [`WebRtcOfferSubmitter`],
+/// allowing [`crate::account::HostControlHandler`] implementations (such as the GUI
+/// ControlHub WebSocket worker) to submit WS-relayed WebRTC offers without touching
+/// UI state or holding any outer mutex while awaiting the host answer.
+#[derive(Clone, Default)]
+pub struct SharedWebRtcOfferSlot(Arc<StdMutex<Option<WebRtcOfferSubmitter>>>);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl SharedWebRtcOfferSlot {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, submitter: Option<WebRtcOfferSubmitter>) {
+        *self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = submitter;
+    }
+
+    pub fn get(&self) -> Option<WebRtcOfferSubmitter> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn submit_offer(
+        &self,
+        request: WebRtcOfferRequest,
+        peer_address: SocketAddr,
+    ) -> std::result::Result<WebRtcOfferResponse, WebRtcOfferError> {
+        let Some(submitter) = self.get() else {
+            return Err(WebRtcOfferError::unavailable(
+                "Host is not currently sharing.",
+            ));
+        };
+        submitter.submit_offer(request, peer_address)
+    }
+}
+
 pub struct Host {
     pub address: SocketAddrV4,
     pub code: String,
@@ -4155,5 +4196,89 @@ mod tests {
         // Live host view_only downgrade always rejects mic regardless of peer flag or controller ID.
         host_view_only.store(true, Ordering::Release);
         assert!(!collab.allows(2, true));
+    }
+
+    #[test]
+    fn shared_webrtc_offer_slot_handles_lifecycle_and_offer_submission() {
+        use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+
+        use remoters_core::session::webrtc::{
+            IncomingWebRtcOffer, WebRtcOfferFormat, WebRtcOfferRequest, WebRtcOfferResponse,
+        };
+        use tokio::sync::mpsc;
+
+        use super::{SharedWebRtcOfferSlot, WebRtcOfferSubmitter};
+
+        let slot = SharedWebRtcOfferSlot::new();
+        assert!(slot.get().is_none());
+
+        let peer_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+        let make_req = |code: &str| WebRtcOfferRequest {
+            code: code.to_owned(),
+            sdp: "v=0\r\n".to_owned(),
+            width: None,
+            height: None,
+            max_fps: None,
+            codec: None,
+            bitrate_mbps: None,
+            view_only: false,
+            ice_servers: Vec::new(),
+            allow_public_peers: true,
+        };
+
+        // Valid 75-char URL_SAFE_NO_PAD base64 encodings of 56-byte pairing tokens
+        // (trailing 'A' has zeroed lower 2 padding bits).
+        let valid_code = format!("{}A", "B".repeat(74));
+        let wrong_code = format!("{}A", "C".repeat(74));
+
+        // Empty slot returns 503 unavailable.
+        let err = slot
+            .submit_offer(make_req(&valid_code), peer_addr)
+            .unwrap_err();
+        assert_eq!(err.status, 503);
+
+        let (tx, mut rx) = mpsc::channel::<IncomingWebRtcOffer>(4);
+        slot.set(Some(WebRtcOfferSubmitter {
+            code: valid_code.clone(),
+            tx,
+        }));
+        assert!(slot.get().is_some());
+
+        // Wrong pairing code returns 403 forbidden without blocking on receiver.
+        let err = slot
+            .submit_offer(make_req(&wrong_code), peer_addr)
+            .unwrap_err();
+        assert_eq!(err.status, 403);
+
+        // Valid pairing code forwards offer and returns host answer.
+        let responder = std::thread::spawn(move || {
+            let incoming = rx.blocking_recv().expect("offer received");
+            assert_eq!(incoming.peer_address, peer_addr);
+            let _ = incoming.reply.send(Ok(WebRtcOfferResponse {
+                sdp: "v=0\r\nanswer\r\n".to_owned(),
+                format: WebRtcOfferFormat {
+                    width: 1920,
+                    height: 1080,
+                    fps: 60,
+                    codec: "h264".to_owned(),
+                    hdr: false,
+                },
+                can_control: true,
+            }));
+        });
+        let resp = slot
+            .submit_offer(make_req(&valid_code), peer_addr)
+            .expect("valid offer succeeds");
+        assert_eq!(resp.sdp, "v=0\r\nanswer\r\n");
+        assert!(resp.can_control);
+        responder.join().unwrap();
+
+        // Clearing the slot returns 503 again.
+        slot.set(None);
+        assert!(slot.get().is_none());
+        let err = slot
+            .submit_offer(make_req(&valid_code), peer_addr)
+            .unwrap_err();
+        assert_eq!(err.status, 503);
     }
 }

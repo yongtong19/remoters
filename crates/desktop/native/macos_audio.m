@@ -8,8 +8,10 @@
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 enum {
     REMOTERS_AUDIO_SAMPLE_RATE = 48000,
@@ -29,17 +31,55 @@ enum {
     REMOTERS_MIC_ERR_NO_DEVICE = -3,
 };
 
+// Minimum uptime before an unexpected IsRunning->0 drop is treated as a fresh failure rather
+// than a flapping output device (prevents tight recreate loops on a broken/sleeping device).
+static const uint64_t REMOTERS_AUDIO_STABLE_UPTIME_NS = 5ULL * NSEC_PER_SEC;
+
+// Lock-ordering invariant for RemotersMacosAudioPlayer:
+// - `lock` is a strict LEAF lock protecting ONLY `closing`, `stopping_queue`, and the ring
+//   buffer (`ring`, `head`, `count`).
+// - NEVER call any CoreAudio API (`AudioQueue*`, `AudioObject*`) or `dispatch_sync` while
+//   holding `lock`.
+// - In default-output mode (`follow_default_device == true`), all AudioQueue creation/disposal,
+//   `destroyed`, `retry_attempt`, `retry_timer`, `queue_started_ns`, and `last_start_error`
+//   mutations happen exclusively on the serial `control_queue`.
 typedef struct {
     AudioQueueRef queue;
     AudioQueueBufferRef buffers[REMOTERS_AUDIO_NUM_BUFFERS];
     pthread_mutex_t lock;
     bool closing;
+    bool stopping_queue;
+    bool follow_default_device;
+    bool destroyed;              // control_queue-only
+    bool has_device_listener;
+    uint32_t retry_attempt;      // control_queue-only
+    uint64_t queue_started_ns;   // control_queue-only
+    OSStatus last_start_error;   // control_queue-only (for rate-limited diagnostics)
+    void *control_queue;         // retained dispatch_queue_t (immutable after create until destroy)
+    void *retry_timer;           // retained dispatch_source_t (control_queue-only)
+    void *device_listener_block; // retained AudioObjectPropertyListenerBlock
     int16_t ring[REMOTERS_AUDIO_RING_CAPACITY];
     size_t head;
     size_t count;
 } RemotersMacosAudioPlayer;
 
 typedef void (*RemotersMacosAudioCallback)(void *ctx, const int16_t *samples, size_t sample_count);
+
+static AudioObjectPropertyAddress default_output_device_property_address(void) {
+    AudioObjectPropertyAddress addr = {
+        kAudioHardwarePropertyDefaultOutputDevice,
+        kAudioObjectPropertyScopeGlobal,
+        kAudioObjectPropertyElementMain,
+    };
+    return addr;
+}
+
+static bool player_is_closing(RemotersMacosAudioPlayer *player) {
+    pthread_mutex_lock(&player->lock);
+    const bool closing = player->closing;
+    pthread_mutex_unlock(&player->lock);
+    return closing;
+}
 
 static void player_output_callback(
     void *user_data,
@@ -55,7 +95,7 @@ static void player_output_callback(
     int16_t *dst = (int16_t *)buffer->mAudioData;
 
     pthread_mutex_lock(&player->lock);
-    if (player->closing) {
+    if (player->closing || player->stopping_queue) {
         pthread_mutex_unlock(&player->lock);
         return;
     }
@@ -81,17 +121,80 @@ static void player_output_callback(
     AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
 }
 
-void *remoters_macos_audio_player_create_for_device(const char *device_uid) {
-    RemotersMacosAudioPlayer *player =
-        (RemotersMacosAudioPlayer *)calloc(1, sizeof(RemotersMacosAudioPlayer));
-    if (!player) {
-        return NULL;
-    }
-    if (pthread_mutex_init(&player->lock, NULL) != 0) {
-        free(player);
-        return NULL;
-    }
+static void player_on_queue_stopped_on_queue(
+    RemotersMacosAudioPlayer *player,
+    AudioQueueRef stopped_queue
+);
 
+static void player_is_running_listener(
+    void *user_data,
+    AudioQueueRef queue,
+    AudioQueuePropertyID prop_id
+) {
+    (void)prop_id;
+    RemotersMacosAudioPlayer *player = (RemotersMacosAudioPlayer *)user_data;
+    if (!player || !queue || !player->follow_default_device || !player->control_queue) {
+        return;
+    }
+    UInt32 is_running = 0;
+    UInt32 size = sizeof(is_running);
+    if (AudioQueueGetProperty(queue, kAudioQueueProperty_IsRunning, &is_running, &size) != noErr ||
+        is_running != 0) {
+        return;
+    }
+    pthread_mutex_lock(&player->lock);
+    const bool ignore = player->closing || player->stopping_queue;
+    pthread_mutex_unlock(&player->lock);
+    if (ignore) {
+        return;
+    }
+    dispatch_queue_t cq = (__bridge dispatch_queue_t)player->control_queue;
+    dispatch_async(cq, ^{
+        player_on_queue_stopped_on_queue(player, queue);
+    });
+}
+
+static void player_cancel_retry_timer_on_queue(RemotersMacosAudioPlayer *player) {
+    if (!player || !player->retry_timer) {
+        return;
+    }
+    dispatch_source_t timer = (__bridge_transfer dispatch_source_t)player->retry_timer;
+    player->retry_timer = NULL;
+    dispatch_source_cancel(timer);
+}
+
+static void player_dispose_queue_on_queue(RemotersMacosAudioPlayer *player) {
+    if (!player || !player->queue) {
+        return;
+    }
+    AudioQueueRef q = player->queue;
+    player->queue = NULL;
+    memset(player->buffers, 0, sizeof(player->buffers));
+
+    pthread_mutex_lock(&player->lock);
+    player->stopping_queue = true;
+    pthread_mutex_unlock(&player->lock);
+
+    if (player->follow_default_device) {
+        AudioQueueRemovePropertyListener(
+            q,
+            kAudioQueueProperty_IsRunning,
+            player_is_running_listener,
+            player
+        );
+    }
+    AudioQueueStop(q, true);
+    AudioQueueDispose(q, true);
+
+    pthread_mutex_lock(&player->lock);
+    player->stopping_queue = false;
+    pthread_mutex_unlock(&player->lock);
+}
+
+static OSStatus player_create_and_start_queue(
+    RemotersMacosAudioPlayer *player,
+    const char *device_uid
+) {
     AudioStreamBasicDescription fmt;
     memset(&fmt, 0, sizeof(fmt));
     fmt.mSampleRate = (Float64)REMOTERS_AUDIO_SAMPLE_RATE;
@@ -103,6 +206,7 @@ void *remoters_macos_audio_player_create_for_device(const char *device_uid) {
     fmt.mFramesPerPacket = 1;
     fmt.mBytesPerPacket = fmt.mBytesPerFrame;
 
+    AudioQueueRef q = NULL;
     OSStatus status = AudioQueueNewOutput(
         &fmt,
         player_output_callback,
@@ -110,12 +214,10 @@ void *remoters_macos_audio_player_create_for_device(const char *device_uid) {
         NULL,
         NULL,
         0,
-        &player->queue
+        &q
     );
-    if (status != noErr || !player->queue) {
-        pthread_mutex_destroy(&player->lock);
-        free(player);
-        return NULL;
+    if (status != noErr || !q) {
+        return status != noErr ? status : -1;
     }
 
     if (device_uid && device_uid[0] != '\0') {
@@ -125,59 +227,305 @@ void *remoters_macos_audio_player_create_for_device(const char *device_uid) {
             kCFStringEncodingUTF8
         );
         if (!uid_ref) {
-            AudioQueueDispose(player->queue, true);
-            pthread_mutex_destroy(&player->lock);
-            free(player);
-            return NULL;
+            AudioQueueDispose(q, true);
+            return -1;
         }
         status = AudioQueueSetProperty(
-            player->queue,
+            q,
             kAudioQueueProperty_CurrentDevice,
             &uid_ref,
             sizeof(uid_ref)
         );
         CFRelease(uid_ref);
         if (status != noErr) {
-            AudioQueueDispose(player->queue, true);
-            pthread_mutex_destroy(&player->lock);
-            free(player);
-            return NULL;
+            AudioQueueDispose(q, true);
+            return status;
         }
     }
 
+    bool registered_is_running = false;
+    if (player->follow_default_device) {
+        if (AudioQueueAddPropertyListener(
+                q,
+                kAudioQueueProperty_IsRunning,
+                player_is_running_listener,
+                player) == noErr) {
+            registered_is_running = true;
+        }
+    }
+
+    AudioQueueBufferRef bufs[REMOTERS_AUDIO_NUM_BUFFERS];
+    memset(bufs, 0, sizeof(bufs));
     const UInt32 buffer_bytes = REMOTERS_AUDIO_BUFFER_SAMPLES * (UInt32)sizeof(int16_t);
     for (int i = 0; i < REMOTERS_AUDIO_NUM_BUFFERS; ++i) {
-        status = AudioQueueAllocateBuffer(player->queue, buffer_bytes, &player->buffers[i]);
-        if (status != noErr || !player->buffers[i]) {
-            AudioQueueDispose(player->queue, true);
-            pthread_mutex_destroy(&player->lock);
-            free(player);
-            return NULL;
+        status = AudioQueueAllocateBuffer(q, buffer_bytes, &bufs[i]);
+        if (status != noErr || !bufs[i]) {
+            if (registered_is_running) {
+                AudioQueueRemovePropertyListener(
+                    q,
+                    kAudioQueueProperty_IsRunning,
+                    player_is_running_listener,
+                    player
+                );
+            }
+            AudioQueueDispose(q, true);
+            return status != noErr ? status : -1;
         }
-        memset(player->buffers[i]->mAudioData, 0, buffer_bytes);
-        player->buffers[i]->mAudioDataByteSize = buffer_bytes;
-        status = AudioQueueEnqueueBuffer(player->queue, player->buffers[i], 0, NULL);
+        memset(bufs[i]->mAudioData, 0, buffer_bytes);
+        bufs[i]->mAudioDataByteSize = buffer_bytes;
+        status = AudioQueueEnqueueBuffer(q, bufs[i], 0, NULL);
         if (status != noErr) {
-            AudioQueueDispose(player->queue, true);
-            pthread_mutex_destroy(&player->lock);
-            free(player);
-            return NULL;
+            if (registered_is_running) {
+                AudioQueueRemovePropertyListener(
+                    q,
+                    kAudioQueueProperty_IsRunning,
+                    player_is_running_listener,
+                    player
+                );
+            }
+            AudioQueueDispose(q, true);
+            return status;
         }
     }
 
-    status = AudioQueueStart(player->queue, NULL);
+    // Drop any stale buffered samples from a silent/disconnected period before starting.
+    pthread_mutex_lock(&player->lock);
+    player->head = 0;
+    player->count = 0;
+    pthread_mutex_unlock(&player->lock);
+
+    status = AudioQueueStart(q, NULL);
     if (status != noErr) {
-        AudioQueueDispose(player->queue, true);
+        if (registered_is_running) {
+            AudioQueueRemovePropertyListener(
+                q,
+                kAudioQueueProperty_IsRunning,
+                player_is_running_listener,
+                player
+            );
+        }
+        AudioQueueDispose(q, true);
+        return status;
+    }
+
+    player->queue = q;
+    memcpy(player->buffers, bufs, sizeof(bufs));
+    return noErr;
+}
+
+static void player_start_or_schedule_retry_on_queue(
+    RemotersMacosAudioPlayer *player,
+    const char *reason
+);
+
+static void player_schedule_retry_on_queue(RemotersMacosAudioPlayer *player) {
+    static const uint64_t kRetryDelaysSec[] = {1, 2, 4, 8};
+    const uint32_t kMaxRetries =
+        (uint32_t)(sizeof(kRetryDelaysSec) / sizeof(kRetryDelaysSec[0]));
+
+    player_cancel_retry_timer_on_queue(player);
+    if (!player || player->destroyed || player_is_closing(player) || !player->control_queue) {
+        return;
+    }
+    if (player->retry_attempt >= kMaxRetries) {
+        fprintf(
+            stderr,
+            "[remoters:audio] macOS audio output unavailable after %u retries; waiting for default output device change.\n",
+            kMaxRetries
+        );
+        return;
+    }
+
+    const uint64_t delay_sec = kRetryDelaysSec[player->retry_attempt];
+    player->retry_attempt += 1;
+
+    dispatch_queue_t cq = (__bridge dispatch_queue_t)player->control_queue;
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, cq);
+    if (!timer) {
+        return;
+    }
+    // Capture raw non-owning pointer so the event handler block does not form a retain cycle.
+    const void *timer_token = (__bridge void *)timer;
+    dispatch_source_set_timer(
+        timer,
+        dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay_sec * NSEC_PER_SEC)),
+        DISPATCH_TIME_FOREVER,
+        (uint64_t)(100 * NSEC_PER_MSEC)
+    );
+    dispatch_source_set_event_handler(timer, ^{
+        if (player->destroyed || player_is_closing(player)) {
+            return;
+        }
+        if (player->retry_timer != timer_token) {
+            return;
+        }
+        player_cancel_retry_timer_on_queue(player);
+        player_start_or_schedule_retry_on_queue(player, "retry");
+    });
+    player->retry_timer = (__bridge_retained void *)timer;
+    dispatch_resume(timer);
+}
+
+static void player_start_or_schedule_retry_on_queue(
+    RemotersMacosAudioPlayer *player,
+    const char *reason
+) {
+    if (!player || player->destroyed || player_is_closing(player)) {
+        return;
+    }
+    player_dispose_queue_on_queue(player);
+    const OSStatus status = player_create_and_start_queue(player, NULL);
+    if (status == noErr) {
+        if (player->last_start_error != noErr) {
+            fprintf(
+                stderr,
+                "[remoters:audio] macOS default audio output recovered (%s).\n",
+                reason ? reason : "unknown"
+            );
+        }
+        player->last_start_error = noErr;
+        player->queue_started_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        player_cancel_retry_timer_on_queue(player);
+        return;
+    }
+    if (player->last_start_error != status || player->retry_attempt == 0) {
+        fprintf(
+            stderr,
+            "[remoters:audio] macOS AudioQueueStart failed (%s, OSStatus=%d); scheduling recovery retry.\n",
+            reason ? reason : "unknown",
+            (int)status
+        );
+    }
+    player->last_start_error = status;
+    player_schedule_retry_on_queue(player);
+}
+
+static void player_on_default_device_changed_on_queue(RemotersMacosAudioPlayer *player) {
+    if (!player || player->destroyed || player_is_closing(player)) {
+        return;
+    }
+    // Reset backoff immediately when the user switches or plugs/unplugs the default output device.
+    player->retry_attempt = 0;
+    player_cancel_retry_timer_on_queue(player);
+    player_start_or_schedule_retry_on_queue(player, "default-device-changed");
+}
+
+static void player_on_queue_stopped_on_queue(
+    RemotersMacosAudioPlayer *player,
+    AudioQueueRef stopped_queue
+) {
+    if (!player || player->destroyed || player_is_closing(player)) {
+        return;
+    }
+    if (!player->queue || player->queue != stopped_queue) {
+        return;
+    }
+    UInt32 is_running = 0;
+    UInt32 size = sizeof(is_running);
+    if (AudioQueueGetProperty(player->queue, kAudioQueueProperty_IsRunning, &is_running, &size) ==
+            noErr &&
+        is_running != 0) {
+        return;
+    }
+    const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    const bool was_stable =
+        player->queue_started_ns != 0 &&
+        now_ns >= player->queue_started_ns &&
+        (now_ns - player->queue_started_ns) >= REMOTERS_AUDIO_STABLE_UPTIME_NS;
+
+    player_dispose_queue_on_queue(player);
+    if (was_stable) {
+        player->retry_attempt = 0;
+        player_cancel_retry_timer_on_queue(player);
+        player_start_or_schedule_retry_on_queue(player, "queue-stopped");
+    } else {
+        // Queue stopped shortly after starting (flapping/sleeping device); back off instead
+        // of tight-looping AudioQueue recreation.
+        player_schedule_retry_on_queue(player);
+    }
+}
+
+void *remoters_macos_audio_player_create_for_device(const char *device_uid) {
+    RemotersMacosAudioPlayer *player =
+        (RemotersMacosAudioPlayer *)calloc(1, sizeof(RemotersMacosAudioPlayer));
+    if (!player) {
+        return NULL;
+    }
+    if (pthread_mutex_init(&player->lock, NULL) != 0) {
+        free(player);
+        return NULL;
+    }
+
+    const bool explicit_device = (device_uid != NULL && device_uid[0] != '\0');
+    if (explicit_device) {
+        player->follow_default_device = false;
+        const OSStatus status = player_create_and_start_queue(player, device_uid);
+        if (status != noErr) {
+            pthread_mutex_destroy(&player->lock);
+            free(player);
+            return NULL;
+        }
+        return player;
+    }
+
+    // Default system output mode: always return a valid handle with live ring buffer,
+    // default-output hot-plug listener, and bounded auto-recovery retries.
+    player->follow_default_device = true;
+    dispatch_queue_t cq =
+        dispatch_queue_create("com.remoters.macos-audio-player", DISPATCH_QUEUE_SERIAL);
+    if (!cq) {
         pthread_mutex_destroy(&player->lock);
         free(player);
         return NULL;
     }
+    player->control_queue = (__bridge_retained void *)cq;
+
+    AudioObjectPropertyAddress default_out_addr = default_output_device_property_address();
+    AudioObjectPropertyListenerBlock listener_block =
+        ^(UInt32 inNumberAddresses, const AudioObjectPropertyAddress *inAddresses) {
+            (void)inNumberAddresses;
+            (void)inAddresses;
+            player_on_default_device_changed_on_queue(player);
+        };
+    AudioObjectPropertyListenerBlock copied_block = [listener_block copy];
+    if (copied_block) {
+        const OSStatus reg_status = AudioObjectAddPropertyListenerBlock(
+            kAudioObjectSystemObject,
+            &default_out_addr,
+            cq,
+            copied_block
+        );
+        if (reg_status == noErr) {
+            player->device_listener_block = (__bridge_retained void *)copied_block;
+            player->has_device_listener = true;
+        }
+    }
+
+    dispatch_sync(cq, ^{
+        if (!player->queue) {
+            player_start_or_schedule_retry_on_queue(player, "initial");
+        }
+    });
 
     return player;
 }
 
 void *remoters_macos_audio_player_create(void) {
     return remoters_macos_audio_player_create_for_device(NULL);
+}
+
+void remoters_macos_audio_player_simulate_device_change(void *ptr) {
+    if (!ptr) {
+        return;
+    }
+    RemotersMacosAudioPlayer *player = (RemotersMacosAudioPlayer *)ptr;
+    if (!player->follow_default_device || !player->control_queue || player_is_closing(player)) {
+        return;
+    }
+    dispatch_queue_t cq = (__bridge dispatch_queue_t)player->control_queue;
+    dispatch_async(cq, ^{
+        player_on_default_device_changed_on_queue(player);
+    });
 }
 
 void remoters_macos_audio_player_push(void *ptr, const int16_t *samples, size_t sample_count) {
@@ -237,15 +585,56 @@ void remoters_macos_audio_player_destroy(void *ptr) {
         return;
     }
     RemotersMacosAudioPlayer *player = (RemotersMacosAudioPlayer *)ptr;
+
+    // Step 1: Signal closing under leaf lock so output callbacks and listeners bail immediately.
     pthread_mutex_lock(&player->lock);
     player->closing = true;
     pthread_mutex_unlock(&player->lock);
 
-    if (player->queue) {
+    if (player->control_queue) {
+        dispatch_queue_t cq = (__bridge dispatch_queue_t)player->control_queue;
+
+        // Step 2: Unregister HAL default-output listener before draining `control_queue`.
+        if (player->has_device_listener && player->device_listener_block) {
+            AudioObjectPropertyAddress default_out_addr = default_output_device_property_address();
+            AudioObjectPropertyListenerBlock blk =
+                (__bridge AudioObjectPropertyListenerBlock)player->device_listener_block;
+            AudioObjectRemovePropertyListenerBlock(
+                kAudioObjectSystemObject,
+                &default_out_addr,
+                cq,
+                blk
+            );
+            player->has_device_listener = false;
+        }
+
+        // Step 3: Drain `control_queue`, cancel any retry timer, and synchronously stop+dispose
+        // the AudioQueue (joining any in-flight AudioQueue callbacks & property listeners).
+        dispatch_sync(cq, ^{
+            player->destroyed = true;
+            player_cancel_retry_timer_on_queue(player);
+            player_dispose_queue_on_queue(player);
+        });
+
+        // Step 4: Drain any `dispatch_async` submitted by `player_is_running_listener` just before
+        // `AudioQueueDispose` returned. After this barrier, zero blocks or callbacks remain.
+        dispatch_sync(cq, ^{});
+
+        if (player->device_listener_block) {
+            AudioObjectPropertyListenerBlock blk =
+                (__bridge_transfer AudioObjectPropertyListenerBlock)player->device_listener_block;
+            player->device_listener_block = NULL;
+            (void)blk;
+        }
+        dispatch_queue_t owned_cq = (__bridge_transfer dispatch_queue_t)player->control_queue;
+        player->control_queue = NULL;
+        (void)owned_cq;
+    } else if (player->queue) {
         AudioQueueStop(player->queue, true);
         AudioQueueDispose(player->queue, true);
         player->queue = NULL;
     }
+
     pthread_mutex_destroy(&player->lock);
     free(player);
 }
