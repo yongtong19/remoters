@@ -11,12 +11,13 @@
 1. [架构与端口说明](#架构与端口说明)
 2. [CLI 参数与环境变量对照表](#cli-参数与环境变量对照表)
 3. [公网部署方式一：Docker Compose（推荐）](#公网部署方式一docker-compose推荐)
-4. [公网部署方式二：Linux 裸机 + systemd 服务](#公网部署方式二linux-裸机--systemd-服务)
-5. [本机 / 内网部署：macOS launchd](#本机--内网部署macos-launchd)
-6. [HTTPS 反向代理配置（Caddy 与 Nginx）](#https-反向代理配置caddy-与-nginx)
-7. [数据库选型、备份与迁移](#数据库选型备份与迁移)
-8. [公网安全加固清单](#公网安全加固清单)
-9. [验证与排障命令](#验证与排障命令)
+4. [国内低延迟自建 TURN：Docker Compose + coturn（HMAC 临时凭证）](#国内低延迟自建-turndocker-compose--coturnhmac-临时凭证)
+5. [公网部署方式二：Linux 裸机 + systemd 服务](#公网部署方式二linux-裸机--systemd-服务)
+6. [本机 / 内网部署：macOS launchd](#本机--内网部署macos-launchd)
+7. [HTTPS 反向代理配置（Caddy 与 Nginx）](#https-反向代理配置caddy-与-nginx)
+8. [数据库选型、备份与迁移](#数据库选型备份与迁移)
+9. [公网安全加固清单](#公网安全加固清单)
+10. [验证与排障命令](#验证与排障命令)
 
 ---
 
@@ -61,10 +62,17 @@
 | `--allow-anonymous-webrtc-proxy[=bool]` | `REMOTERS_ALLOW_ANONYMOUS_WEBRTC_PROXY` | `false` | 是否允许未登录请求调用 `POST /api/v1/webrtc/offer`（布尔值支持 `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`）。**公网部署务必保持 `false`**。 |
 | `--cf-turn-token-id <id>` | `REMOTERS_CF_TURN_TOKEN_ID` | 未设置 | Cloudflare Realtime TURN Token ID（每月 1 TB 免费流量）。与 `REMOTERS_CF_TURN_API_TOKEN` 同时配置后，`/api/v1/webrtc/ice-servers` 会自动签发并缓存短生命周期 TURN 凭证，实现公网跨 NAT/对称 NAT 的浏览器 WebRTC 直连与中继。 |
 | `--cf-turn-api-token <token>` | `REMOTERS_CF_TURN_API_TOKEN` | 未设置 | Cloudflare Realtime TURN API Token，用于调用 `generate-ice-servers` 接口（若 Cloudflare API 不可达则自动降级为 STUN 或静态 TURN）。 |
-| `--ice-stun-urls <urls\|disabled>` | `REMOTERS_ICE_STUN_URLS` | `stun:stun.cloudflare.com:3478` | 逗号分隔的公网 STUN 地址列表，下发给浏览器与主机用于打洞获取公网 `srflx` 候选地址；填入 `none` / `disabled` / `off` 可禁用。 |
-| `--ice-turn-url <url>` | `REMOTERS_ICE_TURN_URL` | 未设置 | 可选静态 TURN 兜底地址（如自建 `coturn` 的 `turn:turn.example.com:3478`），仅在未配置或无法访问 Cloudflare TURN 时生效。 |
-| `--ice-turn-username <user>` | `REMOTERS_ICE_TURN_USERNAME` | 未设置 | 静态 TURN 用户名（配合 `REMOTERS_ICE_TURN_URL` 使用）。 |
-| `--ice-turn-credential <pass>` | `REMOTERS_ICE_TURN_CREDENTIAL` | 未设置 | 静态 TURN 密码/凭证（配合 `REMOTERS_ICE_TURN_URL` 使用）。 |
+| `--ice-stun-urls <urls\|disabled>` | `REMOTERS_ICE_STUN_URLS` | `stun:stun.cloudflare.com:3478` | 逗号分隔的公网 STUN 地址列表，下发给浏览器与主机用于打洞获取公网 `srflx` 候选地址；填入 `none` / `disabled` / `off` 可禁用。自建 `coturn` 时推荐填 `stun:turn.example.com:3478`。 |
+| `--ice-turn-url <urls>` | `REMOTERS_ICE_TURN_URL` | 未设置 | 逗号分隔的 TURN 地址列表（如 `turn:turn.example.com:3478?transport=udp,turns:turn.example.com:5349?transport=tcp`）。与 `REMOTERS_ICE_TURN_SECRET` 同时配置时启用本地 `coturn` HMAC-SHA1 临时凭证（**最高优先级，优先于 Cloudflare TURN**）；未配置密钥时作为静态 TURN 兜底。 |
+| `--ice-turn-secret <secret>` | `REMOTERS_ICE_TURN_SECRET` | 未设置 | 自建 `coturn` 的共享密钥（对应 `turnserver.conf` 中的 `use-auth-secret` + `static-auth-secret`）。与 `REMOTERS_ICE_TURN_URL` 同时设置后，`/api/v1/webrtc/ice-servers` 在本地 0ms 生成标准短生命周期 `HMAC-SHA1` TURN 凭证，零外部 API 依赖，特别适合国内云主机部署。 |
+| `--ice-turn-ttl-secs <secs>` | `REMOTERS_ICE_TURN_TTL_SECS` | `86400` | 本地 `coturn` HMAC 临时凭证有效期（秒），服务端自动限制在 `60..=86400` 之间。 |
+| `--ice-turn-username <user>` | `REMOTERS_ICE_TURN_USERNAME` | 未设置 | 静态 TURN 用户名（仅在未配置 `REMOTERS_ICE_TURN_SECRET` 与 Cloudflare TURN 时生效）。 |
+| `--ice-turn-credential <pass>` | `REMOTERS_ICE_TURN_CREDENTIAL` | 未设置 | 静态 TURN 密码/凭证（仅在未配置 `REMOTERS_ICE_TURN_SECRET` 与 Cloudflare TURN 时生效）。 |
+
+> **WebRTC ICE / TURN 凭证下发优先级**（`GET /api/v1/webrtc/ice-servers`）：
+> 1. **本地 `coturn` HMAC-SHA1 临时凭证**（`REMOTERS_ICE_TURN_URL` + `REMOTERS_ICE_TURN_SECRET`）：0ms 本地签发，不依赖外部网络，推荐国内与私有化部署。
+> 2. **Cloudflare Realtime TURN**（`REMOTERS_CF_TURN_TOKEN_ID` + `REMOTERS_CF_TURN_API_TOKEN`）：自动缓存并签发短生命周期 TURN 凭证，API 不可达时自动降级。
+> 3. **静态 TURN 兜底**（`REMOTERS_ICE_TURN_URL` + `REMOTERS_ICE_TURN_USERNAME` / `REMOTERS_ICE_TURN_CREDENTIAL`）。
 
 ---
 
@@ -195,6 +203,69 @@ docker compose up -d
 ```
 
 > 如在 `docker-compose.yml` 中启用了本地 `build:`，升级命令为 `git pull && docker compose up -d --build`。
+
+---
+
+## 国内低延迟自建 TURN：Docker Compose + `coturn`（HMAC 临时凭证）
+
+如果服务端部署在国内云主机（阿里云 / 腾讯云 / 华为云等），或希望彻底摆脱对外部 Cloudflare TURN API 的依赖，推荐使用仓库内置的 `deploy/docker-compose.coturn.yml` 与 `deploy/turnserver.conf.example` 一键并行部署 `remoters-server` + `coturn`。
+
+该方案具备以下特点：
+- **国内镜像加速**：默认使用 CNB 镜像源 `docker.cnb.cool/yongtong.me/remote.rs/remoters-server:latest`（如需切换 GHCR 可设置 `REMOTERS_SERVER_IMAGE=ghcr.io/yongtong19/remoters-server:latest`）。
+- **0ms 本地动态鉴权**：`remoters-server` 使用标准 `coturn` REST API 算法（`username = "<unix_expiry>:<subject>"`，`credential = base64(HMAC-SHA1(secret, username))`）本地签发短生命周期凭证，无需调用任何外部接口。
+- **全协议穿透**：支持多地址下发（`turn:<host>:3478?transport=udp`、`turn:<host>:3478?transport=tcp`、`turns:<host>:5349?transport=tcp`）与内置国内 STUN（`stun:<host>:3478`）。
+
+### 1. 准备 `turnserver.conf` 与共享密钥
+
+```sh
+# 1）生成高强度共享密钥（remoters-server 与 coturn 两端必须一致）
+TURN_SECRET="$(openssl rand -hex 32)"
+echo "TURN_SHARED_SECRET=${TURN_SECRET}"
+
+# 2）复制并编辑 coturn 配置
+cp deploy/turnserver.conf.example deploy/turnserver.conf
+```
+
+编辑 `deploy/turnserver.conf` 重点修改以下项：
+- `external-ip`：填写服务器公网 IP；若为云厂商 NAT 弹性公网 IP，建议按 `<公网IP>/<内网IP>` 填写（例如 `203.0.113.10/172.17.0.5`）。
+- `realm` / `server-name`：填写 TURN 域名（如 `turn.example.com`）。
+- `static-auth-secret`：填入上面生成的 `TURN_SECRET`。
+- 若需启用 `turns://`（`5349/TCP`），将 TLS 证书目录挂载到 `/etc/coturn/certs:ro` 并取消注释 `cert=` 与 `pkey=`。
+
+### 2. 启动 `remoters-server` + `coturn`
+
+在仓库根目录（或 `deploy/` 目录）准备 `.env`：
+
+```ini
+TURN_PUBLIC_HOST=turn.example.com
+TURN_SHARED_SECRET=<替换为与 turnserver.conf 一致的密钥>
+REMOTERS_IROH_RELAY_URL=https://relay.example.com
+REMOTERS_REGISTRATION_MODE=invite
+REMOTERS_ICE_TURN_TTL_SECS=86400
+```
+
+然后启动服务：
+
+```sh
+mkdir -p deploy/data && chmod 777 deploy/data
+docker compose -f deploy/docker-compose.coturn.yml --env-file .env up -d
+```
+
+### 3. 防火墙 / 安全组端口放行
+
+除反代所需的 `80/TCP`、`443/TCP` 外，请为 `coturn` 放行：
+- `3478/UDP`、`3478/TCP`（STUN + TURN）
+- `5349/TCP`（TURNS over TLS，启用证书时）
+- `49152-65535/UDP`（WebRTC 媒体中继端口段）
+
+### 4. 验证动态 HMAC TURN 凭证下发
+
+```sh
+curl -fsS https://remote.example.com/api/v1/webrtc/ice-servers \
+  -H "Authorization: Bearer <YOUR_TOKEN>"
+```
+
+预期返回包含国内 STUN 地址以及带有 `<unix_expiry>:<username>` 临时用户名与 Base64 HMAC 凭证的 `turn:` / `turns:` 列表。
 
 ---
 

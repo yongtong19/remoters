@@ -7,6 +7,9 @@ pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
 pub const DEFAULT_DATABASE_URL: &str = "./remoters-server.db";
 pub const DEFAULT_RELAY_PORT: u16 = 47822;
 pub const DEFAULT_ICE_STUN_URL: &str = "stun:stun.cloudflare.com:3478";
+pub const DEFAULT_ICE_TURN_TTL_SECS: u64 = 86_400;
+pub const MIN_ICE_TURN_TTL_SECS: u64 = 60;
+pub const MAX_ICE_TURN_TTL_SECS: u64 = 86_400;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RegistrationMode {
@@ -146,6 +149,8 @@ pub struct ServerConfig {
     pub cf_turn_api_token: Option<String>,
     pub ice_stun_urls: Vec<String>,
     pub ice_turn_url: Option<String>,
+    pub ice_turn_secret: Option<String>,
+    pub ice_turn_ttl_secs: u64,
     pub ice_turn_username: Option<String>,
     pub ice_turn_credential: Option<String>,
 }
@@ -168,6 +173,8 @@ impl ServerConfig {
             cf_turn_api_token: None,
             ice_stun_urls: vec![DEFAULT_ICE_STUN_URL.to_owned()],
             ice_turn_url: None,
+            ice_turn_secret: None,
+            ice_turn_ttl_secs: DEFAULT_ICE_TURN_TTL_SECS,
             ice_turn_username: None,
             ice_turn_credential: None,
         }
@@ -190,6 +197,8 @@ impl ServerConfig {
             cf_turn_api_token: None,
             ice_stun_urls: vec![DEFAULT_ICE_STUN_URL.to_owned()],
             ice_turn_url: None,
+            ice_turn_secret: None,
+            ice_turn_ttl_secs: DEFAULT_ICE_TURN_TTL_SECS,
             ice_turn_username: None,
             ice_turn_credential: None,
         }
@@ -223,6 +232,8 @@ impl ServerConfig {
         let mut cf_turn_api_token = non_empty_env("REMOTERS_CF_TURN_API_TOKEN");
         let mut ice_stun_urls_raw = non_empty_env("REMOTERS_ICE_STUN_URLS");
         let mut ice_turn_url = non_empty_env("REMOTERS_ICE_TURN_URL");
+        let mut ice_turn_secret = non_empty_env("REMOTERS_ICE_TURN_SECRET");
+        let mut ice_turn_ttl_raw = non_empty_env("REMOTERS_ICE_TURN_TTL_SECS");
         let mut ice_turn_username = non_empty_env("REMOTERS_ICE_TURN_USERNAME");
         let mut ice_turn_credential = non_empty_env("REMOTERS_ICE_TURN_CREDENTIAL");
 
@@ -317,6 +328,20 @@ impl ServerConfig {
                 ice_turn_url = Some(value.as_ref().trim().to_owned()).filter(|s| !s.is_empty());
             } else if let Some(value) = arg.strip_prefix("--ice-turn-url=") {
                 ice_turn_url = Some(value.trim().to_owned()).filter(|s| !s.is_empty());
+            } else if arg == "--ice-turn-secret" {
+                let value = iter
+                    .next()
+                    .context("Expected a shared secret after `--ice-turn-secret`.")?;
+                ice_turn_secret = Some(value.as_ref().trim().to_owned()).filter(|s| !s.is_empty());
+            } else if let Some(value) = arg.strip_prefix("--ice-turn-secret=") {
+                ice_turn_secret = Some(value.trim().to_owned()).filter(|s| !s.is_empty());
+            } else if arg == "--ice-turn-ttl-secs" {
+                let value = iter
+                    .next()
+                    .context("Expected TTL seconds after `--ice-turn-ttl-secs`.")?;
+                ice_turn_ttl_raw = Some(value.as_ref().to_owned());
+            } else if let Some(value) = arg.strip_prefix("--ice-turn-ttl-secs=") {
+                ice_turn_ttl_raw = Some(value.to_owned());
             } else if arg == "--ice-turn-username" {
                 let value = iter
                     .next()
@@ -335,7 +360,7 @@ impl ServerConfig {
                 ice_turn_credential = Some(value.trim().to_owned()).filter(|s| !s.is_empty());
             } else {
                 bail!(
-                    "Unknown argument `{arg}`. Supported flags: --bind, --db/--database-url/--data, --registration-mode, --relay-bind, --iroh-relay-url, --public-host, --relay-secret, --allow-anonymous-webrtc-proxy, --cf-turn-token-id, --cf-turn-api-token, --ice-stun-urls, --ice-turn-url, --ice-turn-username, --ice-turn-credential."
+                    "Unknown argument `{arg}`. Supported flags: --bind, --db/--database-url/--data, --registration-mode, --relay-bind, --iroh-relay-url, --public-host, --relay-secret, --allow-anonymous-webrtc-proxy, --cf-turn-token-id, --cf-turn-api-token, --ice-stun-urls, --ice-turn-url, --ice-turn-secret, --ice-turn-ttl-secs, --ice-turn-username, --ice-turn-credential."
                 );
             }
         }
@@ -368,6 +393,7 @@ impl ServerConfig {
             _ => generate_random_relay_secret_checked()?,
         };
         let ice_stun_urls = parse_ice_stun_urls(ice_stun_urls_raw.as_deref());
+        let ice_turn_ttl_secs = parse_ice_turn_ttl_secs(ice_turn_ttl_raw.as_deref())?;
 
         Ok(Some(Self {
             bind,
@@ -382,9 +408,23 @@ impl ServerConfig {
             cf_turn_api_token,
             ice_stun_urls,
             ice_turn_url,
+            ice_turn_secret,
+            ice_turn_ttl_secs,
             ice_turn_username,
             ice_turn_credential,
         }))
+    }
+}
+
+pub fn parse_ice_turn_ttl_secs(raw: Option<&str>) -> Result<u64> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(DEFAULT_ICE_TURN_TTL_SECS),
+        Some(v) => {
+            let parsed = v.parse::<u64>().with_context(|| {
+                format!("Invalid `--ice-turn-ttl-secs` value `{v}` (expected integer seconds).")
+            })?;
+            Ok(parsed.clamp(MIN_ICE_TURN_TTL_SECS, MAX_ICE_TURN_TTL_SECS))
+        }
     }
 }
 
@@ -595,5 +635,32 @@ mod tests {
                 .unwrap()
                 .unwrap();
         assert!(disabled_stun.ice_stun_urls.is_empty());
+
+        let hmac_cfg = ServerConfig::from_env_and_args([
+            "remoters-server",
+            "--ice-turn-url=turn:turn.example.com:3478,turns:turn.example.com:5349?transport=tcp",
+            "--ice-turn-secret",
+            "coturn-shared-secret",
+            "--ice-turn-ttl-secs",
+            "10",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            hmac_cfg.ice_turn_secret.as_deref(),
+            Some("coturn-shared-secret")
+        );
+        assert_eq!(hmac_cfg.ice_turn_ttl_secs, super::MIN_ICE_TURN_TTL_SECS);
+
+        let clamped_high =
+            ServerConfig::from_env_and_args(["remoters-server", "--ice-turn-ttl-secs=9999999"])
+                .unwrap()
+                .unwrap();
+        assert_eq!(clamped_high.ice_turn_ttl_secs, super::MAX_ICE_TURN_TTL_SECS);
+
+        assert!(
+            ServerConfig::from_env_and_args(["remoters-server", "--ice-turn-ttl-secs=abc"])
+                .is_err()
+        );
     }
 }

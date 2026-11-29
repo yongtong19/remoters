@@ -1,0 +1,62 @@
+# Remote.rs Server + Self-Hosted coturn (Ephemeral HMAC-SHA1 TURN)
+# Optimized for mainland China / self-hosted VPS deployments (0ms local TURN auth, zero external TURN dependency).
+#
+# Quick start:
+#   1. cp deploy/turnserver.conf.example deploy/turnserver.conf
+#   2. Edit `deploy/turnserver.conf`: set `realm`, `external-ip`, and a strong `static-auth-secret`
+#      (e.g. `openssl rand -hex 32`).
+#   3. Set matching env vars (or create a `.env` file alongside this compose file):
+#        TURN_PUBLIC_HOST=turn.example.com
+#        TURN_SHARED_SECRET=<same secret as turnserver.conf>
+#   4. mkdir -p data && chmod 777 data
+#   5. docker compose -f deploy/docker-compose.coturn.yml up -d
+#
+# Firewall ports to open on your VPS security group:
+#   - 80/tcp, 443/tcp        (Caddy/Nginx HTTPS reverse proxy for control tower + iroh-relay)
+#   - 3478/udp, 3478/tcp     (coturn STUN + TURN)
+#   - 5349/tcp               (coturn TURNS over TLS, when TLS certs are configured)
+#   - 49152-65535/udp        (coturn WebRTC media relay port range)
+
+services:
+  remoters-server:
+    # Fast CNB registry mirror for mainland China (override with ghcr.io/yongtong19/remoters-server:latest if desired)
+    image: ${REMOTERS_SERVER_IMAGE:-docker.cnb.cool/yongtong.me/remote.rs/remoters-server:latest}
+    container_name: remoters-server
+    restart: unless-stopped
+    ports:
+      # Restrict to 127.0.0.1 when placed behind Caddy/Nginx HTTPS reverse proxy
+      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:47822:47822"
+    volumes:
+      - ./data:/data
+    environment:
+      REMOTERS_SERVER_BIND: "0.0.0.0:8787"
+      REMOTERS_DATABASE_URL: "/data/remoters-server.db"
+      # First-time bootstrap: temporarily set to `open`, register the first admin account,
+      # then switch back to `invite` (or `closed`) and run `docker compose up -d`.
+      REMOTERS_REGISTRATION_MODE: "${REMOTERS_REGISTRATION_MODE:-invite}"
+      # Embedded iroh-relay for desktop/mobile QUIC NAT traversal
+      REMOTERS_RELAY_BIND: "0.0.0.0:47822"
+      REMOTERS_IROH_RELAY_URL: "${REMOTERS_IROH_RELAY_URL:-https://relay.example.com}"
+      REMOTERS_ALLOW_ANONYMOUS_WEBRTC_PROXY: "false"
+
+      # Domestic STUN + self-hosted coturn HMAC-SHA1 ephemeral TURN (Priority 1 over Cloudflare TURN)
+      # Multiple comma-separated URLs are supported (UDP + TCP + TLS).
+      REMOTERS_ICE_STUN_URLS: "stun:${TURN_PUBLIC_HOST:-turn.example.com}:3478"
+      REMOTERS_ICE_TURN_URL: "turn:${TURN_PUBLIC_HOST:-turn.example.com}:3478?transport=udp,turn:${TURN_PUBLIC_HOST:-turn.example.com}:3478?transport=tcp,turns:${TURN_PUBLIC_HOST:-turn.example.com}:5349?transport=tcp"
+      # Must match `static-auth-secret` in turnserver.conf
+      REMOTERS_ICE_TURN_SECRET: "${TURN_SHARED_SECRET:-change-me-32byte-turn-shared-secret}"
+      # Ephemeral credential lifetime in seconds (clamped to 60..=86400; default 86400)
+      REMOTERS_ICE_TURN_TTL_SECS: "${REMOTERS_ICE_TURN_TTL_SECS:-86400}"
+
+  coturn:
+    image: ${COTURN_IMAGE:-coturn/coturn:4.6-alpine}
+    container_name: remoters-coturn
+    restart: unless-stopped
+    # Host networking avoids Docker userland proxy overhead across UDP relay ports 49152-65535.
+    network_mode: host
+    volumes:
+      - ./turnserver.conf:/etc/coturn/turnserver.conf:ro
+      # Uncomment when enabling TURNS (:5349) with Let's Encrypt / custom TLS certificates:
+      # - /etc/letsencrypt/live/turn.example.com:/etc/coturn/certs:ro
+    command: ["-c", "/etc/coturn/turnserver.conf"]

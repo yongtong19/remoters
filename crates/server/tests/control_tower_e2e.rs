@@ -1967,3 +1967,71 @@ async fn webrtc_ws_relayed_signaling_and_ice_servers_end_to_end() {
 
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn coturn_hmac_ice_servers_end_to_end() {
+    let mut cfg = ServerConfig::in_memory("127.0.0.1:0".parse().unwrap());
+    cfg.ice_stun_urls = vec!["stun:turn.cn.example.invalid:3478".into()];
+    cfg.ice_turn_url = Some(
+        "turn:turn.cn.example.invalid:3478?transport=udp,turns:turn.cn.example.invalid:5349?transport=tcp"
+            .into(),
+    );
+    cfg.ice_turn_secret = Some("e2e-coturn-shared-secret".into());
+    cfg.ice_turn_ttl_secs = 3600;
+    // Also configure static & CF TURN to verify HMAC TURN takes priority 1.
+    cfg.ice_turn_username = Some("static-ignored".into());
+    cfg.ice_turn_credential = Some("static-ignored".into());
+    cfg.cf_turn_token_id = Some("cf-ignored".into());
+    cfg.cf_turn_api_token = Some("cf-ignored".into());
+
+    let server = AccountServer::bind(cfg).await.unwrap();
+    let addr = server.local_addr();
+    let client = AccountClient::new(format!("http://{addr}")).unwrap();
+
+    let alice = client
+        .register("hmac_alice", "password-1234", None)
+        .await
+        .unwrap();
+
+    let (status, body) = http_json(
+        addr,
+        "GET",
+        "/api/v1/webrtc/ice-servers",
+        Some(&alice.token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "coturn HMAC ice-servers failed: {body}");
+    let ice_resp: WebRtcIceServersResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(ice_resp.ice_servers.len(), 2);
+    assert_eq!(
+        ice_resp.ice_servers[0].urls,
+        vec!["stun:turn.cn.example.invalid:3478"]
+    );
+    assert_eq!(
+        ice_resp.ice_servers[1].urls,
+        vec![
+            "turn:turn.cn.example.invalid:3478?transport=udp",
+            "turns:turn.cn.example.invalid:5349?transport=tcp",
+        ]
+    );
+    let username = ice_resp.ice_servers[1]
+        .username
+        .as_deref()
+        .expect("HMAC username must be set");
+    let credential = ice_resp.ice_servers[1]
+        .credential
+        .as_deref()
+        .expect("HMAC credential must be set");
+    assert!(
+        username.ends_with(":hmac_alice"),
+        "expected `<expiry>:hmac_alice`, got `{username}`"
+    );
+    let expected_cred = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        remoters_server::turn::hmac_sha1(b"e2e-coturn-shared-secret", username.as_bytes()),
+    );
+    assert_eq!(credential, expected_cred);
+
+    server.shutdown().await;
+}

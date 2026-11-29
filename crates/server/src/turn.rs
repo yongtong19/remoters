@@ -1,9 +1,10 @@
 use std::{
     sync::Arc,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
@@ -18,7 +19,10 @@ use serde::Deserialize;
 use tokio::{net::TcpStream, sync::Mutex, time::timeout};
 use tokio_rustls::TlsConnector;
 
-use crate::config::ServerConfig;
+use crate::{
+    config::{MAX_ICE_TURN_TTL_SECS, MIN_ICE_TURN_TTL_SECS, ServerConfig},
+    store::totp::sha1_digest,
+};
 
 pub const CF_TURN_API_BASE: &str = "https://rtc.live.cloudflare.com";
 pub const CF_TURN_DEFAULT_TTL_SECS: u64 = 3600;
@@ -26,6 +30,78 @@ const CF_TURN_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const CF_TURN_MAX_RESPONSE_BYTES: usize = 64 * 1024;
 const CF_TURN_MAX_CACHE_TTL: Duration = Duration::from_secs(1800);
 const CF_TURN_FAILURE_BACKOFF: Duration = Duration::from_secs(15);
+
+/// Computes RFC 2104 HMAC-SHA1 using the server's built-in SHA-1 implementation (zero extra crates).
+pub fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
+    let mut key_block = [0u8; 64];
+    if key.len() > 64 {
+        let hashed = sha1_digest(key);
+        key_block[..20].copy_from_slice(&hashed);
+    } else {
+        key_block[..key.len()].copy_from_slice(key);
+    }
+
+    let mut inner = Vec::with_capacity(64 + message.len());
+    for &b in &key_block {
+        inner.push(b ^ 0x36);
+    }
+    inner.extend_from_slice(message);
+    let inner_hash = sha1_digest(&inner);
+
+    let mut outer = [0u8; 64 + 20];
+    for (i, &b) in key_block.iter().enumerate() {
+        outer[i] = b ^ 0x5c;
+    }
+    outer[64..].copy_from_slice(&inner_hash);
+    sha1_digest(&outer)
+}
+
+/// Parses comma-separated TURN URLs (e.g. `turn:host:3478,turns:host:5349?transport=tcp`).
+pub fn parse_ice_turn_urls(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+/// Generates standard coturn REST API (`use-auth-secret` + `static-auth-secret`) ephemeral
+/// TURN credentials:
+/// - `username = "<unix_expiry>:<subject>"` (with `ttl_secs` clamped to `60..=86400`)
+/// - `credential = base64(HMAC-SHA1(secret, username))`
+pub fn generate_turn_hmac_credentials(
+    secret: &str,
+    subject: &str,
+    ttl_secs: u64,
+    now_unix_secs: u64,
+) -> (String, String) {
+    let clamped_ttl = ttl_secs.clamp(MIN_ICE_TURN_TTL_SECS, MAX_ICE_TURN_TTL_SECS);
+    let expiry = now_unix_secs.saturating_add(clamped_ttl);
+    let trimmed_subject = subject.trim();
+    let clean_subject = if trimmed_subject.is_empty() {
+        "remoters"
+    } else {
+        trimmed_subject
+    };
+    let username = format!("{expiry}:{clean_subject}");
+    let mac = hmac_sha1(secret.as_bytes(), username.as_bytes());
+    let credential = BASE64_STANDARD.encode(mac);
+    (username, credential)
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[derive(Clone, Debug)]
+struct HmacTurnConfig {
+    urls: Vec<String>,
+    secret: String,
+    ttl_secs: u64,
+}
 
 #[derive(Clone, Debug)]
 struct CloudflareTurnConfig {
@@ -44,10 +120,14 @@ enum CachedTurnEntry {
     FailedUntil(Instant),
 }
 
-/// Manages WebRTC ICE servers: configured STUN servers, Cloudflare Realtime TURN
-/// short-lived credential issuance + caching, and optional static TURN fallback.
+/// Manages WebRTC ICE servers with priority:
+/// 1) Local coturn ephemeral HMAC-SHA1 TURN (`REMOTERS_ICE_TURN_URL` + `REMOTERS_ICE_TURN_SECRET`),
+/// 2) Cloudflare Realtime TURN (`REMOTERS_CF_TURN_TOKEN_ID` + `REMOTERS_CF_TURN_API_TOKEN`),
+/// 3) Static TURN fallback (`REMOTERS_ICE_TURN_URL` + static username/credential),
+/// alongside configured STUN servers.
 pub struct TurnManager {
     stun_urls: Vec<String>,
+    hmac_turn: Option<HmacTurnConfig>,
     static_turn: Option<IceServerConfig>,
     cf_turn: Option<CloudflareTurnConfig>,
     tls_config: Arc<ClientConfig>,
@@ -56,6 +136,25 @@ pub struct TurnManager {
 
 impl TurnManager {
     pub fn from_config(config: &ServerConfig) -> Self {
+        let parsed_turn_urls: Vec<String> = config
+            .ice_turn_url
+            .as_deref()
+            .map(parse_ice_turn_urls)
+            .unwrap_or_default();
+
+        let hmac_turn = match (&parsed_turn_urls, &config.ice_turn_secret) {
+            (urls, Some(secret)) if !urls.is_empty() && !secret.trim().is_empty() => {
+                Some(HmacTurnConfig {
+                    urls: urls.clone(),
+                    secret: secret.trim().to_owned(),
+                    ttl_secs: config
+                        .ice_turn_ttl_secs
+                        .clamp(MIN_ICE_TURN_TTL_SECS, MAX_ICE_TURN_TTL_SECS),
+                })
+            }
+            _ => None,
+        };
+
         let cf_turn = match (&config.cf_turn_token_id, &config.cf_turn_api_token) {
             (Some(token_id), Some(api_token))
                 if !token_id.trim().is_empty() && !api_token.trim().is_empty() =>
@@ -69,25 +168,20 @@ impl TurnManager {
             }
             _ => None,
         };
-        let static_turn = config
-            .ice_turn_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|url| IceServerConfig {
-                urls: url
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect(),
+
+        let static_turn = if !parsed_turn_urls.is_empty() && hmac_turn.is_none() {
+            Some(IceServerConfig {
+                urls: parsed_turn_urls,
                 username: config.ice_turn_username.clone(),
                 credential: config.ice_turn_credential.clone(),
             })
-            .filter(|cfg| !cfg.urls.is_empty());
+        } else {
+            None
+        };
 
         Self {
             stun_urls: config.ice_stun_urls.clone(),
+            hmac_turn,
             static_turn,
             cf_turn,
             tls_config: build_tls_client_config(),
@@ -104,12 +198,34 @@ impl TurnManager {
     }
 
     pub fn has_turn_configured(&self) -> bool {
-        self.cf_turn.is_some() || self.static_turn.is_some()
+        self.hmac_turn.is_some() || self.cf_turn.is_some() || self.static_turn.is_some()
     }
 
-    /// Returns the active list of WebRTC ICE servers (STUN + cached/fresh CF TURN or static TURN).
-    /// Always degrades gracefully to STUN (or static TURN) if the Cloudflare API is unreachable.
+    /// Returns the active list of WebRTC ICE servers for the default subject (`"remoters"`).
     pub async fn get_ice_servers(&self) -> Vec<IceServerConfig> {
+        self.get_ice_servers_for_subject("remoters").await
+    }
+
+    /// Returns the active list of WebRTC ICE servers for `subject`:
+    /// 1) Local coturn HMAC-SHA1 ephemeral TURN (0ms, zero external dependency),
+    /// 2) Cloudflare Realtime TURN (cached, graceful degradation on failure),
+    /// 3) Static TURN fallback.
+    pub async fn get_ice_servers_for_subject(&self, subject: &str) -> Vec<IceServerConfig> {
+        if let Some(hmac) = self.hmac_turn.as_ref() {
+            let (username, credential) = generate_turn_hmac_credentials(
+                &hmac.secret,
+                subject,
+                hmac.ttl_secs,
+                unix_now_secs(),
+            );
+            let turn_entry = IceServerConfig {
+                urls: hmac.urls.clone(),
+                username: Some(username),
+                credential: Some(credential),
+            };
+            return self.assemble_ice_servers(Some(vec![turn_entry]));
+        }
+
         let cf_servers = self.fetch_or_cached_cf_turn().await;
         self.assemble_ice_servers(cf_servers)
     }
@@ -409,8 +525,138 @@ mod tests {
         net::TcpListener,
     };
 
-    use super::{TurnManager, parse_cf_turn_response};
-    use crate::config::{DEFAULT_ICE_STUN_URL, ServerConfig};
+    use super::{
+        TurnManager, generate_turn_hmac_credentials, hmac_sha1, parse_cf_turn_response,
+        parse_ice_turn_urls,
+    };
+    use crate::config::{
+        DEFAULT_ICE_STUN_URL, MAX_ICE_TURN_TTL_SECS, MIN_ICE_TURN_TTL_SECS, ServerConfig,
+    };
+
+    fn hex_lower(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn hmac_sha1_matches_rfc2202_test_vectors() {
+        // RFC 2202 test case 1
+        assert_eq!(
+            hex_lower(&hmac_sha1(&[0x0b; 20], b"Hi There")),
+            "b617318655057264e28bc0b6fb378c8ef146be00"
+        );
+        // RFC 2202 test case 2
+        assert_eq!(
+            hex_lower(&hmac_sha1(b"Jefe", b"what do ya want for nothing?")),
+            "effcdf6ae5eb2fa2d27416d5f184df9c259a7c79"
+        );
+        // RFC 2202 test case 6 (key length > 64 bytes -> pre-hashed with SHA-1)
+        assert_eq!(
+            hex_lower(&hmac_sha1(
+                &[0xaa; 80],
+                b"Test Using Larger Than Block-Size Key - Hash Key First"
+            )),
+            "aa4ae5e15272d00e95705637ce8a3b55ed402112"
+        );
+    }
+
+    #[test]
+    fn coturn_hmac_credentials_format_and_ttl_clamping() {
+        // Known coturn REST API vector:
+        // secret = "my-coturn-secret", now = 1_700_000_000, ttl = 3600 -> username = "1700003600:alice"
+        let (username, credential) =
+            generate_turn_hmac_credentials("my-coturn-secret", "alice", 3600, 1_700_000_000);
+        assert_eq!(username, "1700003600:alice");
+        // Verify credential = base64(HMAC-SHA1("my-coturn-secret", "1700003600:alice"))
+        let expected_b64 = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            hmac_sha1(b"my-coturn-secret", b"1700003600:alice"),
+        );
+        assert_eq!(credential, expected_b64);
+        assert_eq!(
+            base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &credential)
+                .unwrap()
+                .len(),
+            20
+        );
+
+        // TTL clamping low (10 -> 60) and high (999999 -> 86400) + empty subject default
+        let (u_low, _) = generate_turn_hmac_credentials("sec", "  ", 10, 1_000);
+        assert_eq!(u_low, format!("{}:remoters", 1_000 + MIN_ICE_TURN_TTL_SECS));
+
+        let (u_high, _) = generate_turn_hmac_credentials("sec", "bob", 999_999, 1_000);
+        assert_eq!(u_high, format!("{}:bob", 1_000 + MAX_ICE_TURN_TTL_SECS));
+    }
+
+    #[test]
+    fn parses_multiple_comma_separated_turn_urls() {
+        assert_eq!(
+            parse_ice_turn_urls(
+                " turn:cn.example.com:3478?transport=udp , turns:cn.example.com:5349?transport=tcp , "
+            ),
+            vec![
+                "turn:cn.example.com:3478?transport=udp",
+                "turns:cn.example.com:5349?transport=tcp"
+            ]
+        );
+        assert!(parse_ice_turn_urls(" , , ").is_empty());
+    }
+
+    #[tokio::test]
+    async fn turn_priority_hmac_beats_cloudflare_beats_static() {
+        // Priority 1: HMAC TURN beats Cloudflare TURN and static TURN (never contacts CF endpoint).
+        let cf_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cf_addr = cf_listener.local_addr().unwrap();
+        let cf_hits = Arc::new(AtomicUsize::new(0));
+        let cf_hits_clone = cf_hits.clone();
+        let cf_guard = tokio::spawn(async move {
+            if cf_listener.accept().await.is_ok() {
+                cf_hits_clone.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let mut cfg = ServerConfig::in_memory("127.0.0.1:0".parse().unwrap());
+        cfg.ice_stun_urls = vec!["stun:turn.cn.example.com:3478".into()];
+        cfg.ice_turn_url = Some(
+            "turn:turn.cn.example.com:3478, turns:turn.cn.example.com:5349?transport=tcp".into(),
+        );
+        cfg.ice_turn_secret = Some("shared-coturn-secret".into());
+        cfg.ice_turn_ttl_secs = 7200;
+        cfg.ice_turn_username = Some("ignored-static-user".into());
+        cfg.ice_turn_credential = Some("ignored-static-pass".into());
+        cfg.cf_turn_token_id = Some("cf-tok".into());
+        cfg.cf_turn_api_token = Some("cf-api".into());
+
+        let mgr = TurnManager::from_config(&cfg).with_cf_base_url(format!("http://{cf_addr}"));
+        assert!(mgr.has_turn_configured());
+        let servers = mgr.get_ice_servers_for_subject("alice").await;
+        assert_eq!(servers.len(), 2);
+        assert_eq!(servers[0].urls, vec!["stun:turn.cn.example.com:3478"]);
+        assert!(servers[0].username.is_none());
+        assert_eq!(
+            servers[1].urls,
+            vec![
+                "turn:turn.cn.example.com:3478",
+                "turns:turn.cn.example.com:5349?transport=tcp"
+            ]
+        );
+        let username = servers[1].username.as_deref().unwrap();
+        let credential = servers[1].credential.as_deref().unwrap();
+        assert!(
+            username.ends_with(":alice"),
+            "unexpected username: {username}"
+        );
+        let expected_cred = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            hmac_sha1(b"shared-coturn-secret", username.as_bytes()),
+        );
+        assert_eq!(credential, expected_cred);
+        assert_eq!(
+            cf_hits.load(Ordering::SeqCst),
+            0,
+            "HMAC TURN priority 1 must not contact Cloudflare API"
+        );
+        cf_guard.abort();
+    }
 
     #[test]
     fn parses_cloudflare_turn_single_object_and_array_responses() {

@@ -1527,22 +1527,26 @@ async fn handle_webrtc_ice_servers(
         Err(resp) => return resp,
     };
 
-    if let Some(gt) = guest_token {
+    let subject = if let Some(gt) = guest_token {
         if let Err(err) = state.store.authorize_guest_token(gt, None, None).await {
             return store_error_response(err);
         }
+        "guest".to_owned()
     } else if let Some(tok) = bearer {
-        if let Err(err) = state.store.authenticate(tok).await {
-            return store_error_response(err);
+        match state.store.authenticate(tok).await {
+            Ok(user) => user.username,
+            Err(err) => return store_error_response(err),
         }
     } else if !state.config.allow_anonymous_webrtc_proxy {
         return error_response(
             StatusCode::UNAUTHORIZED,
             "Authentication required for WebRTC ICE servers (provide Authorization Bearer token or guest_token).",
         );
-    }
+    } else {
+        "anon".to_owned()
+    };
 
-    let ice_servers = state.turn.get_ice_servers().await;
+    let ice_servers = state.turn.get_ice_servers_for_subject(&subject).await;
     json_response(StatusCode::OK, &WebRtcIceServersResponse { ice_servers })
 }
 
