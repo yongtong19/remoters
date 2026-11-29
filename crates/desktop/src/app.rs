@@ -7,7 +7,7 @@ mod state;
 pub(crate) mod updater;
 
 pub(crate) use cli::{DesktopAssets, EarlyCliAction, StartupOptions, help_text, version_text};
-pub(crate) use discovery::{host_platform, local_interface_addresses};
+pub(crate) use discovery::host_platform;
 pub(crate) use input::{
     REMOTE_SCREEN_KEY_CONTEXT, is_coherence_hotkey, remote_screen_passthrough_bindings,
     scroll_units,

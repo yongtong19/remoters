@@ -10,57 +10,32 @@ use remoters_core::session::CodecPreference;
 
 use crate::{i18n, viewer::FramePacingMode};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub enum ThemePreference {
-    #[default]
-    System,
-    Light,
-    Dark,
+pub use remoters_desktop_engine::settings::ThemePreference;
+
+const fn theme_to_raw(pref: ThemePreference) -> u8 {
+    match pref {
+        ThemePreference::System => 1,
+        ThemePreference::Light => 2,
+        ThemePreference::Dark => 3,
+    }
 }
 
-impl ThemePreference {
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "system" | "auto" => Some(Self::System),
-            "light" => Some(Self::Light),
-            "dark" => Some(Self::Dark),
-            _ => None,
-        }
+const fn theme_from_raw(raw: u8) -> ThemePreference {
+    match raw {
+        2 => ThemePreference::Light,
+        3 => ThemePreference::Dark,
+        _ => ThemePreference::System,
     }
+}
 
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::System => "system",
-            Self::Light => "light",
-            Self::Dark => "dark",
-        }
-    }
-
-    pub const fn resolve_dark(self, appearance: WindowAppearance) -> bool {
-        match self {
-            Self::System => matches!(
-                appearance,
-                WindowAppearance::Dark | WindowAppearance::VibrantDark
-            ),
-            Self::Light => false,
-            Self::Dark => true,
-        }
-    }
-
-    const fn to_raw(self) -> u8 {
-        match self {
-            Self::System => 1,
-            Self::Light => 2,
-            Self::Dark => 3,
-        }
-    }
-
-    const fn from_raw(raw: u8) -> Self {
-        match raw {
-            2 => Self::Light,
-            3 => Self::Dark,
-            _ => Self::System,
-        }
+const fn resolve_dark(pref: ThemePreference, appearance: WindowAppearance) -> bool {
+    match pref {
+        ThemePreference::System => matches!(
+            appearance,
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        ),
+        ThemePreference::Light => false,
+        ThemePreference::Dark => true,
     }
 }
 
@@ -85,18 +60,23 @@ fn save_theme_to_path(path: &Path, pref: ThemePreference) -> std::io::Result<()>
 pub fn theme_preference() -> ThemePreference {
     let cached = THEME_PREF.load(Ordering::Acquire);
     if cached != 0 {
-        return ThemePreference::from_raw(cached);
+        return theme_from_raw(cached);
     }
     let loaded = theme_config_path()
         .as_deref()
         .and_then(load_theme_from_path)
         .unwrap_or(ThemePreference::System);
-    let _ = THEME_PREF.compare_exchange(0, loaded.to_raw(), Ordering::AcqRel, Ordering::Acquire);
-    ThemePreference::from_raw(THEME_PREF.load(Ordering::Acquire))
+    let _ = THEME_PREF.compare_exchange(
+        0,
+        theme_to_raw(loaded),
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    );
+    theme_from_raw(THEME_PREF.load(Ordering::Acquire))
 }
 
 pub fn set_theme_preference(pref: ThemePreference, mut window: Option<&mut Window>, cx: &mut App) {
-    THEME_PREF.store(pref.to_raw(), Ordering::Release);
+    THEME_PREF.store(theme_to_raw(pref), Ordering::Release);
     if let Some(path) = theme_config_path() {
         let _ = save_theme_to_path(&path, pref);
     }
@@ -186,7 +166,7 @@ impl Palette {
 }
 
 pub(crate) fn palette_for(appearance: WindowAppearance) -> Palette {
-    if theme_preference().resolve_dark(appearance) {
+    if resolve_dark(theme_preference(), appearance) {
         Palette::DARK
     } else {
         Palette::LIGHT
@@ -525,7 +505,7 @@ pub fn sync_theme(window: Option<&mut Window>, cx: &mut App) {
         .as_deref()
         .map(|w| w.appearance())
         .unwrap_or_else(|| cx.window_appearance());
-    let dark = theme_preference().resolve_dark(appearance);
+    let dark = resolve_dark(theme_preference(), appearance);
     let p = if dark { Palette::DARK } else { Palette::LIGHT };
     let mode = if dark {
         ThemeMode::Dark
@@ -582,7 +562,7 @@ mod tests {
     use super::{
         OS_ANDROID_ICON_PATH, OS_DESKTOP_ICON_PATH, OS_LINUX_ICON_PATH, OS_MACOS_ICON_PATH,
         OS_WINDOWS_ICON_PATH, Palette, SESSION_BACKGROUND, SessionHudPalette, ThemePreference,
-        load_theme_from_path, os_icon_path, save_theme_to_path,
+        load_theme_from_path, os_icon_path, resolve_dark, save_theme_to_path,
     };
 
     fn assert_achromatic(rgb24: u32) {
@@ -682,15 +662,18 @@ mod tests {
 
     #[test]
     fn resolves_dark_mode_across_system_light_and_dark_preferences() {
-        assert!(!ThemePreference::System.resolve_dark(WindowAppearance::Light));
-        assert!(ThemePreference::System.resolve_dark(WindowAppearance::Dark));
-        assert!(ThemePreference::System.resolve_dark(WindowAppearance::VibrantDark));
+        assert!(!resolve_dark(ThemePreference::System, WindowAppearance::Light));
+        assert!(resolve_dark(ThemePreference::System, WindowAppearance::Dark));
+        assert!(resolve_dark(
+            ThemePreference::System,
+            WindowAppearance::VibrantDark
+        ));
 
-        assert!(!ThemePreference::Light.resolve_dark(WindowAppearance::Dark));
-        assert!(!ThemePreference::Light.resolve_dark(WindowAppearance::Light));
+        assert!(!resolve_dark(ThemePreference::Light, WindowAppearance::Dark));
+        assert!(!resolve_dark(ThemePreference::Light, WindowAppearance::Light));
 
-        assert!(ThemePreference::Dark.resolve_dark(WindowAppearance::Light));
-        assert!(ThemePreference::Dark.resolve_dark(WindowAppearance::Dark));
+        assert!(resolve_dark(ThemePreference::Dark, WindowAppearance::Light));
+        assert!(resolve_dark(ThemePreference::Dark, WindowAppearance::Dark));
     }
 
     #[test]

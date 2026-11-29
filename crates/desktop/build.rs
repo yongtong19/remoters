@@ -5,89 +5,28 @@ fn main() {
 
     match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
         Ok("macos") => {
-            println!("cargo:rerun-if-changed=native/macos_display.m");
-            println!("cargo:rerun-if-changed=native/macos_cursor.m");
-            println!("cargo:rerun-if-changed=native/macos_audio.m");
-            println!("cargo:rerun-if-changed=native/macos_gamepad.m");
-            println!("cargo:rerun-if-changed=native/macos_privacy.m");
-            println!("cargo:rerun-if-changed=native/macos_power.m");
             println!("cargo:rerun-if-changed=native/macos_tray.m");
-            println!("cargo:rerun-if-changed=native/macos_clipboard.m");
-            println!("cargo:rerun-if-changed=native/macos_drop.m");
             cc::Build::new()
                 .flag("-fobjc-arc")
-                .file("native/macos_display.m")
-                .file("native/macos_cursor.m")
-                .file("native/macos_audio.m")
-                .file("native/macos_gamepad.m")
-                .file("native/macos_privacy.m")
-                .file("native/macos_power.m")
                 .file("native/macos_tray.m")
-                .file("native/macos_clipboard.m")
-                .file("native/macos_drop.m")
-                .compile("remoters_macos_display");
+                .compile("remoters_macos_ui");
             println!("cargo:rustc-link-lib=framework=Foundation");
-            println!("cargo:rustc-link-lib=framework=CoreGraphics");
-            println!("cargo:rustc-link-lib=framework=CoreVideo");
-            println!("cargo:rustc-link-lib=framework=ApplicationServices");
             println!("cargo:rustc-link-lib=framework=AppKit");
-            println!("cargo:rustc-link-lib=framework=AudioToolbox");
-            println!("cargo:rustc-link-lib=framework=CoreAudio");
-            println!("cargo:rustc-link-lib=framework=AVFoundation");
-            println!("cargo:rustc-link-lib=framework=CoreMedia");
-            println!("cargo:rustc-link-lib=framework=GameController");
-            println!("cargo:rustc-link-lib=framework=IOKit");
-            println!("cargo:rustc-link-lib=framework=SystemConfiguration");
             // ScreenCaptureKit uses Swift concurrency from the macOS runtime.
             println!("cargo:rustc-link-arg=-Wl,-rpath,/usr/lib/swift");
         }
         Ok("windows") => {
-            println!("cargo:rerun-if-changed=native/windows_display.cpp");
-            println!("cargo:rerun-if-changed=native/windows_audio.cpp");
-            println!("cargo:rerun-if-changed=native/windows_gamepad.cpp");
             println!("cargo:rerun-if-changed=native/windows_tray.cpp");
-            println!("cargo:rerun-if-changed=native/windows_file_transfer.cpp");
             cc::Build::new()
                 .cpp(true)
                 .std("c++17")
                 .flag("/EHsc")
-                .file("native/windows_display.cpp")
-                .file("native/windows_audio.cpp")
-                .file("native/windows_gamepad.cpp")
                 .file("native/windows_tray.cpp")
-                .file("native/windows_file_transfer.cpp")
-                .compile("remoters_windows_display");
-            for library in [
-                "ole32", "oleaut32", "uuid", "user32", "gdi32", "setupapi", "shell32",
-            ] {
+                .compile("remoters_windows_ui");
+            for library in ["user32", "shell32"] {
                 println!("cargo:rustc-link-lib={library}");
             }
             embed_windows_resources();
-        }
-        Ok("linux") => {
-            println!("cargo:rerun-if-changed=native/linux_gamepad.c");
-            println!("cargo:rerun-if-changed=native/linux_pipewire.c");
-            cc::Build::new()
-                .file("native/linux_gamepad.c")
-                .compile("remoters_linux_gamepad");
-
-            let mut pw_build = cc::Build::new();
-            pw_build.file("native/linux_pipewire.c");
-            let cflags = std::process::Command::new("pkg-config")
-                .args(["--cflags", "libpipewire-0.3"])
-                .output();
-            if let Ok(output) = cflags
-                && output.status.success()
-            {
-                for flag in String::from_utf8_lossy(&output.stdout).split_whitespace() {
-                    pw_build.flag(flag);
-                }
-            } else {
-                pw_build.include("/usr/include/pipewire-0.3");
-                pw_build.include("/usr/include/spa-0.2");
-            }
-            pw_build.compile("remoters_linux_pipewire");
-            println!("cargo:rustc-link-lib=pipewire-0.3");
         }
         _ => {}
     }

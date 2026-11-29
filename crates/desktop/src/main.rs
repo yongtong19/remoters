@@ -4,35 +4,24 @@ use gpui::{App, Application, Bounds, WindowBounds, WindowOptions, prelude::*, px
 use gpui_component::{Root, TitleBar};
 pub(crate) use remoters_core::Button;
 
-mod account;
+#[allow(unused_imports)]
+pub(crate) use remoters_desktop_engine::{
+    account_runtime as account, audio, codec, debug, gamepad, headless, host_service, i18n,
+    linux_service, macos_service, mcp, metrics, privacy, sharing, sidecar, soft_kvm, webrtc_http,
+    windows_service,
+};
+
 mod account_ui;
 mod app;
-mod audio;
 mod clipboard;
-mod codec;
 mod coherence;
-mod debug;
-mod gamepad;
-mod headless;
-mod host_service;
-mod i18n;
-mod linux_service;
-mod macos_service;
-mod mcp;
-mod metrics;
 mod platform;
 mod preview;
-mod privacy;
 mod replay_dvr;
-mod sharing;
-mod sidecar;
-mod soft_kvm;
 mod static_overlay;
 mod tray;
 mod ui;
 mod viewer;
-mod webrtc_http;
-mod windows_service;
 
 pub(crate) use app::{
     ActiveTab, ControlDock, CustomCursorRender, Desktop, MenuDrag, Role, SessionTab,

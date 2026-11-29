@@ -7173,6 +7173,7 @@ dependencies = [
  "image",
  "objc2",
  "remoters-core",
+ "remoters-desktop-engine",
  "screencapturekit 12.0.0",
  "serde",
  "serde_json",
@@ -7225,6 +7226,42 @@ dependencies = [
  "tokio-rustls",
  "webpki-roots 1.0.12",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "remoters-desktop-engine"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "ashpd 0.12.3",
+ "cc",
+ "core-foundation 0.10.0",
+ "core-graphics 0.25.0",
+ "core-video",
+ "enigo",
+ "futures-util",
+ "if-addrs",
+ "image",
+ "objc2",
+ "remoters-core",
+ "screencapturekit 12.0.0",
+ "serde",
+ "serde_json",
+ "tokio",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+ "xcap",
+]
+
+[[package]]
+name = "remoters-desktop-ffi"
+version = "0.4.0"
+dependencies = [
+ "anyhow",
+ "remoters-core",
+ "remoters-desktop-engine",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
