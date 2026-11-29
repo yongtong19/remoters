@@ -4896,6 +4896,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
 name = "mac"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7203,6 +7209,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "iroh",
+ "lz4_flex",
  "n0-error",
  "quinn",
  "quinn-proto",

@@ -1,16 +1,19 @@
-//! Pure-Rust lossless QOI RGB codec and dirty-rect patch protocol for static full-color
-//! 4:4:4 desktop overlays over 4:2:0 hardware video streams.
+//! Pure-Rust lossless QOI RGB codec, adaptive LZ4 second-stage compression, and dirty-rect
+//! patch protocol for static full-color 4:4:4 desktop overlays over 4:2:0 hardware video
+//! streams.
 //!
-//! Zero external crate dependencies: implements the official QOI specification (`qoif`
-//! header, 64-entry running pixel hash table, `RUN` / `INDEX` / `DIFF` / `LUMA` / `RGB` /
-//! `RGBA` chunks, and 8-byte end marker) together with bounded binary wire framing for
-//! [`StaticFramePatch`] and [`StaticFrameBatch`].
+//! Zero C/native dependencies: implements the official QOI specification (`qoif` header,
+//! 64-entry running pixel hash table, `RUN` / `INDEX` / `DIFF` / `LUMA` / `RGB` / `RGBA`
+//! chunks, and 8-byte end marker) together with bounded binary wire framing for
+//! [`StaticFramePatch`] and [`StaticFrameBatch`] using pure-Rust `lz4_flex` block compression
+//! with ZFS-style incompressible bypass.
 
 use anyhow::{Result, bail, ensure};
 
 const QOI_MAGIC: &[u8; 4] = b"qoif";
 const QOI_HEADER_SIZE: usize = 14;
 const QOI_END_MARKER: [u8; 8] = [0, 0, 0, 0, 0, 0, 0, 1];
+const MIN_QOI_BYTES: usize = QOI_HEADER_SIZE + QOI_END_MARKER.len();
 const QOI_OP_INDEX: u8 = 0x00;
 const QOI_OP_DIFF: u8 = 0x40;
 const QOI_OP_LUMA: u8 = 0x80;
@@ -19,8 +22,14 @@ const QOI_OP_RGB: u8 = 0xFE;
 const QOI_OP_RGBA: u8 = 0xFF;
 const QOI_MASK_2: u8 = 0xC0;
 
-/// Wire format version for [`StaticFrameBatch`] serialization.
-pub const STATIC_FRAME_WIRE_VERSION: u8 = 1;
+/// Legacy wire format version 1 (uncompressed raw QOI payloads, 12-byte patch headers).
+const STATIC_FRAME_WIRE_VERSION_V1: u8 = 1;
+/// Wire format version for [`StaticFrameBatch`] serialization (adaptive per-patch QOI / QOI+LZ4).
+pub const STATIC_FRAME_WIRE_VERSION: u8 = 2;
+/// Patch wire codec: raw QOI payload without second-stage compression.
+pub const STATIC_FRAME_PAYLOAD_RAW: u8 = 0;
+/// Patch wire codec: LZ4-block compressed QOI payload prefixed with big-endian `u32` uncompressed length.
+pub const STATIC_FRAME_PAYLOAD_LZ4: u8 = 1;
 /// Default tile edge length (pixels) for dirty-rect hashing and extraction.
 pub const STATIC_TILE_SIZE: u16 = 64;
 /// Maximum allowed frame dimension on either axis (covers up to 8K UHD).
@@ -33,7 +42,20 @@ pub const MAX_STATIC_PATCHES: usize = 4096;
 pub const MAX_STATIC_FRAME_BYTES: usize = 8 * 1024 * 1024;
 
 const BATCH_HEADER_BYTES: usize = 15;
-const PATCH_HEADER_BYTES: usize = 12;
+const PATCH_HEADER_BYTES_V1: usize = 12;
+const PATCH_HEADER_BYTES_V2: usize = 13;
+const LZ4_LEN_PREFIX_BYTES: usize = 4;
+
+/// Strict mathematical upper bound on a valid QOI stream for `width x height` pixels
+/// (`header + 5 bytes/pixel worst-case QOI_OP_RGBA + end marker`), clamped to
+/// [`MAX_STATIC_FRAME_BYTES`].
+#[inline]
+fn max_qoi_bytes_for_dimensions(width: u16, height: u16) -> usize {
+    let pixels = usize::from(width).saturating_mul(usize::from(height));
+    MIN_QOI_BYTES
+        .saturating_add(pixels.saturating_mul(5))
+        .min(MAX_STATIC_FRAME_BYTES)
+}
 
 /// Pixel channel ordering for raw 4-byte input buffers.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -533,10 +555,10 @@ impl StaticFramePatch {
             self.frame_width,
             self.frame_height
         );
+        let max_qoi_bytes = max_qoi_bytes_for_dimensions(self.width, self.height);
         ensure!(
-            self.qoi_rgb.len() >= QOI_HEADER_SIZE + QOI_END_MARKER.len()
-                && self.qoi_rgb.len() <= MAX_STATIC_FRAME_BYTES,
-            "Static patch QOI payload size ({}) out of range.",
+            self.qoi_rgb.len() >= MIN_QOI_BYTES && self.qoi_rgb.len() <= max_qoi_bytes,
+            "Static patch QOI payload size ({}) out of range ({MIN_QOI_BYTES}..={max_qoi_bytes}).",
             self.qoi_rgb.len()
         );
         Ok(())
@@ -586,7 +608,7 @@ impl StaticFrameBatch {
             );
             patch.validate()?;
             wire_bytes = wire_bytes
-                .checked_add(PATCH_HEADER_BYTES)
+                .checked_add(PATCH_HEADER_BYTES_V2)
                 .and_then(|n| n.checked_add(patch.qoi_rgb.len()))
                 .ok_or_else(|| anyhow::anyhow!("Static batch wire size overflow."))?;
             ensure!(
@@ -603,37 +625,64 @@ impl StaticFrameBatch {
         Ok(())
     }
 
-    /// Serializes this batch into a compact big-endian binary wire frame.
+    /// Serializes this batch into a compact big-endian binary wire frame with adaptive
+    /// per-patch LZ4 second-stage compression.
+    ///
+    /// For each QOI patch, LZ4 block compression is applied only when
+    /// `4 + compressed.len() < raw.len()` (ZFS-style incompressible bypass so dense or tiny
+    /// patches never bloat).
     pub fn encode(&self) -> Result<Vec<u8>> {
         self.validate()?;
         let patch_count = u16::try_from(self.patches.len())
             .map_err(|_| anyhow::anyhow!("Static batch patch count exceeds u16."))?;
-        let total_size: usize = BATCH_HEADER_BYTES
+        let uncompressed_estimate: usize = BATCH_HEADER_BYTES
             + self
                 .patches
                 .iter()
-                .map(|p| PATCH_HEADER_BYTES + p.qoi_rgb.len())
+                .map(|p| PATCH_HEADER_BYTES_V2 + p.qoi_rgb.len())
                 .sum::<usize>();
-        let mut out = Vec::with_capacity(total_size);
+        let mut out = Vec::with_capacity(uncompressed_estimate.min(256 * 1024));
         out.push(STATIC_FRAME_WIRE_VERSION);
         out.extend_from_slice(&self.generation.to_be_bytes());
         out.extend_from_slice(&self.frame_width.to_be_bytes());
         out.extend_from_slice(&self.frame_height.to_be_bytes());
         out.extend_from_slice(&patch_count.to_be_bytes());
         for patch in &self.patches {
-            let qoi_len = u32::try_from(patch.qoi_rgb.len())
-                .map_err(|_| anyhow::anyhow!("Static patch payload exceeds u32."))?;
             out.extend_from_slice(&patch.x.to_be_bytes());
             out.extend_from_slice(&patch.y.to_be_bytes());
             out.extend_from_slice(&patch.width.to_be_bytes());
             out.extend_from_slice(&patch.height.to_be_bytes());
-            out.extend_from_slice(&qoi_len.to_be_bytes());
-            out.extend_from_slice(&patch.qoi_rgb);
+
+            let compressed = lz4_flex::block::compress(&patch.qoi_rgb);
+            let lz4_payload_len = LZ4_LEN_PREFIX_BYTES.checked_add(compressed.len());
+            if let Some(lz4_total) = lz4_payload_len
+                && lz4_total < patch.qoi_rgb.len()
+            {
+                let payload_len = u32::try_from(lz4_total)
+                    .map_err(|_| anyhow::anyhow!("Static patch LZ4 payload exceeds u32."))?;
+                let uncompressed_len = u32::try_from(patch.qoi_rgb.len())
+                    .map_err(|_| anyhow::anyhow!("Static patch QOI payload exceeds u32."))?;
+                out.push(STATIC_FRAME_PAYLOAD_LZ4);
+                out.extend_from_slice(&payload_len.to_be_bytes());
+                out.extend_from_slice(&uncompressed_len.to_be_bytes());
+                out.extend_from_slice(&compressed);
+            } else {
+                let payload_len = u32::try_from(patch.qoi_rgb.len())
+                    .map_err(|_| anyhow::anyhow!("Static patch payload exceeds u32."))?;
+                out.push(STATIC_FRAME_PAYLOAD_RAW);
+                out.extend_from_slice(&payload_len.to_be_bytes());
+                out.extend_from_slice(&patch.qoi_rgb);
+            }
         }
         Ok(out)
     }
 
     /// Deserializes and strictly validates a binary wire frame into a [`StaticFrameBatch`].
+    ///
+    /// Supports both wire version 2 (adaptive per-patch raw QOI / LZ4-compressed QOI) and
+    /// legacy wire version 1 (raw QOI). For LZ4 payloads, `uncompressed_len` is strictly
+    /// validated against [`MAX_STATIC_FRAME_BYTES`], per-patch dimension caps, and remaining
+    /// batch byte budget before allocating or decompressing.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         ensure!(
             bytes.len() >= BATCH_HEADER_BYTES,
@@ -646,42 +695,148 @@ impl StaticFrameBatch {
         );
         let version = bytes[0];
         ensure!(
-            version == STATIC_FRAME_WIRE_VERSION,
+            version == STATIC_FRAME_WIRE_VERSION || version == STATIC_FRAME_WIRE_VERSION_V1,
             "Unsupported static frame batch version: {version}."
         );
         let generation = u64::from_be_bytes(bytes[1..9].try_into()?);
         let frame_width = u16::from_be_bytes([bytes[9], bytes[10]]);
         let frame_height = u16::from_be_bytes([bytes[11], bytes[12]]);
+        ensure!(
+            frame_width >= 1
+                && frame_height >= 1
+                && frame_width <= MAX_STATIC_DIMENSION
+                && frame_height <= MAX_STATIC_DIMENSION,
+            "Static batch dimensions {frame_width}x{frame_height} out of range."
+        );
+        let frame_pixels = u64::from(frame_width) * u64::from(frame_height);
+        ensure!(
+            frame_pixels <= MAX_STATIC_PIXELS as u64,
+            "Static batch pixel count ({frame_pixels}) exceeds limit."
+        );
         let patch_count = usize::from(u16::from_be_bytes([bytes[13], bytes[14]]));
         ensure!(
             (1..=MAX_STATIC_PATCHES).contains(&patch_count),
             "Static batch patch count ({patch_count}) out of range."
         );
+        let patch_header_bytes = if version == STATIC_FRAME_WIRE_VERSION_V1 {
+            PATCH_HEADER_BYTES_V1
+        } else {
+            PATCH_HEADER_BYTES_V2
+        };
+        let min_wire_bytes = BATCH_HEADER_BYTES
+            .checked_add(patch_count.saturating_mul(patch_header_bytes))
+            .ok_or_else(|| anyhow::anyhow!("Static batch size calculation overflow."))?;
+        ensure!(
+            bytes.len() >= min_wire_bytes,
+            "Truncated static frame batch for {patch_count} patches."
+        );
 
         let mut offset = BATCH_HEADER_BYTES;
+        let mut decoded_wire_bytes = BATCH_HEADER_BYTES;
+        let mut total_patch_pixels = 0u64;
         let mut patches = Vec::with_capacity(patch_count);
         for _ in 0..patch_count {
             ensure!(
-                offset + PATCH_HEADER_BYTES <= bytes.len(),
+                offset + patch_header_bytes <= bytes.len(),
                 "Truncated static patch header."
             );
             let x = u16::from_be_bytes([bytes[offset], bytes[offset + 1]]);
             let y = u16::from_be_bytes([bytes[offset + 2], bytes[offset + 3]]);
             let width = u16::from_be_bytes([bytes[offset + 4], bytes[offset + 5]]);
             let height = u16::from_be_bytes([bytes[offset + 6], bytes[offset + 7]]);
-            let qoi_len = usize::try_from(u32::from_be_bytes([
-                bytes[offset + 8],
-                bytes[offset + 9],
-                bytes[offset + 10],
-                bytes[offset + 11],
-            ]))?;
-            offset += PATCH_HEADER_BYTES;
             ensure!(
-                qoi_len <= bytes.len().saturating_sub(offset),
+                width >= 1 && height >= 1,
+                "Static patch dimensions {width}x{height} must be non-zero."
+            );
+            let right = u32::from(x) + u32::from(width);
+            let bottom = u32::from(y) + u32::from(height);
+            ensure!(
+                right <= u32::from(frame_width) && bottom <= u32::from(frame_height),
+                "Static patch ({x},{y} {width}x{height}) exceeds frame bounds ({frame_width}x{frame_height})."
+            );
+            total_patch_pixels =
+                total_patch_pixels.saturating_add(u64::from(width) * u64::from(height));
+            ensure!(
+                total_patch_pixels <= frame_pixels.saturating_mul(2),
+                "Static batch cumulative patch area exceeds allowed frame coverage."
+            );
+
+            let (codec, payload_len) = if version == STATIC_FRAME_WIRE_VERSION_V1 {
+                let len = usize::try_from(u32::from_be_bytes([
+                    bytes[offset + 8],
+                    bytes[offset + 9],
+                    bytes[offset + 10],
+                    bytes[offset + 11],
+                ]))?;
+                (STATIC_FRAME_PAYLOAD_RAW, len)
+            } else {
+                let codec = bytes[offset + 8];
+                let len = usize::try_from(u32::from_be_bytes([
+                    bytes[offset + 9],
+                    bytes[offset + 10],
+                    bytes[offset + 11],
+                    bytes[offset + 12],
+                ]))?;
+                (codec, len)
+            };
+            offset += patch_header_bytes;
+            ensure!(
+                payload_len <= bytes.len().saturating_sub(offset),
                 "Truncated static patch QOI payload."
             );
-            let qoi_rgb = bytes[offset..offset + qoi_len].to_vec();
-            offset += qoi_len;
+            let payload = &bytes[offset..offset + payload_len];
+            offset += payload_len;
+
+            decoded_wire_bytes = decoded_wire_bytes
+                .checked_add(PATCH_HEADER_BYTES_V2)
+                .ok_or_else(|| anyhow::anyhow!("Static batch decoded wire size overflow."))?;
+            ensure!(
+                decoded_wire_bytes <= MAX_STATIC_FRAME_BYTES,
+                "Static batch decoded wire size exceeds {MAX_STATIC_FRAME_BYTES} bytes."
+            );
+            let remaining_batch_budget = MAX_STATIC_FRAME_BYTES - decoded_wire_bytes;
+            let per_patch_cap =
+                max_qoi_bytes_for_dimensions(width, height).min(remaining_batch_budget);
+
+            let qoi_rgb = match codec {
+                STATIC_FRAME_PAYLOAD_RAW => {
+                    ensure!(
+                        payload.len() >= MIN_QOI_BYTES && payload.len() <= per_patch_cap,
+                        "Static patch raw QOI payload size ({}) out of allowed range ({MIN_QOI_BYTES}..={per_patch_cap}).",
+                        payload.len()
+                    );
+                    decoded_wire_bytes += payload.len();
+                    payload.to_vec()
+                }
+                STATIC_FRAME_PAYLOAD_LZ4 => {
+                    ensure!(
+                        payload.len() > LZ4_LEN_PREFIX_BYTES,
+                        "Truncated static patch LZ4 payload."
+                    );
+                    let uncompressed_len = usize::try_from(u32::from_be_bytes([
+                        payload[0], payload[1], payload[2], payload[3],
+                    ]))?;
+                    ensure!(
+                        (MIN_QOI_BYTES..=MAX_STATIC_FRAME_BYTES).contains(&uncompressed_len)
+                            && uncompressed_len <= per_patch_cap,
+                        "Static patch LZ4 uncompressed length ({uncompressed_len}) out of allowed range ({MIN_QOI_BYTES}..={per_patch_cap})."
+                    );
+                    decoded_wire_bytes += uncompressed_len;
+                    let lz4_src = &payload[LZ4_LEN_PREFIX_BYTES..];
+                    let decompressed = lz4_flex::block::decompress(lz4_src, uncompressed_len)
+                        .map_err(|err| {
+                            anyhow::anyhow!("Failed to decompress LZ4 static patch payload: {err}")
+                        })?;
+                    ensure!(
+                        decompressed.len() == uncompressed_len,
+                        "Static patch LZ4 decompressed size ({}) does not match declared length ({uncompressed_len}).",
+                        decompressed.len()
+                    );
+                    decompressed
+                }
+                other => bail!("Unsupported static patch payload codec: {other}."),
+            };
+
             patches.push(StaticFramePatch {
                 frame_width,
                 frame_height,
@@ -1250,5 +1405,446 @@ mod tests {
             .unwrap();
         }
         assert_eq!(canvas, frame_b);
+    }
+
+    /// Helper to build a synthetic 640x480 IDE/code-editor UI RGB frame with sidebar,
+    /// line-number gutter, repeating syntax-highlighted glyph rows, and subtle anti-aliasing.
+    fn build_synthetic_ui_code_frame(w: u16, h: u16) -> Vec<u8> {
+        let mut rgb = Vec::with_capacity(usize::from(w) * usize::from(h) * 3);
+        let bg_editor = [24u8, 26, 31];
+        let bg_sidebar = [19u8, 21, 26];
+        let bg_gutter = [28u8, 31, 38];
+        let divider = [46u8, 52, 64];
+        let palette = [
+            [216u8, 222, 233], // identifier text
+            [129u8, 161, 193], // keyword
+            [163u8, 190, 140], // string literal
+            [235u8, 203, 139], // type
+            [180u8, 142, 173], // number
+        ];
+        for y in 0..usize::from(h) {
+            let line_idx = y / 18;
+            let row_in_line = y % 18;
+            for x in 0..usize::from(w) {
+                let px = if y < 28 {
+                    // Top tab bar with repeating tab separators
+                    if x % 120 == 0 || y == 27 {
+                        divider
+                    } else if (8..20).contains(&y) && (x % 120) >= 12 && (x % 120) < 88 {
+                        if ((x + y) % 5 == 0) || ((x % 7) == 2 && (y % 3) == 1) {
+                            palette[0]
+                        } else {
+                            [36, 40, 48]
+                        }
+                    } else {
+                        bg_sidebar
+                    }
+                } else if x < 140 {
+                    // Left file tree sidebar
+                    if x == 139 {
+                        divider
+                    } else if (4..13).contains(&row_in_line) && (16..112).contains(&x) {
+                        let glyph_bit = ((x / 2 + line_idx * 3 + row_in_line) % 4) == 0;
+                        if glyph_bit {
+                            palette[line_idx % 2]
+                        } else {
+                            bg_sidebar
+                        }
+                    } else {
+                        bg_sidebar
+                    }
+                } else if x < 184 {
+                    // Line-number gutter
+                    if x == 183 {
+                        divider
+                    } else if (4..14).contains(&row_in_line) && (152..176).contains(&x) {
+                        if ((x + row_in_line + line_idx) % 3) == 0 {
+                            [92, 102, 120]
+                        } else {
+                            bg_gutter
+                        }
+                    } else {
+                        bg_gutter
+                    }
+                } else {
+                    // Code area with indented syntax-highlighted tokens and AA-like edges
+                    let indent = 196 + (line_idx % 4) * 16;
+                    let line_end = indent + 220 + ((line_idx * 37) % 140);
+                    if (3..14).contains(&row_in_line)
+                        && x >= indent
+                        && x < line_end.min(usize::from(w) - 16)
+                    {
+                        let cell_x = (x - indent) % 8;
+                        let token_idx = ((x - indent) / 48 + line_idx) % palette.len();
+                        let fg = palette[token_idx];
+                        if cell_x == 0 || cell_x == 7 {
+                            bg_editor
+                        } else if (cell_x + row_in_line + token_idx).is_multiple_of(3) {
+                            fg
+                        } else if (cell_x * 2 + row_in_line).is_multiple_of(5) {
+                            // Anti-aliased midpoint blend between fg and bg
+                            [
+                                ((u16::from(fg[0]) + u16::from(bg_editor[0])) / 2) as u8,
+                                ((u16::from(fg[1]) + u16::from(bg_editor[1])) / 2) as u8,
+                                ((u16::from(fg[2]) + u16::from(bg_editor[2])) / 2) as u8,
+                            ]
+                        } else {
+                            bg_editor
+                        }
+                    } else {
+                        bg_editor
+                    }
+                };
+                rgb.extend_from_slice(&px);
+            }
+        }
+        rgb
+    }
+
+    #[test]
+    fn static_frame_lz4_shrinks_ui_code_frame_and_round_trips_losslessly() {
+        let (w, h) = (640u16, 480u16);
+        let rgb = build_synthetic_ui_code_frame(w, h);
+        let qoi_rgb = encode_qoi_rgb(&rgb, u32::from(w), u32::from(h)).unwrap();
+        let raw_qoi_len = qoi_rgb.len();
+
+        let batch = StaticFrameBatch {
+            generation: 42,
+            frame_width: w,
+            frame_height: h,
+            patches: vec![StaticFramePatch {
+                frame_width: w,
+                frame_height: h,
+                x: 0,
+                y: 0,
+                width: w,
+                height: h,
+                qoi_rgb,
+            }],
+        };
+
+        let wire = batch.encode().unwrap();
+        assert_eq!(wire[0], STATIC_FRAME_WIRE_VERSION);
+        let codec_offset = BATCH_HEADER_BYTES + 8;
+        assert_eq!(
+            wire[codec_offset], STATIC_FRAME_PAYLOAD_LZ4,
+            "UI/code QOI frame should trigger LZ4 second-stage compression"
+        );
+        let raw_wire_len = BATCH_HEADER_BYTES + PATCH_HEADER_BYTES_V2 + raw_qoi_len;
+        assert!(
+            wire.len() < raw_wire_len,
+            "LZ4 wire frame ({} B) must be smaller than raw QOI wire frame ({raw_wire_len} B)",
+            wire.len()
+        );
+        // Confirm meaningful savings (>20% further reduction on top of QOI for UI/code).
+        assert!(
+            wire.len() * 5 < raw_wire_len * 4,
+            "expected >20% LZ4 reduction on synthetic UI/code frame: raw_qoi={raw_qoi_len} B, wire={} B",
+            wire.len()
+        );
+        let lz4_payload_len = wire.len() - BATCH_HEADER_BYTES - PATCH_HEADER_BYTES_V2;
+        println!(
+            "UI/code {w}x{h}: raw_rgb={} B -> qoi={} B -> qoi+lz4={} B ({:.2}x over QOI, {:.1}% smaller)",
+            rgb.len(),
+            raw_qoi_len,
+            lz4_payload_len,
+            raw_qoi_len as f64 / lz4_payload_len as f64,
+            (1.0 - lz4_payload_len as f64 / raw_qoi_len as f64) * 100.0
+        );
+
+        let decoded_batch = StaticFrameBatch::decode(&wire).unwrap();
+        assert_eq!(decoded_batch, batch);
+        let decoded_qoi = decode_qoi_rgb(&decoded_batch.patches[0].qoi_rgb).unwrap();
+        assert_eq!(decoded_qoi.pixels, rgb);
+    }
+
+    #[test]
+    fn static_frame_incompressible_and_tiny_patches_bypass_lz4_without_bloat() {
+        // 1) Tiny 1x1 patch: LZ4 + 4-byte length prefix cannot beat raw 26-byte QOI.
+        let tiny_qoi = encode_qoi_rgb(&[12, 34, 56], 1, 1).unwrap();
+        let tiny_batch = StaticFrameBatch {
+            generation: 1,
+            frame_width: 64,
+            frame_height: 64,
+            patches: vec![StaticFramePatch {
+                frame_width: 64,
+                frame_height: 64,
+                x: 0,
+                y: 0,
+                width: 1,
+                height: 1,
+                qoi_rgb: tiny_qoi.clone(),
+            }],
+        };
+        let tiny_wire = tiny_batch.encode().unwrap();
+        assert_eq!(tiny_wire[BATCH_HEADER_BYTES + 8], STATIC_FRAME_PAYLOAD_RAW);
+        assert_eq!(
+            tiny_wire.len(),
+            BATCH_HEADER_BYTES + PATCH_HEADER_BYTES_V2 + tiny_qoi.len()
+        );
+        assert_eq!(StaticFrameBatch::decode(&tiny_wire).unwrap(), tiny_batch);
+
+        // 2) High-entropy random noise 64x64 patch: incompressible -> raw QOI bypass, zero bloat.
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut noise_rgb = Vec::with_capacity(64 * 64 * 3);
+        for _ in 0..(64 * 64 * 3) {
+            noise_rgb.push(lcg(&mut seed));
+        }
+        let noise_qoi = encode_qoi_rgb(&noise_rgb, 64, 64).unwrap();
+        let noise_batch = StaticFrameBatch {
+            generation: 2,
+            frame_width: 256,
+            frame_height: 256,
+            patches: vec![StaticFramePatch {
+                frame_width: 256,
+                frame_height: 256,
+                x: 64,
+                y: 64,
+                width: 64,
+                height: 64,
+                qoi_rgb: noise_qoi.clone(),
+            }],
+        };
+        let noise_wire = noise_batch.encode().unwrap();
+        assert_eq!(
+            noise_wire[BATCH_HEADER_BYTES + 8],
+            STATIC_FRAME_PAYLOAD_RAW,
+            "high-entropy noise patch must bypass LZ4 cleanly"
+        );
+        assert_eq!(
+            noise_wire.len(),
+            BATCH_HEADER_BYTES + PATCH_HEADER_BYTES_V2 + noise_qoi.len()
+        );
+        let decoded_noise = StaticFrameBatch::decode(&noise_wire).unwrap();
+        assert_eq!(decoded_noise, noise_batch);
+        assert_eq!(
+            decode_qoi_rgb(&decoded_noise.patches[0].qoi_rgb)
+                .unwrap()
+                .pixels,
+            noise_rgb
+        );
+
+        // 3) Mixed batch: patch 0 compressible UI (LZ4), patch 1 incompressible noise (RAW).
+        let ui_rgb = build_synthetic_ui_code_frame(192, 128);
+        let ui_qoi = encode_qoi_rgb(&ui_rgb, 192, 128).unwrap();
+        let mixed_batch = StaticFrameBatch {
+            generation: 3,
+            frame_width: 256,
+            frame_height: 256,
+            patches: vec![
+                StaticFramePatch {
+                    frame_width: 256,
+                    frame_height: 256,
+                    x: 0,
+                    y: 0,
+                    width: 192,
+                    height: 128,
+                    qoi_rgb: ui_qoi,
+                },
+                StaticFramePatch {
+                    frame_width: 256,
+                    frame_height: 256,
+                    x: 192,
+                    y: 0,
+                    width: 64,
+                    height: 64,
+                    qoi_rgb: noise_qoi,
+                },
+            ],
+        };
+        let mixed_wire = mixed_batch.encode().unwrap();
+        let p0_codec = mixed_wire[BATCH_HEADER_BYTES + 8];
+        let p0_payload_len = u32::from_be_bytes(
+            mixed_wire[BATCH_HEADER_BYTES + 9..BATCH_HEADER_BYTES + 13]
+                .try_into()
+                .unwrap(),
+        ) as usize;
+        let p1_offset = BATCH_HEADER_BYTES + PATCH_HEADER_BYTES_V2 + p0_payload_len;
+        let p1_codec = mixed_wire[p1_offset + 8];
+        assert_eq!(p0_codec, STATIC_FRAME_PAYLOAD_LZ4);
+        assert_eq!(p1_codec, STATIC_FRAME_PAYLOAD_RAW);
+        assert_eq!(StaticFrameBatch::decode(&mixed_wire).unwrap(), mixed_batch);
+    }
+
+    #[test]
+    fn static_frame_lz4_rejects_zip_bombs_and_malformed_payloads() {
+        type RawPatchSpec<'a> = (u16, u16, u16, u16, u8, &'a [u8]);
+        let build_raw_v2_batch = |fw: u16, fh: u16, patches: &[RawPatchSpec<'_>]| -> Vec<u8> {
+            let mut out = Vec::new();
+            out.push(STATIC_FRAME_WIRE_VERSION);
+            out.extend_from_slice(&1u64.to_be_bytes());
+            out.extend_from_slice(&fw.to_be_bytes());
+            out.extend_from_slice(&fh.to_be_bytes());
+            out.extend_from_slice(&(patches.len() as u16).to_be_bytes());
+            for &(x, y, w, h, codec, payload) in patches {
+                out.extend_from_slice(&x.to_be_bytes());
+                out.extend_from_slice(&y.to_be_bytes());
+                out.extend_from_slice(&w.to_be_bytes());
+                out.extend_from_slice(&h.to_be_bytes());
+                out.push(codec);
+                out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                out.extend_from_slice(payload);
+            }
+            out
+        };
+
+        let sample_qoi = encode_qoi_rgb(&vec![0x33u8; 64 * 64 * 3], 64, 64).unwrap();
+        let sample_lz4 = lz4_flex::block::compress(&sample_qoi);
+
+        // 1) Zip-bomb: uncompressed_len = u32::MAX (4 GiB) -> instant Err without allocation.
+        let mut bomb_u32_max = Vec::new();
+        bomb_u32_max.extend_from_slice(&u32::MAX.to_be_bytes());
+        bomb_u32_max.extend_from_slice(&sample_lz4);
+        let wire_u32_max = build_raw_v2_batch(
+            2048,
+            2048,
+            &[(0, 0, 2048, 2048, STATIC_FRAME_PAYLOAD_LZ4, &bomb_u32_max)],
+        );
+        assert!(StaticFrameBatch::decode(&wire_u32_max).is_err());
+
+        // 2) Zip-bomb: uncompressed_len = MAX_STATIC_FRAME_BYTES + 1 -> instant Err without allocation.
+        let mut bomb_over_max = Vec::new();
+        bomb_over_max.extend_from_slice(&((MAX_STATIC_FRAME_BYTES + 1) as u32).to_be_bytes());
+        bomb_over_max.extend_from_slice(&sample_lz4);
+        let wire_over_max = build_raw_v2_batch(
+            2048,
+            2048,
+            &[(0, 0, 2048, 2048, STATIC_FRAME_PAYLOAD_LZ4, &bomb_over_max)],
+        );
+        assert!(StaticFrameBatch::decode(&wire_over_max).is_err());
+
+        // 3) Per-patch dimension cap zip-bomb: 4x4 patch claiming 1 MiB (< MAX_STATIC_FRAME_BYTES
+        //    but vastly exceeding 4*4*5 + 22 = 102 bytes).
+        let mut bomb_per_patch = Vec::new();
+        bomb_per_patch.extend_from_slice(&1_000_000u32.to_be_bytes());
+        bomb_per_patch.extend_from_slice(&sample_lz4);
+        let wire_per_patch = build_raw_v2_batch(
+            64,
+            64,
+            &[(0, 0, 4, 4, STATIC_FRAME_PAYLOAD_LZ4, &bomb_per_patch)],
+        );
+        assert!(StaticFrameBatch::decode(&wire_per_patch).is_err());
+
+        // 4) Cumulative batch cap zip-bomb: two 2048x1024 patches each claiming 5 MiB (sum 10 MiB > 8 MiB).
+        let mut claim_5mib = Vec::new();
+        claim_5mib.extend_from_slice(&(5 * 1024 * 1024u32).to_be_bytes());
+        claim_5mib.extend_from_slice(&sample_lz4);
+        let wire_cumulative = build_raw_v2_batch(
+            2048,
+            2048,
+            &[
+                (0, 0, 2048, 1024, STATIC_FRAME_PAYLOAD_LZ4, &claim_5mib),
+                (0, 1024, 2048, 1024, STATIC_FRAME_PAYLOAD_LZ4, &claim_5mib),
+            ],
+        );
+        assert!(StaticFrameBatch::decode(&wire_cumulative).is_err());
+
+        // 5) Undersized uncompressed_len (< MIN_QOI_BYTES).
+        for tiny_len in [0u32, 1, 21] {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&tiny_len.to_be_bytes());
+            payload.extend_from_slice(&sample_lz4);
+            let wire = build_raw_v2_batch(
+                64,
+                64,
+                &[(0, 0, 64, 64, STATIC_FRAME_PAYLOAD_LZ4, &payload)],
+            );
+            assert!(StaticFrameBatch::decode(&wire).is_err());
+        }
+
+        // 6) Declared uncompressed_len mismatch (header claims 16 bytes more than LZ4 actually yields).
+        let mut mismatch_payload = Vec::new();
+        mismatch_payload.extend_from_slice(&((sample_qoi.len() + 16) as u32).to_be_bytes());
+        mismatch_payload.extend_from_slice(&sample_lz4);
+        let wire_mismatch = build_raw_v2_batch(
+            64,
+            64,
+            &[(0, 0, 64, 64, STATIC_FRAME_PAYLOAD_LZ4, &mismatch_payload)],
+        );
+        assert!(StaticFrameBatch::decode(&wire_mismatch).is_err());
+
+        // 7) Truncated LZ4 payloads (empty, partial u32 prefix, prefix with empty body, truncated body).
+        let mut valid_lz4_payload = Vec::new();
+        valid_lz4_payload.extend_from_slice(&(sample_qoi.len() as u32).to_be_bytes());
+        valid_lz4_payload.extend_from_slice(&sample_lz4);
+        for trunc_len in [0usize, 1, 3, 4, 5, valid_lz4_payload.len() - 1] {
+            let wire = build_raw_v2_batch(
+                64,
+                64,
+                &[(
+                    0,
+                    0,
+                    64,
+                    64,
+                    STATIC_FRAME_PAYLOAD_LZ4,
+                    &valid_lz4_payload[..trunc_len],
+                )],
+            );
+            assert!(
+                StaticFrameBatch::decode(&wire).is_err(),
+                "truncated LZ4 payload of len {trunc_len} must be rejected"
+            );
+        }
+
+        // 8) Unknown codec bytes rejected cleanly.
+        for bad_codec in [2u8, 7, 255] {
+            let wire = build_raw_v2_batch(64, 64, &[(0, 0, 64, 64, bad_codec, &sample_qoi)]);
+            assert!(StaticFrameBatch::decode(&wire).is_err());
+        }
+
+        // 9) Corrupted/malformed LZ4 block bytes never panic and fail cleanly.
+        let malformed_lz4_cases: &[&[u8]] = &[
+            &[0x0E, 0, 0, 0x70, 0, 0, 0, 0], // offset 0
+            &[0x0E, 255, 0, 0, 0, 0, 0, 0],  // out-of-bounds offset
+            &[0xF0],                         // incomplete literal length
+            &[0x0F, 1, 0],                   // incomplete match length
+            &[0x40, b'a', 1, 0],             // literal out of bounds
+        ];
+        for bad_lz4 in malformed_lz4_cases {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&(sample_qoi.len() as u32).to_be_bytes());
+            payload.extend_from_slice(bad_lz4);
+            let wire = build_raw_v2_batch(
+                64,
+                64,
+                &[(0, 0, 64, 64, STATIC_FRAME_PAYLOAD_LZ4, &payload)],
+            );
+            assert!(StaticFrameBatch::decode(&wire).is_err());
+        }
+    }
+
+    #[test]
+    fn static_frame_decodes_legacy_v1_wire_format() {
+        let qoi = encode_qoi_rgb(&vec![77u8; 16 * 8 * 3], 16, 8).unwrap();
+        let expected = StaticFrameBatch {
+            generation: 9,
+            frame_width: 64,
+            frame_height: 64,
+            patches: vec![StaticFramePatch {
+                frame_width: 64,
+                frame_height: 64,
+                x: 8,
+                y: 16,
+                width: 16,
+                height: 8,
+                qoi_rgb: qoi.clone(),
+            }],
+        };
+
+        let mut v1_wire = Vec::new();
+        v1_wire.push(STATIC_FRAME_WIRE_VERSION_V1);
+        v1_wire.extend_from_slice(&expected.generation.to_be_bytes());
+        v1_wire.extend_from_slice(&expected.frame_width.to_be_bytes());
+        v1_wire.extend_from_slice(&expected.frame_height.to_be_bytes());
+        v1_wire.extend_from_slice(&1u16.to_be_bytes());
+        v1_wire.extend_from_slice(&8u16.to_be_bytes());
+        v1_wire.extend_from_slice(&16u16.to_be_bytes());
+        v1_wire.extend_from_slice(&16u16.to_be_bytes());
+        v1_wire.extend_from_slice(&8u16.to_be_bytes());
+        v1_wire.extend_from_slice(&(qoi.len() as u32).to_be_bytes());
+        v1_wire.extend_from_slice(&qoi);
+
+        let decoded = StaticFrameBatch::decode(&v1_wire).unwrap();
+        assert_eq!(decoded, expected);
     }
 }
