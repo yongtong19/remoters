@@ -11,8 +11,8 @@ use remoters_core::{
     account::{
         ACCESS_ROLE_SHARED, AccountClient, AccountError, AccountStorage, AccountUser,
         DEFAULT_SERVER_URL, DeviceHeartbeat, DeviceRecord, LoginRequest, PERM_CONTROL,
-        PERM_VIEW_ONLY, RegisterRequest, RelayInfoResponse, ServerToHostCommand,
-        TotpSetupResponse, WolRequest,
+        PERM_VIEW_ONLY, RegisterRequest, RelayInfoResponse, ServerToHostCommand, TotpSetupResponse,
+        WolRequest,
     },
     network::discovery::local_hostname,
 };
@@ -163,14 +163,13 @@ impl AccountService {
         runtime: Handle,
     ) -> Self {
         let storage_path = config_dir.join("account.json");
-        let mut storage = AccountStorage::load_from(&storage_path).unwrap_or_else(|_| {
-            AccountStorage {
+        let mut storage =
+            AccountStorage::load_from(&storage_path).unwrap_or_else(|_| AccountStorage {
                 server_url: DEFAULT_SERVER_URL.to_owned(),
                 device_id: AccountStorage::generate_device_id()
                     .unwrap_or_else(|_| format!("desktop-{}", std::process::id())),
                 session: None,
-            }
-        });
+            });
         if let Some(url) = server_override
             .as_deref()
             .map(str::trim)

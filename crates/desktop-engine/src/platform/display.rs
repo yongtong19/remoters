@@ -68,7 +68,6 @@ pub enum ViewerResolution {
     HostDefault,
 }
 
-
 /// Normalizes a reported monitor refresh rate (in Hz) into the supported `30..=MAX_FPS` range.
 pub fn clamp_detected_refresh_hz(hz: f64) -> Option<u16> {
     if hz.is_finite() && hz >= 30.0 {
@@ -907,5 +906,4 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("virtual display unavailable"));
     }
-
 }

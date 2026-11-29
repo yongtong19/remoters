@@ -264,7 +264,12 @@ impl HostController {
     }
 
     pub fn set_control_mode(&self, mode: HostControlMode) {
-        if let Some(active) = self.active.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if let Some(active) = self
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
             active.host.set_control_mode(mode.to_sharing());
         }
         let dto = {
@@ -277,7 +282,12 @@ impl HostController {
     }
 
     pub fn set_privacy_screen(&self, enabled: bool) {
-        if let Some(active) = self.active.lock().unwrap_or_else(|p| p.into_inner()).as_ref() {
+        if let Some(active) = self
+            .active
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
             active.host.set_privacy_screen(enabled);
         }
         let dto = {
@@ -306,7 +316,12 @@ impl HostController {
             .emit_json(EngineEventKind::HostPeersChanged, 0, &peers);
     }
 
-    pub fn respond_approval(&self, request_id: &str, approved: bool, view_only: bool) -> Result<()> {
+    pub fn respond_approval(
+        &self,
+        request_id: &str,
+        approved: bool,
+        view_only: bool,
+    ) -> Result<()> {
         if request_id.trim().is_empty() {
             bail!("Approval request_id must not be empty.");
         }

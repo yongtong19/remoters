@@ -269,7 +269,12 @@ impl DesktopEngine {
         self.host.stop_host();
         self.discovery.shutdown();
         self.gpu.clear();
-        if let Some(rt) = self.runtime.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        if let Some(rt) = self
+            .runtime
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
             rt.shutdown_timeout(Duration::from_secs(2));
         }
     }

@@ -630,7 +630,6 @@ pub fn is_motion_video_frame(
     false
 }
 
-
 /// Lazily allocated full-color BGRA overlay buffer (GPUI-free).
 /// Dropped immediately on motion so 0 bytes remain resident during active video playback.
 pub struct EngineStaticOverlayBuffer {

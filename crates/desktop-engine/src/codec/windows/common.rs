@@ -7,11 +7,11 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use remoters_core::{
     session::{CursorImage, CursorShape, CursorUpdate, MAX_CURSOR_DIMENSION},
     video::Codec,
 };
+use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::{
     Foundation::{
         CloseHandle, ERROR_DEVICE_NOT_CONNECTED, HANDLE, HMODULE, LPARAM, POINT, RECT, TRUE,

@@ -2361,7 +2361,9 @@ mod tests {
         let outcome_down = rt.block_on(rx_down).unwrap();
         match outcome_down {
             crate::account_runtime::HostCommandOutcome::ApprovalDecision {
-                approved, reason, ..
+                approved,
+                reason,
+                ..
             } => {
                 assert!(approved);
                 assert_eq!(reason.as_deref(), Some(APPROVAL_VIEW_ONLY_REASON));
@@ -2400,7 +2402,9 @@ mod tests {
         let outcome_deny = rt.block_on(rx_deny).unwrap();
         match outcome_deny {
             crate::account_runtime::HostCommandOutcome::ApprovalDecision {
-                approved, reason, ..
+                approved,
+                reason,
+                ..
             } => {
                 assert!(!approved);
                 assert_eq!(reason.as_deref(), Some(APPROVAL_DENIED_REASON));

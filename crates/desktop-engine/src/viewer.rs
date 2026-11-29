@@ -303,8 +303,8 @@ impl ViewerSessionSlot {
             .trim()
             .parse::<SocketAddrV4>()
             .unwrap_or_else(|_| SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
-        let pairing = Pairing::parse(params.pairing_code.trim())
-            .context("Invalid pairing code.")?;
+        let pairing =
+            Pairing::parse(params.pairing_code.trim()).context("Invalid pairing code.")?;
         let pref = build_stream_preference(&params);
         let relay = params.relay_fallback.map(|r| RelayFallbackContext {
             server_url: r.server_url,
@@ -388,7 +388,13 @@ impl ViewerSessionSlot {
             .static_state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .on_video_frame(seq, frame.width, frame.height, encoded_bytes, Instant::now());
+            .on_video_frame(
+                seq,
+                frame.width,
+                frame.height,
+                encoded_bytes,
+                Instant::now(),
+            );
         if cleared {
             self.clear_static_overlay();
         }
@@ -1743,7 +1749,8 @@ mod tests {
             pairing_code: "A".repeat(75),
             ..ConnectParams::default()
         };
-        let slot = ViewerSessionSlot::new(77, &params, Arc::clone(&events), gpu, rt.handle().clone());
+        let slot =
+            ViewerSessionSlot::new(77, &params, Arc::clone(&events), gpu, rt.handle().clone());
 
         // Attach a live RewindController fixture + wake forwarder.
         let wake = Arc::new(Notify::new());

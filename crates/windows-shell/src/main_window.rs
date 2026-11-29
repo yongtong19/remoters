@@ -81,7 +81,9 @@ use crate::{
     cli::CliOptions,
     coherence_window::CoherenceWindowManager,
     d2d_renderer::D2DRenderer,
-    engine_bridge::{EngineBridge, EngineEventKind, MouseButton},
+    engine_bridge::{
+        EngineBridge, EngineEventKind, LiveConnectRequest, LiveHostRequest, MouseButton,
+    },
     i18n,
     theme::{Palette, TITLEBAR_HEIGHT_DIP, detect_system_dark_mode},
     tray_icon::{TrayCommand, TrayIcon, WM_APP_TRAY_CALLBACK},
@@ -407,12 +409,39 @@ impl MainWindow {
             let video_wake = Box::new(move |_sid, _src| {
                 video_signal();
             });
-            self.bridge.start(
-                self.opts.config_dir.as_deref(),
-                d3d_device.as_raw(),
-                ui_wake,
-                video_wake,
-            );
+            self.bridge
+                .start_with_options(&self.opts, d3d_device.as_raw(), ui_wake, video_wake);
+            if let Some((saved_theme, saved_locale)) = self.bridge.initial_settings() {
+                let mut st = self.state.borrow_mut();
+                if self.opts.theme_override.is_none() {
+                    st.theme_mode = saved_theme;
+                }
+                if self.opts.locale_override.is_none() {
+                    st.locale = saved_locale;
+                }
+            }
+            if self.opts.share {
+                let _ = self.bridge.start_host(LiveHostRequest {
+                    bind: self.opts.bind.clone(),
+                    display: self.opts.display.clone(),
+                    view_only: self.opts.view_only,
+                    control_mode: self.opts.control_mode.clone(),
+                    privacy_screen: self.opts.privacy_screen,
+                });
+            }
+            if let (Some(addr), Some(code)) = (&self.opts.connect, &self.opts.code)
+                && let Ok(sid) = self.bridge.connect_session(LiveConnectRequest {
+                    address: addr.clone(),
+                    pairing_code: code.clone(),
+                    title: None,
+                    pacing: self.opts.pacing.clone(),
+                    bitrate_mbps: self.opts.bitrate_mbps,
+                    fps_cap: self.opts.fps_cap,
+                })
+            {
+                self.state.borrow_mut().active_tab_id = sid;
+            }
+            self.bridge.sync_app_state(&mut self.state.borrow_mut());
         }
 
         *self.gfx.borrow_mut() = Some(GraphicsStack {
@@ -562,12 +591,32 @@ impl MainWindow {
         Some((sid, (norm.x * 65535.0) as u16, (norm.y * 65535.0) as u16))
     }
 
+    fn sync_coherence_windows(&self) {
+        let sync_args = {
+            let st = self.state.borrow();
+            let p = Palette::for_mode(st.theme_mode, st.system_is_dark);
+            st.active_session().map(|s| {
+                let wins = if s.coherence_enabled {
+                    s.coherence_windows.clone()
+                } else {
+                    Vec::new()
+                };
+                (s.id, wins, s.telemetry.width, s.telemetry.height, p.is_dark)
+            })
+        };
+        if let (Some((sid, wins, w, h, dark)), Some(gfx)) = (sync_args, self.gfx.borrow().as_ref())
+        {
+            gfx.coherence_mgr.sync_windows(sid, &wins, w, h, dark);
+        }
+    }
+
     fn drain_engine_events(&self) {
         self.wake_posted.store(false, Ordering::Release);
         if !self.bridge.is_live_engine() {
             return;
         }
         let mut ui_dirty = false;
+        let mut coherence_dirty = false;
         while let Some(ev) = self.bridge.poll_event() {
             match ev.kind {
                 EngineEventKind::SessionVideoFrameReady
@@ -577,32 +626,26 @@ impl MainWindow {
                     }
                 }
                 EngineEventKind::CoherenceWindowsUpdated => {
-                    let sync_args = {
-                        let st = self.state.borrow();
-                        let p = Palette::for_mode(st.theme_mode, st.system_is_dark);
-                        st.active_session()
-                            .filter(|s| s.coherence_enabled)
-                            .map(|s| {
-                                (
-                                    s.id,
-                                    s.coherence_windows.clone(),
-                                    s.telemetry.width,
-                                    s.telemetry.height,
-                                    p.is_dark,
-                                )
-                            })
-                    };
-                    if let (Some((sid, wins, w, h, dark)), Some(gfx)) =
-                        (sync_args, self.gfx.borrow().as_ref())
-                    {
-                        gfx.coherence_mgr.sync_windows(sid, &wins, w, h, dark);
-                    }
+                    coherence_dirty = true;
                     ui_dirty = true;
                 }
                 _ => ui_dirty = true,
             }
         }
         if ui_dirty {
+            {
+                let mut st = self.state.borrow_mut();
+                self.bridge.sync_app_state(&mut st);
+            }
+            if coherence_dirty {
+                self.sync_coherence_windows();
+            }
+            let (locale, sharing) = {
+                let st = self.state.borrow();
+                (st.locale, st.sharing_active)
+            };
+            self.tray.borrow_mut().update_locale(locale, sharing);
+            self.sync_video_viewport();
             self.render_ui();
         }
     }
@@ -628,6 +671,104 @@ impl MainWindow {
                 return;
             },
             _ => {}
+        }
+
+        if self.bridge.is_live_engine() {
+            let live_handled = match action_id {
+                "connect-now" => {
+                    let req = {
+                        let st = self.state.borrow();
+                        let (title, address) = st
+                            .selected_device()
+                            .map(|d| (Some(d.name.clone()), d.address.clone()))
+                            .unwrap_or_else(|| (None, st.connect_address.clone()));
+                        LiveConnectRequest {
+                            address,
+                            pairing_code: st.connect_code.clone(),
+                            title,
+                            pacing: self.opts.pacing.clone(),
+                            bitrate_mbps: self.opts.bitrate_mbps,
+                            fps_cap: self.opts.fps_cap,
+                        }
+                    };
+                    if let Ok(sid) = self.bridge.connect_session(req) {
+                        self.state.borrow_mut().active_tab_id = sid;
+                    }
+                    self.bridge.sync_app_state(&mut self.state.borrow_mut());
+                    true
+                }
+                "share-toggle" => {
+                    let sharing = self.state.borrow().sharing_active;
+                    if sharing {
+                        self.bridge.stop_host();
+                    } else {
+                        let _ = self.bridge.start_host(LiveHostRequest {
+                            bind: self.opts.bind.clone(),
+                            display: self.opts.display.clone(),
+                            view_only: self.opts.view_only,
+                            control_mode: self.opts.control_mode.clone(),
+                            privacy_screen: self.opts.privacy_screen,
+                        });
+                    }
+                    self.bridge.sync_app_state(&mut self.state.borrow_mut());
+                    let (locale, sharing_now) = {
+                        let st = self.state.borrow();
+                        (st.locale, st.sharing_active)
+                    };
+                    self.tray.borrow_mut().update_locale(locale, sharing_now);
+                    true
+                }
+                "kvm-toggle" => {
+                    let next = !self.state.borrow().soft_kvm_enabled;
+                    self.bridge.set_kvm_enabled(next);
+                    self.bridge.sync_app_state(&mut self.state.borrow_mut());
+                    true
+                }
+                "sidecar-toggle" => {
+                    let (sid, active, edge_idx) = {
+                        let st = self.state.borrow();
+                        let sid = st
+                            .active_session()
+                            .or_else(|| st.sessions.first())
+                            .map(|s| s.id)
+                            .unwrap_or(0);
+                        (sid, st.sidecar_active, st.sidecar_edge_idx)
+                    };
+                    if sid != 0 {
+                        if active {
+                            self.bridge.sidecar_stop(sid);
+                        } else {
+                            self.bridge.sidecar_request(sid, edge_idx);
+                        }
+                        self.bridge.sync_app_state(&mut self.state.borrow_mut());
+                    }
+                    true
+                }
+                "session-disconnect" => {
+                    let sid = self.state.borrow().active_session().map(|s| s.id);
+                    if let Some(id) = sid {
+                        self.bridge.close_session(id);
+                        self.bridge.sync_app_state(&mut self.state.borrow_mut());
+                    }
+                    true
+                }
+                _ if action_id.starts_with("tab-close:") => {
+                    if let Ok(id) = action_id["tab-close:".len()..].parse::<u64>() {
+                        self.bridge.close_session(id);
+                        self.bridge.sync_app_state(&mut self.state.borrow_mut());
+                        true
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if live_handled {
+                self.sync_coherence_windows();
+                self.sync_video_viewport();
+                self.render_ui();
+                return;
+            }
         }
 
         let changed = self.state.borrow_mut().handle_action(action_id);
@@ -673,9 +814,11 @@ impl MainWindow {
                         "session-static-rgb-toggle" => self
                             .bridge
                             .set_static_rgb_enabled(sess.id, sess.static_rgb_enabled),
-                        "session-coherence-toggle" => self
-                            .bridge
-                            .set_coherence_enabled(sess.id, sess.coherence_enabled),
+                        "session-coherence-toggle" => {
+                            self.bridge
+                                .set_coherence_enabled(sess.id, sess.coherence_enabled);
+                            self.sync_coherence_windows();
+                        }
                         "session-replay-toggle" => {
                             if sess.replay.active {
                                 self.bridge.rewind_enter(sess.id);

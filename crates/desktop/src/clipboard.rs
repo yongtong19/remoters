@@ -98,7 +98,6 @@ pub fn write_clipboard(cx: &mut App, data: ClipboardData) -> u64 {
     hash
 }
 
-
 fn from_gpui_image_format(format: ImageFormat) -> ClipboardImageFormat {
     match format {
         ImageFormat::Png => ClipboardImageFormat::Png,
@@ -122,4 +121,3 @@ fn to_gpui_image_format(format: ClipboardImageFormat) -> ImageFormat {
         ClipboardImageFormat::Tiff => ImageFormat::Tiff,
     }
 }
-

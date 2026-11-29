@@ -166,7 +166,6 @@ pub fn virtual_resolution_choices() -> Vec<ResolutionChoice> {
     choices
 }
 
-
 #[derive(Clone)]
 enum ViewerResolutionLabel {
     MatchLocal(Option<(u16, u16)>),
@@ -220,7 +219,6 @@ pub fn viewer_resolution_choices() -> Vec<ViewerResolutionChoice> {
     });
     choices
 }
-
 
 #[cfg(test)]
 mod ui_choice_tests {

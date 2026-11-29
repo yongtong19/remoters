@@ -236,10 +236,7 @@ impl SettingsStore {
     }
 
     pub fn snapshot(&self) -> EngineSettings {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone()
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     pub fn locale(&self) -> Locale {

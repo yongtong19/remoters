@@ -3,8 +3,8 @@
 
 use std::{mem::ManuallyDrop, sync::Arc, time::Duration};
 
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use remoters_core::video::{AccessUnit, Codec, ReceivedFrame};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::{
     Foundation::TRUE,
     Graphics::{

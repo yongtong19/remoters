@@ -175,10 +175,7 @@ impl ReplayController {
             bail!("Instant Replay buffer is turned off.");
         };
         let snap = buf.snapshot_all();
-        ensure!(
-            !snap.is_empty(),
-            "No buffered replay frames available yet."
-        );
+        ensure!(!snap.is_empty(), "No buffered replay frames available yet.");
         Ok(snap)
     }
 

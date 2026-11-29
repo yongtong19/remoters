@@ -74,7 +74,9 @@ fn map_anyhow(err: anyhow::Error) -> (RemotersStatus, String) {
         REMOTERS_ERR_AUTH
     } else if msg.contains("not supported") || msg.contains("only supported on") {
         REMOTERS_ERR_NOT_SUPPORTED
-    } else if msg.contains("not active") || msg.contains("is closed") || msg.contains("already shut")
+    } else if msg.contains("not active")
+        || msg.contains("is closed")
+        || msg.contains("already shut")
     {
         REMOTERS_ERR_INVALID_STATE
     } else {
@@ -83,7 +85,9 @@ fn map_anyhow(err: anyhow::Error) -> (RemotersStatus, String) {
     (code, msg)
 }
 
-unsafe fn engine_ref<'a>(ptr: *mut RemotersEngine) -> Result<&'a DesktopEngine, (RemotersStatus, String)> {
+unsafe fn engine_ref<'a>(
+    ptr: *mut RemotersEngine,
+) -> Result<&'a DesktopEngine, (RemotersStatus, String)> {
     if ptr.is_null() {
         return Err(err_null("engine"));
     }
@@ -97,9 +101,12 @@ unsafe fn read_required_str<'a>(
     if ptr.is_null() {
         return Err(err_null(name));
     }
-    unsafe { CStr::from_ptr(ptr) }
-        .to_str()
-        .map_err(|_| (REMOTERS_ERR_INVALID_UTF8, format!("Invalid UTF-8 in {name}")))
+    unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| {
+        (
+            REMOTERS_ERR_INVALID_UTF8,
+            format!("Invalid UTF-8 in {name}"),
+        )
+    })
 }
 
 unsafe fn read_optional_str<'a>(
@@ -112,7 +119,12 @@ unsafe fn read_optional_str<'a>(
     unsafe { CStr::from_ptr(ptr) }
         .to_str()
         .map(Some)
-        .map_err(|_| (REMOTERS_ERR_INVALID_UTF8, format!("Invalid UTF-8 in {name}")))
+        .map_err(|_| {
+            (
+                REMOTERS_ERR_INVALID_UTF8,
+                format!("Invalid UTF-8 in {name}"),
+            )
+        })
 }
 
 fn into_c_string(s: impl AsRef<str>) -> Result<*mut c_char, (RemotersStatus, String)> {
@@ -141,8 +153,12 @@ unsafe fn write_out_json<T: Serialize>(
     if out.is_null() {
         return Err(err_null("out_json"));
     }
-    let json = serde_json::to_string(value)
-        .map_err(|e| (REMOTERS_ERR_INTERNAL, format!("JSON serialization failed: {e}")))?;
+    let json = serde_json::to_string(value).map_err(|e| {
+        (
+            REMOTERS_ERR_INTERNAL,
+            format!("JSON serialization failed: {e}"),
+        )
+    })?;
     unsafe { write_out_string(out, json) }
 }
 
@@ -327,9 +343,12 @@ unsafe fn collect_argv(
         if ptr.is_null() {
             out.push(String::new());
         } else {
-            let s = unsafe { CStr::from_ptr(ptr) }
-                .to_str()
-                .map_err(|_| (REMOTERS_ERR_INVALID_UTF8, format!("Invalid UTF-8 in argv[{idx}]")))?;
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().map_err(|_| {
+                (
+                    REMOTERS_ERR_INVALID_UTF8,
+                    format!("Invalid UTF-8 in argv[{idx}]"),
+                )
+            })?;
             out.push(s.to_owned());
         }
     }
@@ -535,8 +554,8 @@ pub unsafe extern "C" fn remoters_settings_update_json(
     ffi_guard(|| {
         let eng = unsafe { engine_ref(engine)? };
         let raw = unsafe { read_required_str(patch_json, "patch_json")? };
-        let patch: EngineSettingsPatch =
-            serde_json::from_str(raw).map_err(|e| err_arg(format!("Invalid settings JSON: {e}")))?;
+        let patch: EngineSettingsPatch = serde_json::from_str(raw)
+            .map_err(|e| err_arg(format!("Invalid settings JSON: {e}")))?;
         eng.settings().apply_patch(patch).map_err(map_anyhow)?;
         Ok(())
     })
@@ -696,8 +715,11 @@ pub unsafe extern "C" fn remoters_account_sign_in(
         let url = unsafe { read_required_str(server_url, "server_url")? }.to_owned();
         let user = unsafe { read_required_str(username, "username")? }.to_owned();
         let pass = unsafe { read_required_str(password, "password")? }.to_owned();
-        let totp = unsafe { read_optional_str(totp_code_nullable, "totp_code")? }.map(ToOwned::to_owned);
-        eng.account().sign_in(url, user, pass, totp).map_err(map_anyhow)
+        let totp =
+            unsafe { read_optional_str(totp_code_nullable, "totp_code")? }.map(ToOwned::to_owned);
+        eng.account()
+            .sign_in(url, user, pass, totp)
+            .map_err(map_anyhow)
     })
 }
 
@@ -715,10 +737,10 @@ pub unsafe extern "C" fn remoters_account_register(
         let url = unsafe { read_required_str(server_url, "server_url")? }.to_owned();
         let user = unsafe { read_required_str(username, "username")? }.to_owned();
         let pass = unsafe { read_required_str(password, "password")? }.to_owned();
-        let display =
-            unsafe { read_optional_str(display_name_nullable, "display_name")? }.map(ToOwned::to_owned);
-        let invite =
-            unsafe { read_optional_str(invite_code_nullable, "invite_code")? }.map(ToOwned::to_owned);
+        let display = unsafe { read_optional_str(display_name_nullable, "display_name")? }
+            .map(ToOwned::to_owned);
+        let invite = unsafe { read_optional_str(invite_code_nullable, "invite_code")? }
+            .map(ToOwned::to_owned);
         eng.account()
             .register(url, user, pass, display, invite)
             .map_err(map_anyhow)
@@ -991,9 +1013,7 @@ pub unsafe extern "C" fn remoters_service_install(
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn remoters_service_uninstall(
-    engine: *mut RemotersEngine,
-) -> RemotersStatus {
+pub unsafe extern "C" fn remoters_service_uninstall(engine: *mut RemotersEngine) -> RemotersStatus {
     ffi_guard(|| {
         let eng = unsafe { engine_ref(engine)? };
         eng.host().uninstall_service();
@@ -1399,8 +1419,8 @@ pub unsafe extern "C" fn remoters_session_set_stream_quality_json(
         let eng = unsafe { engine_ref(engine)? };
         let slot = eng.sessions().get(session_id).map_err(map_anyhow)?;
         let raw = unsafe { read_required_str(quality_json, "quality_json")? };
-        let patch: StreamQualityPatch = serde_json::from_str(raw)
-            .map_err(|e| err_arg(format!("Invalid quality_json: {e}")))?;
+        let patch: StreamQualityPatch =
+            serde_json::from_str(raw).map_err(|e| err_arg(format!("Invalid quality_json: {e}")))?;
         slot.apply_quality_patch(patch);
         Ok(())
     })

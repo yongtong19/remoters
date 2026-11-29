@@ -66,12 +66,8 @@ pub fn theme_preference() -> ThemePreference {
         .as_deref()
         .and_then(load_theme_from_path)
         .unwrap_or(ThemePreference::System);
-    let _ = THEME_PREF.compare_exchange(
-        0,
-        theme_to_raw(loaded),
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
+    let _ =
+        THEME_PREF.compare_exchange(0, theme_to_raw(loaded), Ordering::AcqRel, Ordering::Acquire);
     theme_from_raw(THEME_PREF.load(Ordering::Acquire))
 }
 
@@ -662,15 +658,27 @@ mod tests {
 
     #[test]
     fn resolves_dark_mode_across_system_light_and_dark_preferences() {
-        assert!(!resolve_dark(ThemePreference::System, WindowAppearance::Light));
-        assert!(resolve_dark(ThemePreference::System, WindowAppearance::Dark));
+        assert!(!resolve_dark(
+            ThemePreference::System,
+            WindowAppearance::Light
+        ));
+        assert!(resolve_dark(
+            ThemePreference::System,
+            WindowAppearance::Dark
+        ));
         assert!(resolve_dark(
             ThemePreference::System,
             WindowAppearance::VibrantDark
         ));
 
-        assert!(!resolve_dark(ThemePreference::Light, WindowAppearance::Dark));
-        assert!(!resolve_dark(ThemePreference::Light, WindowAppearance::Light));
+        assert!(!resolve_dark(
+            ThemePreference::Light,
+            WindowAppearance::Dark
+        ));
+        assert!(!resolve_dark(
+            ThemePreference::Light,
+            WindowAppearance::Light
+        ));
 
         assert!(resolve_dark(ThemePreference::Dark, WindowAppearance::Light));
         assert!(resolve_dark(ThemePreference::Dark, WindowAppearance::Dark));

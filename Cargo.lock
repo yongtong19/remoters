@@ -7292,6 +7292,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "remoters-windows-shell"
+version = "0.4.0"
+dependencies = [
+ "remoters-core",
+ "remoters-desktop-engine",
+ "serde",
+ "serde_json",
+ "windows 0.61.3",
+ "windows-core 0.61.2",
+ "windows-numerics 0.2.0",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"

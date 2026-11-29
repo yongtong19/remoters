@@ -4,12 +4,12 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+#[cfg(test)]
+use remoters_core::session::ClipboardImageFormat;
 use remoters_core::session::{
     ClipboardData, MAX_DROP_FILES_COUNT, MAX_FILE_TRANSFER_BYTES, default_file_staging_dir,
     sanitize_relative_path,
 };
-#[cfg(test)]
-use remoters_core::session::ClipboardImageFormat;
 
 pub fn cleanup_stale_staging() {
     crate::platform::file_drop::cleanup_stale_staging_dirs(

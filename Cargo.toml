@@ -4,6 +4,7 @@ members = [
     "crates/desktop",
     "crates/desktop-engine",
     "crates/desktop-ffi",
+    "crates/windows-shell",
     "crates/server",
     "crates/android-ffi",
 ]

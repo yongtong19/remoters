@@ -2528,7 +2528,9 @@ impl ActiveBroadcast {
                 }) {
                     Ok(w) => w,
                     Err(err) => {
-                        eprintln!("Failed to spawn host input worker after display switch: {err:#}");
+                        eprintln!(
+                            "Failed to spawn host input worker after display switch: {err:#}"
+                        );
                         return;
                     }
                 };

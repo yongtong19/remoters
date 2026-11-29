@@ -15,9 +15,9 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use remoters_core::video::{Codec, nal_units, obu};
 use windows::Win32::Graphics::Direct3D11::D3D11_TEXTURE2D_DESC;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows_core::Interface;
 
 use super::amf_ffi::*;

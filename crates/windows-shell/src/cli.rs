@@ -72,6 +72,8 @@ pub struct CliOptions {
     pub theme_override: Option<ThemeMode>,
     pub locale_override: Option<LocaleId>,
     pub config_dir: Option<String>,
+    pub account_server: Option<String>,
+    pub debug_log: Option<String>,
     pub service_config: Option<String>,
     pub ipc_endpoint: Option<String>,
     pub windows_service: bool,
@@ -79,6 +81,18 @@ pub struct CliOptions {
     pub windows_install_service: bool,
     pub windows_uninstall_service: bool,
     pub headless: bool,
+    pub mcp_stdio: bool,
+    pub share: bool,
+    pub view_only: bool,
+    pub privacy_screen: bool,
+    pub bind: Option<String>,
+    pub display: Option<String>,
+    pub control_mode: Option<String>,
+    pub connect: Option<String>,
+    pub code: Option<String>,
+    pub pacing: Option<String>,
+    pub bitrate_mbps: Option<u16>,
+    pub fps_cap: Option<u16>,
     pub show_help: bool,
     pub show_version: bool,
     pub window_width: u32,
@@ -93,6 +107,8 @@ impl Default for CliOptions {
             theme_override: None,
             locale_override: None,
             config_dir: None,
+            account_server: None,
+            debug_log: None,
             service_config: None,
             ipc_endpoint: None,
             windows_service: false,
@@ -100,6 +116,18 @@ impl Default for CliOptions {
             windows_install_service: false,
             windows_uninstall_service: false,
             headless: false,
+            mcp_stdio: false,
+            share: false,
+            view_only: false,
+            privacy_screen: false,
+            bind: None,
+            display: None,
+            control_mode: None,
+            connect: None,
+            code: None,
+            pacing: None,
+            bitrate_mbps: None,
+            fps_cap: None,
             show_help: false,
             show_version: false,
             window_width: 1180,
@@ -116,6 +144,7 @@ impl CliOptions {
             || self.windows_install_service
             || self.windows_uninstall_service
             || self.headless
+            || self.mcp_stdio
     }
 }
 
@@ -153,10 +182,34 @@ pub fn parse_cli_args<S: AsRef<str>>(args: &[S]) -> CliOptions {
             opts.locale_override = LocaleId::parse(&val);
         } else if let Some(val) = take_value("--config-dir", &mut i) {
             opts.config_dir = Some(val);
+        } else if let Some(val) = take_value("--account-server", &mut i) {
+            opts.account_server = Some(val);
+        } else if let Some(val) = take_value("--debug-log", &mut i) {
+            opts.debug_log = Some(val);
         } else if let Some(val) = take_value("--service-config", &mut i) {
             opts.service_config = Some(val);
         } else if let Some(val) = take_value("--ipc-endpoint", &mut i) {
             opts.ipc_endpoint = Some(val);
+        } else if let Some(val) = take_value("--bind", &mut i) {
+            opts.bind = Some(val);
+        } else if let Some(val) = take_value("--display", &mut i) {
+            opts.display = Some(val);
+        } else if let Some(val) = take_value("--control-mode", &mut i) {
+            opts.control_mode = Some(val);
+        } else if let Some(val) = take_value("--connect", &mut i) {
+            opts.connect = Some(val);
+        } else if let Some(val) = take_value("--code", &mut i) {
+            opts.code = Some(val);
+        } else if let Some(val) = take_value("--pacing", &mut i) {
+            opts.pacing = Some(val);
+        } else if let Some(val) = take_value("--bitrate", &mut i) {
+            if let Ok(mbps) = val.parse::<u16>() {
+                opts.bitrate_mbps = Some(mbps.clamp(5, 150));
+            }
+        } else if let Some(val) = take_value("--fps", &mut i) {
+            if let Ok(fps) = val.parse::<u16>() {
+                opts.fps_cap = Some(fps.clamp(30, 360));
+            }
         } else if let Some(val) = take_value("--window-size", &mut i) {
             if let Some((w, h)) = parse_size_spec(&val) {
                 opts.window_width = w;
@@ -173,6 +226,10 @@ pub fn parse_cli_args<S: AsRef<str>>(args: &[S]) -> CliOptions {
                 "--windows-install-service" => opts.windows_install_service = true,
                 "--windows-uninstall-service" => opts.windows_uninstall_service = true,
                 "--headless" => opts.headless = true,
+                "--mcp-stdio" => opts.mcp_stdio = true,
+                "--share" => opts.share = true,
+                "--view-only" => opts.view_only = true,
+                "--privacy-screen" => opts.privacy_screen = true,
                 "--help" | "-h" => opts.show_help = true,
                 "--version" | "-V" => opts.show_version = true,
                 _ => {}
