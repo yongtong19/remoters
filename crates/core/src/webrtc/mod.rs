@@ -30,7 +30,7 @@ use tokio::{
 
 use crate::{
     Input as DesktopInput,
-    network::{is_allowed_ip, is_allowed_peer, local_route},
+    network::{is_allowed_ip, is_allowed_peer, local_route, local_route_any},
     protocol,
     session::{AudioFrame, MAX_CLIPBOARD_TEXT_BYTES},
     video::{AccessUnit, Codec, Format, ReceivedFrame},
@@ -51,11 +51,13 @@ const UDP_SOCKET_BUFFER_SIZES: [usize; 3] = [4 * 1024 * 1024, 2 * 1024 * 1024, 1
 const WEBRTC_VIDEO_SEND_BUFFER: usize = 2048;
 const RTP_BURST_PACING_PACKETS: usize = 10;
 const RTP_BURST_PACING_DELAY: Duration = Duration::from_micros(250);
+const STUN_GATHER_TIMEOUT: Duration = Duration::from_millis(1200);
 
 pub(crate) struct Peer {
     rtc: Rtc,
     socket: UdpSocket,
     candidates: Vec<Ipv4Addr>,
+    allow_public_peers: bool,
 }
 
 impl Peer {
@@ -67,6 +69,16 @@ impl Peer {
         bind_ip: Ipv4Addr,
         candidates: &[Ipv4Addr],
         codec: Option<Codec>,
+    ) -> Result<Self> {
+        Self::bind_with_options(bind_ip, candidates, codec, &[], false).await
+    }
+
+    pub(crate) async fn bind_with_options(
+        bind_ip: Ipv4Addr,
+        candidates: &[Ipv4Addr],
+        codec: Option<Codec>,
+        stun_urls: &[String],
+        allow_public_peers: bool,
     ) -> Result<Self> {
         let mut cand_ips = Vec::new();
         if !bind_ip.is_unspecified() && is_allowed_ip(bind_ip) {
@@ -81,12 +93,15 @@ impl Peer {
             cand_ips.push(Ipv4Addr::LOCALHOST);
         }
 
-        let socket_bind_ip =
-            if !bind_ip.is_unspecified() && cand_ips.len() == 1 && cand_ips[0] == bind_ip {
-                bind_ip
-            } else {
-                Ipv4Addr::UNSPECIFIED
-            };
+        let socket_bind_ip = if (allow_public_peers || !stun_urls.is_empty())
+            && !bind_ip.is_loopback()
+        {
+            Ipv4Addr::UNSPECIFIED
+        } else if !bind_ip.is_unspecified() && cand_ips.len() == 1 && cand_ips[0] == bind_ip {
+            bind_ip
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(SockProtocol::UDP))?;
         for size in UDP_SOCKET_BUFFER_SIZES {
             if sock.set_send_buffer_size(size).is_ok() {
@@ -135,10 +150,41 @@ impl Peer {
             rtc.add_local_candidate(Candidate::host(addr, "udp")?)
                 .with_context(|| format!("Could not add the local WebRTC candidate {addr}."))?;
         }
+
+        if !stun_urls.is_empty()
+            && let Some((srflx_addr, stun_server_addr)) =
+                crate::session::webrtc::gather_stun_srflx_on_socket(
+                    &socket,
+                    stun_urls,
+                    STUN_GATHER_TIMEOUT,
+                )
+                .await
+        {
+            let base_ip = local_route_any(stun_server_addr)
+                .ok()
+                .filter(|ip| !ip.is_unspecified())
+                .or_else(|| cand_ips.first().copied())
+                .unwrap_or(Ipv4Addr::LOCALHOST);
+            let base_addr = SocketAddr::V4(SocketAddrV4::new(base_ip, port));
+            if !cand_ips.contains(&base_ip) {
+                cand_ips.push(base_ip);
+                if let Ok(host_cand) = Candidate::host(base_addr, "udp") {
+                    rtc.add_local_candidate(host_cand);
+                }
+            }
+            let srflx_sock = SocketAddr::V4(srflx_addr);
+            if srflx_sock != base_addr
+                && let Ok(srflx_cand) = Candidate::server_reflexive(srflx_sock, base_addr, "udp")
+            {
+                rtc.add_local_candidate(srflx_cand);
+            }
+        }
+
         Ok(Self {
             rtc,
             socket,
             candidates: cand_ips,
+            allow_public_peers,
         })
     }
 
@@ -184,6 +230,7 @@ impl Peer {
             self.rtc,
             self.socket,
             self.candidates,
+            self.allow_public_peers,
             role,
             None,
             connected_flag,
@@ -215,6 +262,7 @@ impl Peer {
             self.rtc,
             self.socket,
             self.candidates,
+            self.allow_public_peers,
             role,
             commands,
             Some(audio_rx),
@@ -235,6 +283,7 @@ impl Peer {
             self.rtc,
             self.socket,
             self.candidates,
+            self.allow_public_peers,
             Role::Subscribe(VideoOutput::new(frames)),
             None,
             connected_flag,
@@ -432,6 +481,7 @@ async fn start(
     rtc: Rtc,
     socket: UdpSocket,
     candidates: Vec<Ipv4Addr>,
+    allow_public_peers: bool,
     role: Role,
     audio_rx: Option<mpsc::Receiver<AudioFrame>>,
     connected_flag: Arc<AtomicBool>,
@@ -442,6 +492,7 @@ async fn start(
         rtc,
         socket,
         candidates,
+        allow_public_peers,
         role,
         commands,
         audio_rx,
@@ -471,6 +522,7 @@ async fn run(
     mut rtc: Rtc,
     socket: UdpSocket,
     candidates: Vec<Ipv4Addr>,
+    allow_public_peers: bool,
     mut role: Role,
     mut commands: mpsc::Receiver<Command>,
     mut audio_rx: Option<mpsc::Receiver<AudioFrame>>,
@@ -490,7 +542,7 @@ async fn run(
         let deadline = loop {
             match rtc.poll_output()? {
                 Output::Transmit(tx) => {
-                    if is_allowed_peer(tx.destination) {
+                    if allow_public_peers || is_allowed_peer(tx.destination) {
                         // UDP/ICE transmits to unreachable peer candidates are best-effort.
                         let _ = socket.send_to(tx.contents.as_ref(), tx.destination).await;
                         burst_packets += 1;
@@ -621,9 +673,14 @@ async fn run(
         tokio::select! {
             result = socket.recv_from(&mut packet) => {
                 let (len, remote) = result?;
-                if is_allowed_peer(remote) {
-                    let destination =
-                        resolve_receive_destination(local, remote, &candidates, &mut cached_dest);
+                if allow_public_peers || is_allowed_peer(remote) {
+                    let destination = resolve_receive_destination(
+                        local,
+                        remote,
+                        &candidates,
+                        allow_public_peers,
+                        &mut cached_dest,
+                    );
                     if let Ok(receive) =
                         Receive::new(Protocol::Udp, remote, destination, &packet[..len])
                     {
@@ -698,6 +755,7 @@ fn resolve_receive_destination(
     local: SocketAddr,
     remote: SocketAddr,
     candidates: &[Ipv4Addr],
+    allow_public_peers: bool,
     cached: &mut Option<(SocketAddr, SocketAddr)>,
 ) -> SocketAddr {
     if !local.ip().is_unspecified() {
@@ -709,11 +767,18 @@ fn resolve_receive_destination(
         return cached_dest;
     }
     let dest_ip = match remote {
-        SocketAddr::V4(remote_v4) => local_route(remote_v4)
-            .ok()
-            .filter(|ip| candidates.contains(ip))
-            .or_else(|| candidates.first().copied())
-            .unwrap_or(Ipv4Addr::LOCALHOST),
+        SocketAddr::V4(remote_v4) => {
+            let routed = if allow_public_peers {
+                local_route_any(remote_v4)
+            } else {
+                local_route(remote_v4)
+            };
+            routed
+                .ok()
+                .filter(|ip| candidates.contains(ip))
+                .or_else(|| candidates.first().copied())
+                .unwrap_or(Ipv4Addr::LOCALHOST)
+        }
         SocketAddr::V6(_) => candidates.first().copied().unwrap_or(Ipv4Addr::LOCALHOST),
     };
     let dest = SocketAddr::V4(SocketAddrV4::new(dest_ip, local.port()));

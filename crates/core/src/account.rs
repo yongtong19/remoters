@@ -582,6 +582,65 @@ pub enum ServerToHostCommand {
         peer_candidates: Vec<String>,
         expires_at_unix_ms: u64,
     },
+    #[serde(rename = "webrtc_offer", alias = "web_rtc_offer")]
+    WebRtcOffer {
+        offer_sdp: String,
+        pairing_code: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_fps: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bitrate_mbps: Option<u16>,
+        #[serde(default)]
+        view_only: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ice_servers: Vec<IceServerConfig>,
+    },
+}
+
+/// WebRTC ICE server entry (STUN or TURN) compatible with browser `RTCIceServer`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct IceServerConfig {
+    pub urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+/// Response returned by `GET /api/v1/webrtc/ice-servers`.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct WebRtcIceServersResponse {
+    pub ice_servers: Vec<IceServerConfig>,
+}
+
+/// Structured result of a WS-relayed WebRTC offer handled by a Host.
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct HostWebRtcAnswer {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer_sdp: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fps: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codec: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hdr: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub can_control: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status_code: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 /// Envelope sent from Server -> Host over `/api/v1/host/control/ws`.
@@ -613,6 +672,29 @@ pub enum HostToServerEvent {
         approved: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+    },
+    #[serde(rename = "webrtc_answer", alias = "web_rtc_answer")]
+    WebRtcAnswer {
+        request_id: String,
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        answer_sdp: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        height: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fps: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        codec: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hdr: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        can_control: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status_code: Option<u16>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
     },
     SnapshotUpdate {
         snapshot: HostControlSnapshot,

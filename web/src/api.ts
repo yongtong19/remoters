@@ -224,6 +224,16 @@ export interface RelayInfoResponse {
   iroh_relay_url?: string | null;
 }
 
+export interface IceServerConfig {
+  urls: string | string[];
+  username?: string;
+  credential?: string;
+}
+
+export interface WebRtcIceServersResponse {
+  ice_servers: IceServerConfig[];
+}
+
 export class ApiError extends Error {
   status: number;
   totpRequired: boolean;
@@ -308,6 +318,41 @@ export async function fetchRelayInfo(): Promise<RelayInfoResponse> {
     return await apiRequest<RelayInfoResponse>('/api/v1/relay/info');
   } catch {
     return { enabled: false, mode: 'disabled', relay_addr: null, iroh_relay_url: null };
+  }
+}
+
+export async function fetchIceServers(opts: {
+  authToken?: string;
+  guestToken?: string;
+}): Promise<RTCIceServer[]> {
+  try {
+    const headers: Record<string, string> = {};
+    let path = '/api/v1/webrtc/ice-servers';
+    if (opts.authToken) {
+      headers.Authorization = `Bearer ${opts.authToken}`;
+    } else if (opts.guestToken) {
+      headers['X-Guest-Token'] = opts.guestToken;
+      path = `/api/v1/webrtc/ice-servers?guest_token=${encodeURIComponent(opts.guestToken)}`;
+    }
+    const res = await fetch(path, {
+      method: 'GET',
+      headers,
+      cache: 'no-store',
+    });
+    if (!res.ok) return [];
+    const data = (await res.json()) as Partial<WebRtcIceServersResponse>;
+    if (!Array.isArray(data?.ice_servers)) return [];
+    const out: RTCIceServer[] = [];
+    for (const entry of data.ice_servers) {
+      if (!entry || !entry.urls) continue;
+      const item: RTCIceServer = { urls: entry.urls };
+      if (entry.username) item.username = entry.username;
+      if (entry.credential) item.credential = entry.credential;
+      out.push(item);
+    }
+    return out;
+  } catch {
+    return [];
   }
 }
 

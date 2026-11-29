@@ -6,7 +6,7 @@ use remoters_core::account::{
     GuestRedeemResponse, HostApprovalResponse, HostControlSnapshot, HostToServerEvent,
     PERM_CONTROL, PERM_VIEW_ONLY, RegistrationInviteResponse, RelayInfoResponse,
     RelayTicketResponse, ServerControlEnvelope, ServerToHostCommand, SessionsResponse,
-    TotpSetupResponse, UpdateDeviceRequest, WolResponse,
+    TotpSetupResponse, UpdateDeviceRequest, WebRtcIceServersResponse, WolResponse,
 };
 use remoters_server::{
     AccountServer, RegistrationMode, ServerConfig,
@@ -1531,4 +1531,388 @@ async fn relay_info_and_ticket_issuance_notifies_online_host() {
         Some("https://iroh.example.invalid")
     );
     ext_server.shutdown().await;
+}
+
+#[tokio::test]
+async fn webrtc_ws_relayed_signaling_and_ice_servers_end_to_end() {
+    let mut cfg = ServerConfig::in_memory("127.0.0.1:0".parse().unwrap());
+    cfg.ice_stun_urls = vec!["stun:stun.cloudflare.com:3478".into()];
+    cfg.ice_turn_url = Some("turn:turn.example.invalid:3478".into());
+    cfg.ice_turn_username = Some("turn-user".into());
+    cfg.ice_turn_credential = Some("turn-pass".into());
+
+    let server = AccountServer::bind(cfg).await.unwrap();
+    let addr = server.local_addr();
+    let client = AccountClient::new(format!("http://{addr}")).unwrap();
+
+    // Unauthenticated /api/v1/webrtc/ice-servers must be rejected with 401.
+    let (status, _) = http_json(addr, "GET", "/api/v1/webrtc/ice-servers", None, None).await;
+    assert_eq!(status, 401);
+
+    // Register owner and heartbeat a cloud/NATted host with NO reachable host_address!
+    let alice = client.register("ws_alice", "password-1234", None).await.unwrap();
+    client
+        .heartbeat(
+            &alice.token,
+            &DeviceHeartbeat {
+                device_id: "cloud-host".into(),
+                name: "Cloud-Host".into(),
+                platform: "macOS".into(),
+                host_address: None,
+                pairing_code: Some("ws-host-pair-code".into()),
+                sharing: true,
+                view_only: false,
+                display_label: "Studio Display".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    // Authenticated Bearer GET /api/v1/webrtc/ice-servers returns STUN + configured static TURN.
+    let (status, body) = http_json(
+        addr,
+        "GET",
+        "/api/v1/webrtc/ice-servers",
+        Some(&alice.token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "ice-servers failed: {body}");
+    let ice_resp: WebRtcIceServersResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(ice_resp.ice_servers.len(), 2);
+    assert_eq!(
+        ice_resp.ice_servers[0].urls,
+        vec!["stun:stun.cloudflare.com:3478"]
+    );
+    assert_eq!(
+        ice_resp.ice_servers[1].urls,
+        vec!["turn:turn.example.invalid:3478"]
+    );
+    assert_eq!(ice_resp.ice_servers[1].username.as_deref(), Some("turn-user"));
+    assert_eq!(
+        ice_resp.ice_servers[1].credential.as_deref(),
+        Some("turn-pass")
+    );
+
+    // Create & redeem a view_only guest invite for cloud-host.
+    let (status, body) = http_json(
+        addr,
+        "POST",
+        "/api/v1/devices/cloud-host/guest-invites",
+        Some(&alice.token),
+        Some(&serde_json::json!({
+            "label": "Remote Helper",
+            "permission": PERM_VIEW_ONLY,
+            "max_uses": 1,
+            "expires_in_secs": 3600
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "create guest invite failed: {body}");
+    let created: GuestInviteResponse = serde_json::from_str(&body).unwrap();
+
+    let (status, body) = http_json(
+        addr,
+        "POST",
+        &format!("/api/v1/guest/{}/redeem", created.invite.code),
+        None,
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "redeem guest failed: {body}");
+    let redeemed: GuestRedeemResponse = serde_json::from_str(&body).unwrap();
+    assert!(redeemed.view_only);
+    assert!(redeemed.host_address.is_none());
+
+    // Guest token works on GET /api/v1/webrtc/ice-servers via ?guest_token= query parameter.
+    let (status, body) = http_json(
+        addr,
+        "GET",
+        &format!(
+            "/api/v1/webrtc/ice-servers?guest_token={}",
+            redeemed.guest_token
+        ),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "guest query ice-servers failed: {body}");
+    let guest_ice: WebRtcIceServersResponse = serde_json::from_str(&body).unwrap();
+    assert_eq!(guest_ice.ice_servers.len(), 2);
+
+    // Guest token also works via X-Guest-Token header.
+    {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /api/v1/webrtc/ice-servers HTTP/1.1\r\nHost: {addr}\r\nX-Guest-Token: {}\r\nConnection: close\r\n\r\n",
+            redeemed.guest_token
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert!(
+            text.starts_with("HTTP/1.1 200"),
+            "expected 200 with X-Guest-Token, got: {text}"
+        );
+    }
+
+    // While host WS is offline and host_address is None, /api/v1/webrtc/offer returns 503.
+    let (status, _) = http_json(
+        addr,
+        "POST",
+        "/api/v1/webrtc/offer",
+        Some(&alice.token),
+        Some(&serde_json::json!({
+            "device_id": "cloud-host",
+            "sdp": "v=0\r\ns=offline\r\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, 503);
+
+    // Direct /commands must reject server-internal `webrtc_offer`.
+    let (status, _) = http_json(
+        addr,
+        "POST",
+        "/api/v1/devices/cloud-host/commands",
+        Some(&alice.token),
+        Some(&serde_json::json!({
+            "type": "webrtc_offer",
+            "offer_sdp": "v=0\r\n",
+            "pairing_code": "abc"
+        })),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // Connect Host ControlHub WebSocket for `cloud-host`.
+    let (mut ws_reader, mut ws_writer) = connect_host_ws(addr, "cloud-host", &alice.token).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // Spawn mock WS host that handles 3 WebRtcOffer commands:
+    // 1. Owner full-control offer -> returns 200 answer with can_control: true
+    // 2. Guest view_only offer -> asserts view_only=true, replies can_control: true (server MUST clamp to false!)
+    // 3. Conflict error offer -> replies ok=false, status_code=409
+    let ws_host = tokio::spawn(async move {
+        // Offer 1: Owner
+        let msg = timeout(Duration::from_secs(3), ws_reader.read_message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsMessage::Text(raw) = msg else {
+            panic!("expected text frame");
+        };
+        let env: ServerControlEnvelope = serde_json::from_str(&raw).unwrap();
+        match env.command {
+            ServerToHostCommand::WebRtcOffer {
+                offer_sdp,
+                pairing_code,
+                width,
+                height,
+                max_fps,
+                codec,
+                bitrate_mbps,
+                view_only,
+                ice_servers,
+            } => {
+                assert_eq!(offer_sdp, "v=0\r\ns=owner-offer\r\n");
+                assert_eq!(pairing_code, "ws-host-pair-code");
+                assert_eq!(width, Some(1920));
+                assert_eq!(height, Some(1080));
+                assert_eq!(max_fps, Some(60));
+                assert_eq!(codec.as_deref(), Some("h264"));
+                assert_eq!(bitrate_mbps, Some(20));
+                assert!(!view_only);
+                assert_eq!(ice_servers.len(), 2);
+            }
+            other => panic!("expected WebRtcOffer, got {other:?}"),
+        }
+        let ans1 = HostToServerEvent::WebRtcAnswer {
+            request_id: env.request_id,
+            ok: true,
+            answer_sdp: Some("v=0\r\ns=owner-answer\r\n".into()),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(60),
+            codec: Some("h264".into()),
+            hdr: Some(false),
+            can_control: Some(true),
+            status_code: Some(200),
+            error: None,
+        };
+        write_ws_text(&mut ws_writer, &serde_json::to_string(&ans1).unwrap(), true)
+            .await
+            .unwrap();
+
+        // Offer 2: View-only guest
+        let msg = timeout(Duration::from_secs(3), ws_reader.read_message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsMessage::Text(raw) = msg else {
+            panic!("expected text frame");
+        };
+        let env: ServerControlEnvelope = serde_json::from_str(&raw).unwrap();
+        match env.command {
+            ServerToHostCommand::WebRtcOffer {
+                offer_sdp,
+                pairing_code,
+                view_only,
+                ice_servers,
+                ..
+            } => {
+                assert_eq!(offer_sdp, "v=0\r\ns=guest-offer\r\n");
+                assert_eq!(pairing_code, "ws-host-pair-code");
+                assert!(view_only, "server must enforce view_only=true for guest");
+                assert_eq!(ice_servers.len(), 2);
+            }
+            other => panic!("expected WebRtcOffer, got {other:?}"),
+        }
+        // Intentionally set can_control=Some(true) to verify server clamps it to false!
+        let ans2 = HostToServerEvent::WebRtcAnswer {
+            request_id: env.request_id,
+            ok: true,
+            answer_sdp: Some("v=0\r\ns=guest-answer\r\n".into()),
+            width: Some(1920),
+            height: Some(1080),
+            fps: Some(60),
+            codec: Some("h264".into()),
+            hdr: Some(false),
+            can_control: Some(true),
+            status_code: Some(200),
+            error: None,
+        };
+        write_ws_text(&mut ws_writer, &serde_json::to_string(&ans2).unwrap(), true)
+            .await
+            .unwrap();
+
+        // Offer 3: Host rejects with 409 Conflict
+        let msg = timeout(Duration::from_secs(3), ws_reader.read_message())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let WsMessage::Text(raw) = msg else {
+            panic!("expected text frame");
+        };
+        let env: ServerControlEnvelope = serde_json::from_str(&raw).unwrap();
+        let ans3 = HostToServerEvent::WebRtcAnswer {
+            request_id: env.request_id,
+            ok: false,
+            answer_sdp: None,
+            width: None,
+            height: None,
+            fps: None,
+            codec: None,
+            hdr: None,
+            can_control: None,
+            status_code: Some(409),
+            error: Some("Active broadcast uses HDR.".into()),
+        };
+        write_ws_text(&mut ws_writer, &serde_json::to_string(&ans3).unwrap(), true)
+            .await
+            .unwrap();
+
+        let _ = write_ws_close(&mut ws_writer, 1000, "done", true).await;
+    });
+
+    // 1. Owner connects with ONLY device_id (no address, no pairing code — server injects code!).
+    let (status, body) = http_json(
+        addr,
+        "POST",
+        "/api/v1/webrtc/offer",
+        Some(&alice.token),
+        Some(&serde_json::json!({
+            "device_id": "cloud-host",
+            "sdp": "v=0\r\ns=owner-offer\r\n",
+            "width": 1920,
+            "height": 1080,
+            "max_fps": 60,
+            "codec": "h264",
+            "bitrate_mbps": 20
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "owner WS WebRTC offer failed: {body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["sdp"], "v=0\r\ns=owner-answer\r\n");
+    assert_eq!(parsed["format"]["codec"], "h264");
+    assert_eq!(parsed["format"]["width"], 1920);
+    assert_eq!(parsed["format"]["height"], 1080);
+    assert_eq!(parsed["format"]["fps"], 60);
+    assert_eq!(parsed["can_control"], true);
+
+    // 2. Guest connects with guest_token + device_id (no address, no pairing code).
+    let (status, body) = http_json(
+        addr,
+        "POST",
+        "/api/v1/webrtc/offer",
+        None,
+        Some(&serde_json::json!({
+            "device_id": "cloud-host",
+            "guest_token": redeemed.guest_token,
+            "sdp": "v=0\r\ns=guest-offer\r\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "guest WS WebRTC offer failed: {body}");
+    let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(parsed["sdp"], "v=0\r\ns=guest-answer\r\n");
+    assert_eq!(
+        parsed["can_control"], false,
+        "server must clamp can_control=false for view_only guest"
+    );
+
+    // 3. Host 409 error propagates cleanly.
+    let (status, body) = http_json(
+        addr,
+        "POST",
+        "/api/v1/webrtc/offer",
+        Some(&alice.token),
+        Some(&serde_json::json!({
+            "device_id": "cloud-host",
+            "sdp": "v=0\r\ns=conflict\r\n"
+        })),
+    )
+    .await;
+    assert_eq!(status, 409, "expected 409 conflict, got {status}: {body}");
+    assert!(body.contains("Active broadcast uses HDR."));
+
+    ws_host.await.unwrap();
+
+    // Verify audit log recorded ws_relay webrtc session_connect events.
+    let (status, body) = http_json(
+        addr,
+        "GET",
+        "/api/v1/audit?device_id=cloud-host",
+        Some(&alice.token),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let audit: AuditLogsResponse = serde_json::from_str(&body).unwrap();
+    let ws_connects: Vec<_> = audit
+        .logs
+        .iter()
+        .filter(|l| {
+            l.event_type == "session_connect"
+                && l.protocol.as_deref() == Some("webrtc")
+                && l.details
+                    .as_ref()
+                    .and_then(|d| d.get("signaling"))
+                    .and_then(|v| v.as_str())
+                    == Some("ws_relay")
+        })
+        .collect();
+    assert!(
+        ws_connects.len() >= 2,
+        "expected >=2 ws_relay audit logs, got {:?}",
+        audit.logs
+    );
+
+    server.shutdown().await;
 }

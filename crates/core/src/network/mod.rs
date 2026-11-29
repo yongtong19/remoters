@@ -125,9 +125,16 @@ pub(crate) fn is_allowed_peer(address: SocketAddr) -> bool {
     matches!(address, SocketAddr::V4(address) if is_allowed_ip(*address.ip()))
 }
 
-/// Finds the local address selected by the OS for an IPv4 route without sending a packet.
+/// Finds the local address selected by the OS for a private/VPN/loopback IPv4 route without sending a packet.
 pub(crate) fn local_route(address: SocketAddrV4) -> Result<Ipv4Addr> {
     require_allowed(address)?;
+    local_route_any(address)
+}
+
+/// Finds the local address selected by the OS for any IPv4 route (including public STUN/TURN/ICE peers)
+/// without sending a packet.
+pub(crate) fn local_route_any(address: SocketAddrV4) -> Result<Ipv4Addr> {
+    ensure!(address.port() != 0, "Enter a port from 1 to 65535.");
     let route = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
     route.connect(address)?;
     let SocketAddr::V4(local) = route.local_addr()? else {

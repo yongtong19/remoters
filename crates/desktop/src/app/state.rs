@@ -310,6 +310,19 @@ impl crate::account::HostControlHandler for DesktopHostControlHandler {
                 source_ip,
                 self.approval_timeout,
             ),
+            remoters_core::account::ServerToHostCommand::WebRtcOffer { .. } => {
+                crate::account::HostCommandOutcome::WebRtcAnswer(
+                    remoters_core::account::HostWebRtcAnswer {
+                        ok: false,
+                        status_code: Some(503),
+                        error: Some(
+                            "WS-relayed WebRTC offers require the background host service."
+                                .to_owned(),
+                        ),
+                        ..Default::default()
+                    },
+                )
+            }
             _ => crate::account::HostCommandOutcome::CommandResult {
                 ok: false,
                 message: Some(

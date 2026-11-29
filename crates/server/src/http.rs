@@ -31,9 +31,11 @@ use remoters_core::{
         PERM_VIEW_ONLY, RecordAuditEventRequest, RegisterRequest, RegistrationInviteResponse,
         RegistrationInvitesResponse, RelayInfoResponse, RelayTicketRequest, RelayTicketResponse,
         ServerToHostCommand, SessionsResponse, TotpCodeRequest, TotpDisableRequest,
-        UpdateDeviceRequest, WolRequest, WolResponse, decode_path_segment,
+        UpdateDeviceRequest, WebRtcIceServersResponse, WolRequest, WolResponse,
+        decode_path_segment,
     },
     network::is_allowed_ip,
+    session::webrtc::{WebRtcOfferFormat, WebRtcOfferResponse},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{
@@ -52,11 +54,13 @@ use crate::{
     },
     relay::RelayServer,
     store::{AccountStore, DeviceAccessGrant, NewAuditLog, StoreError, unix_now_ms},
+    turn::TurnManager,
 };
 
 const MAX_BODY_BYTES: usize = 128 * 1024;
 const MAX_PROXY_RESPONSE_BYTES: usize = 512 * 1024;
 const PROXY_TIMEOUT: Duration = Duration::from_secs(10);
+const WEBRTC_WS_OFFER_TIMEOUT: Duration = Duration::from_secs(15);
 const APPROVAL_GRANT_TTL: Duration = Duration::from_secs(120);
 const RELAY_TICKET_TTL_MS: u64 = 300_000;
 const DEFAULT_AUDIT_LIMIT: u32 = 100;
@@ -70,6 +74,7 @@ const WEB_ICON_SVG: &str = include_str!("../../../web/dist/icon.svg");
 
 #[derive(Deserialize)]
 struct WebRtcProxyOfferRequest {
+    #[serde(default)]
     address: String,
     #[serde(default)]
     signaling_port: Option<u16>,
@@ -114,6 +119,7 @@ struct ServerState {
     config: ServerConfig,
     store: Arc<AccountStore>,
     control_hub: Arc<ControlHub>,
+    turn: Arc<TurnManager>,
     relay: Option<RelayServer>,
     shutdown_tx: watch::Sender<bool>,
 }
@@ -138,6 +144,7 @@ impl AccountServer {
             None => None,
         };
         let control_hub = Arc::new(ControlHub::new());
+        let turn = Arc::new(TurnManager::from_config(&config));
         let listener = TcpListener::bind(config.bind)
             .await
             .with_context(|| format!("Could not bind account server on {}.", config.bind))?;
@@ -148,6 +155,7 @@ impl AccountServer {
             config,
             store,
             control_hub,
+            turn,
             relay,
             shutdown_tx,
         });
@@ -579,7 +587,12 @@ async fn dispatch_api_request(
             }
         }
 
-        // Hardened SSRF-protected WebRTC signaling proxy
+        // Public STUN / Cloudflare Realtime TURN ICE server issuance
+        (&Method::GET, "/api/v1/webrtc/ice-servers") => {
+            handle_webrtc_ice_servers(headers, query, state).await
+        }
+
+        // Hardened WebRTC signaling (WS-relayed to Host or direct LAN fallback)
         (&Method::POST, "/api/v1/webrtc/offer") => {
             handle_webrtc_offer_proxy(headers, body, peer_ip, state).await
         }
@@ -622,6 +635,7 @@ async fn dispatch_api_request(
         | (_, "/api/v1/devices/heartbeat")
         | (_, "/api/v1/devices")
         | (_, "/api/v1/audit")
+        | (_, "/api/v1/webrtc/ice-servers")
         | (_, "/api/v1/webrtc/offer") => {
             error_response(StatusCode::METHOD_NOT_ALLOWED, "Method not allowed.")
         }
@@ -1002,7 +1016,8 @@ async fn handle_device_command(
     };
     match &command {
         ServerToHostCommand::RequestApproval { .. }
-        | ServerToHostCommand::RequestRelaySession { .. } => {
+        | ServerToHostCommand::RequestRelaySession { .. }
+        | ServerToHostCommand::WebRtcOffer { .. } => {
             return error_response(
                 StatusCode::BAD_REQUEST,
                 "Server-internal commands cannot be sent directly via /commands.",
@@ -1479,6 +1494,37 @@ async fn handle_device_relay_ticket(
     )
 }
 
+async fn handle_webrtc_ice_servers(
+    headers: &HeaderMap,
+    query: Option<&str>,
+    state: &Arc<ServerState>,
+) -> Response<Full<Bytes>> {
+    let query_guest_token = parse_query_param(query, "guest_token");
+    let guest_token = extract_guest_token(query_guest_token.as_deref(), headers);
+    let bearer = match optional_bearer_token(headers) {
+        Ok(b) => b,
+        Err(resp) => return resp,
+    };
+
+    if let Some(gt) = guest_token {
+        if let Err(err) = state.store.authorize_guest_token(gt, None, None).await {
+            return store_error_response(err);
+        }
+    } else if let Some(tok) = bearer {
+        if let Err(err) = state.store.authenticate(tok).await {
+            return store_error_response(err);
+        }
+    } else if !state.config.allow_anonymous_webrtc_proxy {
+        return error_response(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required for WebRTC ICE servers (provide Authorization Bearer token or guest_token).",
+        );
+    }
+
+    let ice_servers = state.turn.get_ice_servers().await;
+    json_response(StatusCode::OK, &WebRtcIceServersResponse { ice_servers })
+}
+
 async fn handle_webrtc_offer_proxy(
     headers: &HeaderMap,
     body: Incoming,
@@ -1504,42 +1550,55 @@ async fn handle_webrtc_offer_proxy(
         );
     }
 
-    // Always enforce SSRF IP restrictions regardless of authentication mode.
-    let target_addr = match resolve_allowed_host_addr(&payload.address, payload.signaling_port) {
-        Ok(addr) => addr,
-        Err(resp) => return resp,
+    let trimmed_address = payload.address.trim();
+    let trimmed_device_id = payload
+        .device_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    // When routing by raw address (without an explicit device_id or guest_token), always enforce
+    // SSRF IP/port validation upfront before touching the store.
+    let explicit_target_addr = if !trimmed_address.is_empty() {
+        match resolve_allowed_host_addr(trimmed_address, payload.signaling_port) {
+            Ok(addr) => Some(addr),
+            Err(resp) => return resp,
+        }
+    } else {
+        None
     };
 
     // Authorize caller against target device / host_address whenever credentials are provided.
     let authorized: Option<(DeviceAccessGrant, String)> = if let Some(gt) = guest_token {
+        let addr_filter = (!trimmed_address.is_empty()).then_some(trimmed_address);
         match state
             .store
-            .authorize_guest_token(gt, payload.device_id.as_deref(), Some(&payload.address))
+            .authorize_guest_token(gt, trimmed_device_id, addr_filter)
             .await
         {
             Ok(grant) => Some((grant, format!("guest:{gt}"))),
             Err(err) => return store_error_response(err),
         }
     } else if let Some(tok) = bearer {
-        let grant = if let Some(device_id) = payload
-            .device_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let grant = if let Some(device_id) = trimmed_device_id {
             match state.store.authorize_device_access(tok, device_id).await {
                 Ok(g) => g,
                 Err(err) => return store_error_response(err),
             }
-        } else {
+        } else if !trimmed_address.is_empty() {
             match state
                 .store
-                .authorize_host_address_access(tok, &payload.address)
+                .authorize_host_address_access(tok, trimmed_address)
                 .await
             {
                 Ok(g) => g,
                 Err(err) => return store_error_response(err),
             }
+        } else {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "Target device_id or host address is required.",
+            );
         };
         let actor_key = format!(
             "user:{}",
@@ -1550,18 +1609,25 @@ async fn handle_webrtc_offer_proxy(
         None
     };
 
-    // Enforce strict IPv4 + signaling port pinning against the authorized device's registered
-    // host_address so a guest/shared/bearer caller cannot pivot to another port on the same host.
+    // Enforce strict IPv4 + signaling port pinning whenever an explicit address or signaling_port
+    // was supplied by the caller so a guest/shared/bearer caller cannot pivot to another port.
     if let Some((ref grant, _)) = authorized {
-        let expected_signaling = grant
-            .device
-            .host_address
-            .as_deref()
-            .and_then(expected_signaling_addr_for_host);
-        if expected_signaling != Some(target_addr) {
+        if let Some(target_addr) = explicit_target_addr {
+            let expected_signaling = grant
+                .device
+                .host_address
+                .as_deref()
+                .and_then(expected_signaling_addr_for_host);
+            if expected_signaling != Some(target_addr) {
+                return error_response(
+                    StatusCode::FORBIDDEN,
+                    "Target host address or signaling port does not match the authorized device.",
+                );
+            }
+        } else if payload.signaling_port.is_some() {
             return error_response(
                 StatusCode::FORBIDDEN,
-                "Target host address or signaling port does not match the authorized device.",
+                "Signaling port override is not allowed without matching host address.",
             );
         }
     }
@@ -1581,6 +1647,146 @@ async fn handle_webrtc_offer_proxy(
             .as_ref()
             .and_then(|(g, _)| g.host_pairing_code.clone())
             .unwrap_or_default()
+    };
+
+    // Preferred path for public/cloud servers: relay WebRTC Offer + generated ICE servers to the
+    // Host over its persistent ControlHub WebSocket connection (no LAN/VPN needed between Server
+    // and Host!).
+    if let Some((ref grant, _)) = authorized
+        && state
+            .control_hub
+            .is_connected(&grant.owner_user_id, &grant.device.device_id)
+    {
+        let ice_servers = state.turn.get_ice_servers().await;
+        let ws_cmd = ServerToHostCommand::WebRtcOffer {
+            offer_sdp: payload.sdp.clone(),
+            pairing_code: forward_code.clone(),
+            width: payload.width,
+            height: payload.height,
+            max_fps: payload.max_fps,
+            codec: payload.codec.clone(),
+            bitrate_mbps: payload.bitrate_mbps,
+            view_only: force_view_only,
+            ice_servers,
+        };
+        match state
+            .control_hub
+            .send_webrtc_offer(
+                &grant.owner_user_id,
+                &grant.device.device_id,
+                ws_cmd,
+                WEBRTC_WS_OFFER_TIMEOUT,
+            )
+            .await
+        {
+            Ok(answer) => {
+                if answer.ok
+                    && let Some(answer_sdp) = answer.answer_sdp
+                {
+                    let can_control = if force_view_only {
+                        false
+                    } else {
+                        answer.can_control.unwrap_or(false)
+                    };
+                    let width_u16 = answer
+                        .width
+                        .and_then(|v| u16::try_from(v).ok())
+                        .unwrap_or(0);
+                    let height_u16 = answer
+                        .height
+                        .and_then(|v| u16::try_from(v).ok())
+                        .unwrap_or(0);
+                    let response_body = WebRtcOfferResponse {
+                        sdp: answer_sdp,
+                        format: WebRtcOfferFormat {
+                            codec: answer.codec.unwrap_or_else(|| "h264".to_owned()),
+                            width: width_u16,
+                            height: height_u16,
+                            fps: answer.fps.unwrap_or(60),
+                            hdr: answer.hdr.unwrap_or(false),
+                        },
+                        can_control,
+                    };
+                    let _ = state
+                        .store
+                        .record_audit_log(NewAuditLog {
+                            user_id: grant.actor_user_id.clone(),
+                            owner_user_id: Some(grant.owner_user_id.clone()),
+                            actor_username: grant.actor_username.clone(),
+                            device_id: Some(grant.device.device_id.clone()),
+                            event_type: "session_connect".to_owned(),
+                            source_ip: Some(peer_ip.to_owned()),
+                            protocol: Some("webrtc".to_owned()),
+                            duration_ms: None,
+                            details: Some(serde_json::json!({
+                                "access_role": grant.access_role,
+                                "view_only": grant.view_only,
+                                "signaling": "ws_relay",
+                                "upstream_status": 200,
+                            })),
+                        })
+                        .await;
+                    return json_response(StatusCode::OK, &response_body);
+                }
+
+                let status = answer
+                    .status_code
+                    .and_then(|code| StatusCode::from_u16(code).ok())
+                    .filter(|s| s.is_client_error() || s.is_server_error())
+                    .unwrap_or(StatusCode::BAD_GATEWAY);
+                let _ = state
+                    .store
+                    .record_audit_log(NewAuditLog {
+                        user_id: grant.actor_user_id.clone(),
+                        owner_user_id: Some(grant.owner_user_id.clone()),
+                        actor_username: grant.actor_username.clone(),
+                        device_id: Some(grant.device.device_id.clone()),
+                        event_type: "session_connect".to_owned(),
+                        source_ip: Some(peer_ip.to_owned()),
+                        protocol: Some("webrtc".to_owned()),
+                        duration_ms: None,
+                        details: Some(serde_json::json!({
+                            "access_role": grant.access_role,
+                            "view_only": grant.view_only,
+                            "signaling": "ws_relay",
+                            "upstream_status": status.as_u16(),
+                        })),
+                    })
+                    .await;
+                return error_response(
+                    status,
+                    answer
+                        .error
+                        .unwrap_or_else(|| "Host rejected WebRTC offer.".to_owned()),
+                );
+            }
+            Err(ControlHubError::HostOffline) => {
+                // Host disconnected mid-race; fall through to direct LAN HTTP fallback if available.
+            }
+            Err(err) => return control_hub_error_response(err),
+        }
+    }
+
+    // Fallback path: direct LAN/VPN HTTP proxy to the host's local signaling listener.
+    let target_addr = match explicit_target_addr {
+        Some(addr) => addr,
+        None => {
+            let Some(host_addr) = authorized
+                .as_ref()
+                .and_then(|(g, _)| g.device.host_address.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return error_response(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Host control channel is offline and no direct LAN host address is available.",
+                );
+            };
+            match resolve_allowed_host_addr(host_addr, None) {
+                Ok(addr) => addr,
+                Err(resp) => return resp,
+            }
+        }
     };
 
     let forward_payload = HostWebRtcOfferRequest {
@@ -1858,6 +2064,7 @@ fn command_type_name(command: &ServerToHostCommand) -> &'static str {
         ServerToHostCommand::SendWol { .. } => "send_wol",
         ServerToHostCommand::RequestApproval { .. } => "request_approval",
         ServerToHostCommand::RequestRelaySession { .. } => "request_relay_session",
+        ServerToHostCommand::WebRtcOffer { .. } => "webrtc_offer",
     }
 }
 

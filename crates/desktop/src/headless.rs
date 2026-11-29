@@ -16,7 +16,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use remoters_core::{
     DEFAULT_PORT,
     account::{
-        HostControlSnapshot, RecordAuditEventRequest, RelayInfoResponse, ServerToHostCommand,
+        HostControlSnapshot, HostWebRtcAnswer, RecordAuditEventRequest, RelayInfoResponse,
+        ServerToHostCommand,
     },
     network::{
         discovery::{
@@ -25,6 +26,7 @@ use remoters_core::{
         },
         nat_relay::IrohHostConfig,
     },
+    session::webrtc::WebRtcOfferRequest,
 };
 use tokio::sync::Notify;
 
@@ -763,6 +765,72 @@ impl HeadlessServiceController {
                     snapshot: Some(self.control_snapshot(device_id)),
                 },
             },
+            ServerToHostCommand::WebRtcOffer {
+                offer_sdp,
+                pairing_code,
+                width,
+                height,
+                max_fps,
+                codec,
+                bitrate_mbps,
+                view_only,
+                ice_servers,
+            } => {
+                // Clone the lightweight offer submitter and drop `self.inner` BEFORE waiting on
+                // the live Host so `HostEvent::PeersChanged` callbacks never deadlock on `inner`.
+                let submitter = {
+                    let guard = self
+                        .inner
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    guard
+                        .active
+                        .as_ref()
+                        .and_then(|slot| slot.host.as_ref())
+                        .map(sharing::Host::webrtc_offer_submitter)
+                };
+                let Some(submitter) = submitter else {
+                    return HostCommandOutcome::WebRtcAnswer(HostWebRtcAnswer {
+                        ok: false,
+                        status_code: Some(503),
+                        error: Some("Host is not currently sharing.".to_owned()),
+                        ..Default::default()
+                    });
+                };
+                let req = WebRtcOfferRequest {
+                    code: pairing_code,
+                    sdp: offer_sdp,
+                    width,
+                    height,
+                    max_fps,
+                    codec,
+                    bitrate_mbps,
+                    view_only,
+                    ice_servers,
+                    allow_public_peers: true,
+                };
+                let peer_addr = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0));
+                match submitter.submit_offer(req, peer_addr) {
+                    Ok(resp) => HostCommandOutcome::WebRtcAnswer(HostWebRtcAnswer {
+                        ok: true,
+                        answer_sdp: Some(resp.sdp),
+                        width: Some(u32::from(resp.format.width)),
+                        height: Some(u32::from(resp.format.height)),
+                        fps: Some(resp.format.fps),
+                        codec: Some(resp.format.codec),
+                        hdr: Some(resp.format.hdr),
+                        can_control: Some(resp.can_control),
+                        status_code: Some(200),
+                        error: None,
+                    }),
+                    Err(err) => HostCommandOutcome::WebRtcAnswer(HostWebRtcAnswer {
+                        ok: false,
+                        status_code: Some(err.status),
+                        error: Some(err.message),
+                        ..Default::default()
+                    }),
+                }
+            }
         }
     }
 

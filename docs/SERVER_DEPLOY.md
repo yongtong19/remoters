@@ -59,6 +59,12 @@
 | `--public-host <host-or-url>` | `REMOTERS_PUBLIC_HOST` | 未设置 | 内嵌 `iroh-relay` 的公网主机名、IP 或完整 `http(s)://` URL（仅在未设置 `--iroh-relay-url` 时生效）。 |
 | `--relay-secret <secret>` | `REMOTERS_RELAY_SECRET` | 每次启动随机生成 32 字节 | 可选固定中继密钥字符串（内部经 SHA-256 派生为 32 字节密钥）。 |
 | `--allow-anonymous-webrtc-proxy[=bool]` | `REMOTERS_ALLOW_ANONYMOUS_WEBRTC_PROXY` | `false` | 是否允许未登录请求调用 `POST /api/v1/webrtc/offer`（布尔值支持 `true`/`false`/`1`/`0`/`yes`/`no`/`on`/`off`）。**公网部署务必保持 `false`**。 |
+| `--cf-turn-token-id <id>` | `REMOTERS_CF_TURN_TOKEN_ID` | 未设置 | Cloudflare Realtime TURN Token ID（每月 1 TB 免费流量）。与 `REMOTERS_CF_TURN_API_TOKEN` 同时配置后，`/api/v1/webrtc/ice-servers` 会自动签发并缓存短生命周期 TURN 凭证，实现公网跨 NAT/对称 NAT 的浏览器 WebRTC 直连与中继。 |
+| `--cf-turn-api-token <token>` | `REMOTERS_CF_TURN_API_TOKEN` | 未设置 | Cloudflare Realtime TURN API Token，用于调用 `generate-ice-servers` 接口（若 Cloudflare API 不可达则自动降级为 STUN 或静态 TURN）。 |
+| `--ice-stun-urls <urls\|disabled>` | `REMOTERS_ICE_STUN_URLS` | `stun:stun.cloudflare.com:3478` | 逗号分隔的公网 STUN 地址列表，下发给浏览器与主机用于打洞获取公网 `srflx` 候选地址；填入 `none` / `disabled` / `off` 可禁用。 |
+| `--ice-turn-url <url>` | `REMOTERS_ICE_TURN_URL` | 未设置 | 可选静态 TURN 兜底地址（如自建 `coturn` 的 `turn:turn.example.com:3478`），仅在未配置或无法访问 Cloudflare TURN 时生效。 |
+| `--ice-turn-username <user>` | `REMOTERS_ICE_TURN_USERNAME` | 未设置 | 静态 TURN 用户名（配合 `REMOTERS_ICE_TURN_URL` 使用）。 |
+| `--ice-turn-credential <pass>` | `REMOTERS_ICE_TURN_CREDENTIAL` | 未设置 | 静态 TURN 密码/凭证（配合 `REMOTERS_ICE_TURN_URL` 使用）。 |
 
 ---
 

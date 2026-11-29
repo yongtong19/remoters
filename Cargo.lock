@@ -7233,13 +7233,16 @@ dependencies = [
  "iroh-relay",
  "pbkdf2",
  "remoters-core",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "sqlx",
  "subtle",
  "tokio",
+ "tokio-rustls",
  "totp-rs",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]

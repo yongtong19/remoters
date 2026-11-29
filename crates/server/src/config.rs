@@ -6,6 +6,7 @@ use sha2::{Digest, Sha256};
 pub const DEFAULT_BIND: &str = "127.0.0.1:8787";
 pub const DEFAULT_DATABASE_URL: &str = "./remoters-server.db";
 pub const DEFAULT_RELAY_PORT: u16 = 47822;
+pub const DEFAULT_ICE_STUN_URL: &str = "stun:stun.cloudflare.com:3478";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum RegistrationMode {
@@ -141,6 +142,12 @@ pub struct ServerConfig {
     pub public_host: Option<String>,
     pub relay_secret: [u8; 32],
     pub allow_anonymous_webrtc_proxy: bool,
+    pub cf_turn_token_id: Option<String>,
+    pub cf_turn_api_token: Option<String>,
+    pub ice_stun_urls: Vec<String>,
+    pub ice_turn_url: Option<String>,
+    pub ice_turn_username: Option<String>,
+    pub ice_turn_credential: Option<String>,
 }
 
 impl ServerConfig {
@@ -157,6 +164,12 @@ impl ServerConfig {
             public_host: None,
             relay_secret: generate_random_relay_secret(),
             allow_anonymous_webrtc_proxy: false,
+            cf_turn_token_id: None,
+            cf_turn_api_token: None,
+            ice_stun_urls: vec![DEFAULT_ICE_STUN_URL.to_owned()],
+            ice_turn_url: None,
+            ice_turn_username: None,
+            ice_turn_credential: None,
         }
     }
 
@@ -173,6 +186,12 @@ impl ServerConfig {
             public_host: None,
             relay_secret: generate_random_relay_secret(),
             allow_anonymous_webrtc_proxy: false,
+            cf_turn_token_id: None,
+            cf_turn_api_token: None,
+            ice_stun_urls: vec![DEFAULT_ICE_STUN_URL.to_owned()],
+            ice_turn_url: None,
+            ice_turn_username: None,
+            ice_turn_credential: None,
         }
     }
 
@@ -199,6 +218,12 @@ impl ServerConfig {
             .map(parse_bool_flag)
             .transpose()?
             .unwrap_or(false);
+        let mut cf_turn_token_id = non_empty_env("REMOTERS_CF_TURN_TOKEN_ID");
+        let mut cf_turn_api_token = non_empty_env("REMOTERS_CF_TURN_API_TOKEN");
+        let mut ice_stun_urls_raw = non_empty_env("REMOTERS_ICE_STUN_URLS");
+        let mut ice_turn_url = non_empty_env("REMOTERS_ICE_TURN_URL");
+        let mut ice_turn_username = non_empty_env("REMOTERS_ICE_TURN_USERNAME");
+        let mut ice_turn_credential = non_empty_env("REMOTERS_ICE_TURN_CREDENTIAL");
 
         let mut iter = args.into_iter().skip(1);
         while let Some(arg) = iter.next() {
@@ -262,9 +287,55 @@ impl ServerConfig {
                 allow_anonymous_webrtc_proxy = true;
             } else if let Some(value) = arg.strip_prefix("--allow-anonymous-webrtc-proxy=") {
                 allow_anonymous_webrtc_proxy = parse_bool_flag(value)?;
+            } else if arg == "--cf-turn-token-id" {
+                let value = iter
+                    .next()
+                    .context("Expected a token ID after `--cf-turn-token-id`.")?;
+                cf_turn_token_id =
+                    Some(value.as_ref().trim().to_owned()).filter(|s| !s.is_empty());
+            } else if let Some(value) = arg.strip_prefix("--cf-turn-token-id=") {
+                cf_turn_token_id = Some(value.trim().to_owned()).filter(|s| !s.is_empty());
+            } else if arg == "--cf-turn-api-token" {
+                let value = iter
+                    .next()
+                    .context("Expected an API token after `--cf-turn-api-token`.")?;
+                cf_turn_api_token =
+                    Some(value.as_ref().trim().to_owned()).filter(|s| !s.is_empty());
+            } else if let Some(value) = arg.strip_prefix("--cf-turn-api-token=") {
+                cf_turn_api_token = Some(value.trim().to_owned()).filter(|s| !s.is_empty());
+            } else if arg == "--ice-stun-urls" {
+                let value = iter
+                    .next()
+                    .context("Expected comma-separated STUN URLs (or `disabled`) after `--ice-stun-urls`.")?;
+                ice_stun_urls_raw = Some(value.as_ref().to_owned());
+            } else if let Some(value) = arg.strip_prefix("--ice-stun-urls=") {
+                ice_stun_urls_raw = Some(value.to_owned());
+            } else if arg == "--ice-turn-url" {
+                let value = iter
+                    .next()
+                    .context("Expected a TURN URL after `--ice-turn-url`.")?;
+                ice_turn_url = Some(value.as_ref().trim().to_owned()).filter(|s| !s.is_empty());
+            } else if let Some(value) = arg.strip_prefix("--ice-turn-url=") {
+                ice_turn_url = Some(value.trim().to_owned()).filter(|s| !s.is_empty());
+            } else if arg == "--ice-turn-username" {
+                let value = iter
+                    .next()
+                    .context("Expected a username after `--ice-turn-username`.")?;
+                ice_turn_username =
+                    Some(value.as_ref().trim().to_owned()).filter(|s| !s.is_empty());
+            } else if let Some(value) = arg.strip_prefix("--ice-turn-username=") {
+                ice_turn_username = Some(value.trim().to_owned()).filter(|s| !s.is_empty());
+            } else if arg == "--ice-turn-credential" {
+                let value = iter
+                    .next()
+                    .context("Expected a credential after `--ice-turn-credential`.")?;
+                ice_turn_credential =
+                    Some(value.as_ref().trim().to_owned()).filter(|s| !s.is_empty());
+            } else if let Some(value) = arg.strip_prefix("--ice-turn-credential=") {
+                ice_turn_credential = Some(value.trim().to_owned()).filter(|s| !s.is_empty());
             } else {
                 bail!(
-                    "Unknown argument `{arg}`. Supported flags: --bind, --db/--database-url/--data, --registration-mode, --relay-bind, --iroh-relay-url, --public-host, --relay-secret, --allow-anonymous-webrtc-proxy."
+                    "Unknown argument `{arg}`. Supported flags: --bind, --db/--database-url/--data, --registration-mode, --relay-bind, --iroh-relay-url, --public-host, --relay-secret, --allow-anonymous-webrtc-proxy, --cf-turn-token-id, --cf-turn-api-token, --ice-stun-urls, --ice-turn-url, --ice-turn-username, --ice-turn-credential."
                 );
             }
         }
@@ -296,6 +367,7 @@ impl ServerConfig {
             Some(secret) if !secret.is_empty() => derive_relay_secret(secret),
             _ => generate_random_relay_secret_checked()?,
         };
+        let ice_stun_urls = parse_ice_stun_urls(ice_stun_urls_raw.as_deref());
 
         Ok(Some(Self {
             bind,
@@ -306,7 +378,32 @@ impl ServerConfig {
             public_host,
             relay_secret,
             allow_anonymous_webrtc_proxy,
+            cf_turn_token_id,
+            cf_turn_api_token,
+            ice_stun_urls,
+            ice_turn_url,
+            ice_turn_username,
+            ice_turn_credential,
         }))
+    }
+}
+
+fn parse_ice_stun_urls(raw: Option<&str>) -> Vec<String> {
+    match raw.map(str::trim) {
+        None | Some("") => vec![DEFAULT_ICE_STUN_URL.to_owned()],
+        Some(v)
+            if v.eq_ignore_ascii_case("none")
+                || v.eq_ignore_ascii_case("disabled")
+                || v.eq_ignore_ascii_case("off") =>
+        {
+            Vec::new()
+        }
+        Some(v) => v
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
     }
 }
 
@@ -456,5 +553,52 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn parses_ice_stun_and_turn_flags() {
+        let defaults = ServerConfig::from_env_and_args(["remoters-server"])
+            .unwrap()
+            .unwrap();
+        assert_eq!(defaults.ice_stun_urls, vec![super::DEFAULT_ICE_STUN_URL]);
+        assert!(defaults.cf_turn_token_id.is_none());
+        assert!(defaults.cf_turn_api_token.is_none());
+
+        let custom = ServerConfig::from_env_and_args([
+            "remoters-server",
+            "--cf-turn-token-id",
+            "cf-id-1",
+            "--cf-turn-api-token=cf-api-tok",
+            "--ice-stun-urls=stun:stun1.example.com:3478, stun:stun2.example.com:3478",
+            "--ice-turn-url",
+            "turn:turn.example.com:3478",
+            "--ice-turn-username=turnuser",
+            "--ice-turn-credential=turnpass",
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(custom.cf_turn_token_id.as_deref(), Some("cf-id-1"));
+        assert_eq!(custom.cf_turn_api_token.as_deref(), Some("cf-api-tok"));
+        assert_eq!(
+            custom.ice_stun_urls,
+            vec![
+                "stun:stun1.example.com:3478",
+                "stun:stun2.example.com:3478"
+            ]
+        );
+        assert_eq!(
+            custom.ice_turn_url.as_deref(),
+            Some("turn:turn.example.com:3478")
+        );
+        assert_eq!(custom.ice_turn_username.as_deref(), Some("turnuser"));
+        assert_eq!(custom.ice_turn_credential.as_deref(), Some("turnpass"));
+
+        let disabled_stun = ServerConfig::from_env_and_args([
+            "remoters-server",
+            "--ice-stun-urls=disabled",
+        ])
+        .unwrap()
+        .unwrap();
+        assert!(disabled_stun.ice_stun_urls.is_empty());
     }
 }

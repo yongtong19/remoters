@@ -18,7 +18,7 @@ use hyper_util::rt::TokioIo;
 use remoters_core::{
     account::{
         DeviceCommandResponse, HostApprovalResponse, HostControlSnapshot, HostToServerEvent,
-        ServerControlEnvelope, ServerToHostCommand,
+        HostWebRtcAnswer, ServerControlEnvelope, ServerToHostCommand,
     },
     network::is_allowed_ip,
 };
@@ -103,6 +103,7 @@ struct ConnectedHost {
 enum PendingReply {
     Command(oneshot::Sender<DeviceCommandResponse>),
     Approval(oneshot::Sender<HostApprovalResponse>),
+    WebRtcAnswer(oneshot::Sender<HostWebRtcAnswer>),
 }
 
 struct PendingRpc {
@@ -332,6 +333,16 @@ impl ControlHub {
                                     reason: message,
                                 });
                             }
+                            PendingReply::WebRtcAnswer(tx) => {
+                                let _ = tx.send(HostWebRtcAnswer {
+                                    ok: false,
+                                    error: Some(message.unwrap_or_else(|| {
+                                        "Host returned a generic command result instead of a WebRTC answer."
+                                            .to_owned()
+                                    })),
+                                    ..Default::default()
+                                });
+                            }
                         }
                     }
                 }
@@ -358,6 +369,69 @@ impl ControlHub {
                                     ok: approved,
                                     message: reason,
                                     snapshot: None,
+                                });
+                            }
+                            PendingReply::WebRtcAnswer(tx) => {
+                                let _ = tx.send(HostWebRtcAnswer {
+                                    ok: false,
+                                    error: reason.or_else(|| {
+                                        Some("Unexpected approval decision for WebRTC offer."
+                                            .to_owned())
+                                    }),
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            HostToServerEvent::WebRtcAnswer {
+                request_id,
+                ok,
+                answer_sdp,
+                width,
+                height,
+                fps,
+                codec,
+                hdr,
+                can_control,
+                status_code,
+                error,
+            } => {
+                let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let matches_host = guard
+                    .pending
+                    .get(&request_id)
+                    .is_some_and(|rpc| rpc.host == key);
+                if matches_host {
+                    if let Some(rpc) = guard.pending.remove(&request_id) {
+                        drop(guard);
+                        match rpc.reply {
+                            PendingReply::WebRtcAnswer(tx) => {
+                                let _ = tx.send(HostWebRtcAnswer {
+                                    ok,
+                                    answer_sdp,
+                                    width,
+                                    height,
+                                    fps,
+                                    codec,
+                                    hdr,
+                                    can_control,
+                                    status_code,
+                                    error,
+                                });
+                            }
+                            PendingReply::Command(tx) => {
+                                let _ = tx.send(DeviceCommandResponse {
+                                    ok,
+                                    message: error,
+                                    snapshot: None,
+                                });
+                            }
+                            PendingReply::Approval(tx) => {
+                                let _ = tx.send(HostApprovalResponse {
+                                    approved: ok,
+                                    reason: error,
                                 });
                             }
                         }
@@ -485,6 +559,61 @@ impl ControlHub {
                 PendingRpc {
                     host: key,
                     reply: PendingReply::Approval(reply_tx),
+                },
+            );
+            tx
+        };
+
+        if let Err(err) = host_tx.try_send(WsOutgoing::Text(payload)) {
+            self.remove_pending(&request_id);
+            return Err(match err {
+                mpsc::error::TrySendError::Full(_) => ControlHubError::QueueFull,
+                mpsc::error::TrySendError::Closed(_) => ControlHubError::HostOffline,
+            });
+        }
+
+        match timeout(rpc_timeout, reply_rx).await {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(_)) => {
+                self.remove_pending(&request_id);
+                Err(ControlHubError::Disconnected)
+            }
+            Err(_) => {
+                self.remove_pending(&request_id);
+                Err(ControlHubError::Timeout)
+            }
+        }
+    }
+
+    pub async fn send_webrtc_offer(
+        &self,
+        owner_user_id: &str,
+        device_id: &str,
+        command: ServerToHostCommand,
+        rpc_timeout: Duration,
+    ) -> Result<HostWebRtcAnswer, ControlHubError> {
+        let request_id = generate_request_id();
+        let envelope = ServerControlEnvelope {
+            request_id: request_id.clone(),
+            command,
+        };
+        let payload = serde_json::to_string(&envelope).map_err(|err| {
+            ControlHubError::Protocol(format!("Could not encode WebRTC offer: {err}"))
+        })?;
+
+        let key = HostKey::new(owner_user_id, device_id);
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let host_tx = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(host) = guard.hosts.get(&key) else {
+                return Err(ControlHubError::HostOffline);
+            };
+            let tx = host.tx.clone();
+            guard.pending.insert(
+                request_id.clone(),
+                PendingRpc {
+                    host: key,
+                    reply: PendingReply::WebRtcAnswer(reply_tx),
                 },
             );
             tx

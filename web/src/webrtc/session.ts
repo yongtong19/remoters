@@ -1,3 +1,4 @@
+import { fetchIceServers } from '../api';
 import { PcmAudioPlayer } from './audio';
 import {
   CodecChoice,
@@ -146,7 +147,9 @@ export class WebRtcSession {
     this.status = 'connecting';
     this.closedError = null;
     this.reoffering = false;
-    this.log(`Connecting (${this.directHost ? '/api/webrtc/offer' : this.address})…`);
+    this.log(
+      `Connecting (${this.directHost ? '/api/webrtc/offer' : this.address || this.deviceId || 'device'})…`
+    );
     this.onUpdate();
 
     try {
@@ -193,7 +196,19 @@ export class WebRtcSession {
   }
 
   private async openPeer(epoch: number): Promise<void> {
-    const pc = new RTCPeerConnection({ iceServers: [] });
+    let iceServers: RTCIceServer[] = [];
+    if (!this.directHost) {
+      iceServers = await fetchIceServers({
+        authToken: this.authToken,
+        guestToken: this.guestToken,
+      });
+      if (epoch !== this.connectEpoch) return;
+      if (iceServers.length > 0) {
+        this.log(`ICE servers ready (${iceServers.length})`);
+      }
+    }
+
+    const pc = new RTCPeerConnection({ iceServers });
     this.pc = pc;
     this.lastBytes = 0;
     this.lastBytesTs = 0;
@@ -218,7 +233,7 @@ export class WebRtcSession {
     await pc.setLocalDescription(offer);
     this.log('Waiting for ICE gathering…');
 
-    await this.waitIceGathering(pc, 1500);
+    await this.waitIceGathering(pc, iceServers.length > 0 ? 2500 : 1500);
     if (epoch !== this.connectEpoch) {
       pc.close();
       return;

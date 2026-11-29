@@ -372,7 +372,8 @@ export const App: React.FC = () => {
       setDevicesError(t('errDeviceNotSharing'));
       return;
     }
-    if (!device.host_address || !device.host_address.trim()) {
+    const cleanAddress = (device.host_address || '').trim();
+    if (!cleanAddress && !device.control_connected) {
       setDevicesError(t('errDeviceNoAddress'));
       return;
     }
@@ -398,10 +399,10 @@ export const App: React.FC = () => {
     }
 
     const cleanCode = (device.pairing_code || '').trim();
-    if (!cleanCode && isOwnedDevice(device)) {
+    if (!cleanCode && isOwnedDevice(device) && !device.control_connected) {
       setConnectForm((prev) => ({
         ...prev,
-        address: device.host_address!.trim(),
+        address: cleanAddress,
         code: '',
         notice: t('errDeviceNoCode'),
         noticeIsError: true,
@@ -411,8 +412,8 @@ export const App: React.FC = () => {
     }
 
     startSession({
-      title: device.name || device.host_address,
-      address: device.host_address.trim(),
+      title: device.name || cleanAddress || device.device_id,
+      address: cleanAddress,
       code: cleanCode,
       directHost: false,
       authToken: token || undefined,

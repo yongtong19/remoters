@@ -733,7 +733,10 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                       {grp.items.map((d) => {
                         const owned = isOwnedDevice(d);
                         const canConnect =
-                          d.online && d.sharing && !!(d.host_address && d.host_address.trim());
+                          d.online &&
+                          d.sharing &&
+                          (Boolean(d.control_connected) ||
+                            Boolean(d.host_address && d.host_address.trim()));
                         const canQuickWol = !d.online && owned && Boolean(d.mac_address);
                         const dotCls = !d.online ? 'offline' : d.sharing ? 'sharing' : 'online';
                         const addr = (d.host_address || '').trim() || t('noAddressReported');
@@ -803,7 +806,9 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
       const snap = liveSnapshots[dev.device_id];
       const privacyOn = Boolean(snap?.privacy_screen);
       const canConnect =
-        dev.online && dev.sharing && !!(dev.host_address && dev.host_address.trim());
+        dev.online &&
+        dev.sharing &&
+        (Boolean(dev.control_connected) || Boolean(dev.host_address && dev.host_address.trim()));
       const statusCls = !dev.online ? 'offline' : dev.sharing ? 'sharing' : 'online';
       const statusLabel = !dev.online
         ? t('statusOffline')
@@ -817,7 +822,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
       let disabledReason = '';
       if (!dev.online) disabledReason = t('errDeviceOffline');
       else if (!dev.sharing) disabledReason = t('errDeviceNotSharing');
-      else if (!rawAddr) disabledReason = t('errDeviceNoAddress');
+      else if (!rawAddr && !dev.control_connected) disabledReason = t('errDeviceNoAddress');
 
       return (
         <div className="calm-stage">

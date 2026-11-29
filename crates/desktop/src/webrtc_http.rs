@@ -252,7 +252,9 @@ fn parse_webrtc_offer_with_host_hevc(
 
     Ok(
         PendingWebRtcPeer::new(req.sdp.clone(), peer_address, stream_preference)
-            .with_view_only(req.view_only),
+            .with_view_only(req.view_only)
+            .with_ice_servers(req.ice_servers.clone())
+            .with_allow_public_peers(req.allow_public_peers),
     )
 }
 
@@ -317,6 +319,8 @@ mod tests {
             codec: codec.map(str::to_owned),
             bitrate_mbps: Some(50),
             view_only: false,
+            ice_servers: Vec::new(),
+            allow_public_peers: false,
         }
     }
 

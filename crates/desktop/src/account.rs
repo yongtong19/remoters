@@ -17,8 +17,8 @@ use remoters_core::{
     account::{
         AccountClient, AccountError, AccountStorage, AccountUser, DEFAULT_SERVER_URL,
         DeviceHeartbeat, DeviceMetrics, DeviceRecord, HostControlSnapshot, HostToServerEvent,
-        LoginRequest, RecordAuditEventRequest, RegisterRequest, RelayInfoResponse,
-        ServerControlEnvelope, ServerToHostCommand,
+        HostWebRtcAnswer, LoginRequest, RecordAuditEventRequest, RegisterRequest,
+        RelayInfoResponse, ServerControlEnvelope, ServerToHostCommand,
     },
     network::{self, discovery::local_hostname, nat_relay::IrohHostConfig},
 };
@@ -261,6 +261,7 @@ pub enum HostCommandOutcome {
         approved: bool,
         reason: Option<String>,
     },
+    WebRtcAnswer(HostWebRtcAnswer),
 }
 
 pub trait HostControlHandler: Send + Sync + 'static {
@@ -1663,6 +1664,19 @@ fn host_outcome_to_ws_event(
             request_id: approval_id,
             approved,
             reason,
+        },
+        HostCommandOutcome::WebRtcAnswer(answer) => HostToServerEvent::WebRtcAnswer {
+            request_id,
+            ok: answer.ok,
+            answer_sdp: answer.answer_sdp,
+            width: answer.width,
+            height: answer.height,
+            fps: answer.fps,
+            codec: answer.codec,
+            hdr: answer.hdr,
+            can_control: answer.can_control,
+            status_code: answer.status_code,
+            error: answer.error,
         },
     }
 }

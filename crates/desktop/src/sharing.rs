@@ -19,7 +19,8 @@ use remoters_core::{
         RecoveryRequest, SessionHost, StreamPreference, TransportStats,
         webrtc::{
             IncomingWebRtcOffer, PendingWebRtcPeer, WebRtcAuxSender, WebRtcHostSession,
-            WebRtcOfferError, WebRtcOfferFormat, WebRtcOfferResponse,
+            WebRtcOfferError, WebRtcOfferFormat, WebRtcOfferRequest, WebRtcOfferResponse,
+            verify_pairing_code,
         },
     },
     video::{AccessUnit, Codec, Format},
@@ -109,6 +110,59 @@ pub enum HostEvent {
     Stopped,
 }
 
+/// Cloneable handle for feeding WebRTC offers (e.g. from the Server ControlHub WebSocket)
+/// directly into a running [`Host`] without holding any outer controller mutex.
+#[derive(Clone)]
+pub struct WebRtcOfferSubmitter {
+    code: String,
+    tx: mpsc::Sender<IncomingWebRtcOffer>,
+}
+
+impl WebRtcOfferSubmitter {
+    pub fn submit_offer(
+        &self,
+        request: WebRtcOfferRequest,
+        peer_address: SocketAddr,
+    ) -> std::result::Result<WebRtcOfferResponse, WebRtcOfferError> {
+        if !verify_pairing_code(&self.code, &request.code) {
+            return Err(WebRtcOfferError::forbidden("Invalid pairing code."));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let incoming = IncomingWebRtcOffer {
+            peer_address,
+            request,
+            reply: reply_tx,
+        };
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let tx = self.tx.clone();
+            handle.block_on(async move {
+                match tokio::time::timeout(Duration::from_secs(15), async move {
+                    tx.send(incoming)
+                        .await
+                        .map_err(|_| WebRtcOfferError::unavailable("Host is no longer sharing."))?;
+                    reply_rx
+                        .await
+                        .map_err(|_| WebRtcOfferError::unavailable("Host closed before replying."))?
+                })
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(WebRtcOfferError::unavailable(
+                        "Timed out waiting for host WebRTC answer.",
+                    )),
+                }
+            })
+        } else {
+            self.tx
+                .blocking_send(incoming)
+                .map_err(|_| WebRtcOfferError::unavailable("Host is no longer sharing."))?;
+            reply_rx
+                .blocking_recv()
+                .map_err(|_| WebRtcOfferError::unavailable("Host closed before replying."))?
+        }
+    }
+}
+
 pub struct Host {
     pub address: SocketAddrV4,
     pub code: String,
@@ -119,6 +173,7 @@ pub struct Host {
     privacy_notify: Arc<Notify>,
     iroh_info: Arc<StdMutex<Option<HostIrohInfo>>>,
     iroh_config_tx: mpsc::Sender<IrohHostConfig>,
+    webrtc_offer_tx: mpsc::Sender<IncomingWebRtcOffer>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -197,6 +252,13 @@ impl Host {
         let _ = self.iroh_config_tx.try_send(config);
     }
 
+    pub fn webrtc_offer_submitter(&self) -> WebRtcOfferSubmitter {
+        WebRtcOfferSubmitter {
+            code: self.code.clone(),
+            tx: self.webrtc_offer_tx.clone(),
+        }
+    }
+
     #[allow(dead_code)]
     pub fn start(
         address: SocketAddrV4,
@@ -268,15 +330,27 @@ impl Host {
         if let Some(cfg) = initial_iroh {
             let _ = iroh_config_tx.try_send(cfg);
         }
+        let (webrtc_offer_tx, unified_webrtc_rx) = mpsc::channel::<IncomingWebRtcOffer>(16);
+        let http_forward_tx = webrtc_offer_tx.clone();
         let (stop, mut stopped) = oneshot::channel();
         thread::Builder::new()
             .name("lan-host".into())
             .spawn(move || {
                 runtime.block_on(async {
-                    let (_webrtc_http_server, mut webrtc_rx) = match webrtc_signaling {
-                        Some((server, rx)) => (Some(server), Some(rx)),
-                        None => (None, None),
+                    let (_webrtc_http_server, _http_forward_guard) = match webrtc_signaling {
+                        Some((server, mut http_rx)) => {
+                            let fwd = tokio::spawn(async move {
+                                while let Some(offer) = http_rx.recv().await {
+                                    if http_forward_tx.send(offer).await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                            (Some(server), AbortTaskOnDrop(Some(fwd)))
+                        }
+                        None => (None, AbortTaskOnDrop(None)),
                     };
+                    let mut webrtc_rx = Some(unified_webrtc_rx);
                     let webrtc_candidates =
                         crate::webrtc_http::collect_candidate_ipv4s(*address.ip());
                     #[cfg(target_os = "linux")]
@@ -808,6 +882,7 @@ impl Host {
             privacy_notify,
             iroh_info: iroh_info_state,
             iroh_config_tx,
+            webrtc_offer_tx,
             _stop: stop,
         })
     }
@@ -858,7 +933,9 @@ async fn handle_active_webrtc_offer(
         resolve_new_peer_access(effective_view_only, mode, broadcast.controller_id.is_some());
     let addr = incoming.peer_address;
     let pending = PendingWebRtcPeer::new(incoming.request.sdp, addr, StreamPreference::default())
-        .with_view_only(incoming.request.view_only);
+        .with_view_only(incoming.request.view_only)
+        .with_ice_servers(incoming.request.ice_servers)
+        .with_allow_public_peers(incoming.request.allow_public_peers);
     match pending
         .start(bind_ip, candidates, broadcast.format, !can_control)
         .await
