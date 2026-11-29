@@ -54,6 +54,9 @@ pub(crate) struct StartupOptions {
     pub(crate) early_action: Option<EarlyCliAction>,
     pub(crate) share: bool,
     pub(crate) headless: bool,
+    pub(crate) mcp_stdio: bool,
+    pub(crate) mcp_readonly: bool,
+    pub(crate) mcp_audit_log: Option<std::path::PathBuf>,
     pub(crate) view_only: bool,
     pub(crate) config_dir: Option<std::path::PathBuf>,
     #[allow(dead_code)]
@@ -132,6 +135,22 @@ impl StartupOptions {
                 }
                 "--share" => options.share = true,
                 "--headless" => options.headless = true,
+                "--mcp-stdio" => options.mcp_stdio = true,
+                "--mcp-readonly" => options.mcp_readonly = true,
+                "--mcp-audit-log" => {
+                    options.mcp_audit_log = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
+                _ if arg.starts_with("--mcp-audit-log=") => {
+                    options.mcp_audit_log = arg
+                        .strip_prefix("--mcp-audit-log=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(std::path::PathBuf::from);
+                }
                 "--view-only" => options.view_only = true,
                 "--macos-daemon" => options.macos_daemon = true,
                 "--macos-agent" => options.macos_agent = true,
@@ -496,6 +515,18 @@ mod tests {
             Some(std::path::PathBuf::from("/tmp/Remote.rs.app"))
         );
         assert_eq!(service.service_user.as_deref(), Some("alice"));
+
+        let mcp = StartupOptions::from_iter([
+            "--mcp-stdio",
+            "--mcp-readonly",
+            "--mcp-audit-log=/tmp/remoters-mcp.jsonl",
+        ]);
+        assert!(mcp.mcp_stdio);
+        assert!(mcp.mcp_readonly);
+        assert_eq!(
+            mcp.mcp_audit_log,
+            Some(std::path::PathBuf::from("/tmp/remoters-mcp.jsonl"))
+        );
     }
 }
 

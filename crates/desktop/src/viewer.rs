@@ -1869,7 +1869,9 @@ async fn run(
                         });
                         wake.notify_one();
                     }
-                    Some(SessionAuxiliary::Control(Control::SwitchDisplay { .. })) => {}
+                    Some(SessionAuxiliary::Control(
+                        Control::SwitchDisplay { .. } | Control::ControlStatus { .. },
+                    )) => {}
                     Some(
                         SessionAuxiliary::FileReceived(_)
                         | SessionAuxiliary::HostCursorEmbedded(_)

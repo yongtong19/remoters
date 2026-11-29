@@ -12,6 +12,7 @@ use enigo::{Axis, Direction, Enigo, Mouse, Settings};
 pub mod display;
 pub mod file_drop;
 pub mod linux;
+pub mod ui_tree;
 #[cfg(any(target_os = "linux", test))]
 mod wayland_ei;
 pub mod wayland_portal;

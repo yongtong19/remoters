@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use tokio::{
-    sync::{mpsc, watch},
+    sync::{Semaphore, mpsc, watch},
     task::JoinSet,
     time::timeout,
 };
@@ -29,9 +29,16 @@ use super::{
 use crate::{
     protocol::{Control, HostDisplayDescriptor, MAX_CONTROL_JSON_BYTES},
     static_frame::{MAX_STATIC_FRAME_BYTES, StaticFrameBatch},
+    ui_tree::{
+        MAX_UI_TREE_ERROR_BYTES, MAX_UI_TREE_REQUEST_BYTES, MAX_UI_TREE_SNAPSHOT_BYTES,
+        UiTreeHandler, UiTreeRequest, UiTreeSnapshot,
+    },
 };
 
 const AUX_ACK_TIMEOUT: Duration = Duration::from_secs(10);
+const AUX_UI_TREE_TIMEOUT: Duration = Duration::from_secs(8);
+const AUX_UI_TREE_COLLECT_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_CONCURRENT_UI_TREE_QUERIES: usize = 2;
 const AUX_CLIPBOARD: u8 = 1;
 const AUX_FILE: u8 = 2;
 const AUX_CURSOR: u8 = 3;
@@ -42,6 +49,7 @@ pub(super) const AUX_MIC_AUDIO: u8 = 7;
 pub(super) const AUX_MIC_STATE: u8 = 8;
 pub(super) const AUX_FILE_BATCH: u8 = 9;
 pub(super) const AUX_STATIC_FRAME: u8 = 10;
+pub(super) const AUX_UI_TREE: u8 = 11;
 const FILE_PURPOSE_DROP_NO_POINT: u8 = 0;
 const FILE_PURPOSE_DROP_POINT: u8 = 1;
 const FILE_PURPOSE_CLIPBOARD: u8 = 2;
@@ -186,6 +194,62 @@ impl AuxSender {
     pub async fn send_switch_display(&self, display_id: String) -> Result<()> {
         self.send_control(&Control::SwitchDisplay { display_id })
             .await
+    }
+
+    pub async fn request_ui_tree(&self, req: &UiTreeRequest) -> Result<UiTreeSnapshot> {
+        let payload = req.encode_json()?;
+        let (mut send, mut recv) = timeout(AUX_UI_TREE_TIMEOUT, self.connection.open_bi())
+            .await
+            .context("Timed out opening UI tree stream.")??;
+        send.set_priority(3)?;
+        let mut header = [0u8; 5];
+        header[0] = AUX_UI_TREE;
+        header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+        timeout(AUX_UI_TREE_TIMEOUT, async {
+            send.write_all(&header).await?;
+            send.write_all(&payload).await?;
+            send.finish()?;
+            Ok::<_, anyhow::Error>(())
+        })
+        .await
+        .context("Timed out sending UI tree request.")??;
+
+        timeout(AUX_UI_TREE_TIMEOUT, async {
+            let mut resp_header = [0u8; 5];
+            recv.read_exact(&mut resp_header).await?;
+            let status = resp_header[0];
+            let len = u32::from_be_bytes([
+                resp_header[1],
+                resp_header[2],
+                resp_header[3],
+                resp_header[4],
+            ]) as usize;
+            if status == 0 {
+                ensure!(
+                    (1..=MAX_UI_TREE_SNAPSHOT_BYTES).contains(&len),
+                    "UI tree snapshot length ({len}) out of range."
+                );
+                let mut body = vec![0u8; len];
+                recv.read_exact(&mut body).await?;
+                UiTreeSnapshot::decode_json(&body)
+            } else {
+                ensure!(
+                    len <= MAX_UI_TREE_ERROR_BYTES,
+                    "UI tree error message length ({len}) out of range."
+                );
+                let mut body = vec![0u8; len];
+                if len > 0 {
+                    recv.read_exact(&mut body).await?;
+                }
+                let message = String::from_utf8_lossy(&body).trim().to_owned();
+                if message.is_empty() {
+                    bail!("Remote host rejected UI tree request.");
+                }
+                bail!("Remote host UI tree error: {message}");
+            }
+        })
+        .await
+        .context("Timed out waiting for host UI tree snapshot.")?
     }
 
     pub async fn send_clipboard(&self, data: &ClipboardData) -> Result<()> {
@@ -763,6 +827,120 @@ async fn read_relative_path_and_size(recv: &mut QuicRecvStream) -> Result<(Strin
     Ok((raw_path, rel_path, file_size))
 }
 
+async fn write_ui_tree_response(
+    send: &mut QuicSendStream,
+    status: u8,
+    payload: &[u8],
+) -> Result<()> {
+    let mut header = [0u8; 5];
+    header[0] = status;
+    header[1..5].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    send.write_all(&header).await?;
+    if !payload.is_empty() {
+        send.write_all(payload).await?;
+    }
+    send.finish()?;
+    Ok(())
+}
+
+async fn write_ui_tree_error(send: &mut QuicSendStream, message: &str) {
+    let mut bytes = message.as_bytes();
+    if bytes.len() > MAX_UI_TREE_ERROR_BYTES {
+        let mut end = MAX_UI_TREE_ERROR_BYTES;
+        while end > 0 && !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        bytes = &bytes[..end];
+    }
+    let _ = write_ui_tree_response(send, 1, bytes).await;
+}
+
+async fn handle_ui_tree_stream(
+    mut send: QuicSendStream,
+    mut recv: QuicRecvStream,
+    ui_tree_handler: Option<UiTreeHandler>,
+    ui_tree_semaphore: Arc<Semaphore>,
+) -> Result<()> {
+    let req_result: Result<UiTreeRequest> = timeout(AUX_UI_TREE_TIMEOUT, async {
+        let mut len_bytes = [0u8; 4];
+        recv.read_exact(&mut len_bytes).await?;
+        let len = u32::from_be_bytes(len_bytes) as usize;
+        ensure!(
+            (1..=MAX_UI_TREE_REQUEST_BYTES).contains(&len),
+            "UI tree request length ({len}) out of range."
+        );
+        let mut payload = vec![0u8; len];
+        recv.read_exact(&mut payload).await?;
+        UiTreeRequest::decode_json(&payload)
+    })
+    .await
+    .context("Timed out reading UI tree request.")?;
+
+    let req = match req_result {
+        Ok(req) => req,
+        Err(err) => {
+            write_ui_tree_error(&mut send, &format!("Invalid UI tree request: {err}")).await;
+            return Err(err);
+        }
+    };
+
+    let Some(handler) = ui_tree_handler else {
+        write_ui_tree_error(
+            &mut send,
+            "UI tree inspection is not supported on this host.",
+        )
+        .await;
+        bail!("UI tree inspection is not supported on this host.");
+    };
+
+    let _permit = match timeout(AUX_UI_TREE_COLLECT_TIMEOUT, ui_tree_semaphore.acquire()).await {
+        Ok(Ok(permit)) => permit,
+        Ok(Err(_)) => {
+            write_ui_tree_error(&mut send, "UI tree handler shutting down.").await;
+            bail!("UI tree semaphore closed.");
+        }
+        Err(_) => {
+            write_ui_tree_error(&mut send, "Host UI tree collector busy.").await;
+            bail!("Host UI tree collector busy.");
+        }
+    };
+
+    let max_nodes = req.max_nodes;
+    let snapshot = match timeout(AUX_UI_TREE_COLLECT_TIMEOUT, handler(req)).await {
+        Ok(Ok(mut snap)) => {
+            snap.sanitize(max_nodes);
+            snap
+        }
+        Ok(Err(err)) => {
+            write_ui_tree_error(&mut send, &format!("UI tree collection failed: {err}")).await;
+            return Err(err);
+        }
+        Err(_) => {
+            write_ui_tree_error(&mut send, "Host UI tree collection timed out.").await;
+            bail!("Host UI tree collection timed out.");
+        }
+    };
+
+    let encoded = match snapshot.encode_json() {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            write_ui_tree_error(
+                &mut send,
+                &format!("Failed to encode UI tree snapshot: {err}"),
+            )
+            .await;
+            return Err(err);
+        }
+    };
+    timeout(
+        AUX_UI_TREE_TIMEOUT,
+        write_ui_tree_response(&mut send, 0, &encoded),
+    )
+    .await
+    .context("Timed out writing UI tree response.")??;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn accept_aux_loop(
     connection: QuicConnection,
@@ -772,9 +950,11 @@ pub(super) async fn accept_aux_loop(
     tx: mpsc::Sender<SessionAuxiliary>,
     audio_tx: Option<mpsc::Sender<AudioFrame>>,
     mic_tx: Option<Arc<MicFrameQueue>>,
+    ui_tree_handler: Option<UiTreeHandler>,
 ) -> Result<()> {
     let _mic_guard = mic_tx.clone().map(MicQueueGuard);
     let batch_tracker = Arc::new(StdMutex::new(FileBatchTracker::default()));
+    let ui_tree_semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_UI_TREE_QUERIES));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -785,6 +965,8 @@ pub(super) async fn accept_aux_loop(
                     let mic_tx = mic_tx.clone();
                     let file_config = file_config.clone();
                     let batch_tracker = batch_tracker.clone();
+                    let ui_tree_handler = ui_tree_handler.clone();
+                    let ui_tree_semaphore = ui_tree_semaphore.clone();
                     tasks.spawn(async move {
                         let _ = handle_aux_stream(
                             send,
@@ -796,6 +978,8 @@ pub(super) async fn accept_aux_loop(
                             tx,
                             audio_tx,
                             mic_tx,
+                            ui_tree_handler,
+                            ui_tree_semaphore,
                         )
                         .await;
                     });
@@ -819,9 +1003,14 @@ async fn handle_aux_stream(
     tx: mpsc::Sender<SessionAuxiliary>,
     audio_tx: Option<mpsc::Sender<AudioFrame>>,
     mic_tx: Option<Arc<MicFrameQueue>>,
+    ui_tree_handler: Option<UiTreeHandler>,
+    ui_tree_semaphore: Arc<Semaphore>,
 ) -> Result<()> {
     let mut kind = [0u8; 1];
     recv.read_exact(&mut kind).await?;
+    if kind[0] == AUX_UI_TREE {
+        return handle_ui_tree_stream(send, recv, ui_tree_handler, ui_tree_semaphore).await;
+    }
     if kind[0] == AUX_CURSOR {
         if !allow_cursor {
             let _ = send.write_all(&[1u8]).await;

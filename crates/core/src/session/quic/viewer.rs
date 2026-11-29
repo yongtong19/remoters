@@ -54,6 +54,7 @@ use crate::{
             UDP_VIDEO_OFFER_SIZE, UdpVideoOffer, ViewerUdpVideoChannel,
         },
     },
+    ui_tree::{UiTreeRequest, UiTreeSnapshot},
     video::{Codec, Format, MAX_ACCESS_UNIT, ReceivedFrame, inspect},
 };
 
@@ -369,6 +370,7 @@ impl ViewerSession {
             aux_tx,
             Some(audio_tx),
             None,
+            None,
         ));
         let mic = can_control.then(|| MicFrameQueue::new(VIEWER_MIC_QUEUE_CAPACITY));
         let mic_worker = mic
@@ -426,6 +428,10 @@ impl ViewerSession {
 
     pub async fn send_mic_state(&self, enabled: bool) -> Result<()> {
         self.aux_sender().send_mic_state(enabled).await
+    }
+
+    pub async fn request_ui_tree(&self, req: UiTreeRequest) -> Result<UiTreeSnapshot> {
+        self.aux_sender().request_ui_tree(&req).await
     }
 
     pub fn take_aux_receiver(&mut self) -> Option<mpsc::Receiver<SessionAuxiliary>> {

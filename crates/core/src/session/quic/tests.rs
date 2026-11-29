@@ -10,7 +10,9 @@ use tokio::time::timeout;
 #[cfg(unix)]
 use super::aux_types::create_safe_destination;
 use super::{
-    aux_stream::{AUX_AUDIO, AUX_FILE_BATCH, AUX_MIC_AUDIO, AUX_MIC_STATE, AUX_STATIC_FRAME},
+    aux_stream::{
+        AUX_AUDIO, AUX_FILE_BATCH, AUX_MIC_AUDIO, AUX_MIC_STATE, AUX_STATIC_FRAME, AUX_UI_TREE,
+    },
     aux_types::{AudioSendQueue, FileBatchTracker, MicFrameQueue},
     protocol::{
         BITRATE_REQUEST, FecFeedbackReport, decode_bitrate_mbps, decode_fec_feedback,
@@ -2777,4 +2779,155 @@ async fn quic_aux_static_frame_round_trips_and_rejects_viewer_to_host() -> Resul
 
     viewer.disconnect().await;
     Ok(())
+}
+
+#[tokio::test]
+async fn quic_aux_ui_tree_roundtrip_and_rejection_paths() -> Result<()> {
+    use std::sync::Arc;
+
+    use crate::ui_tree::{
+        MAX_UI_TREE_REQUEST_BYTES, UiNode, UiRect, UiTreeHandler, UiTreeRequest, UiTreeScope,
+        UiTreeSnapshot,
+    };
+
+    assert_eq!(AUX_UI_TREE, 11);
+
+    timeout(Duration::from_secs(15), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+
+        // 1. Happy path with installed handler + malformed/oversized wire rejection.
+        let handler: UiTreeHandler = Arc::new(|req: UiTreeRequest| {
+            Box::pin(async move {
+                Ok(UiTreeSnapshot {
+                    window_title: format!("Window ({:?})", req.scope),
+                    process_name: "TestApp".into(),
+                    screen_width: 1920,
+                    screen_height: 1080,
+                    supported: true,
+                    error: None,
+                    nodes: vec![UiNode {
+                        id: 1,
+                        role: "button".into(),
+                        name: "Continue".into(),
+                        value: None,
+                        bounds: UiRect {
+                            x: 100.0,
+                            y: 200.0,
+                            width: 120.0,
+                            height: 40.0,
+                        },
+                        enabled: true,
+                        focused: true,
+                        interactive: true,
+                    }],
+                })
+            })
+        });
+
+        let host = SessionHost::bind(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            format,
+            false,
+        )?
+        .with_ui_tree_handler(Some(handler));
+        let addr = host.address()?;
+        let pairing = Pairing::parse(&host.pairing_code())?;
+
+        let (host_res, viewer_res) =
+            tokio::join!(host.accept(), ViewerSession::connect(addr, pairing));
+        let host_session = host_res?;
+        let viewer = viewer_res?;
+
+        let snap = viewer
+            .request_ui_tree(UiTreeRequest {
+                scope: UiTreeScope::FocusedWindow,
+                interactive_only: true,
+                max_depth: 8,
+                max_nodes: 64,
+            })
+            .await?;
+        assert_eq!(snap.window_title, "Window (FocusedWindow)");
+        assert_eq!(snap.process_name, "TestApp");
+        assert_eq!(snap.nodes.len(), 1);
+        assert_eq!(snap.nodes[0].name, "Continue");
+
+        // Malformed JSON payload over AUX_UI_TREE must receive status=1 error.
+        {
+            let (mut send, mut recv) = viewer.connection.open_bi().await?;
+            let bad_json = b"{not-json";
+            let mut hdr = [0u8; 5];
+            hdr[0] = AUX_UI_TREE;
+            hdr[1..5].copy_from_slice(&(bad_json.len() as u32).to_be_bytes());
+            send.write_all(&hdr).await?;
+            send.write_all(bad_json).await?;
+            send.finish()?;
+            let mut resp = [0u8; 5];
+            timeout(Duration::from_secs(2), recv.read_exact(&mut resp)).await??;
+            assert_eq!(
+                resp[0], 1,
+                "malformed UI tree JSON must return error status"
+            );
+        }
+
+        // Oversized request length over AUX_UI_TREE must receive status=1 error without hanging.
+        {
+            let (mut send, mut recv) = viewer.connection.open_bi().await?;
+            let mut hdr = [0u8; 5];
+            hdr[0] = AUX_UI_TREE;
+            hdr[1..5].copy_from_slice(&((MAX_UI_TREE_REQUEST_BYTES + 1) as u32).to_be_bytes());
+            send.write_all(&hdr).await?;
+            send.finish()?;
+            let mut resp = [0u8; 5];
+            timeout(Duration::from_secs(2), recv.read_exact(&mut resp)).await??;
+            assert_eq!(
+                resp[0], 1,
+                "oversized UI tree request must return error status"
+            );
+        }
+
+        // Disconnecting host makes subsequent request_ui_tree fail cleanly.
+        drop(host_session);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            viewer
+                .request_ui_tree(UiTreeRequest::default())
+                .await
+                .is_err(),
+            "request_ui_tree must fail when host is disconnected"
+        );
+        viewer.disconnect().await;
+
+        // 2. Host without UI tree handler cleanly returns error.
+        let host_no_handler = SessionHost::bind(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            format,
+            true,
+        )?;
+        let addr2 = host_no_handler.address()?;
+        let pairing2 = Pairing::parse(&host_no_handler.pairing_code())?;
+        let (host2_res, viewer2_res) = tokio::join!(
+            host_no_handler.accept(),
+            ViewerSession::connect(addr2, pairing2)
+        );
+        let _host2 = host2_res?;
+        let viewer2 = viewer2_res?;
+        let err = viewer2
+            .request_ui_tree(UiTreeRequest::default())
+            .await
+            .expect_err("host without handler must return error");
+        assert!(
+            err.to_string().contains("not supported"),
+            "unexpected error: {err}"
+        );
+        viewer2.disconnect().await;
+
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
 }

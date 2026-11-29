@@ -36,6 +36,12 @@ pub enum Control {
         #[serde(default)]
         display_id: String,
     },
+    ControlStatus {
+        #[serde(default)]
+        can_control: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 impl Control {
@@ -381,6 +387,14 @@ mod tests {
         let encoded_switch = switch.encode_json().expect("encode SwitchDisplay");
         let decoded_switch = Control::decode_json(&encoded_switch).expect("decode SwitchDisplay");
         assert_eq!(decoded_switch, switch);
+
+        let status = Control::ControlStatus {
+            can_control: false,
+            reason: Some("Human took control".into()),
+        };
+        let encoded_status = status.encode_json().expect("encode ControlStatus");
+        let decoded_status = Control::decode_json(&encoded_status).expect("decode ControlStatus");
+        assert_eq!(decoded_status, status);
     }
 
     #[test]

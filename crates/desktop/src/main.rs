@@ -17,6 +17,7 @@ mod host_service;
 mod i18n;
 mod linux_service;
 mod macos_service;
+mod mcp;
 mod metrics;
 mod platform;
 mod preview;
@@ -161,6 +162,13 @@ fn main() {
     #[cfg(target_os = "linux")]
     if startup.linux_uninstall_service {
         if let Err(error) = linux_service::run_linux_uninstall_service(&startup) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if startup.mcp_stdio {
+        if let Err(error) = mcp::run_mcp_stdio(&startup) {
             eprintln!("{error:#}");
             std::process::exit(1);
         }

@@ -350,10 +350,19 @@ impl Host {
             .worker_threads(3)
             .enable_all()
             .build()?;
+        let active_monitor_bounds: Arc<StdMutex<Option<(i32, i32, u32, u32)>>> =
+            Arc::new(StdMutex::new(None));
+        let ui_tree_bounds = Arc::clone(&active_monitor_bounds);
+        let ui_tree_handler = crate::platform::ui_tree::host_ui_tree_handler(Arc::new(move || {
+            *ui_tree_bounds
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }));
         let host = {
             let _entered = runtime.enter();
             SessionHost::bind_dynamic(address, view_only)
                 .with_context(|| format!("Could not listen on {address}."))?
+                .with_ui_tree_handler(Some(ui_tree_handler))
         };
         let address = host.address()?;
         let code = host.pairing_code();
@@ -660,11 +669,17 @@ impl Host {
                                             );
                                             match input {
                                                 HostInput::Remote(remote) => {
-                                                    if allow_control
-                                                        && let Err(error) =
+                                                    if allow_control {
+                                                        if let Err(error) =
                                                             broadcast.apply_remote_input(remote)
-                                                    {
-                                                        eprintln!("Remote input error from peer {peer_id}: {error:#}");
+                                                        {
+                                                            eprintln!("Remote input error from peer {peer_id}: {error:#}");
+                                                        }
+                                                    } else if peer_can_control {
+                                                        broadcast.notify_peer_control_revoked(
+                                                            peer_id,
+                                                            "Host switched to view-only or another controller took control.",
+                                                        );
                                                     }
                                                 }
                                                 HostInput::Keyframe => {
@@ -774,11 +789,22 @@ impl Host {
                                                             privacy_enabled,
                                                             &event,
                                                         );
+                                                        if let Ok(bounds) = broadcast
+                                                            .media_mut()
+                                                            .desktop
+                                                            .active_monitor_bounds()
+                                                        {
+                                                            *active_monitor_bounds
+                                                                .lock()
+                                                                .unwrap_or_else(|e| e.into_inner()) =
+                                                                Some(bounds);
+                                                        }
                                                     }
                                                 }
-                                                HostInput::Control(Control::HostDisplays {
-                                                    ..
-                                                }) => {}
+                                                HostInput::Control(
+                                                    Control::HostDisplays { .. }
+                                                    | Control::ControlStatus { .. },
+                                                ) => {}
                                                 HostInput::MicState(enabled) => {
                                                     if allow_control {
                                                         broadcast
@@ -932,6 +958,13 @@ impl Host {
                                 };
                                 match init {
                                     Ok(mut broadcast) => {
+                                        if let Ok(bounds) =
+                                            broadcast.media_mut().desktop.active_monitor_bounds()
+                                        {
+                                            *active_monitor_bounds
+                                                .lock()
+                                                .unwrap_or_else(|e| e.into_inner()) = Some(bounds);
+                                        }
                                         // Reconcile any live toggle that raced with handshake setup.
                                         broadcast.sync_privacy_screen(
                                             worker_privacy_screen.load(Ordering::Acquire),
@@ -2133,6 +2166,24 @@ impl ActiveBroadcast {
         let displays = display::list_displays(self.virtual_display_id);
         let active_id = resolve_active_display_id(&displays, &self.active_display_id);
         (displays, active_id)
+    }
+
+    fn notify_peer_control_revoked(&mut self, peer_id: u64, reason: &str) {
+        let Some(peer) = self.peers.get_mut(&peer_id) else {
+            return;
+        };
+        if !peer.can_control {
+            return;
+        }
+        peer.can_control = false;
+        let aux = peer.aux.clone();
+        let control = Control::ControlStatus {
+            can_control: false,
+            reason: Some(reason.to_owned()),
+        };
+        tokio::spawn(async move {
+            aux.send_control(&control).await;
+        });
     }
 
     fn send_host_displays_to_peer(&self, peer_id: u64) {

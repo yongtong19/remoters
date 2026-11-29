@@ -62,6 +62,7 @@ use crate::{
         udp_video::{HostUdpVideoChannel, RAW_UDP_MAX_FEC_SHARD_SIZE, UdpVideoOffer},
     },
     static_frame::StaticFrameBatch,
+    ui_tree::UiTreeHandler,
     video::{AccessUnit, Format},
 };
 
@@ -79,6 +80,7 @@ pub struct SessionHost {
     supports_rfi: bool,
     udp_video_enabled: bool,
     iroh_relay_url: Option<String>,
+    ui_tree_handler: Option<UiTreeHandler>,
 }
 
 impl SessionHost {
@@ -131,7 +133,7 @@ impl SessionHost {
     /// format, and policy flags so remote NAT-traversed viewers authenticate against
     /// the same pairing code as LAN viewers.
     pub async fn bind_iroh_peer(&self, config: IrohHostConfig) -> Result<Self> {
-        Self::bind_iroh_with_identity(
+        let mut peer = Self::bind_iroh_with_identity(
             self.pairing.clone(),
             self.certificate.clone(),
             self.private_key.clone_key(),
@@ -140,7 +142,14 @@ impl SessionHost {
             self.supports_rfi,
             config,
         )
-        .await
+        .await?;
+        peer.ui_tree_handler = self.ui_tree_handler.clone();
+        Ok(peer)
+    }
+
+    pub fn with_ui_tree_handler(mut self, handler: Option<UiTreeHandler>) -> Self {
+        self.ui_tree_handler = handler;
+        self
     }
 
     pub fn with_rfi_support(mut self, supports_rfi: bool) -> Self {
@@ -273,6 +282,7 @@ impl SessionHost {
             supports_rfi: false,
             udp_video_enabled: true,
             iroh_relay_url: None,
+            ui_tree_handler: None,
         })
     }
 
@@ -304,6 +314,7 @@ impl SessionHost {
             supports_rfi,
             udp_video_enabled: false,
             iroh_relay_url: config.relay_url,
+            ui_tree_handler: None,
         })
     }
 
@@ -390,6 +401,7 @@ impl SessionHost {
             supports_rfi: self.supports_rfi,
             udp_video_enabled: self.udp_video_enabled,
             file_staging_dir: None,
+            ui_tree_handler: self.ui_tree_handler.clone(),
             #[cfg(test)]
             udp_offer_port_override: None,
             finished: false,
@@ -416,6 +428,7 @@ pub struct PendingHostSession {
     supports_rfi: bool,
     udp_video_enabled: bool,
     file_staging_dir: Option<PathBuf>,
+    ui_tree_handler: Option<UiTreeHandler>,
     #[cfg(test)]
     udp_offer_port_override: Option<u16>,
     finished: bool,
@@ -454,6 +467,11 @@ impl PendingHostSession {
 
     pub fn with_file_staging_dir(mut self, staging_dir: Option<PathBuf>) -> Self {
         self.file_staging_dir = staging_dir;
+        self
+    }
+
+    pub fn with_ui_tree_handler(mut self, handler: Option<UiTreeHandler>) -> Self {
+        self.ui_tree_handler = handler;
         self
     }
 
@@ -637,6 +655,7 @@ impl PendingHostSession {
             allow_drop_batch: !effective_view_only,
             allow_clipboard_batch: !effective_view_only,
         };
+        let ui_tree_handler = self.ui_tree_handler.take();
         let aux_worker = tokio::spawn(accept_aux_loop(
             self.connection.clone(),
             !effective_view_only,
@@ -645,6 +664,7 @@ impl PendingHostSession {
             aux_tx,
             None,
             mic_queue.clone(),
+            ui_tree_handler,
         ));
         let cursor_worker = tokio::spawn(cursor_send_loop(self.connection.clone(), cursor_rx));
         let static_frame_worker = tokio::spawn(static_frame_send_loop(
