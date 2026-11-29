@@ -368,7 +368,7 @@ jobs:
     # Manual workflow_dispatch runs also include macOS by default unless include_macos=false or mirror_only=true.
     if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.include_macos == true && inputs.mirror_only != true)
     needs: prepare
-    runs-on: macos-15
+    runs-on: xcode-27
     steps:
       - uses: actions/checkout@v4
       - name: Select Rust
