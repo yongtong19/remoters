@@ -363,13 +363,17 @@ impl WebFileReceiver {
         }
         FileControlOutcome::default()
     }
+
+    pub(crate) fn abort_all(&mut self) {
+        for (_, transfer) in self.active.drain() {
+            transfer.abort_and_remove();
+        }
+    }
 }
 
 impl Drop for WebFileReceiver {
     fn drop(&mut self) {
-        for (_, transfer) in self.active.drain() {
-            transfer.abort_and_remove();
-        }
+        self.abort_all();
     }
 }
 
@@ -532,6 +536,40 @@ mod tests {
             !dir.join("orphan.bin").exists(),
             "partial file must be removed when WebFileReceiver drops"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abort_all_removes_active_partial_files_on_channel_close() {
+        let dir = temp_receive_dir("abort-all");
+        let mut receiver = WebFileReceiver::new(true, Some(dir.clone()));
+
+        assert!(
+            receiver
+                .handle_start("tx-a".into(), "first.bin".into(), 100)
+                .ack
+                .is_none()
+        );
+        assert!(
+            receiver
+                .handle_chunk("tx-a".into(), BASE64_STANDARD.encode(b"part1"))
+                .ack
+                .is_none()
+        );
+        assert!(
+            receiver
+                .handle_start("tx-b".into(), "second.bin".into(), 200)
+                .ack
+                .is_none()
+        );
+        assert!(dir.join("first.bin").exists());
+        assert!(dir.join("second.bin").exists());
+
+        receiver.abort_all();
+
+        assert!(!dir.join("first.bin").exists());
+        assert!(!dir.join("second.bin").exists());
+        assert!(!receiver.handle_end("tx-a".into()).ack.unwrap().ok);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

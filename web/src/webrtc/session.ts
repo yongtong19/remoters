@@ -873,6 +873,8 @@ export class WebRtcSession {
     this.log(`Sending file: ${file.name} (${file.size} B)`);
     this.onUpdate();
 
+    let fileStartSent = false;
+    let finishedOnHost = false;
     try {
       dc.send(
         JSON.stringify({
@@ -882,6 +884,7 @@ export class WebRtcSession {
           size: file.size,
         })
       );
+      fileStartSent = true;
 
       let offset = 0;
       while (offset < file.size) {
@@ -924,10 +927,12 @@ export class WebRtcSession {
       }
 
       if (abortState.cancelled) {
+        finishedOnHost = true;
         return;
       }
 
       if (abortState.earlyAck) {
+        finishedOnHost = true;
         const ack = abortState.earlyAck;
         this.finishFileTransferFromAck(id, file, ack);
         return;
@@ -966,10 +971,18 @@ export class WebRtcSession {
       });
 
       dc.send(JSON.stringify({ type: 'file_end', id }));
+      finishedOnHost = true;
       const ack = await ackPromise;
       if (abortState.cancelled) return;
       this.finishFileTransferFromAck(id, file, ack);
     } catch (err) {
+      if (fileStartSent && !finishedOnHost && !abortState.cancelled && dc.readyState === 'open') {
+        try {
+          dc.send(JSON.stringify({ type: 'file_cancel', id }));
+        } catch {
+          // ignore secondary send errors while aborting
+        }
+      }
       if (abortState.cancelled) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.fileTransfer = {

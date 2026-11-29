@@ -613,6 +613,9 @@ async fn run(
                 Output::Event(Event::ChannelClose(id)) => {
                     if Some(id) == control {
                         control = None;
+                        if let Role::Publish { file_receiver, .. } = &mut role {
+                            file_receiver.abort_all();
+                        }
                     }
                     if Some(id) == audio {
                         audio = None;
