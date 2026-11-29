@@ -545,7 +545,9 @@ struct RewindCommandState {
 struct RewindOutputState {
     latest_frame: Option<VideoFrame>,
     position_us: u64,
-    playing: bool,
+    position_seq: u64,
+    /// Set to the active `seek_seq` only when playback naturally reaches the end of the snapshot.
+    reached_end_seq: Option<u64>,
 }
 
 struct RewindWorker {
@@ -578,6 +580,7 @@ pub struct RewindController {
     pub current_frame: Option<VideoFrame>,
     pub frame_seq: u64,
     pub scrub_dragging: bool,
+    seek_seq: u64,
     worker: Option<RewindWorker>,
 }
 
@@ -621,7 +624,8 @@ impl RewindController {
         let output = Arc::new(Mutex::new(RewindOutputState {
             latest_frame: None,
             position_us: initial_pos_us,
-            playing: false,
+            position_seq: 1,
+            reached_end_seq: None,
         }));
 
         let worker_cmd = cmd.clone();
@@ -651,6 +655,7 @@ impl RewindController {
             current_frame: None,
             frame_seq: 1,
             scrub_dragging: false,
+            seek_seq: 1,
             worker: Some(RewindWorker {
                 cmd,
                 output,
@@ -679,6 +684,7 @@ impl RewindController {
             current_frame: None,
             frame_seq: 1,
             scrub_dragging: false,
+            seek_seq: 1,
             worker: None,
         }
     }
@@ -710,10 +716,15 @@ impl RewindController {
     pub fn seek_to_us(&mut self, target_us: u64) {
         let clamped = target_us.min(self.duration_us);
         self.position_us = clamped;
+        self.seek_seq = self.seek_seq.wrapping_add(1).max(1);
         if let Some(worker) = &self.worker {
+            {
+                let mut out = worker.output.lock().unwrap_or_else(|p| p.into_inner());
+                out.reached_end_seq = None;
+            }
             let mut state = worker.cmd.0.lock().unwrap_or_else(|p| p.into_inner());
             state.target_us = clamped;
-            state.seek_seq = state.seek_seq.wrapping_add(1);
+            state.seek_seq = self.seek_seq;
             worker.cmd.1.notify_one();
         }
     }
@@ -734,11 +745,16 @@ impl RewindController {
             self.position_us = self.duration_us.saturating_sub(5_000_000);
         }
         self.playing = !self.playing;
+        self.seek_seq = self.seek_seq.wrapping_add(1).max(1);
         if let Some(worker) = &self.worker {
+            {
+                let mut out = worker.output.lock().unwrap_or_else(|p| p.into_inner());
+                out.reached_end_seq = None;
+            }
             let mut state = worker.cmd.0.lock().unwrap_or_else(|p| p.into_inner());
             state.playing = self.playing;
             state.target_us = self.position_us;
-            state.seek_seq = state.seek_seq.wrapping_add(1);
+            state.seek_seq = self.seek_seq;
             worker.cmd.1.notify_one();
         }
     }
@@ -756,13 +772,24 @@ impl RewindController {
             self.frame_seq = self.frame_seq.wrapping_add(1).max(1);
             changed = true;
         }
-        if self.playing && !self.scrub_dragging && self.position_us != out.position_us {
+        if self.playing
+            && !self.scrub_dragging
+            && out.position_seq == self.seek_seq
+            && self.position_us != out.position_us
+        {
             self.position_us = out.position_us;
             changed = true;
         }
-        if self.playing != out.playing {
-            self.playing = out.playing;
-            changed = true;
+        if out.reached_end_seq == Some(self.seek_seq) {
+            out.reached_end_seq = None;
+            if self.playing {
+                self.playing = false;
+                changed = true;
+            }
+            if self.position_us != self.duration_us {
+                self.position_us = self.duration_us;
+                changed = true;
+            }
         }
         changed
     }
@@ -858,7 +885,7 @@ fn run_rewind_decode_loop(
                 let mut out = output.lock().unwrap_or_else(|p| p.into_inner());
                 out.latest_frame = Some(frame);
                 out.position_us = actual_pos;
-                out.playing = playing;
+                out.position_seq = seek_seq;
                 drop(out);
                 wake.notify_one();
             }
@@ -872,17 +899,25 @@ fn run_rewind_decode_loop(
                 None => snapshot.frame_index_at_offset(target_us).unwrap_or(0),
             };
             if next_idx >= snapshot.video.len() {
-                // Reached end of buffered snapshot; pause cleanly at 0.0s.
-                {
+                // Reached end of buffered snapshot; pause cleanly at 0.0s unless a newer command
+                // already superseded `handled_seek_seq`.
+                let still_current = {
                     let mut state = cmd.0.lock().unwrap_or_else(|p| p.into_inner());
-                    state.playing = false;
-                }
-                {
+                    if state.seek_seq == handled_seek_seq {
+                        state.playing = false;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if still_current {
                     let mut out = output.lock().unwrap_or_else(|p| p.into_inner());
-                    out.playing = false;
                     out.position_us = snapshot.duration_us();
+                    out.position_seq = handled_seek_seq;
+                    out.reached_end_seq = Some(handled_seek_seq);
+                    drop(out);
+                    wake.notify_one();
                 }
-                wake.notify_one();
                 continue;
             }
 
@@ -909,7 +944,7 @@ fn run_rewind_decode_loop(
                 let mut out = output.lock().unwrap_or_else(|p| p.into_inner());
                 out.latest_frame = Some(frame);
                 out.position_us = actual_pos;
-                out.playing = true;
+                out.position_seq = handled_seek_seq;
                 drop(out);
                 wake.notify_one();
             }
@@ -1054,5 +1089,87 @@ mod tests {
         assert!((ctrl.behind_live_secs() - 60.0).abs() < 0.05);
         ctrl.seek_to_fraction(1.0);
         assert!(ctrl.behind_live_secs() < 0.05);
+    }
+
+    #[test]
+    fn play_pause_toggle_does_not_race_with_poll_output_and_pauses_at_clip_end() {
+        let duration_us = 10_000_000u64;
+        let cmd = Arc::new((
+            Mutex::new(RewindCommandState {
+                target_us: 5_000_000,
+                seek_seq: 1,
+                playing: false,
+                stopped: false,
+            }),
+            Condvar::new(),
+        ));
+        let output = Arc::new(Mutex::new(RewindOutputState {
+            latest_frame: None,
+            position_us: 5_000_000,
+            position_seq: 1,
+            reached_end_seq: None,
+        }));
+        let mut ctrl = RewindController {
+            snapshot: None,
+            duration_us,
+            position_us: 5_000_000,
+            playing: false,
+            keyframe_fractions: vec![0.0, 0.5],
+            saved_audio_muted: false,
+            current_frame: None,
+            frame_seq: 1,
+            scrub_dragging: false,
+            seek_seq: 1,
+            worker: Some(RewindWorker {
+                cmd: cmd.clone(),
+                output: output.clone(),
+                join: None,
+            }),
+        };
+
+        // Clicking Play followed immediately by poll_output() before worker responds must NOT
+        // revert self.playing back to false.
+        ctrl.toggle_playing();
+        assert!(ctrl.playing);
+        let play_seq = ctrl.seek_seq;
+        assert!(!ctrl.poll_output());
+        assert!(ctrl.playing);
+
+        // Worker advances position on current seek_seq.
+        {
+            let mut out = output.lock().unwrap();
+            out.position_us = 7_500_000;
+            out.position_seq = play_seq;
+        }
+        assert!(ctrl.poll_output());
+        assert_eq!(ctrl.position_us, 7_500_000);
+        assert!(ctrl.playing);
+
+        // Clicking Pause while playing must stick even if poll_output() runs immediately and
+        // worker had no new frame to emit.
+        ctrl.toggle_playing();
+        assert!(!ctrl.playing);
+        assert!(!ctrl.poll_output());
+        assert!(!ctrl.playing);
+
+        // Stale end-of-clip notification from an older seek_seq must be ignored after resuming.
+        ctrl.toggle_playing();
+        assert!(ctrl.playing);
+        let resume_seq = ctrl.seek_seq;
+        {
+            let mut out = output.lock().unwrap();
+            out.reached_end_seq = Some(play_seq);
+        }
+        assert!(!ctrl.poll_output());
+        assert!(ctrl.playing);
+
+        // Current end-of-clip notification cleanly pauses at duration_us.
+        {
+            let mut out = output.lock().unwrap();
+            out.reached_end_seq = Some(resume_seq);
+        }
+        assert!(ctrl.poll_output());
+        assert!(!ctrl.playing);
+        assert_eq!(ctrl.position_us, duration_us);
     }
 }
