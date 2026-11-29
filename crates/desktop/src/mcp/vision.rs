@@ -571,9 +571,12 @@ fn windows_texture_to_rgba(
     width: u32,
     height: u32,
 ) -> Option<RgbaImage> {
-    use windows::Win32::Graphics::Direct3D11::{
-        D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
-        D3D11_USAGE_STAGING, ID3D11Texture2D,
+    use windows::Win32::Graphics::{
+        Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING, ID3D11Texture2D,
+        },
+        Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
     };
 
     if width == 0 || height == 0 {
@@ -583,6 +586,9 @@ fn windows_texture_to_rgba(
     let context = unsafe { device.GetImmediateContext().ok()? };
     let mut desc = D3D11_TEXTURE2D_DESC::default();
     unsafe { texture.GetDesc(&mut desc) };
+    if desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+        return None;
+    }
     let staging_desc = D3D11_TEXTURE2D_DESC {
         Width: desc.Width,
         Height: desc.Height,

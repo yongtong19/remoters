@@ -239,17 +239,37 @@ impl Drop for ManagedSession {
 /// Manages active headless MCP viewer sessions and saved account server access.
 pub struct SessionPool {
     account_server_override: Option<String>,
+    readonly: bool,
     sessions: Mutex<HashMap<String, Arc<ManagedSession>>>,
     notifier: mpsc::UnboundedSender<JsonRpcNotification>,
+}
+
+/// Returns whether `open_session` should auto-switch to a host virtual display.
+/// Always `false` in `--mcp-readonly` mode so read-only sessions never mutate host display state.
+fn should_auto_switch_virtual(readonly: bool, requested_display: &str) -> bool {
+    !readonly && requested_display.eq_ignore_ascii_case("virtual")
+}
+
+/// Returns whether `open_session` should send an explicit non-virtual display switch.
+fn should_explicit_switch_display(readonly: bool, auto_switch_virtual: bool) -> bool {
+    !readonly && !auto_switch_virtual
+}
+
+/// Returns whether `request_human_help` should emit `Input::Release` to the remote host.
+/// Always `false` in `--mcp-readonly` mode so read-only sessions never inject host input.
+fn should_send_release_on_human_help(readonly: bool) -> bool {
+    !readonly
 }
 
 impl SessionPool {
     pub fn new(
         account_server_override: Option<String>,
+        readonly: bool,
         notifier: mpsc::UnboundedSender<JsonRpcNotification>,
     ) -> Self {
         Self {
             account_server_override,
+            readonly,
             sessions: Mutex::new(HashMap::new()),
             notifier,
         }
@@ -457,7 +477,7 @@ impl SessionPool {
             .filter(|s| !s.is_empty())
             .unwrap_or("virtual")
             .to_owned();
-        let auto_switch_virtual = requested_display.eq_ignore_ascii_case("virtual");
+        let auto_switch_virtual = should_auto_switch_virtual(self.readonly, &requested_display);
 
         let meta = Arc::new(StdMutex::new(SharedSessionMeta {
             displays: Vec::new(),
@@ -593,7 +613,8 @@ impl SessionPool {
         });
 
         // Explicit non-virtual display target (e.g. `"primary"` or specific display id) once displays arrive.
-        if !auto_switch_virtual {
+        // Skipped in `--mcp-readonly` mode so read-only sessions never mutate host display state.
+        if should_explicit_switch_display(self.readonly, auto_switch_virtual) {
             let _ = tokio::time::sleep(Duration::from_millis(150)).await;
             let switch_id = {
                 let guard = meta.lock().unwrap_or_else(|e| e.into_inner());
@@ -1046,8 +1067,11 @@ impl SessionPool {
             let mut guard = session.meta.lock().unwrap_or_else(|e| e.into_inner());
             guard.safety.pause_for_human(reason);
         }
-        // Release any held keys/buttons on the host immediately so the human starts clean.
-        let _ = session.input_tx.try_send(Input::Release);
+        // Release any held keys/buttons on the host immediately so the human starts clean,
+        // unless running in `--mcp-readonly` mode (which must never inject host input).
+        if should_send_release_on_human_help(self.readonly) {
+            let _ = session.input_tx.try_send(Input::Release);
+        }
         let _ = self.notifier.send(JsonRpcNotification::log_message(
             "notice",
             "remoters.human_in_the_loop",
@@ -1079,6 +1103,10 @@ impl SessionPool {
     }
 
     fn ensure_session_can_mutate(&self, session: &ManagedSession) -> Result<()> {
+        ensure!(
+            !self.readonly,
+            "Refused: MCP session pool is running in read-only mode."
+        );
         session
             .meta
             .lock()
@@ -1271,5 +1299,18 @@ mod tests {
 
         let vo = SessionSafetyState::new(false);
         assert!(vo.ensure_can_mutate().is_err());
+    }
+
+    #[test]
+    fn readonly_mode_suppresses_display_switches_and_input_release() {
+        assert!(!should_auto_switch_virtual(true, "virtual"));
+        assert!(!should_explicit_switch_display(true, false));
+        assert!(!should_send_release_on_human_help(true));
+
+        assert!(should_auto_switch_virtual(false, "virtual"));
+        assert!(!should_auto_switch_virtual(false, "primary"));
+        assert!(should_explicit_switch_display(false, false));
+        assert!(!should_explicit_switch_display(false, true));
+        assert!(should_send_release_on_human_help(false));
     }
 }

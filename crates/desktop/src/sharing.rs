@@ -670,6 +670,7 @@ impl Host {
                                             match input {
                                                 HostInput::Remote(remote) => {
                                                     if allow_control {
+                                                        broadcast.clear_peer_control_revoked(peer_id);
                                                         if let Err(error) =
                                                             broadcast.apply_remote_input(remote)
                                                         {
@@ -1576,6 +1577,7 @@ impl MicAccessState {
 struct PeerHandle {
     addr: SocketAddr,
     can_control: bool,
+    control_revoked_notified: bool,
     aux: PeerAux,
     video_tx: mpsc::Sender<AccessUnit>,
     video_task: TokioJoinHandle<()>,
@@ -2133,6 +2135,7 @@ impl ActiveBroadcast {
             PeerHandle {
                 addr,
                 can_control,
+                control_revoked_notified: false,
                 aux,
                 video_tx,
                 video_task,
@@ -2168,14 +2171,20 @@ impl ActiveBroadcast {
         (displays, active_id)
     }
 
+    fn clear_peer_control_revoked(&mut self, peer_id: u64) {
+        if let Some(peer) = self.peers.get_mut(&peer_id) {
+            peer.control_revoked_notified = false;
+        }
+    }
+
     fn notify_peer_control_revoked(&mut self, peer_id: u64, reason: &str) {
         let Some(peer) = self.peers.get_mut(&peer_id) else {
             return;
         };
-        if !peer.can_control {
+        if !peer.can_control || peer.control_revoked_notified {
             return;
         }
-        peer.can_control = false;
+        peer.control_revoked_notified = true;
         let aux = peer.aux.clone();
         let control = Control::ControlStatus {
             can_control: false,

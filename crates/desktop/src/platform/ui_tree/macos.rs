@@ -32,6 +32,7 @@ unsafe extern "C" {
         value: *mut CFTypeRef,
     ) -> AXError;
     fn AXValueGetValue(value: AXValueRef, value_type: u32, value_ptr: *mut c_void) -> bool;
+    fn AXValueGetTypeID() -> usize;
     fn CFGetTypeID(cf: CFTypeRef) -> usize;
     fn CFStringGetTypeID() -> usize;
     fn CFBooleanGetTypeID() -> usize;
@@ -133,6 +134,12 @@ fn copy_ax_bool(element: AXUIElementRef, attr: &str) -> Option<bool> {
 fn copy_ax_rect(element: AXUIElementRef) -> Option<(f32, f32, f32, f32)> {
     let pos_val = copy_ax_attr(element, "AXPosition")?;
     let size_val = copy_ax_attr(element, "AXSize")?;
+    let ax_value_type_id = unsafe { AXValueGetTypeID() };
+    if unsafe { CFGetTypeID(pos_val.as_ptr()) } != ax_value_type_id
+        || unsafe { CFGetTypeID(size_val.as_ptr()) } != ax_value_type_id
+    {
+        return None;
+    }
     let mut point = CGPoint::new(0.0, 0.0);
     let mut size = CGSize::new(0.0, 0.0);
     let got_pos = unsafe {
@@ -160,6 +167,8 @@ fn copy_ax_rect(element: AXUIElementRef) -> Option<(f32, f32, f32, f32)> {
     ))
 }
 
+const MAX_CHILDREN_PER_PARENT: usize = 256;
+
 fn copy_ax_children(element: AXUIElementRef, attr: &str) -> Vec<OwnedCf> {
     let Some(raw) = copy_ax_attr(element, attr) else {
         return Vec::new();
@@ -169,8 +178,9 @@ fn copy_ax_children(element: AXUIElementRef, attr: &str) -> Vec<OwnedCf> {
             return Vec::new();
         }
         let array: CFArray<*const c_void> = CFArray::wrap_under_get_rule(raw.as_ptr().cast());
-        let mut children = Vec::with_capacity(array.len().min(256) as usize);
-        for item in array.iter() {
+        let cap = (array.len().max(0) as usize).min(MAX_CHILDREN_PER_PARENT);
+        let mut children = Vec::with_capacity(cap);
+        for item in array.iter().take(MAX_CHILDREN_PER_PARENT) {
             let ptr: CFTypeRef = *item;
             if !ptr.is_null() {
                 CFRetain(ptr);

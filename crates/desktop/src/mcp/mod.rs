@@ -75,7 +75,11 @@ pub struct McpServer {
 
 impl McpServer {
     pub fn new(config: McpConfig, notifier: mpsc::UnboundedSender<JsonRpcNotification>) -> Self {
-        let pool = Arc::new(SessionPool::new(config.account_server.clone(), notifier));
+        let pool = Arc::new(SessionPool::new(
+            config.account_server.clone(),
+            config.readonly,
+            notifier,
+        ));
         let audit = Arc::new(AuditLogger::new(config.audit_log_path.clone()));
         Self {
             config,
