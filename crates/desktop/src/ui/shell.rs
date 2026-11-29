@@ -363,7 +363,7 @@ impl Desktop {
         let tab_id = tab.id;
         let active = self.active_tab == ActiveTab::Session(tab_id);
         let dot_color = match tab.status() {
-            SessionTabStatus::Connecting => CONNECTING_AMBER,
+            SessionTabStatus::Connecting | SessionTabStatus::Reconnecting => CONNECTING_AMBER,
             SessionTabStatus::Live => p.online,
             SessionTabStatus::Closed => p.danger,
         };
@@ -623,7 +623,15 @@ impl Desktop {
                             )),
                     ),
             )
-            .child(self.account_sidebar_footer(p, cx))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(self.sidebar_update_footer(p, cx))
+                    .child(self.account_sidebar_footer(p, cx)),
+            )
     }
 
     fn sidebar_device_row(

@@ -58,6 +58,8 @@ pub(crate) struct StartupOptions {
     pub(crate) pacing: Option<FramePacingMode>,
     pub(crate) bitrate_mbps: Option<u16>,
     pub(crate) fps_cap: Option<u16>,
+    pub(crate) ui_fixture: Option<String>,
+    pub(crate) theme_override: Option<ui::ThemePreference>,
 }
 
 impl StartupOptions {
@@ -253,6 +255,29 @@ impl StartupOptions {
                         && let Ok(fps) = value.as_ref().parse::<u16>()
                     {
                         options.fps_cap = Some(fps.clamp(30, 120));
+                    }
+                }
+                "--ui-fixture" => {
+                    options.ui_fixture = args
+                        .next()
+                        .map(|v| v.as_ref().trim().to_owned())
+                        .filter(|s| !s.is_empty());
+                }
+                _ if arg.starts_with("--ui-fixture=") => {
+                    options.ui_fixture = arg
+                        .strip_prefix("--ui-fixture=")
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(ToOwned::to_owned);
+                }
+                "--theme" => {
+                    if let Some(value) = args.next() {
+                        options.theme_override = ui::ThemePreference::parse(value.as_ref());
+                    }
+                }
+                _ if arg.starts_with("--theme=") => {
+                    if let Some(value) = arg.strip_prefix("--theme=") {
+                        options.theme_override = ui::ThemePreference::parse(value);
                     }
                 }
                 _ => {}

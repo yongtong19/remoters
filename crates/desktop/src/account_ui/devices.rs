@@ -1,13 +1,15 @@
 use gpui::{ClipboardItem, Context, Div, FontWeight, div, prelude::*, px, rgb, rgba};
 use gpui_component::{
-    Sizable,
+    Disableable, Sizable,
     button::{Button, ButtonCustomVariant, ButtonVariants},
 };
 use remoters_core::account::DeviceRecord;
 
 use crate::{
     Desktop, i18n,
-    ui::{Palette, PreviewCardProps, muted, os_icon, refresh_icon, screen_preview_card},
+    ui::{
+        Palette, PreviewCardProps, muted, os_icon, power_icon, refresh_icon, screen_preview_card,
+    },
 };
 
 use super::{
@@ -124,6 +126,25 @@ impl Desktop {
         let device_id_for_remove = device.device_id.clone();
         let confirming_remove =
             self.account.pending_remove_device_id.as_deref() == Some(device.device_id.as_str());
+        let wol_mac = (!device.online)
+            .then(|| {
+                device
+                    .mac_address
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())
+                    .map(ToOwned::to_owned)
+            })
+            .flatten();
+        let wol_busy =
+            self.account.wol_busy_device_id.as_deref() == Some(device.device_id.as_str());
+        let wol_feedback = self
+            .account
+            .wol_feedback
+            .as_ref()
+            .filter(|(id, _, _)| id == &device.device_id)
+            .map(|(_, msg, is_err)| (msg.clone(), *is_err));
+        let device_id_for_wol = device.device_id.clone();
 
         let remove_style = ButtonCustomVariant::new(cx)
             .color(rgba(0x00000000).into())
@@ -339,6 +360,127 @@ impl Desktop {
                 },
                 cx,
             ))
+            .when_some(wol_mac, |col, mac| {
+                let mac_for_click = mac.clone();
+                let dev_id_for_click = device_id_for_wol.clone();
+                let wake_btn_style = ButtonCustomVariant::new(cx)
+                    .color(rgb(p.cta_bg).into())
+                    .foreground(rgb(p.cta_text).into())
+                    .hover(rgb(p.cta_hover).into())
+                    .active(rgb(p.cta_active).into());
+                col.child(
+                    div()
+                        .w_full()
+                        .rounded(px(10.))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .bg(rgb(p.surface))
+                        .px(px(12.))
+                        .py(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(
+                                            power_icon()
+                                                .size(px(15.))
+                                                .flex_none()
+                                                .text_color(rgb(p.muted)),
+                                        )
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .flex_1()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(1.))
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(rgb(p.ink))
+                                                        .child(s.wake_on_lan),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_family("monospace")
+                                                        .text_color(rgb(p.subtle))
+                                                        .truncate()
+                                                        .child(mac),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("account-device-wake")
+                                        .custom(wake_btn_style)
+                                        .small()
+                                        .h(px(28.))
+                                        .px(px(12.))
+                                        .disabled(wol_busy)
+                                        .icon(power_icon())
+                                        .label(if wol_busy {
+                                            s.waking_device
+                                        } else {
+                                            s.wake_device
+                                        })
+                                        .on_click(cx.listener(move |desktop, _, _, cx| {
+                                            let wake = desktop.wake.clone();
+                                            desktop.account.wake_device(
+                                                dev_id_for_click.clone(),
+                                                mac_for_click.clone(),
+                                                wake,
+                                            );
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                        .when_some(wol_feedback, |card, (msg, is_err)| {
+                            card.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .pt(px(2.))
+                                    .border_t_1()
+                                    .border_color(rgb(p.border))
+                                    .child(
+                                        div()
+                                            .size(px(6.))
+                                            .flex_none()
+                                            .rounded_full()
+                                            .bg(rgb(if is_err { p.danger } else { p.online })),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .flex_1()
+                                            .text_xs()
+                                            .text_color(rgb(if is_err {
+                                                p.danger
+                                            } else {
+                                                p.muted
+                                            }))
+                                            .child(msg),
+                                    ),
+                            )
+                        }),
+                )
+            })
             .child(
                 div()
                     .w_full()

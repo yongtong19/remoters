@@ -3,7 +3,7 @@ use gpui::{
     point, prelude::*, px, rgb, rgba, size,
 };
 use gpui_component::{
-    IconName,
+    Disableable, IconName,
     button::{Button, ButtonCustomVariant, ButtonVariants},
 };
 use remoters_core::session::CursorShape;
@@ -11,10 +11,10 @@ use remoters_core::session::CursorShape;
 use crate::{CustomCursorRender, Desktop, SessionTab, i18n};
 
 use super::{
-    session_overlays::stats_hud,
+    session_overlays::{large_clipboard_prompt_pill, stats_hud, transfer_progress_pill},
     theme::{
         CONTROL_MARGIN, PILL_H, PILL_W, Palette, SESSION_ACCENT, SESSION_BACKGROUND,
-        SESSION_DANGER, SESSION_INK, SESSION_SUBTLE, SessionHudPalette, TITLEBAR_H,
+        SESSION_DANGER, SESSION_INK, SESSION_SUBTLE, SessionHudPalette, TITLEBAR_H, refresh_icon,
     },
     widgets::monitor_mark,
 };
@@ -169,8 +169,86 @@ impl Desktop {
                             })),
                     )
                     .into_any_element()
+            } else if let Some(reconn) = &tab.reconnecting {
+                let s = i18n::tr();
+                let heading = i18n::fmt_reconnecting_attempt(reconn.attempt, reconn.max_attempts);
+                let retry_disabled = reconn.dialing;
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_3()
+                    .px_6()
+                    .child(monitor_mark(28., 18., 0xD97706))
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(0xFFFFFF))
+                            .child(tab.title.clone()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(0xFBBF24))
+                            .child(heading),
+                    )
+                    .when(!reconn.last_error.is_empty(), |col| {
+                        col.child(
+                            div()
+                                .max_w(px(440.))
+                                .text_xs()
+                                .text_center()
+                                .text_color(rgb(SESSION_SUBTLE))
+                                .child(reconn.last_error.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .pt(px(4.))
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Button::new(("retry-reconnect-tab", tab_id))
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .color(rgb(SESSION_INK).into())
+                                            .foreground(rgb(SESSION_BACKGROUND).into())
+                                            .hover(rgb(0xE4E4E7).into())
+                                            .active(rgb(0xD4D4D8).into()),
+                                    )
+                                    .disabled(retry_disabled)
+                                    .icon(refresh_icon())
+                                    .label(s.retry_now)
+                                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                                        desktop.retry_reconnect_now(tab_id, window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new(("cancel-reconnect-tab", tab_id))
+                                    .custom(
+                                        ButtonCustomVariant::new(cx)
+                                            .color(rgba(0xFFFFFF18).into())
+                                            .foreground(rgb(SESSION_INK).into())
+                                            .hover(rgba(0xFFFFFF2A).into())
+                                            .active(rgba(0xFFFFFF38).into()),
+                                    )
+                                    .icon(IconName::Close)
+                                    .label(s.cancel)
+                                    .on_click(cx.listener(move |desktop, _, window, cx| {
+                                        desktop.cancel_session_reconnect(tab_id, window, cx);
+                                    })),
+                            ),
+                    )
+                    .into_any_element()
             } else if let Some(frame) = &viewer.frame {
                 self.video(frame, viewer, cx)
+            } else if viewer.synthetic_backdrop {
+                synthetic_remote_desktop_canvas(&tab.title)
             } else {
                 div()
                     .size_full()
@@ -207,7 +285,10 @@ impl Desktop {
                     .into_any_element()
             })
             .when(
-                tab.closed_notice.is_none() && viewer.stats_hud_open && viewer.frame.is_some(),
+                tab.closed_notice.is_none()
+                    && tab.reconnecting.is_none()
+                    && viewer.stats_hud_open
+                    && viewer.frame.is_some(),
                 |panel| {
                     panel.child(
                         div()
@@ -219,12 +300,28 @@ impl Desktop {
                     )
                 },
             )
-            .when(tab.closed_notice.is_none(), |panel| {
-                panel.child(self.session_menu(viewer, fullscreen, layout, panel_h, hud, cx))
-            })
-            .when_some(
-                viewer.transfer_notice.as_ref(),
-                |panel, (message, error, _, _)| {
+            .when(
+                tab.closed_notice.is_none() && tab.reconnecting.is_none(),
+                |panel| {
+                    let can_toggle_privacy = tab.reconnect.remote_control_device_id.is_some();
+                    panel.child(self.session_menu(
+                        viewer,
+                        can_toggle_privacy,
+                        fullscreen,
+                        layout,
+                        panel_h,
+                        hud,
+                        cx,
+                    ))
+                },
+            )
+            .when(
+                tab.closed_notice.is_none()
+                    && tab.reconnecting.is_none()
+                    && (viewer.transfer_progress.is_some()
+                        || viewer.large_clipboard_prompt.is_some()
+                        || viewer.transfer_notice.is_some()),
+                |panel| {
                     panel.child(
                         div()
                             .absolute()
@@ -232,33 +329,48 @@ impl Desktop {
                             .left_0()
                             .right_0()
                             .flex()
-                            .justify_center()
-                            .child(
-                                div()
-                                    .rounded_full()
-                                    .px_4()
-                                    .py_2()
-                                    .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .shadow_md()
-                                    .border_1()
-                                    .border_color(rgba(if *error {
-                                        hud.toast_err_border
-                                    } else {
-                                        hud.border
-                                    }))
-                                    .bg(rgba(if *error {
-                                        hud.toast_err_bg
-                                    } else {
-                                        hud.pill_bg
-                                    }))
-                                    .text_color(rgb(if *error {
-                                        hud.toast_err_ink
-                                    } else {
-                                        hud.ink
-                                    }))
-                                    .child(message.clone()),
-                            ),
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .when_some(viewer.transfer_progress.as_ref(), |col, progress| {
+                                col.child(transfer_progress_pill(progress, hud, cx))
+                            })
+                            .when_some(viewer.large_clipboard_prompt.as_ref(), |col, prompt| {
+                                col.child(large_clipboard_prompt_pill(prompt, hud, cx))
+                            })
+                            .when(viewer.transfer_progress.is_none(), |col| {
+                                col.when_some(
+                                    viewer.transfer_notice.as_ref(),
+                                    |inner, (message, error, _, _)| {
+                                        inner.child(
+                                            div()
+                                                .rounded_full()
+                                                .px_4()
+                                                .py_2()
+                                                .text_xs()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .shadow_md()
+                                                .border_1()
+                                                .border_color(rgba(if *error {
+                                                    hud.toast_err_border
+                                                } else {
+                                                    hud.border
+                                                }))
+                                                .bg(rgba(if *error {
+                                                    hud.toast_err_bg
+                                                } else {
+                                                    hud.pill_bg
+                                                }))
+                                                .text_color(rgb(if *error {
+                                                    hud.toast_err_ink
+                                                } else {
+                                                    hud.ink
+                                                }))
+                                                .child(message.clone()),
+                                        )
+                                    },
+                                )
+                            }),
                     )
                 },
             )
@@ -551,6 +663,80 @@ impl Desktop {
         }
         surface.into_any_element()
     }
+}
+
+fn synthetic_remote_desktop_canvas(title: &str) -> AnyElement {
+    div()
+        .size_full()
+        .bg(rgb(0x0E1420))
+        .p(px(28.))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .px(px(14.))
+                .py(px(8.))
+                .rounded(px(8.))
+                .bg(rgba(0xFFFFFF0C))
+                .border_1()
+                .border_color(rgba(0xFFFFFF16))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgba(0xFFFFFFCC))
+                        .child(format!("{title} · Synthetic Remote Desktop (2560 × 1440)")),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_family("monospace")
+                        .text_color(rgba(0xFFFFFF80))
+                        .child("198.51.100.14:47821"),
+                ),
+        )
+        .child(
+            div()
+                .w(px(460.))
+                .rounded(px(10.))
+                .bg(rgb(0x161E2E))
+                .border_1()
+                .border_color(rgba(0xFFFFFF18))
+                .p(px(16.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(div().size(px(8.)).rounded_full().bg(rgb(0xEF4444)))
+                        .child(div().size(px(8.)).rounded_full().bg(rgb(0xF59E0B)))
+                        .child(div().size(px(8.)).rounded_full().bg(rgb(0x10B981)))
+                        .child(
+                            div()
+                                .pl(px(8.))
+                                .text_xs()
+                                .font_family("monospace")
+                                .text_color(rgba(0xFFFFFF99))
+                                .child("workspace — synthetic fixture"),
+                        ),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .font_family("monospace")
+                        .text_color(rgba(0xFFFFFF88))
+                        .child("$ cargo test --workspace\nrunning 64 tests ... ok\nstatus: ready"),
+                ),
+        )
+        .child(div().h(px(32.)))
+        .into_any_element()
 }
 
 fn clamp_control_pos(x: f32, y: f32, panel_w: f32, panel_h: f32) -> (f32, f32) {

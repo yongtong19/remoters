@@ -20,8 +20,8 @@ use remoters_core::{
         nat_relay::{IrohConnectConfig, format_error_chain_dedup},
     },
     session::{
-        ClipboardData, CursorUpdate, DisplayPreference, FileTransferPurpose, SessionAuxiliary,
-        StreamPreference, ViewerSession,
+        AuxSender, ClipboardData, CursorUpdate, DisplayPreference, FileTransferPurpose,
+        SessionAuxiliary, StreamPreference, ViewerSession,
     },
     video::{Codec, ReceivedFrame, nal_units, obu},
 };
@@ -93,6 +93,28 @@ pub enum MicStatusError {
     Unavailable(String),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransferProgress {
+    pub transfer_id: u64,
+    pub file_name: String,
+    pub file_index: usize,
+    pub total_files: usize,
+    pub bytes_sent: u64,
+    pub total_bytes: u64,
+    pub speed_bytes_per_sec: f64,
+    pub is_clipboard: bool,
+}
+
+impl TransferProgress {
+    pub fn percent(&self) -> u8 {
+        if self.total_bytes == 0 {
+            100
+        } else {
+            ((self.bytes_sent.saturating_mul(100)) / self.total_bytes).min(100) as u8
+        }
+    }
+}
+
 pub enum Event {
     Ready(bool),
     Cursor(CursorUpdate),
@@ -111,6 +133,12 @@ pub enum Event {
         error: bool,
         active: bool,
     },
+    TransferProgress(TransferProgress),
+    TransferFinished {
+        transfer_id: u64,
+        message: Option<String>,
+        error: bool,
+    },
     Closed(Result<()>),
 }
 
@@ -122,10 +150,18 @@ enum Command {
     SwitchDisplay(String),
     SetMicEnabled(bool),
     Clipboard(ClipboardData),
-    SendClipboardFiles(Vec<(String, PathBuf)>),
+    SendClipboardFiles {
+        transfer_id: u64,
+        files: Vec<(String, PathBuf)>,
+        cancel_flag: Arc<AtomicBool>,
+        cancel_notify: Arc<Notify>,
+    },
     SendFiles {
+        transfer_id: u64,
         files: Vec<(String, PathBuf)>,
         drop_point: Option<(f32, f32)>,
+        cancel_flag: Arc<AtomicBool>,
+        cancel_notify: Arc<Notify>,
     },
 }
 
@@ -830,6 +866,11 @@ impl FramePayloadSize for PresentedFrame {
     }
 }
 
+const CLIPBOARD_PROGRESS_PILL_MIN_BYTES: u64 = 1024 * 1024;
+const CLIPBOARD_PROGRESS_PILL_MIN_ELAPSED: Duration = Duration::from_millis(250);
+
+type ActiveTransferCancel = (u64, Arc<AtomicBool>, Arc<Notify>);
+
 pub struct Connection {
     sink: CommandSender,
     pub events: Receiver<Event>,
@@ -842,6 +883,8 @@ pub struct Connection {
     audio_muted: Arc<AtomicBool>,
     frame_pacing: Arc<AtomicU8>,
     connected_gamepads: Arc<AtomicU8>,
+    next_transfer_id: AtomicU64,
+    active_transfer_cancel: Mutex<Option<ActiveTransferCancel>>,
     _stop: oneshot::Sender<()>,
 }
 
@@ -1129,8 +1172,32 @@ impl Connection {
             audio_muted,
             frame_pacing,
             connected_gamepads,
+            next_transfer_id: AtomicU64::new(1),
+            active_transfer_cancel: Mutex::new(None),
             _stop: stop,
         })
+    }
+
+    pub fn new_detached(wake: Arc<Notify>) -> Self {
+        let (sink, _commands) = command_channel();
+        let (_events, receiver) = channel();
+        let (stop, _stopped) = oneshot::channel();
+        Self {
+            sink,
+            events: receiver,
+            present_queue: Arc::new(Mutex::new(PresentQueue::new(60))),
+            wake,
+            stats: Arc::new(Mutex::new(ViewerStats::new())),
+            telemetry: Arc::new(LiveViewerMetrics::new()),
+            rtt_us: Arc::new(AtomicU64::new(0)),
+            target_fps: Arc::new(AtomicU16::new(60)),
+            audio_muted: Arc::new(AtomicBool::new(false)),
+            frame_pacing: Arc::new(AtomicU8::new(FramePacingMode::default().as_u8())),
+            connected_gamepads: Arc::new(AtomicU8::new(0)),
+            next_transfer_id: AtomicU64::new(1),
+            active_transfer_cancel: Mutex::new(None),
+            _stop: stop,
+        }
     }
 
     #[allow(dead_code)]
@@ -1209,12 +1276,65 @@ impl Connection {
         let _ = self.sink.send(Command::Clipboard(data));
     }
 
-    pub fn send_clipboard_files(&self, files: Vec<(String, PathBuf)>) {
-        let _ = self.sink.send(Command::SendClipboardFiles(files));
+    pub fn send_clipboard_files(&self, files: Vec<(String, PathBuf)>) -> u64 {
+        let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        *self
+            .active_transfer_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((transfer_id, cancel_flag.clone(), cancel_notify.clone()));
+        let _ = self.sink.send(Command::SendClipboardFiles {
+            transfer_id,
+            files,
+            cancel_flag,
+            cancel_notify,
+        });
+        transfer_id
     }
 
-    pub fn send_files(&self, files: Vec<(String, PathBuf)>, drop_point: Option<(f32, f32)>) {
-        let _ = self.sink.send(Command::SendFiles { files, drop_point });
+    pub fn send_files(&self, files: Vec<(String, PathBuf)>, drop_point: Option<(f32, f32)>) -> u64 {
+        let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let cancel_notify = Arc::new(Notify::new());
+        *self
+            .active_transfer_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some((transfer_id, cancel_flag.clone(), cancel_notify.clone()));
+        let _ = self.sink.send(Command::SendFiles {
+            transfer_id,
+            files,
+            drop_point,
+            cancel_flag,
+            cancel_notify,
+        });
+        transfer_id
+    }
+
+    pub fn cancel_active_transfer(&self) -> bool {
+        let guard = self
+            .active_transfer_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some((_, flag, notify)) = guard.as_ref() {
+            flag.store(true, Ordering::Release);
+            notify.notify_waiters();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear_transfer_cancel(&self, transfer_id: u64) {
+        let mut guard = self
+            .active_transfer_cancel
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.as_ref().is_some_and(|(id, _, _)| *id == transfer_id) {
+            *guard = None;
+        }
     }
 
     #[allow(dead_code)]
@@ -1647,84 +1767,51 @@ async fn run(
                             let _ = aux.send_clipboard(&data).await;
                         });
                     }
-                    Some(Command::SendClipboardFiles(files)) => {
-                        let aux = aux_tx.clone();
-                        tokio::spawn(async move {
-                            let _ = aux
-                                .send_file_batch(
-                                    FileTransferPurpose::Clipboard,
-                                    &files,
-                                    |_, _, _, _| {},
-                                )
-                                .await;
-                        });
-                    }
-                    Some(Command::SendFiles { files, drop_point }) => {
+                    Some(Command::SendClipboardFiles {
+                        transfer_id,
+                        files,
+                        cancel_flag,
+                        cancel_notify,
+                    }) => {
                         let aux = aux_tx.clone();
                         let events = events.clone();
                         let wake = wake.clone();
                         tokio::spawn(async move {
-                            let total_files = files.len();
-                            let labels: Vec<String> = files
-                                .iter()
-                                .map(|(rel, _)| {
-                                    rel.rsplit('/').next().unwrap_or(rel).to_string()
-                                })
-                                .collect();
-                            let mut last_update = Instant::now() - Duration::from_secs(1);
-                            let outcome = aux
-                                .send_file_batch(
-                                    FileTransferPurpose::Drop { point: drop_point },
-                                    &files,
-                                    |file_index, total_count, sent, total| {
-                                        if sent == total
-                                            || last_update.elapsed() >= Duration::from_millis(120)
-                                        {
-                                            last_update = Instant::now();
-                                            let pct = if total == 0 {
-                                                100
-                                            } else {
-                                                ((sent * 100) / total).min(100)
-                                            };
-                                            let label = labels
-                                                .get(file_index)
-                                                .map(String::as_str)
-                                                .unwrap_or("file");
-                                            let _ = events.send(Event::Transfer {
-                                                message: crate::i18n::fmt_sending_file_progress(
-                                                    label,
-                                                    file_index + 1,
-                                                    total_count,
-                                                    pct,
-                                                ),
-                                                error: false,
-                                                active: true,
-                                            });
-                                            wake.notify_one();
-                                        }
-                                    },
-                                )
-                                .await;
-                            let notice = match outcome {
-                                Ok(_) => Event::Transfer {
-                                    message: if drop_point.is_some() {
-                                        crate::i18n::fmt_delivered_files_to_window(total_files)
-                                    } else {
-                                        crate::i18n::fmt_saved_files_to_downloads(total_files)
-                                    },
-                                    error: false,
-                                    active: false,
-                                },
-                                Err(error) => Event::Transfer {
-                                    message: crate::i18n::fmt_transfer_failed(&format!(
-                                        "{error:#}"
-                                    )),
-                                    error: true,
-                                    active: false,
-                                },
-                            };
-                            let _ = events.send(notice);
-                            wake.notify_one();
+                            run_file_batch_transfer(
+                                aux,
+                                transfer_id,
+                                FileTransferPurpose::Clipboard,
+                                files,
+                                cancel_flag,
+                                cancel_notify,
+                                events,
+                                wake,
+                            )
+                            .await;
+                        });
+                    }
+                    Some(Command::SendFiles {
+                        transfer_id,
+                        files,
+                        drop_point,
+                        cancel_flag,
+                        cancel_notify,
+                    }) => {
+                        let aux = aux_tx.clone();
+                        let events = events.clone();
+                        let wake = wake.clone();
+                        tokio::spawn(async move {
+                            run_file_batch_transfer(
+                                aux,
+                                transfer_id,
+                                FileTransferPurpose::Drop { point: drop_point },
+                                files,
+                                cancel_flag,
+                                cancel_notify,
+                                events,
+                                wake,
+                            )
+                            .await;
                         });
                     }
                     None => break Ok(()),
@@ -1859,6 +1946,178 @@ async fn run(
         .join()
         .unwrap_or_else(|_| Err(anyhow::anyhow!("The video decoder panicked.")));
     loop_result.and(decode_result)
+}
+
+async fn wait_cancelled(flag: &AtomicBool, notify: &Notify) {
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if flag.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_file_batch_transfer(
+    aux: AuxSender,
+    transfer_id: u64,
+    purpose: FileTransferPurpose,
+    files: Vec<(String, PathBuf)>,
+    cancel_flag: Arc<AtomicBool>,
+    cancel_notify: Arc<Notify>,
+    events: Sender<Event>,
+    wake: Arc<Notify>,
+) {
+    let is_clipboard = matches!(purpose, FileTransferPurpose::Clipboard);
+    let drop_point = match purpose {
+        FileTransferPurpose::Drop { point } => point,
+        FileTransferPurpose::Clipboard => None,
+    };
+    let total_files = files.len();
+    let labels: Vec<String> = files
+        .iter()
+        .map(|(rel, _)| rel.rsplit('/').next().unwrap_or(rel).to_string())
+        .collect();
+
+    let paths_for_sizes: Vec<PathBuf> = files.iter().map(|(_, p)| p.clone()).collect();
+    let file_sizes: Vec<u64> = tokio::task::spawn_blocking(move || {
+        paths_for_sizes
+            .into_iter()
+            .map(|p| std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0))
+            .collect()
+    })
+    .await
+    .unwrap_or_else(|_| vec![0; total_files]);
+
+    let mut prefix_bytes = Vec::with_capacity(total_files);
+    let mut total_batch_bytes = 0u64;
+    for &size in &file_sizes {
+        prefix_bytes.push(total_batch_bytes);
+        total_batch_bytes = total_batch_bytes.saturating_add(size);
+    }
+
+    if cancel_flag.load(Ordering::Acquire) {
+        let _ = events.send(Event::TransferFinished {
+            transfer_id,
+            message: Some(crate::i18n::tr().transfer_cancelled.into()),
+            error: false,
+        });
+        wake.notify_one();
+        return;
+    }
+
+    let started_at = Instant::now();
+    let mut last_update = Instant::now() - Duration::from_secs(1);
+    let mut last_file_index: Option<usize> = None;
+    let showed_progress = Arc::new(AtomicBool::new(
+        !is_clipboard || total_batch_bytes >= CLIPBOARD_PROGRESS_PILL_MIN_BYTES,
+    ));
+    let showed_progress_cb = showed_progress.clone();
+    let cancel_cb = cancel_flag.clone();
+
+    if showed_progress.load(Ordering::Acquire) {
+        let first_label = labels.first().cloned().unwrap_or_else(|| "file".to_owned());
+        let _ = events.send(Event::TransferProgress(TransferProgress {
+            transfer_id,
+            file_name: first_label,
+            file_index: 1,
+            total_files: total_files.max(1),
+            bytes_sent: 0,
+            total_bytes: total_batch_bytes,
+            speed_bytes_per_sec: 0.0,
+            is_clipboard,
+        }));
+        wake.notify_one();
+    }
+
+    let outcome = tokio::select! {
+        biased;
+        _ = wait_cancelled(&cancel_flag, &cancel_notify) => {
+            Err(anyhow!("Transfer cancelled"))
+        }
+        res = aux.send_file_batch(purpose, &files, |file_index, total_count, sent, total| {
+            if cancel_cb.load(Ordering::Acquire) {
+                return;
+            }
+            let elapsed = started_at.elapsed();
+            if !showed_progress_cb.load(Ordering::Acquire)
+                && (total_batch_bytes >= CLIPBOARD_PROGRESS_PILL_MIN_BYTES
+                    || elapsed >= CLIPBOARD_PROGRESS_PILL_MIN_ELAPSED)
+            {
+                showed_progress_cb.store(true, Ordering::Release);
+            }
+            if !showed_progress_cb.load(Ordering::Acquire) {
+                return;
+            }
+            let file_changed = last_file_index != Some(file_index);
+            if file_changed || sent == total || last_update.elapsed() >= Duration::from_millis(100) {
+                last_update = Instant::now();
+                last_file_index = Some(file_index);
+                let prior = prefix_bytes.get(file_index).copied().unwrap_or(0);
+                let batch_sent = prior.saturating_add(sent).min(total_batch_bytes.max(prior.saturating_add(total)));
+                let batch_total = total_batch_bytes.max(batch_sent);
+                let secs = elapsed.as_secs_f64();
+                let speed = if secs >= 0.05 {
+                    batch_sent as f64 / secs
+                } else {
+                    0.0
+                };
+                let label = labels
+                    .get(file_index)
+                    .cloned()
+                    .unwrap_or_else(|| "file".to_owned());
+                let _ = events.send(Event::TransferProgress(TransferProgress {
+                    transfer_id,
+                    file_name: label,
+                    file_index: file_index + 1,
+                    total_files: total_count.max(1),
+                    bytes_sent: batch_sent,
+                    total_bytes: batch_total,
+                    speed_bytes_per_sec: speed,
+                    is_clipboard,
+                }));
+                wake.notify_one();
+            }
+        }) => res,
+    };
+
+    let was_cancelled = cancel_flag.load(Ordering::Acquire);
+    let visible = showed_progress.load(Ordering::Acquire);
+    let finished = if was_cancelled {
+        Event::TransferFinished {
+            transfer_id,
+            message: Some(crate::i18n::tr().transfer_cancelled.into()),
+            error: false,
+        }
+    } else {
+        match outcome {
+            Ok(_) => Event::TransferFinished {
+                transfer_id,
+                message: if is_clipboard {
+                    visible.then(|| crate::i18n::fmt_synced_clipboard_files(total_files))
+                } else if drop_point.is_some() {
+                    Some(crate::i18n::fmt_delivered_files_to_window(total_files))
+                } else {
+                    Some(crate::i18n::fmt_saved_files_to_downloads(total_files))
+                },
+                error: false,
+            },
+            Err(error) => Event::TransferFinished {
+                transfer_id,
+                message: if is_clipboard && !visible {
+                    None
+                } else {
+                    Some(crate::i18n::fmt_transfer_failed(&format!("{error:#}")))
+                },
+                error: true,
+            },
+        }
+    };
+    let _ = events.send(finished);
+    wake.notify_one();
 }
 
 #[cfg(test)]
@@ -3157,5 +3416,73 @@ mod tests {
         // Missing endpoint_id everywhere returns an error.
         let missing = super::build_iroh_connect_config(&n0_ticket, None, None, &[]);
         assert!(missing.is_err());
+    }
+
+    #[test]
+    fn transfer_progress_percent_and_cancellation_signal_work_reliably() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tokio::sync::Notify;
+
+        let empty = super::TransferProgress {
+            transfer_id: 1,
+            file_name: "empty.txt".into(),
+            file_index: 1,
+            total_files: 1,
+            bytes_sent: 0,
+            total_bytes: 0,
+            speed_bytes_per_sec: 0.0,
+            is_clipboard: false,
+        };
+        assert_eq!(empty.percent(), 100);
+
+        let mid = super::TransferProgress {
+            bytes_sent: 64 * 1024 * 1024,
+            total_bytes: 100 * 1024 * 1024,
+            ..empty.clone()
+        };
+        assert_eq!(mid.percent(), 64);
+
+        let over = super::TransferProgress {
+            bytes_sent: 120,
+            total_bytes: 100,
+            ..empty
+        };
+        assert_eq!(over.percent(), 100);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Pre-cancelled flag resolves immediately without hanging.
+            let flag = Arc::new(AtomicBool::new(true));
+            let notify = Arc::new(Notify::new());
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                super::wait_cancelled(&flag, &notify),
+            )
+            .await
+            .expect("pre-set cancel flag should resolve immediately");
+
+            // Concurrent cancellation wakes waiter immediately.
+            let flag2 = Arc::new(AtomicBool::new(false));
+            let notify2 = Arc::new(Notify::new());
+            let flag2_bg = flag2.clone();
+            let notify2_bg = notify2.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                flag2_bg.store(true, Ordering::Release);
+                notify2_bg.notify_waiters();
+            });
+            tokio::time::timeout(
+                Duration::from_millis(500),
+                super::wait_cancelled(&flag2, &notify2),
+            )
+            .await
+            .expect("concurrent cancel flag should wake waiter");
+        });
     }
 }

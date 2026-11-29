@@ -1,9 +1,12 @@
-use std::net::SocketAddrV4;
+use std::{
+    net::SocketAddrV4,
+    sync::{Arc, mpsc},
+};
 
 use gpui::{Context, Entity, Window, prelude::*};
 use gpui_component::input::InputState;
 use remoters_core::{
-    account::{AccountUser, DeviceRecord},
+    account::{AccountClient, AccountUser, DeviceRecord, WolRequest, WolResponse},
     network::Pairing,
 };
 
@@ -51,6 +54,9 @@ pub struct AccountState {
     pub devices_loaded: bool,
     pub devices_error: Option<String>,
     pub pending_remove_device_id: Option<String>,
+    pub wol_busy_device_id: Option<String>,
+    pub wol_feedback: Option<(String, String, bool)>,
+    pub wol_rx: Option<mpsc::Receiver<(String, Result<WolResponse, String>)>>,
     pub selection: AccountSelection,
     pub auth_mode: AuthMode,
     pub auth_busy: bool,
@@ -110,6 +116,9 @@ impl AccountState {
             devices_loaded: false,
             devices_error: None,
             pending_remove_device_id: None,
+            wol_busy_device_id: None,
+            wol_feedback: None,
+            wol_rx: None,
             selection: AccountSelection::None,
             auth_mode: AuthMode::SignIn,
             auth_busy: false,
@@ -161,6 +170,27 @@ impl AccountState {
     ) -> (bool, Option<(String, bool)>) {
         let mut changed = false;
         let mut status_notice = None;
+        if let Some(rx) = self.wol_rx.as_ref()
+            && let Ok((device_id, result)) = rx.try_recv()
+        {
+            changed = true;
+            if self.wol_busy_device_id.as_deref() == Some(device_id.as_str()) {
+                self.wol_busy_device_id = None;
+            }
+            self.wol_rx = None;
+            match result {
+                Ok(resp) => {
+                    self.wol_feedback = Some((
+                        device_id,
+                        crate::i18n::fmt_wol_sent(&resp.mac_address),
+                        false,
+                    ));
+                }
+                Err(err) => {
+                    self.wol_feedback = Some((device_id, crate::i18n::fmt_wol_failed(&err), true));
+                }
+            }
+        }
         for event in self.runtime.events.try_iter() {
             changed = true;
             match event {
@@ -214,6 +244,11 @@ impl AccountState {
                 AccountEvent::DevicesUpdated(devices) => {
                     self.devices_loaded = true;
                     self.devices_error = None;
+                    if let Some((dev_id, _, _)) = &self.wol_feedback
+                        && devices.iter().any(|d| &d.device_id == dev_id && d.online)
+                    {
+                        self.wol_feedback = None;
+                    }
                     self.selection = reconcile_selection_with_devices(&self.selection, &devices);
                     self.devices = devices;
                 }
@@ -235,6 +270,61 @@ impl AccountState {
             }
         }
         (changed, status_notice)
+    }
+
+    pub fn wake_device(
+        &mut self,
+        device_id: String,
+        mac_address: String,
+        wake: Arc<tokio::sync::Notify>,
+    ) {
+        if self.wol_busy_device_id.is_some() {
+            return;
+        }
+        let Some((server_url, token)) = self.runtime.auth_credentials() else {
+            self.wol_feedback = Some((
+                device_id,
+                crate::i18n::fmt_wol_failed("Not signed in"),
+                true,
+            ));
+            return;
+        };
+        self.wol_busy_device_id = Some(device_id.clone());
+        if self
+            .wol_feedback
+            .as_ref()
+            .is_some_and(|(id, _, _)| id == &device_id)
+        {
+            self.wol_feedback = None;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.wol_rx = Some(rx);
+        let req_device_id = device_id.clone();
+        let _ = std::thread::Builder::new()
+            .name("account-wol".into())
+            .spawn(move || {
+                let result = (|| -> anyhow::Result<WolResponse> {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(async move {
+                        let client = AccountClient::new(&server_url)?;
+                        client
+                            .send_wol(
+                                &token,
+                                &req_device_id,
+                                &WolRequest {
+                                    mac_address: Some(mac_address),
+                                    ..Default::default()
+                                },
+                            )
+                            .await
+                    })
+                })()
+                .map_err(|err| format!("{err:#}"));
+                let _ = tx.send((device_id, result));
+                wake.notify_one();
+            });
     }
 
     pub(crate) fn submit_auth(&mut self, cx: &mut Context<Desktop>) {

@@ -58,8 +58,29 @@ pub(crate) enum ActiveTab {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SessionTabStatus {
     Connecting,
+    Reconnecting,
     Live,
     Closed,
+}
+
+pub(crate) const AUTO_RECONNECT_MAX_ATTEMPTS: u8 = 4;
+pub(crate) const AUTO_RECONNECT_BACKOFF_SECS: [u64; 4] = [1, 2, 4, 8];
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct SessionReconnectState {
+    pub(crate) attempt: u8,
+    pub(crate) max_attempts: u8,
+    pub(crate) next_retry_at: Option<Instant>,
+    pub(crate) last_error: String,
+    pub(crate) dialing: bool,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LargeClipboardPrompt {
+    pub(crate) paths: Vec<std::path::PathBuf>,
+    pub(crate) file_count: usize,
+    pub(crate) total_bytes: u64,
+    pub(crate) created_at: Instant,
 }
 
 pub(crate) struct Sharing {
@@ -102,6 +123,7 @@ pub(crate) struct SessionReconnectParams {
     pub(crate) resolution: ViewerResolution,
     pub(crate) fps_cap: Option<u16>,
     pub(crate) relay_fallback: Option<viewer::RelayFallbackContext>,
+    pub(crate) remote_control_device_id: Option<String>,
 }
 
 #[derive(Clone)]
@@ -136,11 +158,13 @@ impl CustomCursorRender {
 
 pub(crate) struct Viewer {
     pub(crate) connection: viewer::Connection,
+    pub(crate) was_established: bool,
     pub(crate) can_control: bool,
     pub(crate) auto_control_armed: bool,
     pub(crate) paused_by_user: bool,
     pub(crate) blur_suspended: bool,
     pub(crate) frame: Option<platform::VideoFrame>,
+    pub(crate) synthetic_backdrop: bool,
     pub(crate) frame_seq: u64,
     pub(crate) remote_cursor: CursorShape,
     pub(crate) remote_cursor_image: Option<CustomCursorRender>,
@@ -148,6 +172,9 @@ pub(crate) struct Viewer {
     pub(crate) local_cursor_pos: Option<gpui::Point<gpui::Pixels>>,
     pub(crate) audio_muted: bool,
     pub(crate) mic_enabled: bool,
+    pub(crate) remote_privacy_screen: bool,
+    pub(crate) remote_privacy_busy: bool,
+    pub(crate) remote_privacy_rx: Option<Receiver<Result<bool, String>>>,
     pub(crate) quality_expanded: bool,
     pub(crate) sessions_expanded: bool,
     pub(crate) displays_expanded: bool,
@@ -159,6 +186,8 @@ pub(crate) struct Viewer {
     pub(crate) frame_pacing: viewer::FramePacingMode,
     pub(crate) telemetry: metrics::SessionTelemetry,
     pub(crate) transfer_notice: Option<(String, bool, bool, Instant)>,
+    pub(crate) transfer_progress: Option<viewer::TransferProgress>,
+    pub(crate) large_clipboard_prompt: Option<LargeClipboardPrompt>,
     pub(crate) controlling: bool,
     pub(crate) session_menu_open: bool,
     pub(crate) stats_section_open: bool,
@@ -177,6 +206,7 @@ pub(crate) struct SessionTab {
     pub(crate) target_key: String,
     pub(crate) reconnect: SessionReconnectParams,
     pub(crate) viewer: Viewer,
+    pub(crate) reconnecting: Option<SessionReconnectState>,
     pub(crate) closed_notice: Option<(String, bool)>,
 }
 
@@ -184,7 +214,9 @@ impl SessionTab {
     pub(crate) fn status(&self) -> SessionTabStatus {
         if self.closed_notice.is_some() {
             SessionTabStatus::Closed
-        } else if self.viewer.frame.is_some() {
+        } else if self.reconnecting.is_some() {
+            SessionTabStatus::Reconnecting
+        } else if self.viewer.frame.is_some() || self.viewer.synthetic_backdrop {
             SessionTabStatus::Live
         } else {
             SessionTabStatus::Connecting
@@ -299,6 +331,7 @@ pub(crate) struct Desktop {
     pub(crate) locale_menu_open: bool,
     pub(crate) advanced_options_open: bool,
     pub(crate) account: AccountState,
+    pub(crate) update: super::updater::UpdateState,
     pub(crate) previews: crate::preview::PreviewStore,
     pub(crate) wake: Arc<Notify>,
     pub(crate) tray: Option<crate::tray::TrayHandle>,
@@ -319,6 +352,7 @@ pub(crate) struct Desktop {
     pub(crate) last_account_signed_in: bool,
     pub(crate) local_approvals: Arc<crate::host_service::PendingApprovalRegistry>,
     pub(crate) local_control_sharing: Arc<std::sync::Mutex<crate::account::LocalSharingSnapshot>>,
+    pub(crate) local_webrtc_offer_slot: sharing::SharedWebRtcOfferSlot,
     pub(crate) approval_seen_ids: HashSet<String>,
     pub(crate) approval_responding_ids: HashSet<String>,
     pub(crate) approval_last_countdown_sec: Option<u64>,
@@ -340,6 +374,7 @@ struct DesktopHostControlHandler {
     sharing: Arc<std::sync::Mutex<crate::account::LocalSharingSnapshot>>,
     approvals: Arc<crate::host_service::PendingApprovalRegistry>,
     approval_timeout: Duration,
+    webrtc_offer_slot: sharing::SharedWebRtcOfferSlot,
 }
 
 impl crate::account::HostControlHandler for DesktopHostControlHandler {
@@ -376,18 +411,55 @@ impl crate::account::HostControlHandler for DesktopHostControlHandler {
                 source_ip,
                 self.approval_timeout,
             ),
-            remoters_core::account::ServerToHostCommand::WebRtcOffer { .. } => {
-                crate::account::HostCommandOutcome::WebRtcAnswer(
-                    remoters_core::account::HostWebRtcAnswer {
-                        ok: false,
-                        status_code: Some(503),
-                        error: Some(
-                            "WS-relayed WebRTC offers require the background host service."
-                                .to_owned(),
-                        ),
-                        ..Default::default()
-                    },
-                )
+            remoters_core::account::ServerToHostCommand::WebRtcOffer {
+                offer_sdp,
+                pairing_code,
+                width,
+                height,
+                max_fps,
+                codec,
+                bitrate_mbps,
+                view_only,
+                ice_servers,
+            } => {
+                let req = remoters_core::session::webrtc::WebRtcOfferRequest {
+                    code: pairing_code,
+                    sdp: offer_sdp,
+                    width,
+                    height,
+                    max_fps,
+                    codec,
+                    bitrate_mbps,
+                    view_only,
+                    ice_servers,
+                    allow_public_peers: true,
+                };
+                let peer_addr =
+                    SocketAddr::V4(SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0));
+                match self.webrtc_offer_slot.submit_offer(req, peer_addr) {
+                    Ok(resp) => crate::account::HostCommandOutcome::WebRtcAnswer(
+                        remoters_core::account::HostWebRtcAnswer {
+                            ok: true,
+                            answer_sdp: Some(resp.sdp),
+                            width: Some(u32::from(resp.format.width)),
+                            height: Some(u32::from(resp.format.height)),
+                            fps: Some(resp.format.fps),
+                            codec: Some(resp.format.codec),
+                            hdr: Some(resp.format.hdr),
+                            can_control: Some(resp.can_control),
+                            status_code: Some(200),
+                            error: None,
+                        },
+                    ),
+                    Err(err) => crate::account::HostCommandOutcome::WebRtcAnswer(
+                        remoters_core::account::HostWebRtcAnswer {
+                            ok: false,
+                            status_code: Some(err.status),
+                            error: Some(err.message),
+                            ..Default::default()
+                        },
+                    ),
+                }
             }
             _ => crate::account::HostCommandOutcome::CommandResult {
                 ok: false,
@@ -496,6 +568,7 @@ impl Desktop {
                 let mut restored = false;
                 if let Some(tab) = desktop.active_session_mut()
                     && tab.closed_notice.is_none()
+                    && tab.reconnecting.is_none()
                     && should_restore_control_on_focus(
                         tab.viewer.can_control,
                         tab.viewer.paused_by_user,
@@ -512,7 +585,9 @@ impl Desktop {
                     window.focus(&desktop.remote_focus);
                     cx.notify();
                 }
-                desktop.sync_clipboard(cx);
+                if desktop.sync_clipboard(cx) {
+                    cx.notify();
+                }
             }
             desktop.sync_window_input_mode(window);
         })
@@ -543,11 +618,13 @@ impl Desktop {
                 ..Default::default()
             },
         ));
+        let local_webrtc_offer_slot = sharing::SharedWebRtcOfferSlot::new();
         let control_handler: Arc<dyn crate::account::HostControlHandler> =
             Arc::new(DesktopHostControlHandler {
                 sharing: local_control_sharing.clone(),
                 approvals: local_approvals.clone(),
                 approval_timeout: crate::host_service::DEFAULT_HOST_APPROVAL_TIMEOUT,
+                webrtc_offer_slot: local_webrtc_offer_slot.clone(),
             });
         let account = AccountState::new(
             window,
@@ -578,15 +655,31 @@ impl Desktop {
                     .timer(Duration::from_millis(350))
                     .await;
                 ticks = ticks.wrapping_add(1);
-                let Ok(changed) = handle.update(cx, |desktop, cx| {
+                let Ok(changed) = handle.update_in(cx, |desktop, window, cx| {
                     let mut changed = false;
-                    desktop.sync_clipboard(cx);
+                    if desktop.sync_clipboard(cx) {
+                        changed = true;
+                    }
+                    if desktop.process_due_reconnects(window, cx) {
+                        changed = true;
+                    }
+                    if desktop.update.poll() {
+                        changed = true;
+                    }
                     for tab in &mut desktop.sessions {
                         if let Some((_, _, active, updated_at)) = &tab.viewer.transfer_notice
                             && !*active
                             && updated_at.elapsed() >= Duration::from_secs(4)
                         {
                             tab.viewer.transfer_notice = None;
+                            if desktop.active_tab == ActiveTab::Session(tab.id) {
+                                changed = true;
+                            }
+                        }
+                        if let Some(prompt) = &tab.viewer.large_clipboard_prompt
+                            && prompt.created_at.elapsed() >= Duration::from_secs(30)
+                        {
+                            tab.viewer.large_clipboard_prompt = None;
                             if desktop.active_tab == ActiveTab::Session(tab.id) {
                                 changed = true;
                             }
@@ -781,6 +874,7 @@ impl Desktop {
             locale_menu_open: false,
             advanced_options_open: false,
             account,
+            update: super::updater::UpdateState::new(),
             previews: crate::preview::PreviewStore::new(),
             wake,
             tray,
@@ -800,6 +894,7 @@ impl Desktop {
             last_account_signed_in,
             local_approvals,
             local_control_sharing,
+            local_webrtc_offer_slot,
             approval_seen_ids: HashSet::new(),
             approval_responding_ids: HashSet::new(),
             approval_last_countdown_sec: None,
@@ -888,8 +983,253 @@ impl Desktop {
                 }
             }
         }
+        if let Some(theme_pref) = startup.theme_override {
+            crate::ui::set_theme_preference(theme_pref, Some(window), cx);
+        }
+        let fixture_scene = startup
+            .ui_fixture
+            .clone()
+            .or_else(|| std::env::var("REMOTERS_UI_FIXTURE").ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(scene) = fixture_scene.as_deref() {
+            desktop.apply_ui_fixture(scene, window, cx);
+        } else {
+            let startup_wake = desktop.wake.clone();
+            cx.spawn_in(window, async move |handle, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(2500))
+                    .await;
+                let _ = handle.update(cx, |desktop, cx| {
+                    desktop.update.check_for_updates(false, startup_wake);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         desktop.sync_tray();
         desktop
+    }
+
+    fn apply_ui_fixture(&mut self, scene: &str, window: &mut Window, cx: &mut Context<Self>) {
+        use remoters_core::{
+            account::{AccountUser, DeviceRecord},
+            update::{ReleaseAsset, ReleaseInfo, UpdateSource},
+        };
+
+        let fixture_release = ReleaseInfo {
+            version: "0.3.0".to_owned(),
+            tag: "v0.3.0".to_owned(),
+            title: "Remote.rs v0.3.0".to_owned(),
+            notes: "- In-app auto-updater with SHA-256 verification\n- Floating file transfer progress pill with cancel\n- Automatic reconnect on transient network drops\n- Offline Wake-on-LAN & in-session Privacy Screen".to_owned(),
+            html_url: "https://cnb.cool/yongtong.me/remote.rs/-/releases/tag/v0.3.0".to_owned(),
+            source: UpdateSource::Cnb,
+            assets: vec![
+                ReleaseAsset {
+                    name: "Remote.rs-0.3.0-macos-arm64.dmg".to_owned(),
+                    download_url: "https://example.invalid/Remote.rs-0.3.0-macos-arm64.dmg".to_owned(),
+                    size: 24_900_000,
+                    sha256: Some("0".repeat(64)),
+                },
+                ReleaseAsset {
+                    name: "Remote.rs-Setup-0.3.0-x64.exe".to_owned(),
+                    download_url: "https://example.invalid/Remote.rs-Setup-0.3.0-x64.exe".to_owned(),
+                    size: 23_800_000,
+                    sha256: Some("0".repeat(64)),
+                },
+            ],
+            sha256sums_url: None,
+        };
+
+        let fixture_user = AccountUser {
+            id: "user-fixture".to_owned(),
+            username: "alex".to_owned(),
+            display_name: Some("Alex Chen".to_owned()),
+            role: "member".to_owned(),
+            totp_enabled: true,
+            created_at_unix_ms: 0,
+        };
+        let online_dev = DeviceRecord {
+            device_id: "dev-studio-01".to_owned(),
+            name: "Studio Mac".to_owned(),
+            platform: "macos".to_owned(),
+            host_address: Some("198.51.100.14:47821".to_owned()),
+            pairing_code: Some("FXTR-MASK-0001".to_owned()),
+            sharing: true,
+            view_only: false,
+            display_label: "Main Display · 2560 × 1440".to_owned(),
+            online: true,
+            group_name: Some("Studio".to_owned()),
+            mac_address: Some("AA:BB:CC:DD:EE:14".to_owned()),
+            control_connected: true,
+            ..Default::default()
+        };
+        let offline_dev = DeviceRecord {
+            device_id: "dev-lab-02".to_owned(),
+            name: "Lab Workstation".to_owned(),
+            platform: "windows".to_owned(),
+            host_address: Some("198.51.100.42:47821".to_owned()),
+            pairing_code: None,
+            sharing: false,
+            view_only: false,
+            display_label: String::new(),
+            online: false,
+            group_name: Some("Office".to_owned()),
+            mac_address: Some("AA:BB:CC:DD:EE:42".to_owned()),
+            ..Default::default()
+        };
+
+        self.address.update(cx, |input, cx| {
+            input.set_value("198.51.100.14:47821", window, cx);
+        });
+        self.code.update(cx, |input, cx| {
+            input.set_value("FXTR-MASK-0001", window, cx);
+        });
+        self.account.user = Some(fixture_user);
+        self.account.devices_loaded = true;
+        self.account.devices = vec![online_dev, offline_dev];
+        self.update.phase = super::updater::UpdatePhase::Available(fixture_release.clone());
+
+        let make_fixture_tab = |id: u64, title: &str, wake: Arc<Notify>| -> SessionTab {
+            let addr = SocketAddrV4::new(std::net::Ipv4Addr::new(198, 51, 100, 14), 47821);
+            let reconnect = SessionReconnectParams {
+                address: addr,
+                pairing_code: "FXTR-MASK-0001".to_owned(),
+                title: title.to_owned(),
+                codec_preference: CodecPreference::Auto,
+                hdr_enabled: false,
+                resolution: ViewerResolution::MatchLocal,
+                fps_cap: Some(60),
+                relay_fallback: None,
+                remote_control_device_id: Some("dev-studio-01".to_owned()),
+            };
+            let viewer = Viewer {
+                connection: viewer::Connection::new_detached(wake),
+                was_established: true,
+                can_control: true,
+                auto_control_armed: false,
+                paused_by_user: false,
+                blur_suspended: false,
+                frame: None,
+                synthetic_backdrop: true,
+                frame_seq: 1,
+                remote_cursor: CursorShape::Arrow,
+                remote_cursor_image: None,
+                host_cursor_mode: false,
+                local_cursor_pos: None,
+                audio_muted: false,
+                mic_enabled: false,
+                remote_privacy_screen: true,
+                remote_privacy_busy: false,
+                remote_privacy_rx: None,
+                quality_expanded: false,
+                sessions_expanded: false,
+                displays_expanded: false,
+                host_displays: Vec::new(),
+                active_display_id: None,
+                resolution: ViewerResolution::MatchLocal,
+                fps_cap: Some(60),
+                active_bitrate_mbps: Some(50),
+                frame_pacing: viewer::FramePacingMode::LowestLatency,
+                telemetry: metrics::SessionTelemetry {
+                    width: 2560,
+                    height: 1440,
+                    target_fps: 60,
+                    codec: "HEVC",
+                    fps: 59.8,
+                    video_bps: 28_400_000.0,
+                    net_rx_bytes_per_sec: 3_550_000.0,
+                    net_tx_bytes_per_sec: 48_000.0,
+                    e2e_ms: 9.2,
+                    e2e_p95_ms: 11.4,
+                    encode_ms: 2.8,
+                    decode_ms: 1.9,
+                    rtt_ms: 4.1,
+                    ..Default::default()
+                },
+                transfer_notice: None,
+                transfer_progress: None,
+                large_clipboard_prompt: None,
+                controlling: false,
+                session_menu_open: false,
+                stats_section_open: false,
+                stats_hud_open: false,
+                menu_dock: None,
+                menu_drag: None,
+                pill_hovered: true,
+                pill_active_at: Instant::now(),
+                pill_dimmed: false,
+                control_bar_hidden: false,
+            };
+            SessionTab {
+                id,
+                title: title.to_owned(),
+                target_key: "198.51.100.14:47821|FXTR".to_owned(),
+                reconnect,
+                viewer,
+                reconnecting: None,
+                closed_notice: None,
+            }
+        };
+
+        match scene {
+            "update-popover" => {
+                self.update.popover_open = true;
+            }
+            "update-downloading" => {
+                self.update.phase = super::updater::UpdatePhase::Downloading {
+                    release: fixture_release,
+                    downloaded: 14_800_000,
+                    total: Some(23_800_000),
+                };
+                self.update.popover_open = true;
+            }
+            "wol-offline" => {
+                self.account.selection =
+                    crate::account_ui::AccountSelection::Device("dev-lab-02".to_owned());
+                self.account.wol_feedback = Some((
+                    "dev-lab-02".to_owned(),
+                    i18n::fmt_wol_sent("AA:BB:CC:DD:EE:42"),
+                    false,
+                ));
+            }
+            "session-transfer" => {
+                let mut tab = make_fixture_tab(1, "Studio Mac", self.wake.clone());
+                tab.viewer.session_menu_open = true;
+                tab.viewer.transfer_progress = Some(viewer::TransferProgress {
+                    transfer_id: 1,
+                    file_name: "project-assets-q4.zip".to_owned(),
+                    file_index: 2,
+                    total_files: 3,
+                    bytes_sent: 19_293_798,
+                    total_bytes: 30_198_988,
+                    speed_bytes_per_sec: 14.2 * 1024.0 * 1024.0,
+                    is_clipboard: false,
+                });
+                tab.viewer.large_clipboard_prompt = Some(LargeClipboardPrompt {
+                    paths: Vec::new(),
+                    file_count: 2,
+                    total_bytes: 96_888_422,
+                    created_at: Instant::now(),
+                });
+                self.sessions.push(tab);
+                self.active_tab = ActiveTab::Session(1);
+            }
+            "session-reconnecting" => {
+                let mut tab = make_fixture_tab(1, "Studio Mac", self.wake.clone());
+                tab.viewer.synthetic_backdrop = false;
+                tab.reconnecting = Some(SessionReconnectState {
+                    attempt: 2,
+                    max_attempts: AUTO_RECONNECT_MAX_ATTEMPTS,
+                    next_retry_at: Some(Instant::now() + Duration::from_secs(60)),
+                    last_error: "Connection timed out after network interface change.".to_owned(),
+                    dialing: false,
+                });
+                self.sessions.push(tab);
+                self.active_tab = ActiveTab::Session(1);
+            }
+            _ => {}
+        }
     }
 
     pub(crate) fn is_ipc_managed(&self) -> bool {
@@ -946,9 +1286,11 @@ impl Desktop {
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
             self.native_video_layer.is_some()
-                && self
-                    .active_session()
-                    .is_some_and(|tab| tab.closed_notice.is_none() && tab.viewer.frame.is_some())
+                && self.active_session().is_some_and(|tab| {
+                    tab.closed_notice.is_none()
+                        && tab.reconnecting.is_none()
+                        && tab.viewer.frame.is_some()
+                })
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
@@ -1271,6 +1613,58 @@ pub(crate) fn build_stream_preference(
     }
 }
 
+pub(crate) fn is_permanent_disconnect_error(error_message: &str) -> bool {
+    let lower = error_message.to_ascii_lowercase();
+    [
+        "pairing",
+        "invalid code",
+        "unauthorized",
+        "forbidden",
+        "http 401",
+        "http 403",
+        "401 ",
+        "403 ",
+        "authentication",
+        "denied",
+        "rejected",
+        "approval",
+        "protocol",
+        "version mismatch",
+        "alpn",
+        "certificate",
+        "tls",
+        "kicked",
+        "disconnected by host",
+        "host stopped",
+        "decoder panicked",
+        "direct3d",
+        "no video device",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
+pub(crate) fn should_auto_reconnect_on_close(
+    was_established: bool,
+    already_reconnecting: bool,
+    error_message: Option<&str>,
+) -> bool {
+    if !was_established && !already_reconnecting {
+        return false;
+    }
+    let Some(message) = error_message else {
+        return false;
+    };
+    !is_permanent_disconnect_error(message)
+}
+
+pub(crate) fn auto_reconnect_delay_for_attempt(attempt: u8) -> Duration {
+    let idx = attempt
+        .saturating_sub(1)
+        .min((AUTO_RECONNECT_BACKOFF_SECS.len() - 1) as u8) as usize;
+    Duration::from_secs(AUTO_RECONNECT_BACKOFF_SECS[idx])
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::{Ipv4Addr, SocketAddrV4};
@@ -1278,15 +1672,94 @@ mod tests {
     use remoters_core::session::{CodecPreference, DisplayPreference};
 
     use super::{
-        ActiveTab, SessionReconnectParams, build_reconnect_stream_preference,
+        AUTO_RECONNECT_MAX_ATTEMPTS, ActiveTab, SessionReconnectParams,
+        auto_reconnect_delay_for_attempt, build_reconnect_stream_preference,
         build_stream_preference, effective_audio_muted, find_live_session_by_target,
-        next_active_tab_after_close, privacy_screen_status_label, session_target_key,
-        should_restore_control_on_focus, update_reconnect_params,
+        is_permanent_disconnect_error, next_active_tab_after_close, privacy_screen_status_label,
+        session_target_key, should_auto_reconnect_on_close, should_restore_control_on_focus,
+        update_reconnect_params,
     };
     use crate::{
         i18n::{Locale, with_locale_for_test},
         platform::display::{ViewerResolution, VirtualSpec},
     };
+
+    #[test]
+    fn auto_reconnect_classifies_transient_vs_permanent_errors_and_backoff() {
+        // Initial connection failure before session was ever established never auto-reconnects.
+        assert!(!should_auto_reconnect_on_close(
+            false,
+            false,
+            Some("Connection timed out")
+        ));
+        // Clean host shutdown (Ok(())) never auto-reconnects.
+        assert!(!should_auto_reconnect_on_close(true, false, None));
+        assert!(!should_auto_reconnect_on_close(true, true, None));
+
+        // Pairing, auth, and host-denied approval errors never auto-reconnect.
+        for permanent in [
+            "QUIC pairing was not accepted: bad secret",
+            "Invalid pairing code.",
+            "Host denied the connection approval request.",
+            "HTTP 403 Forbidden",
+            "HTTP 401 Unauthorized",
+            "Peer rejected the session",
+            "Protocol version mismatch",
+            "TLS certificate verification failed",
+            "The video decoder panicked.",
+        ] {
+            assert!(
+                is_permanent_disconnect_error(permanent),
+                "expected permanent error for: {permanent}"
+            );
+            assert!(
+                !should_auto_reconnect_on_close(true, false, Some(permanent)),
+                "must not auto-reconnect on: {permanent}"
+            );
+            assert!(
+                !should_auto_reconnect_on_close(true, true, Some(permanent)),
+                "must abort reconnect loop on: {permanent}"
+            );
+        }
+
+        // Transient network drops DO auto-reconnect on established sessions or mid-retry.
+        for transient in [
+            "connection lost",
+            "timed out waiting for peer",
+            "network is unreachable",
+            "connection reset by peer",
+            "broken pipe",
+            "unexpected EOF while reading frame",
+        ] {
+            assert!(
+                should_auto_reconnect_on_close(true, false, Some(transient)),
+                "expected auto-reconnect for: {transient}"
+            );
+            assert!(
+                should_auto_reconnect_on_close(false, true, Some(transient)),
+                "expected continued reconnect for: {transient}"
+            );
+        }
+
+        // Exponential backoff schedule: 1s -> 2s -> 4s -> 8s (max 4 attempts).
+        assert_eq!(AUTO_RECONNECT_MAX_ATTEMPTS, 4);
+        assert_eq!(
+            auto_reconnect_delay_for_attempt(1),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            auto_reconnect_delay_for_attempt(2),
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            auto_reconnect_delay_for_attempt(3),
+            std::time::Duration::from_secs(4)
+        );
+        assert_eq!(
+            auto_reconnect_delay_for_attempt(4),
+            std::time::Duration::from_secs(8)
+        );
+    }
 
     #[test]
     fn reconnect_params_update_in_place_and_build_stream_preference() {
@@ -1300,6 +1773,7 @@ mod tests {
             resolution: ViewerResolution::MatchLocal,
             fps_cap: None,
             relay_fallback: None,
+            remote_control_device_id: None,
         };
 
         // No-op when setting identical values.
@@ -1676,6 +2150,7 @@ mod tests {
             sharing: sharing.clone(),
             approvals: approvals.clone(),
             approval_timeout: std::time::Duration::from_secs(5),
+            webrtc_offer_slot: crate::sharing::SharedWebRtcOfferSlot::new(),
         };
 
         let snap = handler.current_snapshot("dev-local");
@@ -1711,6 +2186,7 @@ mod tests {
             sharing,
             approvals: approvals.clone(),
             approval_timeout: std::time::Duration::from_millis(40),
+            webrtc_offer_slot: crate::sharing::SharedWebRtcOfferSlot::new(),
         };
         let timeout_outcome = rt.block_on(async {
             let rx = fast_handler
@@ -1830,5 +2306,49 @@ mod tests {
         ));
         assert!(stored.is_empty());
         assert_eq!(active, None);
+    }
+
+    #[test]
+    fn desktop_host_control_handler_routes_webrtc_offer_through_shared_slot() {
+        use crate::account::{HostCommandOutcome, HostControlHandler};
+
+        let slot = crate::sharing::SharedWebRtcOfferSlot::new();
+        let handler = super::DesktopHostControlHandler {
+            sharing: std::sync::Arc::new(std::sync::Mutex::new(
+                crate::account::LocalSharingSnapshot::default(),
+            )),
+            approvals: std::sync::Arc::new(crate::host_service::PendingApprovalRegistry::new(None)),
+            approval_timeout: std::time::Duration::from_secs(5),
+            webrtc_offer_slot: slot,
+        };
+        let outcome = handler.execute_command(
+            "dev-mac-gui",
+            "req-1",
+            remoters_core::account::ServerToHostCommand::WebRtcOffer {
+                offer_sdp: "v=0\r\n".to_owned(),
+                pairing_code: "TEST-CODE".to_owned(),
+                width: Some(1920),
+                height: Some(1080),
+                max_fps: Some(60),
+                codec: None,
+                bitrate_mbps: None,
+                view_only: false,
+                ice_servers: Vec::new(),
+            },
+        );
+        match outcome {
+            HostCommandOutcome::WebRtcAnswer(ans) => {
+                assert!(!ans.ok);
+                assert_eq!(ans.status_code, Some(503));
+                assert!(
+                    ans.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("not currently sharing")),
+                    "unexpected error: {:?}",
+                    ans.error
+                );
+            }
+            other => panic!("expected WebRtcAnswer, got {other:?}"),
+        }
     }
 }

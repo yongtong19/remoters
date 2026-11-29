@@ -375,6 +375,36 @@ pub struct Strings {
     pub show_password: &'static str,
     pub hide_password: &'static str,
     pub session_controls: &'static str,
+
+    // v0.3.0: File transfer progress, large clipboard prompt, auto-reconnect, WoL, Privacy Screen & auto-updater
+    pub transfer_cancelled: &'static str,
+    pub cancel_transfer: &'static str,
+    pub send_anyway: &'static str,
+    pub retry_now: &'static str,
+    pub wake_on_lan: &'static str,
+    pub wake_device: &'static str,
+    pub waking_device: &'static str,
+    pub privacy_on: &'static str,
+    pub privacy_off: &'static str,
+    pub privacy_screen_enabled_notice: &'static str,
+    pub privacy_screen_disabled_notice: &'static str,
+    pub check_for_updates: &'static str,
+    pub update_checking: &'static str,
+    pub update_up_to_date: &'static str,
+    pub update_check_failed: &'static str,
+    pub update_download_install: &'static str,
+    pub update_downloading: &'static str,
+    pub update_verifying_short: &'static str,
+    pub update_verifying_sha256: &'static str,
+    pub update_sha256_verified: &'static str,
+    pub update_ready_short: &'static str,
+    pub update_open_installer: &'static str,
+    pub update_reveal_installer: &'static str,
+    pub update_open_releases: &'static str,
+    pub update_releases_link: &'static str,
+    pub update_opened_dmg: &'static str,
+    pub update_launched_installer: &'static str,
+    pub update_no_platform_asset: &'static str,
 }
 
 pub fn locale() -> Locale {
@@ -815,6 +845,91 @@ pub fn fmt_invalid_device_address(raw: &str) -> String {
     }
 }
 
+pub fn fmt_clipboard_files_exceed_limit(count: usize, size_text: &str) -> String {
+    match locale() {
+        Locale::En => {
+            if count == 1 {
+                format!("Copied file ({size_text}) exceeds 64 MB")
+            } else {
+                format!("Copied {count} files ({size_text}) exceed 64 MB")
+            }
+        }
+        Locale::ZhCn => format!("已复制 {count} 个文件（{size_text}），超过 64 MB 限制"),
+        Locale::Es => {
+            if count == 1 {
+                format!("El archivo copiado ({size_text}) supera los 64 MB")
+            } else {
+                format!("{count} archivos copiados ({size_text}) superan los 64 MB")
+            }
+        }
+        Locale::Fr => {
+            if count == 1 {
+                format!("Le fichier copié ({size_text}) dépasse 64 Mo")
+            } else {
+                format!("{count} fichiers copiés ({size_text}) dépassent 64 Mo")
+            }
+        }
+        Locale::Ja => format!("コピーした {count} 件（{size_text}）は 64 MB を超えています"),
+        Locale::Ko => format!("복사한 파일 {count}개({size_text})가 64 MB를 초과했습니다"),
+    }
+}
+
+pub fn fmt_reconnecting_attempt(attempt: u8, max_attempts: u8) -> String {
+    match locale() {
+        Locale::En => format!("Reconnecting ({attempt}/{max_attempts})…"),
+        Locale::ZhCn => format!("正在重新连接 ({attempt}/{max_attempts})…"),
+        Locale::Es => format!("Reconectando ({attempt}/{max_attempts})…"),
+        Locale::Fr => format!("Reconnexion ({attempt}/{max_attempts})…"),
+        Locale::Ja => format!("再接続中 ({attempt}/{max_attempts})…"),
+        Locale::Ko => format!("다시 연결 중 ({attempt}/{max_attempts})…"),
+    }
+}
+
+pub fn fmt_wol_sent(mac_address: &str) -> String {
+    match locale() {
+        Locale::En => format!("Wake-on-LAN packet sent to {mac_address}."),
+        Locale::ZhCn => format!("已向 {mac_address} 发送网络唤醒包。"),
+        Locale::Es => format!("Paquete Wake-on-LAN enviado a {mac_address}."),
+        Locale::Fr => format!("Paquet Wake-on-LAN envoyé à {mac_address}."),
+        Locale::Ja => format!("{mac_address} に Wake-on-LAN パケットを送信しました。"),
+        Locale::Ko => format!("{mac_address}에 Wake-on-LAN 패킷을 보냈습니다."),
+    }
+}
+
+pub fn fmt_wol_failed(err: &str) -> String {
+    match locale() {
+        Locale::En => format!("Wake failed: {err}"),
+        Locale::ZhCn => format!("唤醒失败：{err}"),
+        Locale::Es => format!("Error al despertar: {err}"),
+        Locale::Fr => format!("Échec du réveil : {err}"),
+        Locale::Ja => format!("ウェイクに失敗しました: {err}"),
+        Locale::Ko => format!("깨우기 실패: {err}"),
+    }
+}
+
+pub fn fmt_update_available(version: &str) -> String {
+    let ver = version.trim_start_matches('v');
+    match locale() {
+        Locale::En => format!("v{ver} available"),
+        Locale::ZhCn => format!("有新版本 v{ver}"),
+        Locale::Es => format!("v{ver} disponible"),
+        Locale::Fr => format!("v{ver} disponible"),
+        Locale::Ja => format!("v{ver} が利用可能"),
+        Locale::Ko => format!("v{ver} 업데이트 가능"),
+    }
+}
+
+pub fn fmt_update_downloading_pct(pct: u64) -> String {
+    match locale() {
+        Locale::En => format!("Downloading {pct}%…"),
+        Locale::ZhCn => format!("正在下载 {pct}%…"),
+        Locale::Es => format!("Descargando {pct}%…"),
+        Locale::Fr => format!("Téléchargement {pct} %…"),
+        Locale::Ja => format!("ダウンロード中 {pct}%…"),
+        Locale::Ko => format!("다운로드 중 {pct}%…"),
+    }
+}
+
 #[allow(dead_code)]
 pub fn fmt_main_display_size(width: u32, height: u32) -> String {
     format!("{} · {width} × {height}", tr().main_display)
@@ -1228,6 +1343,34 @@ mod tests {
             show_password,
             hide_password,
             session_controls,
+            transfer_cancelled,
+            cancel_transfer,
+            send_anyway,
+            retry_now,
+            wake_on_lan,
+            wake_device,
+            waking_device,
+            privacy_on,
+            privacy_off,
+            privacy_screen_enabled_notice,
+            privacy_screen_disabled_notice,
+            check_for_updates,
+            update_checking,
+            update_up_to_date,
+            update_check_failed,
+            update_download_install,
+            update_downloading,
+            update_verifying_short,
+            update_verifying_sha256,
+            update_sha256_verified,
+            update_ready_short,
+            update_open_installer,
+            update_reveal_installer,
+            update_open_releases,
+            update_releases_link,
+            update_opened_dmg,
+            update_launched_installer,
+            update_no_platform_asset,
         } = *s;
 
         vec![
@@ -1475,6 +1618,34 @@ mod tests {
             show_password,
             hide_password,
             session_controls,
+            transfer_cancelled,
+            cancel_transfer,
+            send_anyway,
+            retry_now,
+            wake_on_lan,
+            wake_device,
+            waking_device,
+            privacy_on,
+            privacy_off,
+            privacy_screen_enabled_notice,
+            privacy_screen_disabled_notice,
+            check_for_updates,
+            update_checking,
+            update_up_to_date,
+            update_check_failed,
+            update_download_install,
+            update_downloading,
+            update_verifying_short,
+            update_verifying_sha256,
+            update_sha256_verified,
+            update_ready_short,
+            update_open_installer,
+            update_reveal_installer,
+            update_open_releases,
+            update_releases_link,
+            update_opened_dmg,
+            update_launched_installer,
+            update_no_platform_asset,
         ]
     }
 
@@ -1770,6 +1941,19 @@ mod tests {
                 assert!(!super::fmt_transfer_failed("io").is_empty());
                 assert!(!super::fmt_synced_clipboard_files(1).is_empty());
                 assert!(!super::fmt_synced_clipboard_files(2).is_empty());
+                assert!(!super::fmt_clipboard_files_exceed_limit(1, "72.0 MB").is_empty());
+                assert!(!super::fmt_clipboard_files_exceed_limit(3, "110.5 MB").is_empty());
+                assert!(super::fmt_reconnecting_attempt(1, 4).contains("1/4"));
+                assert!(super::fmt_wol_sent("AA:BB:CC:DD:EE:FF").contains("AA:BB:CC:DD:EE:FF"));
+                assert!(!super::fmt_wol_failed("offline").is_empty());
+                assert!(super::fmt_update_available("0.3.0").contains("0.3.0"));
+                assert!(super::fmt_update_downloading_pct(42).contains("42"));
+                assert!(!tr().transfer_cancelled.is_empty());
+                assert!(!tr().send_anyway.is_empty());
+                assert!(!tr().retry_now.is_empty());
+                assert!(!tr().wake_device.is_empty());
+                assert!(!tr().update_download_install.is_empty());
+                assert!(!tr().update_sha256_verified.is_empty());
             });
         }
     }

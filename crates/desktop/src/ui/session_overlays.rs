@@ -1,13 +1,21 @@
-use gpui::{Context, CursorStyle, Div, FontWeight, div, prelude::*, px, rgb, rgba};
+use gpui::{
+    Context, CursorStyle, Div, FontWeight, MouseButton, div, prelude::*, px, relative, rgb, rgba,
+};
+use gpui_component::{Icon, IconName, tooltip::Tooltip};
 
 use crate::{
-    Desktop, Viewer, i18n,
+    Desktop, Viewer,
+    app::LargeClipboardPrompt,
+    i18n,
     metrics::{SessionTelemetry, format_bitrate, format_byte_rate, format_latency},
     platform::display::{ViewerResolution, VirtualSpec},
+    viewer::TransferProgress,
 };
 
 use super::{
-    theme::{SessionHudPalette, bitrate_options, fps_options, frame_pacing_options},
+    theme::{
+        SESSION_ACCENT, SessionHudPalette, bitrate_options, fps_options, frame_pacing_options,
+    },
     widgets::{format_bitrate_choice, quality_mode_label, segmented_control_themed},
 };
 
@@ -609,11 +617,286 @@ fn stats_row(label: &str, value: String, hud: SessionHudPalette) -> Div {
         )
 }
 
+pub(super) fn transfer_progress_pill(
+    progress: &TransferProgress,
+    hud: SessionHudPalette,
+    cx: &mut Context<Desktop>,
+) -> gpui::Stateful<Div> {
+    let s = i18n::tr();
+    let pct = progress.percent();
+    let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
+    let count_badge = (progress.total_files > 1)
+        .then(|| format!("{}/{}", progress.file_index, progress.total_files));
+    let bytes_text = if progress.total_bytes > 0 {
+        format!(
+            "{pct}% · {} / {}",
+            format_transfer_bytes(progress.bytes_sent),
+            format_transfer_bytes(progress.total_bytes)
+        )
+    } else {
+        format!("{pct}%")
+    };
+    let speed_text = format_transfer_speed(progress.speed_bytes_per_sec);
+    let cancel_tip = s.cancel_transfer;
+
+    div()
+        .id("session-transfer-progress-pill")
+        .occlude()
+        .cursor(CursorStyle::Arrow)
+        .w(px(336.))
+        .rounded(px(12.))
+        .px(px(12.))
+        .py(px(9.))
+        .shadow_lg()
+        .border_1()
+        .border_color(rgba(hud.border))
+        .bg(rgba(hud.menu_bg))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .min_w_0()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(
+                            Icon::new(IconName::File)
+                                .size(px(13.))
+                                .flex_none()
+                                .text_color(rgba(hud.muted)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(hud.ink))
+                                .truncate()
+                                .child(progress.file_name.clone()),
+                        )
+                        .when_some(count_badge, |row, badge| {
+                            row.child(
+                                div()
+                                    .flex_none()
+                                    .px(px(5.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(rgba(hud.badge_bg))
+                                    .text_size(px(10.5))
+                                    .font_family("monospace")
+                                    .text_color(rgba(hud.muted))
+                                    .child(badge),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .id("session-transfer-cancel")
+                        .flex_none()
+                        .size(px(20.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(rgba(hud.muted))
+                        .hover(move |style| style.bg(rgba(hud.row_hover)).text_color(rgb(hud.ink)))
+                        .tooltip(move |window, cx| Tooltip::new(cancel_tip).build(window, cx))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_click(cx.listener(|desktop, _, _, cx| {
+                            cx.stop_propagation();
+                            desktop.cancel_active_transfer(cx);
+                        }))
+                        .child(Icon::new(IconName::Close).size(px(11.))),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .h(px(4.))
+                .rounded_full()
+                .overflow_hidden()
+                .bg(rgba(hud.track_bg))
+                .child(
+                    div()
+                        .h_full()
+                        .w(relative(frac))
+                        .rounded_full()
+                        .bg(rgb(SESSION_ACCENT)),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .text_size(px(11.))
+                .font_family("monospace")
+                .child(div().text_color(rgba(hud.muted)).child(bytes_text))
+                .when_some(speed_text, |row, speed| {
+                    row.child(div().text_color(rgba(hud.subtle)).child(speed))
+                }),
+        )
+}
+
+pub(super) fn large_clipboard_prompt_pill(
+    prompt: &LargeClipboardPrompt,
+    hud: SessionHudPalette,
+    cx: &mut Context<Desktop>,
+) -> gpui::Stateful<Div> {
+    let s = i18n::tr();
+    let label = i18n::fmt_clipboard_files_exceed_limit(
+        prompt.file_count,
+        &format_transfer_bytes(prompt.total_bytes),
+    );
+    div()
+        .id("session-large-clipboard-prompt")
+        .occlude()
+        .cursor(CursorStyle::Arrow)
+        .rounded_full()
+        .pl(px(14.))
+        .pr(px(8.))
+        .py(px(6.))
+        .shadow_lg()
+        .border_1()
+        .border_color(rgba(hud.border))
+        .bg(rgba(hud.menu_bg))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .child(
+            div()
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(rgb(hud.ink))
+                .child(label),
+        )
+        .child(
+            div()
+                .id("session-large-clipboard-send-anyway")
+                .h(px(24.))
+                .px(px(10.))
+                .rounded_full()
+                .cursor_pointer()
+                .bg(rgb(hud.base.cta_bg))
+                .hover(move |style| style.bg(rgb(hud.base.cta_hover)))
+                .active(move |style| style.bg(rgb(hud.base.cta_active)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(hud.base.cta_text))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|desktop, _, _, cx| {
+                    cx.stop_propagation();
+                    desktop.send_large_clipboard_anyway(cx);
+                }))
+                .child(s.send_anyway),
+        )
+        .child(
+            div()
+                .id("session-large-clipboard-dismiss")
+                .size(px(20.))
+                .rounded_full()
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(rgba(hud.muted))
+                .hover(move |style| style.bg(rgba(hud.row_hover)).text_color(rgb(hud.ink)))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(cx.listener(|desktop, _, _, cx| {
+                    cx.stop_propagation();
+                    desktop.dismiss_large_clipboard_prompt(cx);
+                }))
+                .child(Icon::new(IconName::Close).size(px(11.))),
+        )
+}
+
+pub(crate) fn format_transfer_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let value = bytes as f64;
+    if value >= GB {
+        format!("{:.2} GB", value / GB)
+    } else if value >= MB {
+        format!("{:.1} MB", value / MB)
+    } else if value >= KB {
+        format!("{:.0} KB", value / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+pub(crate) fn format_transfer_speed(bytes_per_sec: f64) -> Option<String> {
+    if !bytes_per_sec.is_finite() || bytes_per_sec <= 0.0 {
+        return None;
+    }
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes_per_sec >= MB {
+        Some(format!("{:.1} MB/s", bytes_per_sec / MB))
+    } else if bytes_per_sec >= KB {
+        Some(format!("{:.0} KB/s", bytes_per_sec / KB))
+    } else {
+        Some(format!("{:.0} B/s", bytes_per_sec))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::metrics::SessionTelemetry;
 
-    use super::{format_frame_drops, format_latency_with_p95, format_queue_jitter};
+    use super::{
+        format_frame_drops, format_latency_with_p95, format_queue_jitter, format_transfer_bytes,
+        format_transfer_speed,
+    };
+
+    #[test]
+    fn transfer_formatters_render_sizes_and_speeds_cleanly() {
+        assert_eq!(format_transfer_bytes(512), "512 B");
+        assert_eq!(format_transfer_bytes(256 * 1024), "256 KB");
+        assert_eq!(format_transfer_bytes(18_400_000), "17.5 MB");
+        assert_eq!(format_transfer_bytes(2 * 1024 * 1024 * 1024), "2.00 GB");
+
+        assert_eq!(format_transfer_speed(0.0), None);
+        assert_eq!(format_transfer_speed(f64::NAN), None);
+        assert_eq!(
+            format_transfer_speed(14.2 * 1024.0 * 1024.0),
+            Some("14.2 MB/s".into())
+        );
+        assert_eq!(
+            format_transfer_speed(420.0 * 1024.0),
+            Some("420 KB/s".into())
+        );
+    }
 
     #[test]
     fn stats_hud_formatters_render_p95_jitter_and_drops_compactly() {

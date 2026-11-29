@@ -22,6 +22,7 @@ impl Desktop {
     pub(super) fn session_menu(
         &self,
         viewer: &Viewer,
+        can_toggle_privacy: bool,
         fullscreen: bool,
         layout: ControlLayout,
         panel_h: f32,
@@ -29,7 +30,7 @@ impl Desktop {
         cx: &mut Context<Self>,
     ) -> Div {
         let t = i18n::tr();
-        let ready = viewer.frame.is_some();
+        let ready = viewer.frame.is_some() || viewer.synthetic_backdrop;
 
         if viewer.control_bar_hidden {
             let hovered = viewer.pill_hovered;
@@ -501,7 +502,9 @@ impl Desktop {
                     let tab_id = tab.id;
                     let is_current = self.active_tab == crate::ActiveTab::Session(tab_id);
                     let status_color = match tab.status() {
-                        SessionTabStatus::Connecting => CONNECTING_AMBER,
+                        SessionTabStatus::Connecting | SessionTabStatus::Reconnecting => {
+                            CONNECTING_AMBER
+                        }
                         SessionTabStatus::Live => hud.online,
                         SessionTabStatus::Closed => hud.danger,
                     };
@@ -971,6 +974,57 @@ impl Desktop {
                         desktop.toggle_active_mic(window, cx);
                     }))
                 })
+            })
+            .when(ready && viewer.can_control && can_toggle_privacy, |menu| {
+                let privacy_on = viewer.remote_privacy_screen;
+                let privacy_busy = viewer.remote_privacy_busy;
+                let badge = if privacy_busy {
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(hud.subtle))
+                        .child("…")
+                } else if privacy_on {
+                    div()
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(rgba(hud.badge_active_bg))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(div().size(px(6.)).rounded_full().bg(rgb(hud.online)))
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(rgb(hud.online))
+                                .child(t.privacy_on),
+                        )
+                } else {
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgba(hud.subtle))
+                        .child(t.privacy_off)
+                };
+                menu.child(
+                    menu_row_with_icon(
+                        "session-remote-privacy-screen",
+                        Icon::new(if privacy_on {
+                            IconName::EyeOff
+                        } else {
+                            IconName::Eye
+                        }),
+                        t.privacy_screen,
+                        if privacy_on { hud.online } else { hud.ink },
+                        false,
+                        privacy_busy,
+                        badge,
+                        hud,
+                    )
+                    .on_click(cx.listener(|desktop, _, window, cx| {
+                        desktop.toggle_remote_privacy_screen(window, cx);
+                    })),
+                )
             })
             .when(ready, |menu| {
                 menu.child(menu_divider(hud)).child(

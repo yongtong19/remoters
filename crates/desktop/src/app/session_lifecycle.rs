@@ -43,12 +43,13 @@ use crate::{
 use super::{
     discovery::{host_platform, local_addresses, local_interface_addresses},
     state::{
-        ActiveTab, CustomCursorRender, Desktop, Role, ServiceCommandOutcome, ServiceIpcState,
-        ServicePollUpdate, SessionReconnectParams, SessionTab, Sharing, Viewer,
+        AUTO_RECONNECT_MAX_ATTEMPTS, ActiveTab, CustomCursorRender, Desktop, Role,
+        ServiceCommandOutcome, ServiceIpcState, ServicePollUpdate, SessionReconnectParams,
+        SessionReconnectState, SessionTab, Sharing, Viewer, auto_reconnect_delay_for_attempt,
         build_reconnect_stream_preference, effective_audio_muted, find_live_session_by_target,
         next_active_tab_after_close, resolve_service_display_endpoint,
         resolve_suppress_idle_heartbeat, resolve_tray_sharing_state, session_target_key,
-        update_reconnect_params,
+        should_auto_reconnect_on_close, update_reconnect_params,
     },
 };
 
@@ -142,11 +143,13 @@ impl Desktop {
         connection.set_audio_muted(audio_muted);
         Ok(Viewer {
             connection,
+            was_established: false,
             can_control: false,
             auto_control_armed: true,
             paused_by_user: false,
             blur_suspended: false,
             frame: None,
+            synthetic_backdrop: false,
             frame_seq: 0,
             remote_cursor: CursorShape::Arrow,
             remote_cursor_image: None,
@@ -154,6 +157,9 @@ impl Desktop {
             local_cursor_pos: None,
             audio_muted,
             mic_enabled: false,
+            remote_privacy_screen: false,
+            remote_privacy_busy: false,
+            remote_privacy_rx: None,
             quality_expanded: false,
             sessions_expanded: false,
             displays_expanded: true,
@@ -165,6 +171,8 @@ impl Desktop {
             frame_pacing,
             telemetry: metrics::SessionTelemetry::default(),
             transfer_notice: None,
+            transfer_progress: None,
+            large_clipboard_prompt: None,
             controlling: false,
             session_menu_open: false,
             stats_section_open: true,
@@ -196,6 +204,7 @@ impl Desktop {
             pairing_code,
             pairing,
             None,
+            None,
             window,
             cx,
         )
@@ -210,6 +219,7 @@ impl Desktop {
         pairing_code: String,
         pairing: Pairing,
         relay_fallback: Option<viewer::RelayFallbackContext>,
+        remote_control_device_id: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<u64> {
@@ -239,6 +249,7 @@ impl Desktop {
             resolution,
             fps_cap: self.fps_cap,
             relay_fallback,
+            remote_control_device_id,
         };
         let viewer = self.start_viewer_session(
             &reconnect,
@@ -257,6 +268,7 @@ impl Desktop {
             target_key,
             reconnect,
             viewer,
+            reconnecting: None,
             closed_notice: None,
         });
         self.active_tab = ActiveTab::Session(id);
@@ -356,6 +368,7 @@ impl Desktop {
         let host_cursor_mode = self.sessions[index].viewer.host_cursor_mode;
         let control_bar_hidden = self.sessions[index].viewer.control_bar_hidden;
         let pill_active_at = self.sessions[index].viewer.pill_active_at;
+        let remote_privacy_screen = self.sessions[index].viewer.remote_privacy_screen;
         let auto_control = !paused_by_user
             && (self.sessions[index].viewer.controlling
                 || self.sessions[index].viewer.auto_control_armed
@@ -391,6 +404,7 @@ impl Desktop {
                 viewer.auto_control_armed = auto_control;
                 viewer.paused_by_user = paused_by_user;
                 viewer.host_cursor_mode = host_cursor_mode;
+                viewer.remote_privacy_screen = remote_privacy_screen;
                 viewer.stats_section_open = stats_section_open;
                 viewer.stats_hud_open = stats_hud_open;
                 viewer.quality_expanded = quality_expanded;
@@ -406,6 +420,7 @@ impl Desktop {
                         target_key,
                         reconnect: next_reconnect,
                         viewer,
+                        reconnecting: None,
                         closed_notice: None,
                     },
                 );
@@ -482,6 +497,10 @@ impl Desktop {
                         iroh_relay_url: device.iroh_relay_url.clone(),
                         iroh_direct_addrs: device.iroh_direct_addrs.clone(),
                     });
+            let is_owned = !device.access_role.eq_ignore_ascii_case("shared")
+                && device.owner_username.is_none();
+            let remote_control_device_id =
+                (is_owned && relay_fallback.is_some()).then(|| device.device_id.clone());
             self.open_or_focus_session_with_relay(
                 title,
                 target_key,
@@ -489,6 +508,7 @@ impl Desktop {
                 raw_code.to_string(),
                 target.pairing,
                 relay_fallback,
+                remote_control_device_id,
                 window,
                 cx,
             )
@@ -534,11 +554,270 @@ impl Desktop {
             let muted = effective_audio_muted(
                 tab.id,
                 tab.viewer.audio_muted,
-                tab.closed_notice.is_some(),
+                tab.closed_notice.is_some() || tab.reconnecting.is_some(),
                 self.active_tab,
             );
             tab.viewer.connection.set_audio_muted(muted);
         }
+    }
+
+    pub(crate) fn toggle_remote_privacy_screen(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((server_url, token)) = self.account.runtime.auth_credentials() else {
+            return;
+        };
+        let mut refocus = false;
+        let wake = self.wake.clone();
+        if let Some(tab) = self.active_session_mut()
+            && tab.closed_notice.is_none()
+            && tab.reconnecting.is_none()
+            && tab.viewer.can_control
+            && !tab.viewer.remote_privacy_busy
+            && let Some(device_id) = tab.reconnect.remote_control_device_id.clone()
+        {
+            let next = !tab.viewer.remote_privacy_screen;
+            tab.viewer.remote_privacy_busy = true;
+            tab.viewer.pill_active_at = Instant::now();
+            tab.viewer.pill_dimmed = false;
+            refocus = tab.viewer.controlling;
+            let (tx, rx) = channel();
+            tab.viewer.remote_privacy_rx = Some(rx);
+            let _ = thread::Builder::new()
+                .name("remote-privacy-cmd".into())
+                .spawn(move || {
+                    let result = (|| -> Result<bool> {
+                        let rt = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()?;
+                        rt.block_on(async move {
+                            let client = remoters_core::account::AccountClient::new(&server_url)?;
+                            let resp = client
+                                .send_device_command(
+                                    &token,
+                                    &device_id,
+                                    &remoters_core::account::ServerToHostCommand::SetPrivacyScreen {
+                                        enabled: next,
+                                    },
+                                )
+                                .await?;
+                            if !resp.ok {
+                                anyhow::bail!(
+                                    "{}",
+                                    resp.message.unwrap_or_else(|| {
+                                        "Remote host rejected privacy screen toggle.".to_owned()
+                                    })
+                                );
+                            }
+                            Ok(resp.snapshot.map(|s| s.privacy_screen).unwrap_or(next))
+                        })
+                    })()
+                    .map_err(|err| format!("{err:#}"));
+                    let _ = tx.send(result);
+                    wake.notify_one();
+                });
+        }
+        if refocus {
+            window.focus(&self.remote_focus);
+        }
+        cx.notify();
+    }
+
+    fn fetch_remote_privacy_screen(
+        &self,
+        device_id: String,
+    ) -> Option<std::sync::mpsc::Receiver<Result<bool, String>>> {
+        let (server_url, token) = self.account.runtime.auth_credentials()?;
+        let wake = self.wake.clone();
+        let (tx, rx) = channel();
+        let _ = thread::Builder::new()
+            .name("remote-privacy-sync".into())
+            .spawn(move || {
+                let result = (|| -> Result<bool> {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(async move {
+                        let client = remoters_core::account::AccountClient::new(&server_url)?;
+                        let resp = client
+                            .send_device_command(
+                                &token,
+                                &device_id,
+                                &remoters_core::account::ServerToHostCommand::GetSnapshot,
+                            )
+                            .await?;
+                        if let Some(snapshot) = resp.snapshot {
+                            Ok(snapshot.privacy_screen)
+                        } else {
+                            anyhow::bail!("No snapshot returned");
+                        }
+                    })
+                })()
+                .map_err(|err| format!("{err:#}"));
+                let _ = tx.send(result);
+                wake.notify_one();
+            });
+        Some(rx)
+    }
+
+    pub(crate) fn process_due_reconnects(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let now = Instant::now();
+        let due_ids: Vec<u64> = self
+            .sessions
+            .iter()
+            .filter_map(|tab| {
+                let state = tab.reconnecting.as_ref()?;
+                if !state.dialing && state.next_retry_at.is_some_and(|at| now >= at) {
+                    Some(tab.id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut changed = false;
+        for tab_id in due_ids {
+            if self.dial_reconnect_attempt(tab_id, window, cx) {
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub(crate) fn retry_reconnect_now(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.dial_reconnect_attempt(tab_id, window, cx) {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn cancel_session_reconnect(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id) {
+            tab.reconnecting = None;
+        }
+        self.close_session_tab(tab_id, window, cx);
+    }
+
+    fn dial_reconnect_attempt(
+        &mut self,
+        tab_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(index) = self.sessions.iter().position(|tab| tab.id == tab_id) else {
+            return false;
+        };
+        let Some(mut state) = self.sessions[index].reconnecting.clone() else {
+            return false;
+        };
+        let reconnect = self.sessions[index].reconnect.clone();
+        let pairing = match Pairing::parse(&reconnect.pairing_code) {
+            Ok(pairing) => pairing,
+            Err(err) => {
+                self.sessions[index].reconnecting = None;
+                self.sessions[index].closed_notice = Some((format!("{err:#}"), true));
+                self.sync_session_audio_mute();
+                self.sync_native_video_layer(window, cx);
+                return true;
+            }
+        };
+
+        let audio_muted = self.sessions[index].viewer.audio_muted;
+        let active_bitrate_mbps = self.sessions[index].viewer.active_bitrate_mbps;
+        let frame_pacing = self.sessions[index].viewer.frame_pacing;
+        let stats_section_open = self.sessions[index].viewer.stats_section_open;
+        let stats_hud_open = self.sessions[index].viewer.stats_hud_open;
+        let quality_expanded = self.sessions[index].viewer.quality_expanded;
+        let sessions_expanded = self.sessions[index].viewer.sessions_expanded;
+        let displays_expanded = self.sessions[index].viewer.displays_expanded;
+        let menu_dock = self.sessions[index].viewer.menu_dock;
+        let paused_by_user = self.sessions[index].viewer.paused_by_user;
+        let host_cursor_mode = self.sessions[index].viewer.host_cursor_mode;
+        let remote_privacy_screen = self.sessions[index].viewer.remote_privacy_screen;
+        let control_bar_hidden = self.sessions[index].viewer.control_bar_hidden;
+        let pill_active_at = self.sessions[index].viewer.pill_active_at;
+        let auto_control = !paused_by_user;
+
+        match self.start_viewer_session(
+            &reconnect,
+            pairing,
+            active_bitrate_mbps,
+            frame_pacing,
+            audio_muted,
+            window,
+        ) {
+            Ok(mut viewer) => {
+                viewer.was_established = true;
+                viewer.auto_control_armed = auto_control;
+                viewer.paused_by_user = paused_by_user;
+                viewer.host_cursor_mode = host_cursor_mode;
+                viewer.remote_privacy_screen = remote_privacy_screen;
+                viewer.stats_section_open = stats_section_open;
+                viewer.stats_hud_open = stats_hud_open;
+                viewer.quality_expanded = quality_expanded;
+                viewer.sessions_expanded = sessions_expanded;
+                viewer.displays_expanded = displays_expanded;
+                viewer.menu_dock = menu_dock;
+                viewer.control_bar_hidden = control_bar_hidden;
+                viewer.pill_active_at = pill_active_at;
+                if let Some(old_cursor) = self.sessions[index].viewer.remote_cursor_image.take() {
+                    release_custom_cursor(old_cursor, window, cx);
+                }
+                self.sessions[index].viewer = viewer;
+                state.dialing = true;
+                state.next_retry_at = None;
+                self.sessions[index].reconnecting = Some(state);
+                self.sync_session_audio_mute();
+                self.sync_native_video_layer(window, cx);
+                true
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                if should_auto_reconnect_on_close(true, true, Some(&msg))
+                    && state.attempt < state.max_attempts
+                {
+                    let next_attempt = state.attempt + 1;
+                    let delay = auto_reconnect_delay_for_attempt(next_attempt);
+                    self.sessions[index].reconnecting = Some(SessionReconnectState {
+                        attempt: next_attempt,
+                        max_attempts: state.max_attempts,
+                        next_retry_at: Some(Instant::now() + delay),
+                        last_error: msg,
+                        dialing: false,
+                    });
+                    self.schedule_reconnect_wake(delay, cx);
+                } else {
+                    self.sessions[index].reconnecting = None;
+                    self.sessions[index].closed_notice = Some((msg, true));
+                    self.sync_session_audio_mute();
+                    self.sync_native_video_layer(window, cx);
+                }
+                true
+            }
+        }
+    }
+
+    fn schedule_reconnect_wake(&self, delay: Duration, cx: &mut Context<Self>) {
+        let wake = self.wake.clone();
+        cx.spawn(async move |_, cx| {
+            cx.background_executor().timer(delay).await;
+            wake.notify_one();
+        })
+        .detach();
     }
 
     pub(crate) fn toggle_active_mic(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -660,8 +939,11 @@ impl Desktop {
         if let ActiveTab::Session(id) = next {
             if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == id) {
                 tab.viewer.telemetry = tab.viewer.connection.telemetry();
-                should_sync_clipboard = tab.closed_notice.is_none() && tab.viewer.can_control;
+                should_sync_clipboard = tab.closed_notice.is_none()
+                    && tab.reconnecting.is_none()
+                    && tab.viewer.can_control;
                 if tab.closed_notice.is_none()
+                    && tab.reconnecting.is_none()
                     && tab.viewer.frame.is_some()
                     && tab.viewer.can_control
                     && !tab.viewer.paused_by_user
@@ -722,8 +1004,11 @@ impl Desktop {
             if let ActiveTab::Session(next_id) = next_tab {
                 if let Some(tab) = self.sessions.iter_mut().find(|t| t.id == next_id) {
                     tab.viewer.telemetry = tab.viewer.connection.telemetry();
-                    should_sync_clipboard = tab.closed_notice.is_none() && tab.viewer.can_control;
+                    should_sync_clipboard = tab.closed_notice.is_none()
+                        && tab.reconnecting.is_none()
+                        && tab.viewer.can_control;
                     if tab.closed_notice.is_none()
+                        && tab.reconnecting.is_none()
                         && tab.viewer.frame.is_some()
                         && tab.viewer.can_control
                         && !tab.viewer.paused_by_user
@@ -760,31 +1045,38 @@ impl Desktop {
     }
 
     pub(crate) fn sync_account_sharing(&self) {
-        let snapshot = match &self.sharing {
+        let (snapshot, webrtc_submitter) = match &self.sharing {
             Some(sharing) if !self.is_ipc_managed() => {
                 let iroh = sharing.host.iroh_info();
-                LocalSharingSnapshot {
-                    sharing: true,
-                    bind_address: Some(sharing.host.address),
-                    pairing_code: Some(sharing.host.code.clone()),
-                    view_only: self.view_only,
-                    display_label: sharing.display_summary.clone(),
-                    suppress_heartbeat: false,
-                    privacy_screen: self.privacy_screen,
-                    viewer_count: sharing.peers.len() as u32,
-                    service_mode: Some("desktop".to_owned()),
-                    encoder: None,
-                    iroh_endpoint_id: iroh.as_ref().map(|i| i.endpoint_id.clone()),
-                    iroh_relay_url: iroh.as_ref().and_then(|i| i.relay_url.clone()),
-                    iroh_direct_addrs: iroh.map(|i| i.direct_addrs).unwrap_or_default(),
-                }
+                (
+                    LocalSharingSnapshot {
+                        sharing: true,
+                        bind_address: Some(sharing.host.address),
+                        pairing_code: Some(sharing.host.code.clone()),
+                        view_only: self.view_only,
+                        display_label: sharing.display_summary.clone(),
+                        suppress_heartbeat: false,
+                        privacy_screen: self.privacy_screen,
+                        viewer_count: sharing.peers.len() as u32,
+                        service_mode: Some("desktop".to_owned()),
+                        encoder: None,
+                        iroh_endpoint_id: iroh.as_ref().map(|i| i.endpoint_id.clone()),
+                        iroh_relay_url: iroh.as_ref().and_then(|i| i.relay_url.clone()),
+                        iroh_direct_addrs: iroh.map(|i| i.direct_addrs).unwrap_or_default(),
+                    },
+                    Some(sharing.host.webrtc_offer_submitter()),
+                )
             }
-            _ => LocalSharingSnapshot {
-                suppress_heartbeat: self.should_suppress_idle_heartbeat(),
-                service_mode: Some("desktop".to_owned()),
-                ..Default::default()
-            },
+            _ => (
+                LocalSharingSnapshot {
+                    suppress_heartbeat: self.should_suppress_idle_heartbeat(),
+                    service_mode: Some("desktop".to_owned()),
+                    ..Default::default()
+                },
+                None,
+            ),
         };
+        self.local_webrtc_offer_slot.set(webrtc_submitter);
         *self
             .local_control_sharing
             .lock()
@@ -2018,6 +2310,7 @@ impl Desktop {
                     self.local_approvals
                         .clear_all("Host desktop app is shutting down.");
                     self.release_active_input();
+                    self.local_webrtc_offer_slot.set(None);
                     self.sharing = None;
                     self.sessions.clear();
                     self.tray = None;
@@ -2027,15 +2320,58 @@ impl Desktop {
             }
         }
 
+        let mut reconnect_wakes: Vec<Duration> = Vec::new();
+        let mut privacy_sync_targets: Vec<(u64, String)> = Vec::new();
         for tab in &mut self.sessions {
             let is_active = self.active_tab == ActiveTab::Session(tab.id);
+            if let Some(rx) = tab.viewer.remote_privacy_rx.as_ref()
+                && let Ok(res) = rx.try_recv()
+            {
+                let was_busy = tab.viewer.remote_privacy_busy;
+                tab.viewer.remote_privacy_busy = false;
+                tab.viewer.remote_privacy_rx = None;
+                match res {
+                    Ok(enabled) => {
+                        tab.viewer.remote_privacy_screen = enabled;
+                        if was_busy {
+                            tab.viewer.transfer_notice = Some((
+                                if enabled {
+                                    i18n::tr().privacy_screen_enabled_notice.into()
+                                } else {
+                                    i18n::tr().privacy_screen_disabled_notice.into()
+                                },
+                                false,
+                                false,
+                                Instant::now(),
+                            ));
+                        }
+                    }
+                    Err(err) => {
+                        if was_busy {
+                            tab.viewer.transfer_notice = Some((err, true, false, Instant::now()));
+                        }
+                    }
+                }
+                if is_active {
+                    changed = true;
+                }
+            }
             let mut closed = None;
             for event in tab.viewer.connection.events.try_iter() {
                 match event {
                     viewer::Event::Ready(can_control) => {
+                        tab.viewer.was_established = true;
                         tab.viewer.can_control = can_control;
+                        if tab.reconnecting.take().is_some() {
+                            mute_dirty = true;
+                        }
                         if tab.viewer.host_cursor_mode {
                             tab.viewer.connection.set_host_cursor_embedded(true);
+                        }
+                        if can_control
+                            && let Some(device_id) = tab.reconnect.remote_control_device_id.clone()
+                        {
+                            privacy_sync_targets.push((tab.id, device_id));
                         }
                         if is_active
                             && can_control
@@ -2140,6 +2476,35 @@ impl Desktop {
                             changed = true;
                         }
                     }
+                    viewer::Event::TransferProgress(progress) => {
+                        tab.viewer.transfer_progress = Some(progress);
+                        if is_active {
+                            changed = true;
+                        }
+                    }
+                    viewer::Event::TransferFinished {
+                        transfer_id,
+                        message,
+                        error,
+                        ..
+                    } => {
+                        tab.viewer.connection.clear_transfer_cancel(transfer_id);
+                        if tab
+                            .viewer
+                            .transfer_progress
+                            .as_ref()
+                            .is_some_and(|p| p.transfer_id == transfer_id)
+                        {
+                            tab.viewer.transfer_progress = None;
+                        }
+                        if let Some(message) = message {
+                            tab.viewer.transfer_notice =
+                                Some((message, error, false, Instant::now()));
+                        }
+                        if is_active {
+                            changed = true;
+                        }
+                    }
                     viewer::Event::Closed(result) => {
                         closed = Some(result);
                         changed = true;
@@ -2151,20 +2516,52 @@ impl Desktop {
                 tab.viewer.mic_enabled = false;
                 tab.viewer.session_menu_open = false;
                 tab.viewer.menu_drag = None;
-                tab.closed_notice = Some(match result {
-                    Ok(()) => (i18n::tr().session_disconnected.into(), false),
-                    Err(err) => (format!("{err:#}"), true),
-                });
+                tab.viewer.transfer_progress = None;
+                tab.viewer.large_clipboard_prompt = None;
+                let err_msg = match &result {
+                    Ok(()) => None,
+                    Err(err) => Some(format!("{err:#}")),
+                };
+                let already_reconnecting = tab.reconnecting.is_some();
+                let current_attempt = tab.reconnecting.as_ref().map_or(0, |r| r.attempt);
+                if should_auto_reconnect_on_close(
+                    tab.viewer.was_established,
+                    already_reconnecting,
+                    err_msg.as_deref(),
+                ) && current_attempt < AUTO_RECONNECT_MAX_ATTEMPTS
+                {
+                    let next_attempt = current_attempt + 1;
+                    let delay = auto_reconnect_delay_for_attempt(next_attempt);
+                    tab.viewer.frame = None;
+                    tab.reconnecting = Some(SessionReconnectState {
+                        attempt: next_attempt,
+                        max_attempts: AUTO_RECONNECT_MAX_ATTEMPTS,
+                        next_retry_at: Some(Instant::now() + delay),
+                        last_error: err_msg.unwrap_or_default(),
+                        dialing: false,
+                    });
+                    reconnect_wakes.push(delay);
+                } else {
+                    tab.reconnecting = None;
+                    tab.closed_notice = Some(match result {
+                        Ok(()) => (i18n::tr().session_disconnected.into(), false),
+                        Err(err) => (format!("{err:#}"), true),
+                    });
+                }
                 mute_dirty = true;
                 if is_active {
                     active_closed = true;
                 }
-            } else if tab.closed_notice.is_none() && tab.viewer.connection.has_pending_frames() {
+            } else if tab.closed_notice.is_none()
+                && tab.reconnecting.is_none()
+                && tab.viewer.connection.has_pending_frames()
+            {
                 schedule_vsync = true;
             }
 
             if is_active
                 && tab.closed_notice.is_none()
+                && tab.reconnecting.is_none()
                 && let Some(CustomCursorRender::Native {
                     id: _,
                     ref source,
@@ -2190,6 +2587,19 @@ impl Desktop {
                     }
                 }
             }
+        }
+        for delay in reconnect_wakes {
+            self.schedule_reconnect_wake(delay, cx);
+        }
+        for (tab_id, device_id) in privacy_sync_targets {
+            if let Some(rx) = self.fetch_remote_privacy_screen(device_id)
+                && let Some(tab) = self.sessions.iter_mut().find(|t| t.id == tab_id)
+            {
+                tab.viewer.remote_privacy_rx = Some(rx);
+            }
+        }
+        if self.process_due_reconnects(window, cx) {
+            changed = true;
         }
 
         if active_closed {
@@ -2336,17 +2746,22 @@ impl Desktop {
 
         // Decouple chrome/account/discovery/clipboard housekeeping from 60-120 fps video
         // frame wakeups while guaranteeing deferred events are drained within ~350 ms.
-        let has_live_session = self.sessions.iter().any(|tab| tab.closed_notice.is_none());
+        let has_live_session = self
+            .sessions
+            .iter()
+            .any(|tab| tab.closed_notice.is_none() && tab.reconnecting.is_none());
         let decision = HOUSEKEEPING_GATE
             .with(|gate| gate.borrow_mut().decide(Instant::now(), has_live_session));
         match decision {
             HousekeepingDecision::RunNow => {
-                if self
-                    .active_session()
-                    .is_some_and(|tab| tab.closed_notice.is_none() && tab.viewer.can_control)
-                    && self.last_clipboard_hash.is_none()
+                if self.active_session().is_some_and(|tab| {
+                    tab.closed_notice.is_none()
+                        && tab.reconnecting.is_none()
+                        && tab.viewer.can_control
+                }) && self.last_clipboard_hash.is_none()
+                    && self.sync_clipboard(cx)
                 {
-                    self.sync_clipboard(cx);
+                    changed = true;
                 }
                 if self.active_tab == ActiveTab::Home && self.sync_discovered() {
                     changed = true;
@@ -2386,6 +2801,9 @@ impl Desktop {
                 }
                 if let Some(notice) = account_notice {
                     self.status = Some(notice);
+                    changed = true;
+                }
+                if self.update.poll() {
                     changed = true;
                 }
             }

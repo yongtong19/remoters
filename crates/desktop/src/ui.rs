@@ -6,6 +6,7 @@ mod session_overlays;
 mod share;
 mod shell;
 mod theme;
+mod update;
 mod widgets;
 
 use gpui::{Context, Window, div, prelude::*, px, rgb};
@@ -22,8 +23,8 @@ pub(crate) const TITLEBAR_HEIGHT: f32 = theme::TITLEBAR_H;
 #[allow(unused_imports)]
 pub use theme::{
     APP_ICON_PNG_BYTES, APP_ICON_PNG_PATH, CUSTOM_ICONS, REFRESH_CW_SVG, REFRESH_ICON_PATH,
-    ThemePreference, brand_dual_screen_icon, configure_theme, os_icon, os_icon_path, refresh_icon,
-    set_theme_preference, sync_theme, theme_preference,
+    ThemePreference, brand_dual_screen_icon, configure_theme, download_icon, os_icon, os_icon_path,
+    power_icon, refresh_icon, set_theme_preference, sync_theme, theme_preference,
 };
 #[allow(unused_imports)]
 pub(crate) use widgets::{PreviewCardProps, field, muted, screen_preview_card};
