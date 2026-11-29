@@ -15,16 +15,15 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use remoters_core::{
     account::{
-        AccountClient, AccountError, AccountStorage, AccountUser, DEFAULT_SERVER_URL,
-        DeviceHeartbeat, DeviceMetrics, DeviceRecord, HostControlSnapshot, HostToServerEvent,
-        HostWebRtcAnswer, LoginRequest, RecordAuditEventRequest, RegisterRequest,
-        RelayInfoResponse, ServerControlEnvelope, ServerToHostCommand,
+        AccountClient, AccountError, AccountStorage, AccountStream, AccountUser,
+        DEFAULT_SERVER_URL, DeviceHeartbeat, DeviceMetrics, DeviceRecord, HostControlSnapshot,
+        HostToServerEvent, HostWebRtcAnswer, LoginRequest, RecordAuditEventRequest,
+        RegisterRequest, RelayInfoResponse, ServerControlEnvelope, ServerToHostCommand,
     },
     network::{self, discovery::local_hostname, nat_relay::IrohHostConfig},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
-    net::TcpStream,
     runtime::Builder,
     sync::{Notify, mpsc, oneshot, watch},
     time::{self, MissedTickBehavior, timeout},
@@ -1345,7 +1344,7 @@ async fn connect_control_ws(
     server_url: &str,
     token: &str,
     device_id: &str,
-) -> Result<PrefixedStream<TcpStream>> {
+) -> Result<PrefixedStream<AccountStream>> {
     let client = AccountClient::new(server_url)?;
     let ws_path = client.host_control_ws_path(device_id);
     let key_bytes = pseudo_random_bytes_16();
@@ -1365,10 +1364,10 @@ async fn connect_control_ws(
     );
 
     timeout(WS_CONNECT_TIMEOUT, async {
-        let mut stream = TcpStream::connect(client.connect_target())
+        let mut stream = client
+            .connect_stream()
             .await
             .with_context(|| format!("connect WS control channel at {}", client.base_url()))?;
-        let _ = stream.set_nodelay(true);
         stream.write_all(request.as_bytes()).await?;
         stream.flush().await?;
 
@@ -1459,7 +1458,7 @@ pub(crate) fn validate_ws_handshake_response(
 }
 
 async fn serve_control_ws_session(
-    stream: PrefixedStream<TcpStream>,
+    stream: PrefixedStream<AccountStream>,
     creds: &ControlCredentials,
     creds_rx: &mut watch::Receiver<Option<ControlCredentials>>,
     snapshot_notify: &Arc<Notify>,

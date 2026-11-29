@@ -33,7 +33,7 @@ Rust 编写的跨平台低延迟远程桌面系统（仓库与核心 crate 名�
 - **多会话与多主控**：主控端支持多标签页同时连接多台主机（1 对 N）；被控端支持多设备同时观看（N 对 1），可在 **同时操作** 与 **单主控** 模式间切换。
 - **硬件编解码与零拷贝渲染**：支持 H.264、HEVC 与 AV1（依据两端硬件能力自动协商，支持 10-bit HDR10），涵盖 macOS VideoToolbox、Windows Media Foundation / NVENC / **AMD AMF** 及 Linux NVENC / **NVDEC-CUVID 零拷贝直出 Blade Vulkan 渲染**；支持 30–120 FPS（最高 3840 × 2160），默认 60 FPS 档位对应 20 / 35 / 50 Mbps，也可手动指定 5–150 Mbps，并支持会话中实时切换分辨率、帧率与码率。
 - **跨平台无人值守后台服务**：支持安装为 macOS `LaunchAgent` / `LaunchDaemon`、Windows 系统服务与 Linux `systemd` 服务，统一宿主服务 IPC 协议，GPUI 桌面端作为轻量控制前端连接后台服务并配套系统托盘常驻。
-- **虚拟显示器与自适应分辨率**：可选 **匹配来宾（自适应）** 或固定预设分辨率，停止共享后自动清理或恢复。macOS 通过 CoreGraphics 非公开接口创建 HiDPI 虚拟屏；Windows 需安装协议兼容的 [SudoVDA](https://github.com/SudoMaker/SudoVDA) 驱动；Linux 支持动态切换主显示器模式。
+- **虚拟显示器与自适应分辨率**：可选 **匹配来宾（自适应）** 或固定预设分辨率，停止共享后自动清理或恢复。macOS 通过 CoreGraphics 非公开接口创建 HiDPI 虚拟屏；Windows 安装向导（`Remote.rs-Setup-<ver>-x64.exe`）默认一键内置安装 [SudoVDA](https://github.com/SudoMaker/SudoVDA) 驱动（便携 zip 也附带 `drivers\sudovda\Install-VirtualDisplay.cmd`）；Linux 支持动态切换主显示器模式。
 - **隐私屏保**：启用后在远程来宾连接期间自动黑屏保护本机物理显示器（支持 Windows、macOS、Linux），断开后恢复。
 - **外设与协同**：支持双向剪贴板同步（文本与图片）、文件拖拽发送至主机下载目录、系统音频转发、手柄转发，以及 **本地** / **远程原生**（同步主机自定义光标位图）两种光标模式。
 - **传输、安全与界面**：局域网直连 QUIC 集成 GF(2^8) 前向纠错（FEC）与拥塞控制，跨网支持 `iroh` NAT 打洞与自托管 `iroh-relay` 回退，提供 **低延迟** 与 **平滑** 两种帧同步策略；支持控制中心远程管理、多用户权限共享、主机审批与 TOTP 二维码 2FA；界面支持 6 种语言（EN / 中文 / ES / FR / JA / KO）及浅色 / 深色主题切换。
@@ -41,7 +41,7 @@ Rust 编写的跨平台低延迟远程桌面系统（仓库与核心 crate 名�
 ## 平台要求
 
 - **macOS 14+**：基于 ScreenCaptureKit 与 VideoToolbox，支持一键安装无人值守后台服务。作为被控端需在系统设置中授予「屏幕录制」和「辅助功能」权限。
-- **Windows 10 1903+**：基于 DXGI Desktop Duplication / Windows Graphics Capture 与 Media Foundation / NVENC / AMD AMF，支持 Windows 服务后台托管。创建虚拟显示器需安装 [SudoVDA](https://github.com/SudoMaker/SudoVDA) 驱动。
+- **Windows 10 1903+**：基于 DXGI Desktop Duplication / Windows Graphics Capture 与 Media Foundation / NVENC / AMD AMF，支持 Windows 服务后台托管。安装向导（`.exe`）已默认一键附带 [SudoVDA](https://github.com/SudoMaker/SudoVDA) 虚拟显示器驱动。
 - **Ubuntu 22.04 / 24.04**：支持 X11 与 Wayland（GPUI Vulkan 渲染、PipeWire / Portal / `xcap` 采集、`libei` / `enigo` 输入、NVENC 硬件编码、NVDEC/CUVID 零拷贝 Vulkan 解码、`ffmpeg` 编解码、PipeWire/PulseAudio 音频、`/dev/uinput` 手柄与 `systemd` 后台服务），依赖与权限配置见 [packaging/linux/README.md](packaging/linux/README.md)。
 - **Android 8.0+（API 26）**：主控端支持 `arm64-v8a` 与 `armeabi-v7a`，支持触摸/鼠标模式切换、PC 虚拟键盘浮层与账号设备目录。
 - **网络与防火墙**：桌面端直连配对、画面、键鼠、音频与辅助通道共用选定的 UDP 端口（默认 `47821`），本地 WebRTC 信令使用 `port + 1`。自托管服务端默认使用 `8787/TCP`（API / 控制中心）与可选 `47822/TCP`（内嵌 `iroh-relay`），详见 [docs/SERVER_DEPLOY.md](docs/SERVER_DEPLOY.md)。

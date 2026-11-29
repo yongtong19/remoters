@@ -37,6 +37,15 @@
 #endif
 
 #define HaveIcon FileExists(IconFile)
+#ifdef SudoVdaDir
+  #if FileExists(AddBackslash(SudoVdaDir) + "SudoVDA.dll") && FileExists(AddBackslash(SudoVdaDir) + "Install-SudoVDA.ps1")
+    #define HaveSudoVda 1
+  #else
+    #define HaveSudoVda 0
+  #endif
+#else
+  #define HaveSudoVda 0
+#endif
 
 [Setup]
 ; Keep AppId stable forever: upgrades and uninstall entries are keyed on it.
@@ -82,11 +91,17 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "firewall"; Description: "Allow Remote.rs through Windows Firewall on private networks (TCP/UDP {#DefaultPort}-{#SignalPort})"; GroupDescription: "Network:"; Check: IsAdminInstallMode
+#if HaveSudoVda
+Name: "sudovda"; Description: "Install SudoVDA virtual display driver (recommended for headless / adaptive viewer resolution)"; GroupDescription: "Drivers:"; Check: IsAdminInstallMode
+#endif
 
 [Files]
 Source: "{#SourceExe}"; DestDir: "{app}"; DestName: "{#AppExeName}"; Flags: ignoreversion
 #if HaveIcon
 Source: "{#IconFile}"; DestDir: "{app}"; DestName: "remoters.ico"; Flags: ignoreversion
+#endif
+#if HaveSudoVda
+Source: "{#SudoVdaDir}\*"; DestDir: "{app}\drivers\sudovda"; Flags: ignoreversion recursesubdirs createallsubdirs
 #endif
 
 [Icons]
@@ -104,6 +119,9 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""Remote.rs (TCP)"""; Flags: runhidden; Tasks: firewall
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Remote.rs (UDP)"" dir=in action=allow protocol=UDP localport={#DefaultPort}-{#SignalPort} program=""{app}\{#AppExeName}"" profile=private,domain enable=yes"; Flags: runhidden; StatusMsg: "Adding Windows Firewall rules..."; Tasks: firewall
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""Remote.rs (TCP)"" dir=in action=allow protocol=TCP localport={#DefaultPort}-{#SignalPort} program=""{app}\{#AppExeName}"" profile=private,domain enable=yes"; Flags: runhidden; Tasks: firewall
+#if HaveSudoVda
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -ExecutionPolicy Bypass -File ""{app}\drivers\sudovda\Install-SudoVDA.ps1"" -Quiet"; Flags: runhidden waituntilterminated; StatusMsg: "Installing SudoVDA virtual display driver..."; Tasks: sudovda
+#endif
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallRun]
@@ -113,3 +131,23 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"
+
+#if HaveSudoVda
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResultCode: Integer;
+  ScriptPath: string;
+begin
+  if CurUninstallStep = usUninstall then begin
+    ScriptPath := ExpandConstant('{app}\drivers\sudovda\Install-SudoVDA.ps1');
+    if IsAdminInstallMode and (not UninstallSilent) and FileExists(ScriptPath) then begin
+      if MsgBox('Do you also want to remove the SudoVDA virtual display driver?' #13#10 '(Choose No if another app such as Apollo uses it.)', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then begin
+        Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+          '-NoProfile -ExecutionPolicy Bypass -File "' + ScriptPath + '" -Uninstall -Quiet',
+          '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+      end;
+    end;
+  end;
+end;
+#endif

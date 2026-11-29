@@ -2,7 +2,7 @@
 #[path = "quic_windows.rs"]
 mod windows_runtime;
 
-mod aux;
+mod aux_stream;
 mod aux_types;
 mod conn;
 mod host;
@@ -13,7 +13,7 @@ mod viewer;
 #[cfg(test)]
 mod tests;
 
-pub use aux::AuxSender;
+pub use aux_stream::AuxSender;
 pub use aux_types::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioFrame, ClipboardData, ClipboardImageFormat,
     CursorImage, CursorShape, CursorUpdate, MAX_AUDIO_SAMPLES, MAX_CLIPBOARD_IMAGE_BYTES,

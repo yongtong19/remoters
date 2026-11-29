@@ -8,7 +8,7 @@ use socket2::Socket;
 use tokio::time::timeout;
 
 use super::{
-    aux::{AUX_AUDIO, AUX_MIC_AUDIO, AUX_MIC_STATE},
+    aux_stream::{AUX_AUDIO, AUX_MIC_AUDIO, AUX_MIC_STATE},
     aux_types::{AudioSendQueue, MicFrameQueue},
     protocol::{
         BITRATE_REQUEST, FecFeedbackReport, decode_bitrate_mbps, decode_fec_feedback,

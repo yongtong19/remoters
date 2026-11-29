@@ -1,8 +1,13 @@
 use std::{
     fmt, fs,
-    io::Write,
+    io::{self, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
+    pin::Pin,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context as TaskContext, Poll},
     time::Duration,
 };
 
@@ -15,8 +20,14 @@ use hyper::{
     header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, HOST},
 };
 use hyper_util::rt::TokioIo;
+use rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
 use serde::{Deserialize, Serialize};
-use tokio::{net::TcpStream, time::timeout};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    net::TcpStream,
+    time::timeout,
+};
+use tokio_rustls::{TlsConnector, client::TlsStream};
 
 pub const DEFAULT_SERVER_URL: &str = "http://127.0.0.1:8787";
 pub const ONLINE_WINDOW_MS: u64 = 45_000;
@@ -1003,6 +1014,73 @@ impl AccountStorage {
     }
 }
 
+/// Async byte stream used for HTTP and WebSocket connections to an account server.
+pub enum AccountStream {
+    Plain(TcpStream),
+    Tls(Box<TlsStream<TcpStream>>),
+}
+
+impl AsyncRead for AccountStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_read(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_read(cx, buf),
+        }
+    }
+}
+
+impl AsyncWrite for AccountStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_write(cx, buf),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_flush(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::Plain(stream) => Pin::new(stream).poll_shutdown(cx),
+            Self::Tls(stream) => Pin::new(stream.as_mut()).poll_shutdown(cx),
+        }
+    }
+}
+
+fn account_tls_client_config() -> Result<Arc<ClientConfig>> {
+    static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    if let Some(cached) = TLS_CONFIG.get() {
+        return Ok(Arc::clone(cached));
+    }
+
+    let mut roots = RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut config =
+        ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .context("Failed to configure TLS protocol versions for account client.")?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+    // Both REST JSON calls and RFC 6455 host-control WebSockets use HTTP/1.1.
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let arc = Arc::new(config);
+    let _ = TLS_CONFIG.set(Arc::clone(&arc));
+    Ok(TLS_CONFIG.get().map(Arc::clone).unwrap_or(arc))
+}
+
 /// Async HTTP/1.1 client for the remoters account & device directory server.
 #[derive(Clone, Debug)]
 pub struct AccountClient {
@@ -1010,10 +1088,13 @@ pub struct AccountClient {
     connect_target: String,
     host_header: String,
     base_path: String,
+    use_tls: bool,
+    server_name: String,
 }
 
 impl AccountClient {
-    /// Creates a new `AccountClient` targeting `base_url` (for example `http://127.0.0.1:8787`).
+    /// Creates a new `AccountClient` targeting `base_url` (for example `http://127.0.0.1:8787` or
+    /// `https://remoters.example.com`).
     pub fn new(base_url: impl AsRef<str>) -> Result<Self> {
         let trimmed = base_url.as_ref().trim().trim_end_matches('/');
         if trimmed.is_empty() {
@@ -1030,21 +1111,23 @@ impl AccountClient {
         let uri: Uri = with_scheme.parse().map_err(|error| {
             AccountError::InvalidUrl(format!("Invalid account server URL `{trimmed}`: {error}"))
         })?;
-        match uri.scheme_str() {
-            Some("http") => {}
+        let (scheme, default_port, use_tls) = match uri.scheme_str() {
+            Some("http") => ("http", 80, false),
+            Some("https") => ("https", 443, true),
             Some(scheme) => {
                 return Err(AccountError::InvalidUrl(format!(
-                    "Unsupported account server scheme `{scheme}://`; only `http://` URLs are supported."
+                    "Unsupported account server scheme `{scheme}://`; only `http://` and `https://` URLs are supported."
                 ))
                 .into());
             }
             None => {
                 return Err(AccountError::InvalidUrl(
-                    "Account server URL must include a scheme (`http://`).".to_owned(),
+                    "Account server URL must include a scheme (`http://` or `https://`)."
+                        .to_owned(),
                 )
                 .into());
             }
-        }
+        };
         if uri.query().is_some() {
             return Err(AccountError::InvalidUrl(
                 "Account server URL must not include a query string.".to_owned(),
@@ -1067,19 +1150,30 @@ impl AccountClient {
             )
             .into());
         }
-        let port = authority.port_u16().unwrap_or(80);
+        let port = authority.port_u16().unwrap_or(default_port);
         let formatted_host = if host.contains(':') && !host.starts_with('[') {
             format!("[{host}]")
         } else {
             host.to_owned()
         };
+        let server_name = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
+        if use_tls {
+            ServerName::try_from(server_name.clone()).map_err(|_| {
+                AccountError::InvalidUrl(format!(
+                    "Invalid TLS server name `{server_name}` in account server URL."
+                ))
+            })?;
+        }
         let connect_target = format!("{formatted_host}:{port}");
         let host_header = authority.as_str().to_owned();
         let base_path = uri.path().trim_end_matches('/').to_owned();
         let normalized_url = if base_path.is_empty() {
-            format!("http://{host_header}")
+            format!("{scheme}://{host_header}")
         } else {
-            format!("http://{host_header}{base_path}")
+            format!("{scheme}://{host_header}{base_path}")
         };
 
         Ok(Self {
@@ -1087,11 +1181,17 @@ impl AccountClient {
             connect_target,
             host_header,
             base_path,
+            use_tls,
+            server_name,
         })
     }
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.use_tls
     }
 
     pub fn connect_target(&self) -> &str {
@@ -1104,6 +1204,39 @@ impl AccountClient {
 
     pub fn base_path(&self) -> &str {
         &self.base_path
+    }
+
+    /// Opens a TCP (or TLS over TCP for `https://`) stream to this account server.
+    pub async fn connect_stream(&self) -> Result<AccountStream> {
+        let base_url = &self.base_url;
+        let tcp = TcpStream::connect(&self.connect_target)
+            .await
+            .map_err(|error| {
+                AccountError::Transport(format!(
+                    "Could not reach account server at {base_url}: {error}"
+                ))
+            })?;
+        let _ = tcp.set_nodelay(true);
+        if !self.use_tls {
+            return Ok(AccountStream::Plain(tcp));
+        }
+
+        let tls_config = account_tls_client_config()?;
+        let server_name = ServerName::try_from(self.server_name.clone()).map_err(|_| {
+            AccountError::InvalidUrl(format!(
+                "Invalid TLS server name `{}` in account server URL.",
+                self.server_name
+            ))
+        })?;
+        let tls = TlsConnector::from(tls_config)
+            .connect(server_name, tcp)
+            .await
+            .map_err(|error| {
+                AccountError::Transport(format!(
+                    "TLS handshake failed for account server at {base_url}: {error}"
+                ))
+            })?;
+        Ok(AccountStream::Tls(Box::new(tls)))
     }
 
     /// Returns the request path (including `base_path`) for the host WebSocket control channel.
@@ -1567,14 +1700,9 @@ impl AccountClient {
             .context("Could not build account HTTP request.")?;
 
         let base_url = &self.base_url;
-        let connect_target = &self.connect_target;
 
         timeout(REQUEST_TIMEOUT, async {
-            let stream = TcpStream::connect(connect_target).await.map_err(|error| {
-                AccountError::Transport(format!(
-                    "Could not reach account server at {base_url}: {error}"
-                ))
-            })?;
+            let stream = self.connect_stream().await?;
             let (mut sender, connection) =
                 http1::handshake(TokioIo::new(stream))
                     .await
@@ -1731,6 +1859,7 @@ mod tests {
     #[test]
     fn account_client_url_normalization_and_validation() {
         let client = AccountClient::new("http://127.0.0.1:8787/").unwrap();
+        assert!(!client.is_https());
         assert_eq!(client.base_url(), "http://127.0.0.1:8787");
         assert_eq!(
             client.host_control_ws_path("dev/1"),
@@ -1738,9 +1867,24 @@ mod tests {
         );
 
         let bare = AccountClient::new("127.0.0.1:8787").unwrap();
+        assert!(!bare.is_https());
         assert_eq!(bare.base_url(), "http://127.0.0.1:8787");
 
-        assert!(AccountClient::new("https://example.com").is_err());
+        let https = AccountClient::new("https://example.com").unwrap();
+        assert!(https.is_https());
+        assert_eq!(https.base_url(), "https://example.com");
+        assert_eq!(https.connect_target(), "example.com:443");
+
+        let https_custom = AccountClient::new("https://example.com:2083/remoters/").unwrap();
+        assert!(https_custom.is_https());
+        assert_eq!(https_custom.base_url(), "https://example.com:2083/remoters");
+        assert_eq!(https_custom.connect_target(), "example.com:2083");
+        assert_eq!(
+            https_custom.host_control_ws_path("dev/1"),
+            "/remoters/api/v1/host/control/ws?device_id=dev%2F1"
+        );
+
+        assert!(AccountClient::new("ftp://example.com").is_err());
         assert!(AccountClient::new("").is_err());
         assert!(AccountClient::new("http://127.0.0.1:8787?foo=1").is_err());
     }

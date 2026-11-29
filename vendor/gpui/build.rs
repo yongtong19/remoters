@@ -345,12 +345,26 @@ mod windows {
             return path.trim().to_string();
         }
 
-        // Check the default path
-        if Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe")
-            .exists()
-        {
-            return r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe"
-                .to_string();
+        // Check standard Windows Kits installation roots (both C: and D:) sorted newest SDK first.
+        for kits_bin in [
+            r"C:\Program Files (x86)\Windows Kits\10\bin",
+            r"D:\Windows Kits\10\bin",
+        ] {
+            if let Ok(entries) = std::fs::read_dir(kits_bin) {
+                let mut dirs: Vec<_> = entries
+                    .flatten()
+                    .filter(|entry| entry.file_type().is_ok_and(|ft| ft.is_dir()))
+                    .map(|entry| entry.path())
+                    .collect();
+                dirs.sort();
+                dirs.reverse();
+                for dir in dirs {
+                    let candidate = dir.join("x64").join("fxc.exe");
+                    if candidate.exists() {
+                        return candidate.to_string_lossy().into_owned();
+                    }
+                }
+            }
         }
 
         panic!("Failed to find fxc.exe");

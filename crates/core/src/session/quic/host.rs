@@ -23,7 +23,7 @@ use tokio::{
 };
 
 use super::{
-    aux::{AuxSender, accept_aux_loop, audio_send_loop, cursor_send_loop, recv_optional_aux},
+    aux_stream::{AuxSender, accept_aux_loop, audio_send_loop, cursor_send_loop, recv_optional_aux},
     aux_types::{
         AudioFrame, AudioSendQueue, ClipboardData, CursorUpdate, HOST_MIC_QUEUE_CAPACITY,
         MicFrameQueue, MicFrameReceiver, ReceivedFile, SessionAuxiliary,

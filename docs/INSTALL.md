@@ -43,6 +43,7 @@ bash scripts/package-macos-dmg.sh --skip-build --finder-layout  # reuse binary a
 Run `Remote.rs-Setup-<version>-x64.exe`.
 
 - Installs machine-wide to `%ProgramFiles%\Remote.rs` by default, or select **Install for me only** (`%LOCALAPPDATA%\Programs\Remote.rs`) without administrator privileges.
+- Bundles and installs the [SudoVDA](https://github.com/SudoMaker/SudoVDA) virtual display driver by default during machine-wide setup (skipped automatically if already installed and healthy; optional during uninstall) for headless hosting and adaptive viewer resolution.
 - Optionally creates a Desktop shortcut and (for machine-wide installs) adds Windows Firewall rules for TCP/UDP `47821–47822` on Private/Domain networks.
 - Uninstall cleanly from **Settings → Apps → Remote.rs**.
 
@@ -54,7 +55,7 @@ Extract `Remote.rs-<version>-windows-x64-installer.zip` and double-click **`Inst
 powershell -NoProfile -ExecutionPolicy Bypass -File .\Install-Remote.rs.ps1 -Launch
 ```
 
-This installs to `%LOCALAPPDATA%\Programs\Remote.rs`, creates Start Menu and Desktop shortcuts with the app icon, clears Mark-of-the-Web on extracted files, and registers **Settings → Apps → Remote.rs → Uninstall** (`Uninstall-Remote.rs.ps1`). Pass `-RemoveUserData` to `Uninstall-Remote.rs.ps1` if you also want to remove `%APPDATA%\remoters`.
+This installs to `%LOCALAPPDATA%\Programs\Remote.rs`, creates Start Menu and Desktop shortcuts with the app icon, clears Mark-of-the-Web on extracted files, and registers **Settings → Apps → Remote.rs → Uninstall** (`Uninstall-Remote.rs.ps1`). Pass `-RemoveUserData` to `Uninstall-Remote.rs.ps1` if you also want to remove `%APPDATA%\remoters`. The bundle also includes `drivers\sudovda\Install-VirtualDisplay.cmd` for one-click virtual display driver installation (requests administrator privileges).
 
 ### Build Windows installers locally
 
@@ -62,9 +63,7 @@ This installs to `%LOCALAPPDATA%\Programs\Remote.rs`, creates Start Menu and Des
 pwsh -File scripts/package-windows-installer.ps1
 ```
 
-Always creates `dist/Remote.rs-<ver>-windows-x64-installer.zip`, and also creates `dist/Remote.rs-Setup-<ver>-x64.exe` when Inno Setup 6 (`ISCC.exe`, e.g. `winget install JRSoftware.InnoSetup`) is installed.
-
-> **Tip (Virtual Display):** Hosting virtual displays on Windows uses [SudoVDA](https://github.com/SudoMaker/SudoVDA).
+Always creates `dist/Remote.rs-<ver>-windows-x64-installer.zip`, and also creates `dist/Remote.rs-Setup-<ver>-x64.exe` when Inno Setup 6 (`ISCC.exe`, e.g. `winget install JRSoftware.InnoSetup`) is installed. By default it fetches and SHA-256 verifies SudoVDA + `nefconc.exe` into `target\sudovda-cache` (requiring 7-Zip `7z.exe`; pass `-SudoVdaDir <path>` or `-SkipSudoVda` to override).
 
 ---
 
