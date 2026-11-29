@@ -96,6 +96,10 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup default stable
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "windows-release"
       - name: Ensure CMake is available
         shell: pwsh
         run: |
@@ -104,7 +108,7 @@ jobs:
           }
           cmake --version
       - name: Run tests
-        run: cargo test --workspace --locked
+        run: cargo test --release --workspace --locked
       - name: Build desktop app
         run: cargo build --release --locked -p remoters
       - name: Install Inno Setup
@@ -131,10 +135,14 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup default stable
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-desktop-release"
       - name: Install Ubuntu dependencies
         run: bash packaging/linux/ubuntu-build.sh --install-deps --check-only
       - name: Run tests
-        run: cargo test --workspace --locked
+        run: cargo test --release --workspace --locked
       - name: Build desktop app
         run: cargo build --release --locked -p remoters
       - name: Package .deb
@@ -161,6 +169,10 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup default stable
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "linux-server-release"
       - name: Build remoters-server
         run: cargo build --release --locked -p remoters-server
       - name: Package server tarball
@@ -375,6 +387,10 @@ jobs:
         run: |
           rustup update stable --no-self-update
           rustup default stable
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: "macos-xcode27-release"
       - name: Run tests
         run: cargo test --release --workspace --locked
       - name: Build desktop app

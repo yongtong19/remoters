@@ -45,12 +45,91 @@ const MAX_POOLED_SAMPLE_BUFFERS: usize = 4;
 const MAX_POOLED_SAMPLE_CAPACITY: usize = 4 * 1024 * 1024;
 const OUTPUT_POOL_MIN_BUFFER_COUNT: i32 = 6;
 
-/// Returns `true` when Apple VideoToolbox reports hardware-accelerated AV1 decode support.
+/// Builds a minimal Main-profile 1080p AV1 `av1C` sequence header config record for hardware probe/test.
+pub(super) fn build_probe_av1c(high_bitdepth: bool) -> Result<Vec<u8>> {
+    let mut bits: Vec<bool> = Vec::new();
+    let push_bits = |bits: &mut Vec<bool>, val: u32, n: u8| {
+        for shift in (0..n).rev() {
+            bits.push(((val >> shift) & 1) != 0);
+        }
+    };
+    push_bits(&mut bits, 0, 3); // seq_profile = 0 (Main)
+    bits.push(false); // still_picture
+    bits.push(false); // reduced_still_picture_header
+    bits.push(false); // timing_info_present_flag
+    bits.push(false); // initial_display_delay_present_flag
+    push_bits(&mut bits, 0, 5); // operating_points_cnt_minus_1 = 0
+    push_bits(&mut bits, 0, 12); // operating_point_idc[0]
+    push_bits(&mut bits, 12, 5); // seq_level_idx[0] = 5.0
+    bits.push(false); // seq_tier[0]
+    push_bits(&mut bits, 10, 4); // frame_width_bits_minus_1 = 10 (11 bits)
+    push_bits(&mut bits, 10, 4); // frame_height_bits_minus_1 = 10 (11 bits)
+    push_bits(&mut bits, 1919, 11); // max_frame_width_minus_1
+    push_bits(&mut bits, 1079, 11); // max_frame_height_minus_1
+    bits.push(false); // frame_id_numbers_present_flag
+    bits.push(true); // use_128x128_superblock
+    bits.push(false); // enable_filter_intra
+    bits.push(false); // enable_intra_edge_filter
+    bits.push(false); // enable_interintra_compound
+    bits.push(false); // enable_masked_compound
+    bits.push(false); // enable_warped_motion
+    bits.push(false); // enable_dual_filter
+    bits.push(true); // enable_order_hint
+    bits.push(false); // enable_jnt_comp
+    bits.push(false); // enable_ref_frame_mvs
+    bits.push(true); // seq_choose_screen_content_tools
+    bits.push(true); // seq_choose_integer_mv
+    push_bits(&mut bits, 6, 3); // order_hint_bits_minus_1
+    bits.push(false); // enable_superres
+    bits.push(true); // enable_cdef
+    bits.push(true); // enable_restoration
+    bits.push(high_bitdepth); // high_bitdepth (8-bit or 10-bit)
+    bits.push(false); // mono_chrome = false
+    bits.push(true); // color_description_present_flag
+    if high_bitdepth {
+        push_bits(&mut bits, 9, 8); // BT.2020 primaries
+        push_bits(&mut bits, 16, 8); // SMPTE ST 2084 PQ
+        push_bits(&mut bits, 9, 8); // BT.2020 NCL
+    } else {
+        push_bits(&mut bits, 1, 8); // BT.709
+        push_bits(&mut bits, 1, 8);
+        push_bits(&mut bits, 1, 8);
+    }
+    bits.push(false); // color_range (studio/limited)
+    push_bits(&mut bits, 0, 2); // chroma_sample_position
+    bits.push(false); // separate_uv_delta_q
+    bits.push(false); // film_grain_params_present
+    bits.push(true); // trailing_one_bit
+
+    let mut payload = Vec::new();
+    for chunk in bits.chunks(8) {
+        let mut byte = 0u8;
+        for (i, &bit) in chunk.iter().enumerate() {
+            if bit {
+                byte |= 1 << (7 - i);
+            }
+        }
+        payload.push(byte);
+    }
+    let mut seq_obu = vec![0x0a, payload.len() as u8]; // OBU_SEQUENCE_HEADER (1) + obu_has_size_field (1)
+    seq_obu.extend_from_slice(&payload);
+    obu::build_av1c(&seq_obu)
+}
+
+/// Returns `true` when Apple VideoToolbox can actually open a hardware-accelerated AV1 decoder.
 pub fn supports_av1_hardware_decoder() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
         // SAFETY: VTIsHardwareDecodeSupported is thread-safe and takes a 4CC codec type.
-        unsafe { VTIsHardwareDecodeSupported(u32::from_be_bytes(*b"av01")) != 0 }
+        let reported = unsafe { VTIsHardwareDecodeSupported(u32::from_be_bytes(*b"av01")) != 0 };
+        if !reported {
+            return false;
+        }
+        // Virtualized macOS guests (e.g. CI VMs) can report `true` from VTIsHardwareDecodeSupported
+        // yet fail with -12906 (kVTCouldNotFindVideoDecoderErr) when creating the hardware session.
+        build_probe_av1c(false)
+            .and_then(|av1c| DecodeSession::new_av1(&av1c, 1920, 1080, false))
+            .is_ok()
     })
 }
 

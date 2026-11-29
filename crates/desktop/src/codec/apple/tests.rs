@@ -8,13 +8,13 @@ use std::{
 use core_video::pixel_buffer::{
     kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
 };
-use remoters_core::video::{AccessUnit, Codec, Format, ReceivedFrame, obu};
+use remoters_core::video::{AccessUnit, Codec, Format, ReceivedFrame};
 use screencapturekit::cv::CVPixelBuffer;
 
 use super::{
     decoder::{
-        DecodeSession, Decoder, SamplePool, create_arc_block_buffer, create_av1_format_description,
-        create_pooled_block_buffer, supports_av1_hardware_decoder,
+        DecodeSession, Decoder, SamplePool, build_probe_av1c, create_arc_block_buffer,
+        create_av1_format_description, create_pooled_block_buffer, supports_av1_hardware_decoder,
     },
     encoder::HardwareEncoder,
     ffi::{CMBlockBufferCopyDataBytes, CMBlockBufferCustomBlockSource, CMBlockBufferGetDataLength},
@@ -141,77 +141,8 @@ fn hardware_encoder_applies_data_rate_limits_and_encodes_with_clamped_pts() {
 #[test]
 fn av1_hardware_decode_probe_and_av1c_format_work() {
     let supported = supports_av1_hardware_decoder();
-    let build_seq_obu = |high_bitdepth: bool| -> Vec<u8> {
-        let mut bits: Vec<bool> = Vec::new();
-        let push_bits = |bits: &mut Vec<bool>, val: u32, n: u8| {
-            for shift in (0..n).rev() {
-                bits.push(((val >> shift) & 1) != 0);
-            }
-        };
-        push_bits(&mut bits, 0, 3); // seq_profile = 0 (Main)
-        bits.push(false); // still_picture
-        bits.push(false); // reduced_still_picture_header
-        bits.push(false); // timing_info_present_flag
-        bits.push(false); // initial_display_delay_present_flag
-        push_bits(&mut bits, 0, 5); // operating_points_cnt_minus_1 = 0
-        push_bits(&mut bits, 0, 12); // operating_point_idc[0]
-        push_bits(&mut bits, 12, 5); // seq_level_idx[0] = 5.0
-        bits.push(false); // seq_tier[0]
-        push_bits(&mut bits, 10, 4); // frame_width_bits_minus_1 = 10 (11 bits)
-        push_bits(&mut bits, 10, 4); // frame_height_bits_minus_1 = 10 (11 bits)
-        push_bits(&mut bits, 1919, 11); // max_frame_width_minus_1
-        push_bits(&mut bits, 1079, 11); // max_frame_height_minus_1
-        bits.push(false); // frame_id_numbers_present_flag
-        bits.push(true); // use_128x128_superblock
-        bits.push(false); // enable_filter_intra
-        bits.push(false); // enable_intra_edge_filter
-        bits.push(false); // enable_interintra_compound
-        bits.push(false); // enable_masked_compound
-        bits.push(false); // enable_warped_motion
-        bits.push(false); // enable_dual_filter
-        bits.push(true); // enable_order_hint
-        bits.push(false); // enable_jnt_comp
-        bits.push(false); // enable_ref_frame_mvs
-        bits.push(true); // seq_choose_screen_content_tools
-        bits.push(true); // seq_choose_integer_mv
-        push_bits(&mut bits, 6, 3); // order_hint_bits_minus_1
-        bits.push(false); // enable_superres
-        bits.push(true); // enable_cdef
-        bits.push(true); // enable_restoration
-        bits.push(high_bitdepth); // high_bitdepth (8-bit or 10-bit)
-        bits.push(false); // mono_chrome = false
-        bits.push(true); // color_description_present_flag
-        if high_bitdepth {
-            push_bits(&mut bits, 9, 8); // BT.2020 primaries
-            push_bits(&mut bits, 16, 8); // SMPTE ST 2084 PQ
-            push_bits(&mut bits, 9, 8); // BT.2020 NCL
-        } else {
-            push_bits(&mut bits, 1, 8); // BT.709
-            push_bits(&mut bits, 1, 8);
-            push_bits(&mut bits, 1, 8);
-        }
-        bits.push(false); // color_range (studio/limited)
-        push_bits(&mut bits, 0, 2); // chroma_sample_position
-        bits.push(false); // separate_uv_delta_q
-        bits.push(false); // film_grain_params_present
-        bits.push(true); // trailing_one_bit
-
-        let mut payload = Vec::new();
-        for chunk in bits.chunks(8) {
-            let mut byte = 0u8;
-            for (i, &bit) in chunk.iter().enumerate() {
-                if bit {
-                    byte |= 1 << (7 - i);
-                }
-            }
-            payload.push(byte);
-        }
-        let mut obu = vec![0x0a, payload.len() as u8]; // OBU_SEQUENCE_HEADER (1) + obu_has_size_field (1)
-        obu.extend_from_slice(&payload);
-        obu
-    };
-    let av1c_sdr = obu::build_av1c(&build_seq_obu(false)).expect("valid 8-bit av1C");
-    let av1c_hdr = obu::build_av1c(&build_seq_obu(true)).expect("valid 10-bit av1C");
+    let av1c_sdr = build_probe_av1c(false).expect("valid 8-bit av1C");
+    let av1c_hdr = build_probe_av1c(true).expect("valid 10-bit av1C");
     create_av1_format_description(&av1c_sdr, 1920, 1080, false).expect("SDR av01 format desc");
     create_av1_format_description(&av1c_hdr, 1920, 1080, true).expect("HDR av01 format desc");
     eprintln!(
