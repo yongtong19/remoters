@@ -1,0 +1,52 @@
+services:
+  remoters-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: remoters-server:latest
+    container_name: remoters-server
+    restart: unless-stopped
+    ports:
+      # HTTP/WS API + Web Control Tower (behind Caddy/Nginx you can restrict to 127.0.0.1:8787:8787)
+      - "8787:8787"
+      # Embedded iroh-relay HTTP/WebSocket endpoint (behind TLS reverse proxy, restrict to 127.0.0.1:47822:47822)
+      - "47822:47822"
+    volumes:
+      # Persistent SQLite database directory (ensure writable by container user or bind-mount a named volume)
+      - ./data:/data
+    environment:
+      REMOTERS_SERVER_BIND: "0.0.0.0:8787"
+      REMOTERS_DATABASE_URL: "/data/remoters-server.db"
+      # First-time bootstrap: temporarily set to `open`, register the first account (auto-assigned `admin`),
+      # then switch back to `invite` (or `closed`) and run `docker compose up -d`.
+      REMOTERS_REGISTRATION_MODE: "invite"
+      # Embedded self-hosted iroh-relay listener (set to `disabled` if using an external relay only)
+      REMOTERS_RELAY_BIND: "0.0.0.0:47822"
+      # Recommended with HTTPS reverse proxy (takes precedence over REMOTERS_PUBLIC_HOST):
+      REMOTERS_IROH_RELAY_URL: "https://relay.example.com"
+      # Alternative without TLS reverse proxy (advertises http://203.0.113.10:47822):
+      # REMOTERS_PUBLIC_HOST: "203.0.113.10"
+      # Optional: keep false on public servers so /api/v1/webrtc/offer always requires auth
+      REMOTERS_ALLOW_ANONYMOUS_WEBRTC_PROXY: "false"
+      # Optional: switch to PostgreSQL by uncommenting the `postgres` service below
+      # REMOTERS_DATABASE_URL: "postgres://remoters:change-me-strong-password@postgres:5432/remoters"
+    # depends_on:
+    #   postgres:
+    #     condition: service_healthy
+
+  # Optional PostgreSQL backend for multi-user / higher-concurrency deployments:
+  # postgres:
+  #   image: postgres:16-alpine
+  #   container_name: remoters-postgres
+  #   restart: unless-stopped
+  #   environment:
+  #     POSTGRES_USER: "remoters"
+  #     POSTGRES_PASSWORD: "change-me-strong-password"
+  #     POSTGRES_DB: "remoters"
+  #   volumes:
+  #     - ./pgdata:/var/lib/postgresql/data
+  #   healthcheck:
+  #     test: ["CMD-SHELL", "pg_isready -U remoters -d remoters"]
+  #     interval: 10s
+  #     timeout: 5s
+  #     retries: 5

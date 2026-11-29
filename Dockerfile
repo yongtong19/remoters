@@ -1,5 +1,9 @@
 FROM rust:1.100-bookworm AS builder
 
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends cmake && \
+    rm -rf /var/lib/apt/lists/*
+
 WORKDIR /app
 
 # Pre-populate Cargo workspace manifests and vendored patch crate to cache dependency builds.
@@ -7,21 +11,24 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/core/Cargo.toml crates/core/Cargo.toml
 COPY crates/server/Cargo.toml crates/server/Cargo.toml
 COPY crates/desktop/Cargo.toml crates/desktop/Cargo.toml
+COPY crates/android-ffi/Cargo.toml crates/android-ffi/Cargo.toml
 COPY vendor/gpui vendor/gpui
 
-RUN mkdir -p crates/core/src crates/server/src crates/desktop/src && \
+RUN mkdir -p crates/core/src crates/server/src crates/desktop/src crates/android-ffi/src && \
     printf "pub fn _stub() {}\n" > crates/core/src/lib.rs && \
     printf "pub fn _stub() {}\n" > crates/server/src/lib.rs && \
     printf "fn main() {}\n" > crates/server/src/main.rs && \
     printf "fn main() {}\n" > crates/desktop/src/main.rs && \
     printf "fn main() {}\n" > crates/desktop/build.rs && \
+    printf "pub fn _stub() {}\n" > crates/android-ffi/src/lib.rs && \
     cargo build --release --locked -p remoters-server
 
-# Build actual core and server sources.
+# Copy embedded Web PWA assets and actual core/server sources.
+COPY web/dist web/dist
 COPY crates/core/src crates/core/src
 COPY crates/server/src crates/server/src
 
-RUN touch crates/core/src/lib.rs crates/server/src/lib.rs crates/server/src/main.rs && \
+RUN touch crates/core/src/lib.rs crates/server/src/lib.rs crates/server/src/main.rs crates/server/src/http.rs && \
     cargo build --release --locked -p remoters-server && \
     strip target/release/remoters-server
 
@@ -40,7 +47,7 @@ ENV REMOTERS_SERVER_BIND=0.0.0.0:8787
 ENV REMOTERS_DATABASE_URL=/data/remoters-server.db
 
 VOLUME ["/data"]
-EXPOSE 8787
+EXPOSE 8787 47822
 
 USER remoters
 WORKDIR /data
