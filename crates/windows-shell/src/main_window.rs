@@ -1,15 +1,21 @@
 //! Native Windows 11 main `HWND` backed by DirectComposition + Direct2D 1.3 + `VideoLayer`.
 //!
-//! Enforces all `#495`, `#500`, and `#505` invariants:
+//! Enforces all `#495`, `#500`, `#505`, and `#519` invariants:
 //! - Strict teardown order: (1) silence engine callbacks, (2) stop & join `VideoPresentThread`,
 //!   (3) close Coherence HWNDs, (4) drop DComp/D3D11 resources.
+//! - Re-entrancy-safe `wnd_proc` using `&self` + `Cell`/`RefCell` (never creates `&mut Self`
+//!   and never holds a `RefCell` borrow across synchronous Win32 calls like `SetWindowPos`,
+//!   `DestroyWindow`, `ShowWindow`, or `TrackPopupMenu`).
 //! - Serialized `IDCompositionDevice::Commit()` via shared `Arc<Mutex<()>>`.
 //! - Aspect-fit pointer mapping via `map_session_px_to_host_normalized` for clicks/moves/wheel/drops.
 //! - Zero Direct2D UI redraws during mouse moves over live remote video.
 
-use std::sync::{
-    Arc, Mutex, Once,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    cell::{Cell, RefCell},
+    sync::{
+        Arc, Mutex, Once,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use windows::{
@@ -112,16 +118,16 @@ pub struct MainWindow {
     hinstance: HINSTANCE,
     opts: CliOptions,
     bridge: Arc<dyn EngineBridge>,
-    hwnd: HWND,
-    app_icon: Option<HICON>,
-    dpi: u32,
-    client_w_px: u32,
-    client_h_px: u32,
-    tracking_mouse: bool,
+    hwnd: Cell<HWND>,
+    app_icon: Cell<Option<HICON>>,
+    dpi: Cell<u32>,
+    client_w_px: Cell<u32>,
+    client_h_px: Cell<u32>,
+    tracking_mouse: Cell<bool>,
     wake_posted: Arc<AtomicBool>,
-    state: AppState,
-    tray: TrayIcon,
-    gfx: Option<GraphicsStack>,
+    state: RefCell<AppState>,
+    tray: RefCell<TrayIcon>,
+    gfx: RefCell<Option<GraphicsStack>>,
 }
 
 impl MainWindow {
@@ -142,20 +148,20 @@ impl MainWindow {
             state.apply_fixture(scene);
         }
 
-        let mut win = Box::new(Self {
+        let win = Box::new(Self {
             hinstance,
             opts,
             bridge,
-            hwnd: HWND::default(),
-            app_icon: None,
-            dpi: 96,
-            client_w_px: 0,
-            client_h_px: 0,
-            tracking_mouse: false,
+            hwnd: Cell::new(HWND::default()),
+            app_icon: Cell::new(None),
+            dpi: Cell::new(96),
+            client_w_px: Cell::new(0),
+            client_h_px: Cell::new(0),
+            tracking_mouse: Cell::new(false),
             wake_posted: Arc::new(AtomicBool::new(false)),
-            state,
-            tray: TrayIcon::default(),
-            gfx: None,
+            state: RefCell::new(state),
+            tray: RefCell::new(TrayIcon::default()),
+            gfx: RefCell::new(None),
         });
 
         win.create_and_show()?;
@@ -172,8 +178,8 @@ impl MainWindow {
         Ok(code)
     }
 
-    fn create_and_show(&mut self) -> windows::core::Result<()> {
-        self.app_icon = unsafe {
+    fn create_and_show(&self) -> windows::core::Result<()> {
+        let icon = unsafe {
             LoadImageW(
                 Some(self.hinstance),
                 PCWSTR(1usize as *const u16),
@@ -185,6 +191,7 @@ impl MainWindow {
             .ok()
             .map(|h| HICON(h.0))
         };
+        self.app_icon.set(icon);
 
         REGISTER_MAIN_CLASS.call_once(|| unsafe {
             let wc = WNDCLASSEXW {
@@ -192,7 +199,7 @@ impl MainWindow {
                 style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
                 lpfnWndProc: Some(Self::wnd_proc),
                 hInstance: self.hinstance,
-                hIcon: self.app_icon.unwrap_or_default(),
+                hIcon: icon.unwrap_or_default(),
                 hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: w!("RemotersNativeMainWnd"),
                 ..Default::default()
@@ -226,7 +233,7 @@ impl MainWindow {
         let pos_x = work.left + ((work.right - work.left - init_w) / 2).max(0);
         let pos_y = work.top + ((work.bottom - work.top - init_h) / 2).max(0);
 
-        let raw_ptr: *mut Self = self;
+        let raw_ptr: *const Self = self;
         let hwnd = unsafe {
             CreateWindowExW(
                 WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW | WS_EX_ACCEPTFILES,
@@ -243,29 +250,35 @@ impl MainWindow {
                 Some(raw_ptr.cast()),
             )?
         };
-        self.hwnd = hwnd;
+        self.hwnd.set(hwnd);
 
         let dpi = unsafe { GetDpiForWindow(hwnd) };
-        self.dpi = if dpi == 0 { 96 } else { dpi };
+        self.dpi.set(if dpi == 0 { 96 } else { dpi });
 
         let mut rc = RECT::default();
         unsafe {
             let _ = GetClientRect(hwnd, &mut rc);
         }
-        self.client_w_px = (rc.right - rc.left).max(1) as u32;
-        self.client_h_px = (rc.bottom - rc.top).max(1) as u32;
+        self.client_w_px.set((rc.right - rc.left).max(1) as u32);
+        self.client_h_px.set((rc.bottom - rc.top).max(1) as u32);
 
         self.init_graphics()?;
         self.update_dwm_attributes();
-        if let Some(gfx) = &mut self.gfx {
-            gfx.renderer
-                .resize(self.client_w_px, self.client_h_px, self.dpi);
+        if let Some(gfx) = self.gfx.borrow_mut().as_mut() {
+            gfx.renderer.resize(
+                self.client_w_px.get(),
+                self.client_h_px.get(),
+                self.dpi.get(),
+            );
         }
         self.sync_video_viewport();
         self.render_ui();
 
         if self.opts.ui_fixture.is_none() {
-            self.tray.install(hwnd, self.app_icon, self.state.locale);
+            let locale = self.state.borrow().locale;
+            self.tray
+                .borrow_mut()
+                .install(hwnd, self.app_icon.get(), locale);
         }
 
         unsafe {
@@ -290,7 +303,7 @@ impl MainWindow {
         Ok(())
     }
 
-    fn init_graphics(&mut self) -> windows::core::Result<()> {
+    fn init_graphics(&self) -> windows::core::Result<()> {
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device = None;
         let hw_res = unsafe {
@@ -331,7 +344,7 @@ impl MainWindow {
 
         let dcomp_lock = Arc::new(Mutex::new(()));
         let dcomp_device: IDCompositionDevice = unsafe { DCompositionCreateDevice(&dxgi_dev)? };
-        let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(self.hwnd, true)? };
+        let dcomp_target = unsafe { dcomp_device.CreateTargetForHwnd(self.hwnd.get(), true)? };
         let root_visual = unsafe { dcomp_device.CreateVisual()? };
         let video_visual = unsafe { dcomp_device.CreateVisual()? };
         let ui_visual = unsafe { dcomp_device.CreateVisual()? };
@@ -369,16 +382,14 @@ impl MainWindow {
             Arc::clone(&self.bridge),
         ));
 
-        // Wire dedicated VideoPresentThread with Coherence fan-out BEFORE starting engine.
         let cm_for_video = Arc::clone(&coherence_mgr);
         video_layer.start_present_thread(
             Arc::clone(&self.bridge),
             Arc::new(move |tex, w, h| cm_for_video.present_frame_to_all(tex, w, h)),
         );
 
-        // Start desktop engine with direct zero-alloc video_wake + coalesced UI wake.
         if self.bridge.is_live_engine() && self.opts.ui_fixture.is_none() {
-            let hwnd_raw = self.hwnd.0 as usize;
+            let hwnd_raw = self.hwnd.get().0 as usize;
             let wake_posted = Arc::clone(&self.wake_posted);
             let ui_wake = Box::new(move || {
                 if !wake_posted.swap(true, Ordering::AcqRel) && hwnd_raw != 0 {
@@ -404,7 +415,7 @@ impl MainWindow {
             );
         }
 
-        self.gfx = Some(GraphicsStack {
+        *self.gfx.borrow_mut() = Some(GraphicsStack {
             d3d_device,
             dcomp_device,
             dcomp_target,
@@ -421,9 +432,10 @@ impl MainWindow {
     /// 2. Stop & join `VideoPresentThread`.
     /// 3. Close Coherence projected HWNDs.
     /// 4. Release DComp/D2D/D3D11 + Tray + HWND.
-    fn shutdown_ordered(&mut self) {
+    fn shutdown_ordered(&self) {
         self.bridge.shutdown();
-        if let Some(mut gfx) = self.gfx.take() {
+        let taken_gfx = self.gfx.borrow_mut().take();
+        if let Some(mut gfx) = taken_gfx {
             gfx.video_layer.stop_present_thread();
             gfx.coherence_mgr.close_all();
             {
@@ -437,22 +449,26 @@ impl MainWindow {
             drop(gfx.video_layer);
             drop(gfx.d3d_device);
         }
-        self.tray.uninstall();
-        if !self.hwnd.0.is_null() {
+        self.tray.borrow_mut().uninstall();
+        let hwnd = self.hwnd.replace(HWND::default());
+        if !hwnd.0.is_null() {
             unsafe {
-                let _ = SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                let _ = DestroyWindow(self.hwnd);
+                let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
             }
-            self.hwnd = HWND::default();
         }
     }
 
     fn update_dwm_attributes(&self) {
-        if self.hwnd.0.is_null() {
+        let hwnd = self.hwnd.get();
+        if hwnd.0.is_null() {
             return;
         }
-        let p = Palette::for_mode(self.state.theme_mode, self.state.system_is_dark);
-        let dark = BOOL(i32::from(p.is_dark));
+        let is_dark = {
+            let st = self.state.borrow();
+            Palette::for_mode(st.theme_mode, st.system_is_dark).is_dark
+        };
+        let dark = BOOL(i32::from(is_dark));
         let corner: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
         let margins = MARGINS {
             cxLeftWidth: 0,
@@ -462,77 +478,91 @@ impl MainWindow {
         };
         unsafe {
             let _ = DwmSetWindowAttribute(
-                self.hwnd,
+                hwnd,
                 DWMWA_USE_IMMERSIVE_DARK_MODE,
                 (&dark as *const BOOL).cast(),
                 std::mem::size_of::<BOOL>() as u32,
             );
             let _ = DwmSetWindowAttribute(
-                self.hwnd,
+                hwnd,
                 DWMWA_WINDOW_CORNER_PREFERENCE,
                 (&corner as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
                 std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
             );
-            let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
+            let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
         }
     }
 
     fn sync_video_viewport(&self) {
-        let Some(gfx) = &self.gfx else {
+        let gfx_ref = self.gfx.borrow();
+        let Some(gfx) = gfx_ref.as_ref() else {
             return;
         };
-        let tb_px = dip_to_px(TITLEBAR_HEIGHT_DIP, self.dpi);
-        let vh = self.client_h_px.saturating_sub(tb_px.max(0) as u32);
-        let vp = clamp_viewport(0, tb_px, self.client_w_px, vh);
-        let sess = self.state.active_session();
+        let tb_px = dip_to_px(TITLEBAR_HEIGHT_DIP, self.dpi.get());
+        let vh = self.client_h_px.get().saturating_sub(tb_px.max(0) as u32);
+        let vp = clamp_viewport(0, tb_px, self.client_w_px.get(), vh);
+
+        let (sess_id, rewind_active, visible, synthetic, is_dark) = {
+            let st = self.state.borrow();
+            let p = Palette::for_mode(st.theme_mode, st.system_is_dark);
+            match st.active_session() {
+                Some(s) => (s.id, s.replay.active, true, s.synthetic_backdrop, p.is_dark),
+                None => (0, false, false, false, p.is_dark),
+            }
+        };
+
         if let Some(vp) = vp {
             gfx.video_layer.set_viewport_px(vp);
         }
-        gfx.video_layer.set_active_session(
-            sess.map(|s| s.id).unwrap_or(0),
-            sess.is_some_and(|s| s.replay.active),
-            sess.is_some(),
-        );
-        if let (Some(sess), Some(vp)) = (sess, vp)
-            && sess.synthetic_backdrop
-        {
-            let p = Palette::for_mode(self.state.theme_mode, self.state.system_is_dark);
+        gfx.video_layer
+            .set_active_session(sess_id, rewind_active, visible);
+        if synthetic && let Some(vp) = vp {
             gfx.video_layer
-                .present_synthetic_fixture(vp.width, vp.height, p.is_dark);
+                .present_synthetic_fixture(vp.width, vp.height, is_dark);
         }
     }
 
-    fn render_ui(&mut self) {
-        if self.hwnd.0.is_null() || self.client_w_px == 0 || self.client_h_px == 0 {
+    fn render_ui(&self) {
+        let hwnd = self.hwnd.get();
+        if hwnd.0.is_null() || self.client_w_px.get() == 0 || self.client_h_px.get() == 0 {
             return;
         }
-        let maximized = unsafe { IsZoomed(self.hwnd).as_bool() };
-        if let Some(gfx) = &mut self.gfx {
-            gfx.renderer.render(&self.state, maximized);
+        let maximized = unsafe { IsZoomed(hwnd).as_bool() };
+        let st = self.state.borrow();
+        if let Some(gfx) = self.gfx.borrow_mut().as_mut() {
+            gfx.renderer.render(&st, maximized);
         }
     }
 
-    fn map_session_pointer(&self, client_x_px: f32, client_y_px: f32) -> Option<(u16, u16)> {
-        let sess = self.state.active_session()?;
-        let tb_px = dip_to_px(TITLEBAR_HEIGHT_DIP, self.dpi) as f32;
+    fn map_session_pointer(&self, client_x_px: f32, client_y_px: f32) -> Option<(u64, u16, u16)> {
+        let (sid, frame_w, frame_h) = {
+            let st = self.state.borrow();
+            let sess = st.active_session()?;
+            (
+                sess.id,
+                sess.telemetry.width.max(1),
+                sess.telemetry.height.max(1),
+            )
+        };
+        let tb_px = dip_to_px(TITLEBAR_HEIGHT_DIP, self.dpi.get()) as f32;
         if client_y_px < tb_px {
             return None;
         }
-        let vh = self.client_h_px.saturating_sub(tb_px as u32);
+        let vh = self.client_h_px.get().saturating_sub(tb_px as u32);
         let norm = map_session_px_to_host_normalized(
             client_x_px,
             client_y_px,
             0.0,
             tb_px,
-            self.client_w_px,
+            self.client_w_px.get(),
             vh,
-            sess.telemetry.width.max(1),
-            sess.telemetry.height.max(1),
+            frame_w,
+            frame_h,
         )?;
-        Some(((norm.x * 65535.0) as u16, (norm.y * 65535.0) as u16))
+        Some((sid, (norm.x * 65535.0) as u16, (norm.y * 65535.0) as u16))
     }
 
-    fn drain_engine_events(&mut self) {
+    fn drain_engine_events(&self) {
         self.wake_posted.store(false, Ordering::Release);
         if !self.bridge.is_live_engine() {
             return;
@@ -542,22 +572,30 @@ impl MainWindow {
             match ev.kind {
                 EngineEventKind::SessionVideoFrameReady
                 | EngineEventKind::ReplayRewindFrameReady => {
-                    if let Some(gfx) = &self.gfx {
+                    if let Some(gfx) = self.gfx.borrow().as_ref() {
                         (gfx.video_layer.wake_signal())();
                     }
                 }
                 EngineEventKind::CoherenceWindowsUpdated => {
-                    if let (Some(gfx), Some(sess)) = (&self.gfx, self.state.active_session())
-                        && sess.coherence_enabled
+                    let sync_args = {
+                        let st = self.state.borrow();
+                        let p = Palette::for_mode(st.theme_mode, st.system_is_dark);
+                        st.active_session()
+                            .filter(|s| s.coherence_enabled)
+                            .map(|s| {
+                                (
+                                    s.id,
+                                    s.coherence_windows.clone(),
+                                    s.telemetry.width,
+                                    s.telemetry.height,
+                                    p.is_dark,
+                                )
+                            })
+                    };
+                    if let (Some((sid, wins, w, h, dark)), Some(gfx)) =
+                        (sync_args, self.gfx.borrow().as_ref())
                     {
-                        let p = Palette::for_mode(self.state.theme_mode, self.state.system_is_dark);
-                        gfx.coherence_mgr.sync_windows(
-                            sess.id,
-                            &sess.coherence_windows,
-                            sess.telemetry.width,
-                            sess.telemetry.height,
-                            p.is_dark,
-                        );
+                        gfx.coherence_mgr.sync_windows(sid, &wins, w, h, dark);
                     }
                     ui_dirty = true;
                 }
@@ -569,56 +607,59 @@ impl MainWindow {
         }
     }
 
-    fn handle_hit_action(&mut self, action_id: &str) {
+    fn handle_hit_action(&self, action_id: &str) {
+        let hwnd = self.hwnd.get();
         match action_id {
             "win-min" => unsafe {
-                let _ = ShowWindow(self.hwnd, SW_MINIMIZE);
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 return;
             },
             "win-max" => unsafe {
-                let cmd = if IsZoomed(self.hwnd).as_bool() {
+                let cmd = if IsZoomed(hwnd).as_bool() {
                     SW_RESTORE
                 } else {
                     SW_MAXIMIZE
                 };
-                let _ = ShowWindow(self.hwnd, cmd);
+                let _ = ShowWindow(hwnd, cmd);
                 return;
             },
             "win-close" => unsafe {
-                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
                 return;
             },
             _ => {}
         }
 
-        if !self.state.handle_action(action_id) {
+        let changed = self.state.borrow_mut().handle_action(action_id);
+        if !changed {
             return;
         }
 
         match action_id {
             "theme-toggle" => {
+                let mode = self.state.borrow().theme_mode;
                 self.update_dwm_attributes();
-                self.bridge.set_theme(self.state.theme_mode);
+                self.bridge.set_theme(mode);
             }
             "locale-toggle" => {
-                self.tray
-                    .update_locale(self.state.locale, self.state.sharing_active);
-                self.bridge.set_locale(self.state.locale);
+                let (locale, sharing) = {
+                    let st = self.state.borrow();
+                    (st.locale, st.sharing_active)
+                };
+                self.tray.borrow_mut().update_locale(locale, sharing);
+                self.bridge.set_locale(locale);
             }
-            "approval-deny" => {
-                self.bridge
-                    .respond_approval(&self.state.approval.request_id, false, false);
-            }
-            "approval-view" => {
-                self.bridge
-                    .respond_approval(&self.state.approval.request_id, true, true);
-            }
-            "approval-control" => {
-                self.bridge
-                    .respond_approval(&self.state.approval.request_id, true, false);
+            "approval-deny" | "approval-view" | "approval-control" => {
+                let req_id = self.state.borrow().approval.request_id.clone();
+                match action_id {
+                    "approval-deny" => self.bridge.respond_approval(&req_id, false, false),
+                    "approval-view" => self.bridge.respond_approval(&req_id, true, true),
+                    _ => self.bridge.respond_approval(&req_id, true, false),
+                }
             }
             _ => {
-                if let Some(sess) = self.state.active_session() {
+                let sess_snap = self.state.borrow().active_session().cloned();
+                if let Some(sess) = sess_snap {
                     match action_id {
                         "session-audio-toggle" => {
                             self.bridge.set_audio_muted(sess.id, sess.audio_muted)
@@ -675,14 +716,16 @@ impl MainWindow {
             let _ = DragQueryPoint(hdrop, &mut pt);
             DragFinish(hdrop);
         }
-        if let Some(sess) = self.state.active_session()
-            && self.bridge.is_live_engine()
+        if self.bridge.is_live_engine()
             && !paths.is_empty()
+            && let Some((sid, hx, hy)) = self.map_session_pointer(pt.x as f32, pt.y as f32)
         {
-            let drop_pt = self
-                .map_session_pointer(pt.x as f32, pt.y as f32)
-                .map(|(x, y)| (x as f32 / 65535.0, y as f32 / 65535.0));
-            self.bridge.send_files(sess.id, &paths, 0, drop_pt);
+            self.bridge.send_files(
+                sid,
+                &paths,
+                0,
+                Some((hx as f32 / 65535.0, hy as f32 / 65535.0)),
+            );
         }
     }
 
@@ -697,22 +740,24 @@ impl MainWindow {
             unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize) };
             return LRESULT(1);
         }
-        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut Self;
+        let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const Self;
         if ptr.is_null() {
             return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
-        let this = unsafe { &mut *ptr };
+        // Shared `&Self` avoids aliasing UB across re-entrant Win32 messages (`SetWindowPos`, `DestroyWindow`).
+        let this = unsafe { &*ptr };
         this.handle_message(hwnd, msg, wparam, lparam)
     }
 
-    fn handle_message(&mut self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    fn handle_message(&self, hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         match msg {
             WM_NCCALCSIZE => {
                 if wparam.0 != 0 && unsafe { IsZoomed(hwnd).as_bool() } {
                     let params = unsafe { &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS) };
+                    let dpi = self.dpi.get();
                     let pad = unsafe {
-                        GetSystemMetricsForDpi(SM_CXSIZEFRAME, self.dpi)
-                            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, self.dpi)
+                        GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi)
+                            + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
                     };
                     params.rgrc[0].left += pad;
                     params.rgrc[0].top += pad;
@@ -730,8 +775,9 @@ impl MainWindow {
                 unsafe {
                     let _ = GetWindowRect(hwnd, &mut rc);
                 }
+                let dpi = self.dpi.get();
                 if !unsafe { IsZoomed(hwnd).as_bool() } {
-                    let border = dip_to_px(RESIZE_BORDER_DIP, self.dpi);
+                    let border = dip_to_px(RESIZE_BORDER_DIP, dpi);
                     let left = pt.x < rc.left + border;
                     let right = pt.x >= rc.right - border;
                     let top = pt.y < rc.top + border;
@@ -765,13 +811,14 @@ impl MainWindow {
                 unsafe {
                     let _ = ScreenToClient(hwnd, &mut client_pt);
                 }
-                let dip_x = px_to_dip(client_pt.x, self.dpi);
-                let dip_y = px_to_dip(client_pt.y, self.dpi);
-                if self
+                let dip_x = px_to_dip(client_pt.x, dpi);
+                let dip_y = px_to_dip(client_pt.y, dpi);
+                let in_drag = self
                     .gfx
+                    .borrow()
                     .as_ref()
-                    .is_some_and(|g| g.renderer.is_in_titlebar_drag_area(dip_x, dip_y))
-                {
+                    .is_some_and(|g| g.renderer.is_in_titlebar_drag_area(dip_x, dip_y));
+                if in_drag {
                     return LRESULT(HTCAPTION as isize);
                 }
                 LRESULT(HTCLIENT as isize)
@@ -787,10 +834,11 @@ impl MainWindow {
             }
             WM_DPICHANGED => {
                 let dpi = ((wparam.0 >> 16) & 0xFFFF) as u32;
-                self.dpi = if dpi == 0 { 96 } else { dpi };
+                self.dpi.set(if dpi == 0 { 96 } else { dpi });
                 let suggested = lparam.0 as *const RECT;
                 if !suggested.is_null() {
                     let r = unsafe { *suggested };
+                    // No RefCell borrow held across synchronous SetWindowPos (re-enters WM_SIZE/WM_NCCALCSIZE).
                     unsafe {
                         let _ = SetWindowPos(
                             hwnd,
@@ -807,11 +855,12 @@ impl MainWindow {
                 unsafe {
                     let _ = GetClientRect(hwnd, &mut rc);
                 }
-                self.client_w_px = (rc.right - rc.left).max(1) as u32;
-                self.client_h_px = (rc.bottom - rc.top).max(1) as u32;
-                if let Some(gfx) = &mut self.gfx {
-                    gfx.renderer
-                        .resize(self.client_w_px, self.client_h_px, self.dpi);
+                let cw = (rc.right - rc.left).max(1) as u32;
+                let ch = (rc.bottom - rc.top).max(1) as u32;
+                self.client_w_px.set(cw);
+                self.client_h_px.set(ch);
+                if let Some(gfx) = self.gfx.borrow_mut().as_mut() {
+                    gfx.renderer.resize(cw, ch, self.dpi.get());
                 }
                 self.sync_video_viewport();
                 self.render_ui();
@@ -823,11 +872,11 @@ impl MainWindow {
                 }
                 let nw = ((lparam.0 & 0xFFFF) as u32).max(1);
                 let nh = (((lparam.0 >> 16) & 0xFFFF) as u32).max(1);
-                if nw != self.client_w_px || nh != self.client_h_px {
-                    self.client_w_px = nw;
-                    self.client_h_px = nh;
-                    if let Some(gfx) = &mut self.gfx {
-                        gfx.renderer.resize(nw, nh, self.dpi);
+                if nw != self.client_w_px.get() || nh != self.client_h_px.get() {
+                    self.client_w_px.set(nw);
+                    self.client_h_px.set(nh);
+                    if let Some(gfx) = self.gfx.borrow_mut().as_mut() {
+                        gfx.renderer.resize(nw, nh, self.dpi.get());
                     }
                     self.sync_video_viewport();
                     self.render_ui();
@@ -836,8 +885,16 @@ impl MainWindow {
             }
             WM_SETTINGCHANGE => {
                 let sys_dark = detect_system_dark_mode();
-                if sys_dark != self.state.system_is_dark {
-                    self.state.system_is_dark = sys_dark;
+                let changed = {
+                    let mut st = self.state.borrow_mut();
+                    if sys_dark != st.system_is_dark {
+                        st.system_is_dark = sys_dark;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
                     self.update_dwm_attributes();
                     self.sync_video_viewport();
                     self.render_ui();
@@ -857,8 +914,12 @@ impl MainWindow {
                 LRESULT(0)
             }
             WM_APP_TRAY_CALLBACK => {
+                let tray_locale = self.tray.borrow().locale();
                 let mut pending = None;
-                self.tray.handle_callback(lparam, |cmd| pending = Some(cmd));
+                // Zero RefCell borrows held across modal TrackPopupMenu.
+                TrayIcon::handle_callback_detached(hwnd, tray_locale, lparam, |cmd| {
+                    pending = Some(cmd)
+                });
                 match pending {
                     Some(TrayCommand::OpenWindow) => unsafe {
                         let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -873,7 +934,7 @@ impl MainWindow {
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
-                if !self.tracking_mouse {
+                if !self.tracking_mouse.get() {
                     let mut tme = TRACKMOUSEEVENT {
                         cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                         dwFlags: TME_LEAVE,
@@ -883,36 +944,53 @@ impl MainWindow {
                     unsafe {
                         let _ = TrackMouseEvent(&mut tme);
                     }
-                    self.tracking_mouse = true;
+                    self.tracking_mouse.set(true);
                 }
                 let px_x = signed_lo_word(lparam);
                 let px_y = signed_hi_word(lparam);
-                let dip_x = px_to_dip(px_x, self.dpi);
-                let dip_y = px_to_dip(px_y, self.dpi);
+                let dpi = self.dpi.get();
+                let dip_x = px_to_dip(px_x, dpi);
+                let dip_y = px_to_dip(px_y, dpi);
                 let hit = self
                     .gfx
+                    .borrow()
                     .as_ref()
                     .and_then(|g| g.renderer.hit_test(dip_x, dip_y))
                     .unwrap_or("")
                     .to_owned();
+                let hover_changed = {
+                    let mut st = self.state.borrow_mut();
+                    if hit != st.hovered_hit_id {
+                        st.hovered_hit_id = hit.clone();
+                        true
+                    } else {
+                        false
+                    }
+                };
                 // Zero Direct2D UI redraws when cursor moves across live video canvas (#500)!
-                if hit != self.state.hovered_hit_id {
-                    self.state.hovered_hit_id = hit.clone();
+                if hover_changed {
                     self.render_ui();
                 }
                 if hit.is_empty()
                     && self.bridge.is_live_engine()
-                    && let Some(sess) = self.state.active_session()
-                    && let Some((hx, hy)) = self.map_session_pointer(px_x as f32, px_y as f32)
+                    && let Some((sid, hx, hy)) = self.map_session_pointer(px_x as f32, px_y as f32)
                 {
-                    self.bridge.send_pointer_move(sess.id, hx, hy);
+                    self.bridge.send_pointer_move(sid, hx, hy);
                 }
                 LRESULT(0)
             }
             WM_MOUSELEAVE => {
-                self.tracking_mouse = false;
-                if !self.state.hovered_hit_id.is_empty() {
-                    self.state.hovered_hit_id.clear();
+                self.tracking_mouse.set(false);
+                let changed = {
+                    let mut st = self.state.borrow_mut();
+                    if !st.hovered_hit_id.is_empty() {
+                        st.hovered_hit_id.clear();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
                     self.render_ui();
                 }
                 LRESULT(0)
@@ -920,10 +998,12 @@ impl MainWindow {
             WM_LBUTTONDOWN => {
                 let px_x = signed_lo_word(lparam);
                 let px_y = signed_hi_word(lparam);
-                let dip_x = px_to_dip(px_x, self.dpi);
-                let dip_y = px_to_dip(px_y, self.dpi);
+                let dpi = self.dpi.get();
+                let dip_x = px_to_dip(px_x, dpi);
+                let dip_y = px_to_dip(px_y, dpi);
                 let hit = self
                     .gfx
+                    .borrow()
                     .as_ref()
                     .and_then(|g| g.renderer.hit_test(dip_x, dip_y))
                     .map(ToOwned::to_owned);
@@ -932,11 +1012,10 @@ impl MainWindow {
                     return LRESULT(0);
                 }
                 if self.bridge.is_live_engine()
-                    && let Some(sess) = self.state.active_session()
-                    && let Some((hx, hy)) = self.map_session_pointer(px_x as f32, px_y as f32)
+                    && let Some((sid, hx, hy)) = self.map_session_pointer(px_x as f32, px_y as f32)
                 {
                     self.bridge
-                        .send_pointer_button(sess.id, hx, hy, MouseButton::Left, true);
+                        .send_pointer_button(sid, hx, hy, MouseButton::Left, true);
                 }
                 LRESULT(0)
             }
@@ -944,8 +1023,7 @@ impl MainWindow {
                 let px_x = signed_lo_word(lparam) as f32;
                 let px_y = signed_hi_word(lparam) as f32;
                 if self.bridge.is_live_engine()
-                    && let Some(sess) = self.state.active_session()
-                    && let Some((hx, hy)) = self.map_session_pointer(px_x, px_y)
+                    && let Some((sid, hx, hy)) = self.map_session_pointer(px_x, px_y)
                 {
                     let btn = if msg == WM_LBUTTONUP {
                         MouseButton::Left
@@ -953,14 +1031,12 @@ impl MainWindow {
                         MouseButton::Right
                     };
                     self.bridge
-                        .send_pointer_button(sess.id, hx, hy, btn, msg == WM_RBUTTONDOWN);
+                        .send_pointer_button(sid, hx, hy, btn, msg == WM_RBUTTONDOWN);
                 }
                 LRESULT(0)
             }
             WM_MOUSEWHEEL => {
-                if self.bridge.is_live_engine()
-                    && let Some(sess) = self.state.active_session()
-                {
+                if self.bridge.is_live_engine() {
                     let mut pt = POINT {
                         x: signed_lo_word(lparam),
                         y: signed_hi_word(lparam),
@@ -968,28 +1044,30 @@ impl MainWindow {
                     unsafe {
                         let _ = ScreenToClient(hwnd, &mut pt);
                     }
-                    if let Some((hx, hy)) = self.map_session_pointer(pt.x as f32, pt.y as f32) {
+                    if let Some((sid, hx, hy)) = self.map_session_pointer(pt.x as f32, pt.y as f32)
+                    {
                         let delta = ((wparam.0 >> 16) as u16) as i16;
-                        self.bridge.send_scroll(sess.id, hx, hy, delta, 0);
+                        self.bridge.send_scroll(sid, hx, hy, delta, 0);
                     }
                 }
                 LRESULT(0)
             }
             WM_KEYDOWN | WM_KEYUP | WM_SYSKEYDOWN | WM_SYSKEYUP => {
+                let active_sid = self.state.borrow().active_session().map(|s| s.id);
                 if self.bridge.is_live_engine()
-                    && let Some(sess) = self.state.active_session()
+                    && let Some(sid) = active_sid
                 {
                     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-                    self.bridge
-                        .send_key(sess.id, (wparam.0 & 0xFFFF) as u16, down);
+                    self.bridge.send_key(sid, (wparam.0 & 0xFFFF) as u16, down);
                     return LRESULT(0);
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_IME_COMPOSITION => {
+                let active_sid = self.state.borrow().active_session().map(|s| s.id);
                 if ((lparam.0 as u32) & GCS_RESULTSTR.0) != 0
                     && self.bridge.is_live_engine()
-                    && let Some(sess) = self.state.active_session()
+                    && let Some(sid) = active_sid
                 {
                     unsafe {
                         let himc = ImmGetContext(hwnd);
@@ -1005,7 +1083,7 @@ impl MainWindow {
                                 );
                                 let text = String::from_utf16_lossy(&buf);
                                 if !text.is_empty() {
-                                    self.bridge.send_text_input(sess.id, &text);
+                                    self.bridge.send_text_input(sid, &text);
                                 }
                             }
                             let _ = ImmReleaseContext(hwnd, himc);
@@ -1019,10 +1097,11 @@ impl MainWindow {
                 LRESULT(0)
             }
             WM_KILLFOCUS => {
+                let active_sid = self.state.borrow().active_session().map(|s| s.id);
                 if self.bridge.is_live_engine()
-                    && let Some(sess) = self.state.active_session()
+                    && let Some(sid) = active_sid
                 {
-                    self.bridge.send_release_all(sess.id);
+                    self.bridge.send_release_all(sid);
                 }
                 LRESULT(0)
             }
@@ -1037,10 +1116,11 @@ impl MainWindow {
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
             }
             WM_CLOSE => {
+                // Clear hwnd before DestroyWindow (no RefCell borrow held across re-entrant WM_DESTROY!).
+                self.hwnd.set(HWND::default());
                 unsafe {
                     let _ = DestroyWindow(hwnd);
                 }
-                self.hwnd = HWND::default();
                 LRESULT(0)
             }
             WM_DESTROY => {

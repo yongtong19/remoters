@@ -461,7 +461,7 @@ impl CoherenceWindow {
             pInputSurface: std::mem::ManuallyDrop::new(iv),
             ..Default::default()
         };
-        unsafe {
+        let blt_ok = unsafe {
             vctx.VideoProcessorSetOutputAlphaFillMode(
                 vp,
                 D3D11_VIDEO_PROCESSOR_ALPHA_FILL_MODE_OPAQUE,
@@ -469,10 +469,13 @@ impl CoherenceWindow {
             );
             vctx.VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&src_rc));
             vctx.VideoProcessorSetStreamDestRect(vp, 0, true, Some(&dst_rc));
-            if vctx
-                .VideoProcessorBlt(vp, ov.as_ref().unwrap(), 0, &[stream])
+            vctx.VideoProcessorBlt(vp, ov.as_ref().unwrap(), 0, std::slice::from_ref(&stream))
                 .is_ok()
-            {
+        };
+        // Explicitly drop ManuallyDrop<Option<ID3D11VideoProcessorInputView>> so COM/VRAM never leaks.
+        let _ = std::mem::ManuallyDrop::into_inner(stream.pInputSurface);
+        if blt_ok {
+            unsafe {
                 let _ = sc.Present(0, Default::default());
             }
         }

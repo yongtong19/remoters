@@ -77,6 +77,17 @@ impl RawEventHandle {
     }
 }
 
+impl Drop for RawEventHandle {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                let _ = CloseHandle(self.as_handle());
+            }
+            self.0 = 0;
+        }
+    }
+}
+
 struct VideoSwapchainState {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
@@ -391,8 +402,15 @@ impl VideoSwapchainState {
                     );
                     vctx.VideoProcessorSetStreamSourceRect(vp, 0, true, Some(&src_rc));
                     vctx.VideoProcessorSetStreamDestRect(vp, 0, true, Some(&dst_rc));
-                    vctx.VideoProcessorBlt(vp, ov.as_ref().unwrap(), 0, &[stream])
+                    vctx.VideoProcessorBlt(
+                        vp,
+                        ov.as_ref().unwrap(),
+                        0,
+                        std::slice::from_ref(&stream),
+                    )
                 };
+                // Explicitly drop ManuallyDrop<Option<ID3D11VideoProcessorInputView>> so COM refcount releases immediately.
+                let _ = std::mem::ManuallyDrop::into_inner(stream.pInputSurface);
                 if res.is_err() {
                     return false;
                 }
@@ -542,6 +560,7 @@ impl VideoLayer {
                     let mut last_live_seq = 0u64;
                     let mut last_rewind_seq = 0u64;
                     let mut last_sid = 0u64;
+                    let mut last_rewind = false;
 
                     while !stop_flag.load(Ordering::Acquire) {
                         unsafe {
@@ -562,7 +581,16 @@ impl VideoLayer {
                             last_live_seq = 0;
                             last_rewind_seq = 0;
                         }
-                        let source = if rewind_mode.load(Ordering::Acquire) {
+                        let is_rewind = rewind_mode.load(Ordering::Acquire);
+                        if is_rewind != last_rewind {
+                            last_rewind = is_rewind;
+                            if is_rewind {
+                                last_rewind_seq = 0;
+                            } else {
+                                last_live_seq = 0;
+                            }
+                        }
+                        let source = if is_rewind {
                             FrameSource::Rewind
                         } else {
                             FrameSource::Live
@@ -712,8 +740,6 @@ impl Drop for VideoLayer {
             guard.vp_enum = None;
             guard.cpu_upload_tex = None;
         }
-        unsafe {
-            let _ = CloseHandle(self.wake_event.as_handle());
-        }
+        // `RawEventHandle::drop` closes the Win32 OS Event only after the final `Arc` clone drops.
     }
 }

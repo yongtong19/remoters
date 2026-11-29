@@ -126,14 +126,23 @@ impl TrayIcon {
         }
     }
 
-    pub fn handle_callback<F: FnMut(TrayCommand)>(&self, lparam: LPARAM, mut on_cmd: F) {
+    pub fn locale(&self) -> LocaleId {
+        self.locale
+    }
+
+    pub fn handle_callback_detached<F: FnMut(TrayCommand)>(
+        owner: HWND,
+        locale: LocaleId,
+        lparam: LPARAM,
+        mut on_cmd: F,
+    ) {
         let ev = (lparam.0 as u32) & 0xFFFF;
         if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
             on_cmd(TrayCommand::OpenWindow);
             return;
         }
         if ev == WM_RBUTTONUP || ev == WM_CONTEXTMENU {
-            let s = i18n::strings_for(self.locale);
+            let s = i18n::strings_for(locale);
             unsafe {
                 let Ok(menu) = CreatePopupMenu() else {
                     return;
@@ -148,22 +157,17 @@ impl TrayIcon {
 
                 let mut pt = POINT::default();
                 let _ = GetCursorPos(&mut pt);
-                let _ = SetForegroundWindow(self.owner);
+                let _ = SetForegroundWindow(owner);
                 let selected = TrackPopupMenu(
                     menu,
                     TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                     pt.x,
                     pt.y,
                     Some(0),
-                    self.owner,
+                    owner,
                     None,
                 );
-                let _ = PostMessageW(
-                    Some(self.owner),
-                    WM_NULL,
-                    Default::default(),
-                    Default::default(),
-                );
+                let _ = PostMessageW(Some(owner), WM_NULL, Default::default(), Default::default());
                 let _ = DestroyMenu(menu);
 
                 match selected.0 as usize {
