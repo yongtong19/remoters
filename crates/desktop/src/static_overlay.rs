@@ -227,6 +227,7 @@ impl StaticFrameDetector {
 pub struct StaticMotionSignal {
     origin: Instant,
     last_motion_ms: AtomicU64,
+    motion_seq: AtomicU64,
     last_video_ms: AtomicU64,
     reset_epoch: AtomicU64,
     worker_parked: AtomicBool,
@@ -237,6 +238,7 @@ impl StaticMotionSignal {
         Arc::new(Self {
             origin: Instant::now(),
             last_motion_ms: AtomicU64::new(0),
+            motion_seq: AtomicU64::new(0),
             last_video_ms: AtomicU64::new(0),
             reset_epoch: AtomicU64::new(0),
             worker_parked: AtomicBool::new(false),
@@ -246,7 +248,7 @@ impl StaticMotionSignal {
     /// Records an encoded video frame on the host hot path using only atomic loads/stores.
     /// Returns `true` only on the single transition waking a parked idle worker.
     pub fn note_video_frame(&self, encoded_bytes: usize, is_keyframe: bool, now: Instant) -> bool {
-        let now_ms = now.saturating_duration_since(self.origin).as_millis() as u64;
+        let now_ms = (now.saturating_duration_since(self.origin).as_millis() as u64).max(1);
         let prev_video_ms = self.last_video_ms.swap(now_ms, Ordering::Relaxed);
         let dt_ms = now_ms.saturating_sub(prev_video_ms);
         if is_keyframe
@@ -254,41 +256,45 @@ impl StaticMotionSignal {
             || dt_ms < MOTION_KEEPALIVE_MIN_GAP.as_millis() as u64
             || encoded_bytes > HOST_MOTION_MIN_BYTES
         {
-            self.last_motion_ms.store(now_ms, Ordering::Release);
-            return self.worker_parked.swap(false, Ordering::AcqRel);
+            self.last_motion_ms.store(now_ms, Ordering::SeqCst);
+            self.motion_seq.fetch_add(1, Ordering::SeqCst);
+            return self.worker_parked.swap(false, Ordering::SeqCst);
         }
         false
     }
 
     /// Requests a fresh static RGB broadcast (e.g. when a new viewer connects or display switches).
     pub fn request_refresh(&self) {
-        self.reset_epoch.fetch_add(1, Ordering::AcqRel);
-        self.worker_parked.store(false, Ordering::Release);
+        self.reset_epoch.fetch_add(1, Ordering::SeqCst);
+        self.worker_parked.store(false, Ordering::SeqCst);
     }
 
     fn ms_since_motion(&self, now: Instant) -> u64 {
-        let now_ms = now.saturating_duration_since(self.origin).as_millis() as u64;
-        let last = self.last_motion_ms.load(Ordering::Acquire);
+        let last = self.last_motion_ms.load(Ordering::SeqCst);
+        if last == 0 {
+            return u64::MAX;
+        }
+        let now_ms = (now.saturating_duration_since(self.origin).as_millis() as u64).max(1);
         now_ms.saturating_sub(last)
     }
 
-    fn last_motion_stamp(&self) -> u64 {
-        self.last_motion_ms.load(Ordering::Acquire)
+    fn motion_seq(&self) -> u64 {
+        self.motion_seq.load(Ordering::SeqCst)
     }
 
     fn reset_epoch(&self) -> u64 {
-        self.reset_epoch.load(Ordering::Acquire)
+        self.reset_epoch.load(Ordering::SeqCst)
     }
 
     fn park_until_event(&self, stop: &AtomicBool, seen_motion: u64, seen_epoch: u64) {
-        self.worker_parked.store(true, Ordering::Release);
-        if !stop.load(Ordering::Acquire)
-            && self.last_motion_stamp() == seen_motion
+        self.worker_parked.store(true, Ordering::SeqCst);
+        if !stop.load(Ordering::SeqCst)
+            && self.motion_seq() == seen_motion
             && self.reset_epoch() == seen_epoch
         {
             thread::park();
         }
-        self.worker_parked.store(false, Ordering::Release);
+        self.worker_parked.store(false, Ordering::SeqCst);
     }
 }
 
@@ -299,6 +305,8 @@ struct StaticCaptureTarget {
     height: u16,
     hdr: bool,
 }
+
+type CaptureRgbaFn = Arc<dyn Fn(Option<u32>, u16, u16) -> Option<Vec<u8>> + Send + Sync>;
 
 /// Low-priority background worker that captures 4:4:4 RGBA snapshots only after the host screen
 /// has settled and transmits lossless QOI RGB24 batches off the capture/encode hot thread.
@@ -320,6 +328,26 @@ impl HostStaticOverlayWatcher {
         has_peers: Arc<dyn Fn() -> bool + Send + Sync>,
         send_batch: Arc<dyn Fn(StaticFrameBatch) + Send + Sync>,
     ) -> Self {
+        Self::start_with_capture(
+            display_id,
+            format,
+            Duration::from_millis(STATIC_SETTLE_MS),
+            env_enabled(),
+            has_peers,
+            send_batch,
+            Arc::new(capture_monitor_rgba),
+        )
+    }
+
+    fn start_with_capture(
+        display_id: Option<u32>,
+        format: Format,
+        settle_delay: Duration,
+        enabled: bool,
+        has_peers: Arc<dyn Fn() -> bool + Send + Sync>,
+        send_batch: Arc<dyn Fn(StaticFrameBatch) + Send + Sync>,
+        capture_rgba: CaptureRgbaFn,
+    ) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let motion = StaticMotionSignal::new();
         let target = Arc::new(StdMutex::new(StaticCaptureTarget {
@@ -329,7 +357,7 @@ impl HostStaticOverlayWatcher {
             hdr: format.hdr,
         }));
 
-        if !env_enabled() {
+        if !enabled {
             return Self {
                 stop,
                 target,
@@ -347,12 +375,16 @@ impl HostStaticOverlayWatcher {
             .spawn(move || {
                 // Sample 1 fires after half the settle delay (~75 ms quiet) and sample 2 confirms
                 // pixel stability >= 75 ms later, yielding an end-to-end ~150 ms settle window.
-                let half_settle_ms = (STATIC_SETTLE_MS / 2).max(25);
+                let half_settle_ms = (settle_delay.as_millis() as u64 / 2).max(10);
+                let poll_quiet = Duration::from_millis(
+                    half_settle_ms.min(HOST_STATIC_POLL_QUIET.as_millis() as u64),
+                );
                 let mut detector = StaticFrameDetector::new(Duration::from_millis(half_settle_ms));
-                let mut seen_epoch = worker_motion.reset_epoch();
+                let mut seen_epoch = 0u64;
+                let mut seen_motion = 0u64;
                 let mut last_target: Option<StaticCaptureTarget> = None;
 
-                while !worker_stop.load(Ordering::Acquire) {
+                while !worker_stop.load(Ordering::SeqCst) {
                     let current_target = *worker_target
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -365,21 +397,26 @@ impl HostStaticOverlayWatcher {
                         seen_epoch = epoch;
                         detector.invalidate_sent();
                     }
+                    let motion_seq = worker_motion.motion_seq();
+                    if motion_seq != seen_motion {
+                        seen_motion = motion_seq;
+                        detector.note_motion();
+                    }
 
                     // Park indefinitely (0 CPU) when streaming HDR or when no QUIC peers exist.
                     if current_target.hdr || !has_peers() {
                         detector.note_motion();
-                        let motion_stamp = worker_motion.last_motion_stamp();
-                        worker_motion.park_until_event(&worker_stop, motion_stamp, seen_epoch);
+                        worker_motion.park_until_event(&worker_stop, seen_motion, seen_epoch);
                         continue;
                     }
 
                     let now = Instant::now();
-                    let motion_stamp = worker_motion.last_motion_stamp();
                     let quiet_ms = worker_motion.ms_since_motion(now);
                     if quiet_ms < half_settle_ms {
                         detector.note_motion();
-                        let wait_ms = half_settle_ms.saturating_sub(quiet_ms).clamp(20, 75);
+                        let wait_ms = half_settle_ms
+                            .saturating_sub(quiet_ms)
+                            .clamp(10, half_settle_ms);
                         thread::park_timeout(Duration::from_millis(wait_ms));
                         continue;
                     }
@@ -387,11 +424,11 @@ impl HostStaticOverlayWatcher {
                     // Already sent the single static burst for this settled period: park with
                     // zero wakeups until new motion, peer join, display switch, or shutdown.
                     if detector.is_settled_sent() {
-                        worker_motion.park_until_event(&worker_stop, motion_stamp, seen_epoch);
+                        worker_motion.park_until_event(&worker_stop, seen_motion, seen_epoch);
                         continue;
                     }
 
-                    let Some(rgba) = capture_monitor_rgba(
+                    let Some(rgba) = capture_rgba(
                         current_target.display_id,
                         current_target.width,
                         current_target.height,
@@ -400,9 +437,10 @@ impl HostStaticOverlayWatcher {
                         continue;
                     };
 
-                    // Abort silently if new motion arrived while capturing/encoding.
-                    if worker_stop.load(Ordering::Acquire)
-                        || worker_motion.last_motion_stamp() != motion_stamp
+                    // Abort silently if new motion or refresh arrived while capturing/encoding.
+                    if worker_stop.load(Ordering::SeqCst)
+                        || worker_motion.motion_seq() != seen_motion
+                        || worker_motion.reset_epoch() != seen_epoch
                     {
                         detector.note_motion();
                         continue;
@@ -418,15 +456,16 @@ impl HostStaticOverlayWatcher {
                     drop(rgba);
 
                     if let Some(batch) = maybe_batch
-                        && worker_motion.last_motion_stamp() == motion_stamp
+                        && worker_motion.motion_seq() == seen_motion
+                        && worker_motion.reset_epoch() == seen_epoch
                     {
                         send_batch(batch);
                     }
 
                     if detector.is_settled_sent() {
-                        worker_motion.park_until_event(&worker_stop, motion_stamp, seen_epoch);
+                        worker_motion.park_until_event(&worker_stop, seen_motion, seen_epoch);
                     } else {
-                        thread::park_timeout(HOST_STATIC_POLL_QUIET);
+                        thread::park_timeout(poll_quiet);
                     }
                 }
             })
@@ -478,7 +517,8 @@ impl HostStaticOverlayWatcher {
 
 impl Drop for HostStaticOverlayWatcher {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
+        self.stop.store(true, Ordering::SeqCst);
+        self.motion.request_refresh();
         if let Some(thread) = self.worker_thread.take() {
             thread.unpark();
         }
@@ -920,6 +960,123 @@ mod tests {
         );
         assert!(!overlay.is_active());
         assert_eq!(overlay.allocated_bytes(), 0);
+    }
+
+    #[test]
+    fn watcher_emits_new_settled_frame_after_motion_even_with_delayed_wakeup() {
+        use std::sync::mpsc;
+
+        let frame = Arc::new(StdMutex::new(make_solid_rgba(128, 64, 20, 40, 80)));
+        let capture_frame = frame.clone();
+        let (tx, rx) = mpsc::channel();
+        let format = Format {
+            codec: remoters_core::video::Codec::H264,
+            width: 128,
+            height: 64,
+            frames_per_second: 60,
+            hdr: false,
+        };
+
+        let watcher = HostStaticOverlayWatcher::start_with_capture(
+            None,
+            format,
+            Duration::from_millis(40),
+            true,
+            Arc::new(|| true),
+            Arc::new(move |batch| {
+                let _ = tx.send(batch);
+            }),
+            Arc::new(move |_, _, _| Some(capture_frame.lock().unwrap().clone())),
+        );
+
+        let batch1 = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("initial settled static batch should be emitted");
+        assert_eq!(batch1.generation, 1);
+
+        // Wait until the worker enters its indefinite idle park.
+        let park_deadline = Instant::now() + Duration::from_secs(2);
+        while !watcher.motion.worker_parked.load(Ordering::SeqCst) {
+            assert!(
+                Instant::now() < park_deadline,
+                "watcher should park after sending settled batch"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Sleep past half_settle_ms (20 ms) from origin, update the frame, and record a motion
+        // event whose timestamp is already >= half_settle_ms in the past (simulating scheduling
+        // delay where quiet_ms >= half_settle_ms by the time the worker wakes up).
+        thread::sleep(Duration::from_millis(40));
+        *frame.lock().unwrap() = make_solid_rgba(128, 64, 200, 100, 30);
+        let delayed_motion_time = Instant::now() - Duration::from_millis(30);
+        let should_unpark = watcher
+            .motion
+            .note_video_frame(24_000, false, delayed_motion_time);
+        assert!(should_unpark, "motion must wake the parked worker");
+        watcher.worker_thread.as_ref().unwrap().unpark();
+
+        let batch2 = rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("post-motion settled batch must not be dropped after delayed wakeup");
+        assert_eq!(batch2.generation, 2);
+
+        // Verify the new frame pixels were actually encoded in batch2.
+        let mut overlay = StaticOverlayState::new();
+        let (applied, _) = overlay.apply_batch(&batch2, 1).unwrap();
+        assert!(applied);
+        assert_eq!(&overlay.bgra_bytes().unwrap()[0..4], &[30, 100, 200, 255]);
+    }
+
+    #[test]
+    fn static_motion_signal_first_ms_and_dekker_park_never_lose_wakeup() {
+        let signal = StaticMotionSignal::new();
+        signal.worker_parked.store(true, Ordering::SeqCst);
+
+        // Motion in the first 1 ms (elapsed == 0 ms) must still advance motion_seq and store >= 1.
+        assert!(signal.note_video_frame(20_000, false, signal.origin));
+        assert_eq!(signal.motion_seq(), 1);
+        assert_eq!(signal.last_motion_ms.load(Ordering::SeqCst), 1);
+
+        // Stress-test Dekker park/unpark handoff across two threads for zero lost wakeups.
+        let stop = Arc::new(AtomicBool::new(false));
+        let wakes = Arc::new(AtomicU64::new(0));
+        let mut seen = signal.motion_seq();
+        let w_signal = signal.clone();
+        let w_stop = stop.clone();
+        let w_wakes = wakes.clone();
+
+        let worker = thread::spawn(move || {
+            while !w_stop.load(Ordering::SeqCst) {
+                w_signal.park_until_event(&w_stop, seen, 0);
+                let cur = w_signal.motion_seq();
+                if cur != seen {
+                    seen = cur;
+                    w_wakes.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        });
+
+        let target_cycles = 500u64;
+        for i in 1..=target_cycles {
+            let before = wakes.load(Ordering::SeqCst);
+            let now = signal.origin + Duration::from_millis(i * 10);
+            if signal.note_video_frame(24_000, false, now) {
+                worker.thread().unpark();
+            }
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while wakes.load(Ordering::SeqCst) == before {
+                assert!(
+                    Instant::now() < deadline,
+                    "lost wakeup detected at cycle {i}"
+                );
+                thread::yield_now();
+            }
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        worker.thread().unpark();
+        worker.join().unwrap();
     }
 
     #[test]
