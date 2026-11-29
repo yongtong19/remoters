@@ -1,8 +1,9 @@
 use std::{
     collections::BTreeMap,
     net::{SocketAddr, SocketAddrV4},
+    path::PathBuf,
     sync::{
-        Arc,
+        Arc, Mutex as StdMutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
@@ -18,10 +19,10 @@ use tokio::{
 };
 
 use super::{
-    aux_stream::{AuxSender, accept_aux_loop, mic_send_loop},
+    aux_stream::{AuxFileConfig, AuxSender, accept_aux_loop, mic_send_loop},
     aux_types::{
         AudioFrame, MicFrame, MicFrameQueue, SessionAuxiliary, VIEWER_AUDIO_CHANNEL_CAPACITY,
-        VIEWER_MIC_QUEUE_CAPACITY,
+        VIEWER_MIC_QUEUE_CAPACITY, default_file_staging_dir,
     },
     conn::{
         QuicConnection, QuicEndpoint, QuicReadExactError, QuicReadToEndError, QuicRecvStream,
@@ -109,6 +110,7 @@ pub struct ViewerSession {
     aux: Option<mpsc::Receiver<SessionAuxiliary>>,
     audio: Option<mpsc::Receiver<AudioFrame>>,
     mic: Option<Arc<MicFrameQueue>>,
+    file_staging_dir: Arc<StdMutex<PathBuf>>,
     worker: Option<JoinHandle<Result<()>>>,
     feedback_worker: Option<JoinHandle<()>>,
     aux_worker: Option<JoinHandle<Result<()>>>,
@@ -352,11 +354,18 @@ impl ViewerSession {
             feedback_tx,
             telemetry.clone(),
         ));
+        let file_staging_dir = Arc::new(StdMutex::new(default_file_staging_dir()));
+        let file_config = AuxFileConfig {
+            receive_dir: None,
+            staging_dir: Some(file_staging_dir.clone()),
+            allow_drop_batch: false,
+            allow_clipboard_batch: true,
+        };
         let aux_worker = tokio::spawn(accept_aux_loop(
             connection.clone(),
             true,
             true,
-            None,
+            file_config,
             aux_tx,
             Some(audio_tx),
             None,
@@ -374,6 +383,7 @@ impl ViewerSession {
             aux: Some(aux_rx),
             audio: Some(audio_rx),
             mic,
+            file_staging_dir,
             worker: Some(worker),
             feedback_worker: Some(feedback_worker),
             aux_worker: Some(aux_worker),
@@ -384,6 +394,20 @@ impl ViewerSession {
             input_epoch: 0,
             movement: 0,
         })
+    }
+
+    pub fn set_file_staging_dir(&self, dir: PathBuf) {
+        *self
+            .file_staging_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = dir;
+    }
+
+    pub fn file_staging_dir(&self) -> PathBuf {
+        self.file_staging_dir
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     pub fn aux_sender(&self) -> AuxSender {

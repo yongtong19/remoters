@@ -24,11 +24,12 @@ use tokio::{
 
 use super::{
     aux_stream::{
-        AuxSender, accept_aux_loop, audio_send_loop, cursor_send_loop, recv_optional_aux,
+        AuxFileConfig, AuxSender, accept_aux_loop, audio_send_loop, cursor_send_loop,
+        recv_optional_aux,
     },
     aux_types::{
         AudioFrame, AudioSendQueue, ClipboardData, CursorUpdate, HOST_MIC_QUEUE_CAPACITY,
-        MicFrameQueue, MicFrameReceiver, ReceivedFile, SessionAuxiliary,
+        MicFrameQueue, MicFrameReceiver, ReceivedFile, ReceivedFileBatch, SessionAuxiliary,
     },
     conn::{
         QuicConnection, QuicEndpoint, QuicRecvStream, QuicSendDatagramError, QuicSendStream,
@@ -387,6 +388,7 @@ impl SessionHost {
             view_only: self.view_only,
             supports_rfi: self.supports_rfi,
             udp_video_enabled: self.udp_video_enabled,
+            file_staging_dir: None,
             #[cfg(test)]
             udp_offer_port_override: None,
             finished: false,
@@ -412,6 +414,7 @@ pub struct PendingHostSession {
     view_only: bool,
     supports_rfi: bool,
     udp_video_enabled: bool,
+    file_staging_dir: Option<PathBuf>,
     #[cfg(test)]
     udp_offer_port_override: Option<u16>,
     finished: bool,
@@ -445,6 +448,11 @@ impl PendingHostSession {
 
     pub fn with_udp_video_enabled(mut self, enabled: bool) -> Self {
         self.udp_video_enabled = enabled;
+        self
+    }
+
+    pub fn with_file_staging_dir(mut self, staging_dir: Option<PathBuf>) -> Self {
+        self.file_staging_dir = staging_dir;
         self
     }
 
@@ -616,11 +624,22 @@ impl PendingHostSession {
             requests.clone(),
             telemetry.clone(),
         ));
+        let staging_dir = self
+            .file_staging_dir
+            .take()
+            .or_else(|| receive_dir.clone())
+            .map(|dir| Arc::new(StdMutex::new(dir)));
+        let file_config = AuxFileConfig {
+            receive_dir,
+            staging_dir,
+            allow_drop_batch: !effective_view_only,
+            allow_clipboard_batch: !effective_view_only,
+        };
         let aux_worker = tokio::spawn(accept_aux_loop(
             self.connection.clone(),
             !effective_view_only,
             false,
-            receive_dir,
+            file_config,
             aux_tx,
             None,
             mic_queue.clone(),
@@ -684,6 +703,7 @@ pub enum HostInput {
     Bitrate(Option<u16>),
     Clipboard(ClipboardData),
     FileReceived(ReceivedFile),
+    FileBatchReceived(ReceivedFileBatch),
     HostCursorEmbedded(bool),
     Control(crate::Control),
     MicState(bool),
@@ -1286,6 +1306,9 @@ impl HostInputReceiver {
                             }
                             SessionAuxiliary::FileReceived(file) => {
                                 return Ok(Some(HostInput::FileReceived(file)));
+                            }
+                            SessionAuxiliary::FileBatchReceived(batch) => {
+                                return Ok(Some(HostInput::FileBatchReceived(batch)));
                             }
                             SessionAuxiliary::HostCursorEmbedded(embedded) => {
                                 return Ok(Some(HostInput::HostCursorEmbedded(embedded)));

@@ -1,7 +1,11 @@
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -12,9 +16,14 @@ pub(super) const HOST_AUDIO_QUEUE_CAPACITY: usize = 4;
 pub(super) const VIEWER_AUDIO_CHANNEL_CAPACITY: usize = 8;
 pub(super) const VIEWER_MIC_QUEUE_CAPACITY: usize = 4;
 pub(super) const HOST_MIC_QUEUE_CAPACITY: usize = 6;
+pub(super) const MAX_PENDING_FILE_BATCHES: usize = 16;
+pub(super) const PENDING_FILE_BATCH_TTL: Duration = Duration::from_secs(300);
 
 pub const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_CLIPBOARD_FILES_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_CLIPBOARD_FILES_COUNT: usize = 100;
+pub const MAX_DROP_FILES_COUNT: usize = 10_000;
 pub const MAX_FILE_TRANSFER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 pub const MAX_CURSOR_DIMENSION: u16 = 128;
 pub const AUDIO_SAMPLE_RATE: u32 = 48_000;
@@ -66,6 +75,304 @@ pub struct ReceivedFile {
     pub relative_path: String,
     pub saved_path: PathBuf,
     pub bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FileTransferPurpose {
+    Drop { point: Option<(f32, f32)> },
+    Clipboard,
+}
+
+impl FileTransferPurpose {
+    pub fn validate(&self) -> Result<()> {
+        if let Self::Drop {
+            point: Some((x, y)),
+        } = *self
+        {
+            ensure!(
+                x.is_finite()
+                    && y.is_finite()
+                    && (0.0..=1.0).contains(&x)
+                    && (0.0..=1.0).contains(&y),
+                "Drop coordinates ({x}, {y}) must be finite and within 0.0..=1.0."
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn staging_subdir(&self) -> &'static str {
+        match self {
+            Self::Drop { .. } => "drop",
+            Self::Clipboard => "clipboard",
+        }
+    }
+
+    pub(super) fn max_batch_count(&self) -> usize {
+        match self {
+            Self::Drop { .. } => MAX_DROP_FILES_COUNT,
+            Self::Clipboard => MAX_CLIPBOARD_FILES_COUNT,
+        }
+    }
+
+    pub(super) fn max_single_file_bytes(&self) -> u64 {
+        match self {
+            Self::Drop { .. } => MAX_FILE_TRANSFER_BYTES,
+            Self::Clipboard => MAX_CLIPBOARD_FILES_TOTAL_BYTES,
+        }
+    }
+
+    pub(super) fn max_batch_total_bytes(&self) -> Option<u64> {
+        match self {
+            Self::Drop { .. } => None,
+            Self::Clipboard => Some(MAX_CLIPBOARD_FILES_TOTAL_BYTES),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FileTransferMetadata {
+    pub purpose: FileTransferPurpose,
+    pub batch_id: u64,
+    pub batch_index: u32,
+    pub batch_total: u32,
+}
+
+impl FileTransferMetadata {
+    pub fn validate(&self) -> Result<()> {
+        self.purpose.validate()?;
+        ensure!(
+            self.batch_total >= 1,
+            "File batch total count must be at least 1."
+        );
+        let max_count = self.purpose.max_batch_count();
+        ensure!(
+            usize::try_from(self.batch_total).is_ok_and(|total| total <= max_count),
+            "File batch count ({}) exceeds limit ({max_count}).",
+            self.batch_total
+        );
+        ensure!(
+            self.batch_index < self.batch_total,
+            "File batch index ({}) out of range for total ({}).",
+            self.batch_index,
+            self.batch_total
+        );
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReceivedFileBatch {
+    pub purpose: FileTransferPurpose,
+    pub batch_id: u64,
+    pub staging_dir: PathBuf,
+    pub files: Vec<ReceivedFile>,
+    pub paths: Vec<PathBuf>,
+    pub total_bytes: u64,
+}
+
+impl ReceivedFileBatch {
+    /// Returns deduplicated top-level paths inside `staging_dir` in batch order.
+    /// Flat files resolve to their own `saved_path`; nested folder entries resolve to their
+    /// top-level folder inside `staging_dir` so OS clipboard/drop delivery preserves directories.
+    pub fn top_level_paths(&self) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut out = Vec::with_capacity(self.paths.len());
+        for path in &self.paths {
+            let entry = path
+                .strip_prefix(&self.staging_dir)
+                .ok()
+                .and_then(|rel| rel.components().next())
+                .and_then(|comp| match comp {
+                    Component::Normal(name) => Some(self.staging_dir.join(name)),
+                    _ => None,
+                })
+                .unwrap_or_else(|| path.clone());
+            if seen.insert(entry.clone()) {
+                out.push(entry);
+            }
+        }
+        out
+    }
+}
+
+pub fn default_file_staging_dir() -> PathBuf {
+    std::env::temp_dir().join("remoters-staging")
+}
+
+pub fn next_file_batch_id() -> u64 {
+    static NEXT_BATCH_ID: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    let counter = NEXT_BATCH_ID.get_or_init(|| {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| (d.as_micros() as u64).wrapping_shl(16))
+            .unwrap_or(1u64 << 16)
+            .max(1);
+        AtomicU64::new(seed)
+    });
+    counter.fetch_add(1, Ordering::Relaxed)
+}
+
+struct PendingFileBatch {
+    purpose: FileTransferPurpose,
+    batch_total: u32,
+    staging_dir: PathBuf,
+    in_flight: HashSet<u32>,
+    completed: BTreeMap<u32, ReceivedFile>,
+    reserved_bytes: u64,
+    last_activity: Instant,
+}
+
+#[derive(Default)]
+pub(super) struct FileBatchTracker {
+    pending: HashMap<u64, PendingFileBatch>,
+}
+
+impl FileBatchTracker {
+    fn evict_stale(&mut self, now: Instant) {
+        let stale: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, batch)| {
+                batch.in_flight.is_empty()
+                    && now.saturating_duration_since(batch.last_activity) >= PENDING_FILE_BATCH_TTL
+            })
+            .map(|(id, _)| *id)
+            .collect();
+        for id in stale {
+            if let Some(batch) = self.pending.remove(&id) {
+                let _ = std::fs::remove_dir_all(&batch.staging_dir);
+            }
+        }
+    }
+
+    pub(super) fn reserve_slot(
+        &mut self,
+        meta: FileTransferMetadata,
+        file_size: u64,
+        staging_root: &Path,
+    ) -> Result<PathBuf> {
+        meta.validate()?;
+        ensure!(
+            file_size <= meta.purpose.max_single_file_bytes(),
+            "Incoming file exceeds size limit."
+        );
+        let now = Instant::now();
+        self.evict_stale(now);
+
+        if !self.pending.contains_key(&meta.batch_id) {
+            if self.pending.len() >= MAX_PENDING_FILE_BATCHES
+                && let Some((&oldest_id, _)) = self
+                    .pending
+                    .iter()
+                    .filter(|(_, b)| b.in_flight.is_empty())
+                    .min_by_key(|(_, b)| b.last_activity)
+                && let Some(evicted) = self.pending.remove(&oldest_id)
+            {
+                let _ = std::fs::remove_dir_all(&evicted.staging_dir);
+            }
+            ensure!(
+                self.pending.len() < MAX_PENDING_FILE_BATCHES,
+                "Too many concurrent incomplete file batches."
+            );
+            let staging_dir = staging_root
+                .join(meta.purpose.staging_subdir())
+                .join(meta.batch_id.to_string());
+            self.pending.insert(
+                meta.batch_id,
+                PendingFileBatch {
+                    purpose: meta.purpose,
+                    batch_total: meta.batch_total,
+                    staging_dir,
+                    in_flight: HashSet::new(),
+                    completed: BTreeMap::new(),
+                    reserved_bytes: 0,
+                    last_activity: now,
+                },
+            );
+        }
+
+        let batch = self
+            .pending
+            .get_mut(&meta.batch_id)
+            .context("Missing pending file batch.")?;
+        ensure!(
+            batch.purpose == meta.purpose && batch.batch_total == meta.batch_total,
+            "File batch metadata mismatch for batch {}.",
+            meta.batch_id
+        );
+        ensure!(
+            !batch.in_flight.contains(&meta.batch_index)
+                && !batch.completed.contains_key(&meta.batch_index),
+            "Duplicate file index {} in batch {}.",
+            meta.batch_index,
+            meta.batch_id
+        );
+        let next_total_bytes = batch
+            .reserved_bytes
+            .checked_add(file_size)
+            .context("File batch byte total overflow.")?;
+        if let Some(limit) = meta.purpose.max_batch_total_bytes() {
+            ensure!(
+                next_total_bytes <= limit,
+                "Incoming file batch exceeds {limit}-byte total size limit."
+            );
+        }
+        batch.reserved_bytes = next_total_bytes;
+        batch.in_flight.insert(meta.batch_index);
+        batch.last_activity = now;
+        Ok(batch.staging_dir.clone())
+    }
+
+    pub(super) fn abort_slot(&mut self, batch_id: u64, batch_index: u32, file_size: u64) {
+        let should_remove = if let Some(batch) = self.pending.get_mut(&batch_id) {
+            if batch.in_flight.remove(&batch_index) {
+                batch.reserved_bytes = batch.reserved_bytes.saturating_sub(file_size);
+            }
+            batch.last_activity = Instant::now();
+            batch.in_flight.is_empty() && batch.completed.is_empty()
+        } else {
+            false
+        };
+        if should_remove {
+            self.pending.remove(&batch_id);
+        }
+    }
+
+    pub(super) fn complete_slot(
+        &mut self,
+        batch_id: u64,
+        batch_index: u32,
+        file: ReceivedFile,
+    ) -> Result<Option<ReceivedFileBatch>> {
+        let is_complete = {
+            let batch = self
+                .pending
+                .get_mut(&batch_id)
+                .context("Pending file batch disappeared before completion.")?;
+            batch.in_flight.remove(&batch_index);
+            batch.completed.insert(batch_index, file);
+            batch.last_activity = Instant::now();
+            batch.completed.len() == batch.batch_total as usize
+        };
+        if !is_complete {
+            return Ok(None);
+        }
+        let batch = self
+            .pending
+            .remove(&batch_id)
+            .context("Missing completed file batch.")?;
+        let files: Vec<ReceivedFile> = batch.completed.into_values().collect();
+        let paths: Vec<PathBuf> = files.iter().map(|f| f.saved_path.clone()).collect();
+        let total_bytes: u64 = files.iter().map(|f| f.bytes).sum();
+        Ok(Some(ReceivedFileBatch {
+            purpose: batch.purpose,
+            batch_id,
+            staging_dir: batch.staging_dir,
+            files,
+            paths,
+            total_bytes,
+        }))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
@@ -634,6 +941,7 @@ impl MicFrameReceiver {
 pub enum SessionAuxiliary {
     Clipboard(ClipboardData),
     FileReceived(ReceivedFile),
+    FileBatchReceived(ReceivedFileBatch),
     Cursor(CursorUpdate),
     HostCursorEmbedded(bool),
     Control(Control),
@@ -678,7 +986,7 @@ pub fn sanitize_relative_path(raw: &str) -> Result<PathBuf> {
 
 pub fn unique_destination(root: &Path, relative: &Path) -> Result<PathBuf> {
     let candidate = root.join(relative);
-    if !candidate.exists() {
+    if std::fs::symlink_metadata(&candidate).is_err() {
         return Ok(candidate);
     }
     let parent = candidate.parent().unwrap_or(root);
@@ -702,9 +1010,57 @@ pub fn unique_destination(root: &Path, relative: &Path) -> Result<PathBuf> {
             None => format!("{stem} ({index})"),
         };
         let next = parent.join(name);
-        if !next.exists() {
+        if std::fs::symlink_metadata(&next).is_err() {
             return Ok(next);
         }
     }
     bail!("Too many duplicate files at destination.");
+}
+
+pub(super) fn create_safe_destination(
+    root: &Path,
+    relative: &Path,
+) -> Result<(PathBuf, std::fs::File)> {
+    std::fs::create_dir_all(root)?;
+    let canon_root = std::fs::canonicalize(root)?;
+    let components: Vec<_> = relative.components().collect();
+    ensure!(
+        !components.is_empty() && components.iter().all(|c| matches!(c, Component::Normal(_))),
+        "Invalid relative destination path."
+    );
+
+    let mut current = root.to_path_buf();
+    for dir_comp in &components[..components.len() - 1] {
+        current.push(dir_comp);
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink(),
+                    "Destination path traverses a symbolic link."
+                );
+                ensure!(meta.is_dir(), "Destination parent is not a directory.");
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir(&current)?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let canon_parent = std::fs::canonicalize(&current)?;
+    ensure!(
+        canon_parent.starts_with(&canon_root),
+        "Destination path escapes root directory."
+    );
+
+    let dest = unique_destination(root, relative)?;
+    ensure!(
+        dest.parent().is_some_and(|p| p == current),
+        "Destination parent mismatch."
+    );
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&dest)?;
+    Ok((dest, file))
 }

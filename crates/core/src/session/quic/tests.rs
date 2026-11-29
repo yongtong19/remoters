@@ -8,8 +8,8 @@ use socket2::Socket;
 use tokio::time::timeout;
 
 use super::{
-    aux_stream::{AUX_AUDIO, AUX_MIC_AUDIO, AUX_MIC_STATE},
-    aux_types::{AudioSendQueue, MicFrameQueue},
+    aux_stream::{AUX_AUDIO, AUX_FILE_BATCH, AUX_MIC_AUDIO, AUX_MIC_STATE},
+    aux_types::{AudioSendQueue, FileBatchTracker, MicFrameQueue, create_safe_destination},
     protocol::{
         BITRATE_REQUEST, FecFeedbackReport, decode_bitrate_mbps, decode_fec_feedback,
         encode_bitrate_mbps, encode_fec_feedback, format_packet, parse_format,
@@ -1988,6 +1988,687 @@ async fn dedicated_udp_pacer_delivers_high_rate_bursts_and_shuts_down_cleanly() 
             drop_start.elapsed()
         );
         receiver.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+fn unique_test_dir(prefix: &str) -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "{prefix}-{}-{}",
+        std::process::id(),
+        next_file_batch_id()
+    ))
+}
+
+#[test]
+fn file_transfer_purpose_and_metadata_validation() {
+    assert!(FileTransferPurpose::Drop { point: None }.validate().is_ok());
+    assert!(
+        FileTransferPurpose::Drop {
+            point: Some((0.0, 0.0))
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        FileTransferPurpose::Drop {
+            point: Some((1.0, 1.0))
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        FileTransferPurpose::Drop {
+            point: Some((0.25, 0.75))
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(FileTransferPurpose::Clipboard.validate().is_ok());
+
+    for bad_point in [
+        (-0.001, 0.5),
+        (0.5, -0.001),
+        (1.001, 0.5),
+        (0.5, 1.001),
+        (f32::NAN, 0.5),
+        (0.5, f32::NAN),
+        (f32::INFINITY, 0.5),
+        (0.5, f32::NEG_INFINITY),
+    ] {
+        assert!(
+            FileTransferPurpose::Drop {
+                point: Some(bad_point)
+            }
+            .validate()
+            .is_err(),
+            "expected error for drop point {bad_point:?}"
+        );
+    }
+
+    assert!(
+        FileTransferMetadata {
+            purpose: FileTransferPurpose::Clipboard,
+            batch_id: 1,
+            batch_index: 0,
+            batch_total: 1,
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(
+        FileTransferMetadata {
+            purpose: FileTransferPurpose::Clipboard,
+            batch_id: 1,
+            batch_index: 0,
+            batch_total: 0,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        FileTransferMetadata {
+            purpose: FileTransferPurpose::Clipboard,
+            batch_id: 1,
+            batch_index: 2,
+            batch_total: 2,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        FileTransferMetadata {
+            purpose: FileTransferPurpose::Clipboard,
+            batch_id: 1,
+            batch_index: 0,
+            batch_total: (MAX_CLIPBOARD_FILES_COUNT as u32) + 1,
+        }
+        .validate()
+        .is_err()
+    );
+    assert!(
+        FileTransferMetadata {
+            purpose: FileTransferPurpose::Drop { point: None },
+            batch_id: 1,
+            batch_index: 0,
+            batch_total: (MAX_DROP_FILES_COUNT as u32) + 1,
+        }
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn received_file_batch_top_level_paths_preserves_folders() {
+    let staging = PathBuf::from("/tmp/remoters-test-staging/clipboard/42");
+    let batch = ReceivedFileBatch {
+        purpose: FileTransferPurpose::Clipboard,
+        batch_id: 42,
+        staging_dir: staging.clone(),
+        files: vec![
+            ReceivedFile {
+                relative_path: "Photos/1.jpg".into(),
+                saved_path: staging.join("Photos").join("1.jpg"),
+                bytes: 100,
+            },
+            ReceivedFile {
+                relative_path: "Photos/sub/2.jpg".into(),
+                saved_path: staging.join("Photos").join("sub").join("2.jpg"),
+                bytes: 200,
+            },
+            ReceivedFile {
+                relative_path: "readme.txt".into(),
+                saved_path: staging.join("readme.txt"),
+                bytes: 50,
+            },
+        ],
+        paths: vec![
+            staging.join("Photos").join("1.jpg"),
+            staging.join("Photos").join("sub").join("2.jpg"),
+            staging.join("readme.txt"),
+        ],
+        total_bytes: 350,
+    };
+
+    assert_eq!(
+        batch.top_level_paths(),
+        vec![staging.join("Photos"), staging.join("readme.txt")]
+    );
+}
+
+#[test]
+fn file_batch_tracker_reassembles_out_of_order_and_enforces_limits() -> Result<()> {
+    let root = unique_test_dir("remoters-tracker");
+    let mut tracker = FileBatchTracker::default();
+    let purpose = FileTransferPurpose::Drop {
+        point: Some((0.4, 0.6)),
+    };
+
+    // Reserve and complete out-of-order: index 2, index 0, index 1.
+    let m2 = FileTransferMetadata {
+        purpose,
+        batch_id: 77,
+        batch_index: 2,
+        batch_total: 3,
+    };
+    let dir2 = tracker.reserve_slot(m2, 30, &root)?;
+    assert_eq!(dir2, root.join("drop").join("77"));
+
+    // Duplicate index must be rejected.
+    assert!(tracker.reserve_slot(m2, 30, &root).is_err());
+
+    // Mismatched purpose or total for same batch_id must be rejected.
+    assert!(
+        tracker
+            .reserve_slot(
+                FileTransferMetadata {
+                    purpose: FileTransferPurpose::Clipboard,
+                    batch_id: 77,
+                    batch_index: 0,
+                    batch_total: 3,
+                },
+                10,
+                &root,
+            )
+            .is_err()
+    );
+    assert!(
+        tracker
+            .reserve_slot(
+                FileTransferMetadata {
+                    purpose,
+                    batch_id: 77,
+                    batch_index: 0,
+                    batch_total: 4,
+                },
+                10,
+                &root,
+            )
+            .is_err()
+    );
+
+    assert!(
+        tracker
+            .complete_slot(
+                77,
+                2,
+                ReceivedFile {
+                    relative_path: "c.txt".into(),
+                    saved_path: dir2.join("c.txt"),
+                    bytes: 30,
+                },
+            )?
+            .is_none()
+    );
+
+    let m0 = FileTransferMetadata {
+        purpose,
+        batch_id: 77,
+        batch_index: 0,
+        batch_total: 3,
+    };
+    let dir0 = tracker.reserve_slot(m0, 10, &root)?;
+    assert!(
+        tracker
+            .complete_slot(
+                77,
+                0,
+                ReceivedFile {
+                    relative_path: "a.txt".into(),
+                    saved_path: dir0.join("a.txt"),
+                    bytes: 10,
+                },
+            )?
+            .is_none()
+    );
+
+    let m1 = FileTransferMetadata {
+        purpose,
+        batch_id: 77,
+        batch_index: 1,
+        batch_total: 3,
+    };
+    let dir1 = tracker.reserve_slot(m1, 20, &root)?;
+    let completed = tracker
+        .complete_slot(
+            77,
+            1,
+            ReceivedFile {
+                relative_path: "b.txt".into(),
+                saved_path: dir1.join("b.txt"),
+                bytes: 20,
+            },
+        )?
+        .expect("final file should complete batch");
+
+    assert_eq!(completed.purpose, purpose);
+    assert_eq!(completed.batch_id, 77);
+    assert_eq!(completed.total_bytes, 60);
+    assert_eq!(
+        completed.paths,
+        vec![dir0.join("a.txt"), dir0.join("b.txt"), dir0.join("c.txt")]
+    );
+
+    // Clipboard cumulative byte cap enforcement + abort_slot rollback.
+    let cb0 = FileTransferMetadata {
+        purpose: FileTransferPurpose::Clipboard,
+        batch_id: 88,
+        batch_index: 0,
+        batch_total: 2,
+    };
+    let cb1 = FileTransferMetadata {
+        purpose: FileTransferPurpose::Clipboard,
+        batch_id: 88,
+        batch_index: 1,
+        batch_total: 2,
+    };
+    tracker.reserve_slot(cb0, MAX_CLIPBOARD_FILES_TOTAL_BYTES - 10, &root)?;
+    assert!(tracker.reserve_slot(cb1, 11, &root).is_err());
+    tracker.abort_slot(88, 0, MAX_CLIPBOARD_FILES_TOTAL_BYTES - 10);
+    tracker.reserve_slot(cb0, 100, &root)?;
+    tracker.reserve_slot(cb1, 200, &root)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn create_safe_destination_rejects_symlink_escape() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let base = unique_test_dir("remoters-symlink-escape");
+    let root = base.join("root");
+    let outside = base.join("outside");
+    std::fs::create_dir_all(&root)?;
+    std::fs::create_dir_all(&outside)?;
+    symlink(&outside, root.join("escape"))?;
+
+    let err = create_safe_destination(&root, Path::new("escape/pwn.txt"));
+    assert!(err.is_err(), "symlink traversal must be rejected");
+    assert!(!outside.join("pwn.txt").exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+    Ok(())
+}
+
+#[tokio::test]
+async fn drop_batch_with_coordinates_stages_and_emits_single_batch_event() -> Result<()> {
+    timeout(Duration::from_secs(8), async {
+        let base = unique_test_dir("remoters-drop-batch");
+        let src_dir = base.join("src");
+        let receive_dir = base.join("downloads");
+        let staging_dir = base.join("staging");
+        std::fs::create_dir_all(&src_dir)?;
+        let f1 = src_dir.join("one.txt");
+        let f2 = src_dir.join("two.bin");
+        let p1 = b"first dropped file".to_vec();
+        let p2 = vec![0xABu8; 200_000];
+        std::fs::write(&f1, &p1)?;
+        std::fs::write(&f2, &p2)?;
+
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let host = SessionHost::bind_dynamic("127.0.0.1:0".parse()?, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let rx_dir = receive_dir.clone();
+        let st_dir = staging_dir.clone();
+
+        let (mut host_session, viewer) = tokio::try_join!(
+            async {
+                let pending = host.accept_pending().await?;
+                pending
+                    .with_file_staging_dir(Some(st_dir))
+                    .start_with_receive_dir(format, Some(rx_dir))
+                    .await
+            },
+            ViewerSession::connect(address, ticket)
+        )?;
+
+        let purpose = FileTransferPurpose::Drop {
+            point: Some((0.35, 0.65)),
+        };
+        let files = vec![
+            ("folder/one.txt".to_string(), f1.clone()),
+            ("folder/two.bin".to_string(), f2.clone()),
+        ];
+        let mut progress_log = Vec::new();
+        let total_sent = viewer
+            .aux_sender()
+            .send_file_batch(purpose, &files, |idx, total, sent, size| {
+                progress_log.push((idx, total, sent, size));
+            })
+            .await?;
+        assert_eq!(total_sent, (p1.len() + p2.len()) as u64);
+        assert!(
+            progress_log
+                .iter()
+                .any(|&(i, t, s, sz)| i == 0 && t == 2 && s == sz)
+        );
+        assert!(
+            progress_log
+                .iter()
+                .any(|&(i, t, s, sz)| i == 1 && t == 2 && s == sz)
+        );
+
+        let batch = match timeout(Duration::from_secs(3), host_session.next_input()).await?? {
+            Some(HostInput::FileBatchReceived(batch)) => batch,
+            other => panic!("expected HostInput::FileBatchReceived, got {other:?}"),
+        };
+        assert_eq!(batch.purpose, purpose);
+        assert_eq!(batch.total_bytes, (p1.len() + p2.len()) as u64);
+        assert_eq!(batch.files.len(), 2);
+        assert_eq!(batch.paths.len(), 2);
+        assert!(batch.staging_dir.starts_with(staging_dir.join("drop")));
+        assert_eq!(
+            batch.top_level_paths(),
+            vec![batch.staging_dir.join("folder")]
+        );
+        assert_eq!(std::fs::read(&batch.paths[0])?, p1);
+        assert_eq!(std::fs::read(&batch.paths[1])?, p2);
+        // Downloads dir was kept untouched because separate staging dir was configured.
+        assert!(!receive_dir.exists());
+
+        // Legacy AUX_FILE = 2 still saves directly into receive_dir and emits FileReceived.
+        viewer
+            .aux_sender()
+            .send_file("legacy.txt", &f1, |_, _| {})
+            .await?;
+        let legacy = match timeout(Duration::from_secs(3), host_session.next_input()).await?? {
+            Some(HostInput::FileReceived(file)) => file,
+            other => panic!("expected legacy HostInput::FileReceived, got {other:?}"),
+        };
+        assert_eq!(legacy.saved_path, receive_dir.join("legacy.txt"));
+        assert_eq!(std::fs::read(&legacy.saved_path)?, p1);
+
+        viewer.disconnect().await;
+        let _ = std::fs::remove_dir_all(&base);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn bidirectional_clipboard_file_batch_roundtrip() -> Result<()> {
+    timeout(Duration::from_secs(8), async {
+        let base = unique_test_dir("remoters-bidir-clipboard");
+        let src_dir = base.join("src");
+        let host_staging = base.join("host-staging");
+        let viewer_staging = base.join("viewer-staging");
+        std::fs::create_dir_all(&src_dir)?;
+        let v_file = src_dir.join("from-viewer.txt");
+        let h_file_a = src_dir.join("from-host-a.txt");
+        let h_file_b = src_dir.join("from-host-b.txt");
+        std::fs::write(&v_file, b"viewer clipboard payload")?;
+        std::fs::write(&h_file_a, b"host clipboard alpha")?;
+        std::fs::write(&h_file_b, b"host clipboard beta")?;
+
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let host = SessionHost::bind_dynamic("127.0.0.1:0".parse()?, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let hs = host_staging.clone();
+
+        let (mut host_session, mut viewer) = tokio::try_join!(
+            async {
+                let pending = host.accept_pending().await?;
+                pending.start_with_receive_dir(format, Some(hs)).await
+            },
+            ViewerSession::connect(address, ticket)
+        )?;
+        viewer.set_file_staging_dir(viewer_staging.clone());
+        assert_eq!(viewer.file_staging_dir(), viewer_staging);
+
+        // 1. Viewer -> Host clipboard batch
+        let v_entries = vec![("from-viewer.txt".to_string(), v_file.clone())];
+        viewer
+            .aux_sender()
+            .send_file_batch(FileTransferPurpose::Clipboard, &v_entries, |_, _, _, _| {})
+            .await?;
+        let host_got = match timeout(Duration::from_secs(3), host_session.next_input()).await?? {
+            Some(HostInput::FileBatchReceived(batch)) => batch,
+            other => panic!("expected host clipboard FileBatchReceived, got {other:?}"),
+        };
+        assert_eq!(host_got.purpose, FileTransferPurpose::Clipboard);
+        assert!(
+            host_got
+                .staging_dir
+                .starts_with(host_staging.join("clipboard"))
+        );
+        assert_eq!(
+            std::fs::read(&host_got.paths[0])?,
+            b"viewer clipboard payload"
+        );
+
+        // 2. Host -> Viewer multi-file clipboard batch
+        let h_entries = vec![
+            ("clip/a.txt".to_string(), h_file_a.clone()),
+            ("clip/b.txt".to_string(), h_file_b.clone()),
+        ];
+        host_session
+            .aux_sender()
+            .send_file_batch(FileTransferPurpose::Clipboard, &h_entries, |_, _, _, _| {})
+            .await?;
+        let viewer_got = match timeout(Duration::from_secs(3), viewer.recv_aux()).await? {
+            Some(SessionAuxiliary::FileBatchReceived(batch)) => batch,
+            other => panic!("expected viewer clipboard FileBatchReceived, got {other:?}"),
+        };
+        assert_eq!(viewer_got.purpose, FileTransferPurpose::Clipboard);
+        assert!(
+            viewer_got
+                .staging_dir
+                .starts_with(viewer_staging.join("clipboard"))
+        );
+        assert_eq!(viewer_got.files.len(), 2);
+        assert_eq!(
+            viewer_got.top_level_paths(),
+            vec![viewer_got.staging_dir.join("clip")]
+        );
+        assert_eq!(
+            std::fs::read(&viewer_got.paths[0])?,
+            b"host clipboard alpha"
+        );
+        assert_eq!(std::fs::read(&viewer_got.paths[1])?, b"host clipboard beta");
+
+        // 3. Host -> Viewer Drop batch must be rejected by viewer.
+        assert!(
+            host_session
+                .aux_sender()
+                .send_file_batch(
+                    FileTransferPurpose::Drop {
+                        point: Some((0.5, 0.5))
+                    },
+                    &[("a.txt".to_string(), h_file_a.clone())],
+                    |_, _, _, _| {},
+                )
+                .await
+                .is_err()
+        );
+
+        viewer.disconnect().await;
+        let _ = std::fs::remove_dir_all(&base);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn view_only_and_raw_aux_file_batch_security_checks() -> Result<()> {
+    timeout(Duration::from_secs(8), async {
+        let base = unique_test_dir("remoters-batch-sec");
+        let src_file = base.join("small.txt");
+        let host_dir = base.join("host");
+        let viewer_dir = base.join("viewer");
+        std::fs::create_dir_all(&base)?;
+        std::fs::write(&src_file, b"hello")?;
+
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+
+        // Part A: View-only host rejects Viewer -> Host drop & clipboard batches,
+        // while Host -> Viewer clipboard batch still succeeds.
+        let ro_host = SessionHost::bind_dynamic("127.0.0.1:0".parse()?, true)?;
+        let ro_addr = ro_host.address()?;
+        let ro_ticket = Pairing::parse(&ro_host.pairing_code())?;
+        let hd = host_dir.clone();
+        let (ro_session, mut ro_viewer) = tokio::try_join!(
+            async {
+                let pending = ro_host.accept_pending().await?;
+                pending.start_with_receive_dir(format, Some(hd)).await
+            },
+            ViewerSession::connect(ro_addr, ro_ticket)
+        )?;
+        ro_viewer.set_file_staging_dir(viewer_dir.clone());
+        assert!(!ro_viewer.can_control());
+
+        let one = vec![("small.txt".to_string(), src_file.clone())];
+        assert!(
+            ro_viewer
+                .aux_sender()
+                .send_file_batch(
+                    FileTransferPurpose::Drop {
+                        point: Some((0.5, 0.5))
+                    },
+                    &one,
+                    |_, _, _, _| {}
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            ro_viewer
+                .aux_sender()
+                .send_file_batch(FileTransferPurpose::Clipboard, &one, |_, _, _, _| {})
+                .await
+                .is_err()
+        );
+
+        // Host -> Viewer clipboard files still work in view-only sessions (matching AUX_CLIPBOARD).
+        ro_session
+            .aux_sender()
+            .send_file_batch(FileTransferPurpose::Clipboard, &one, |_, _, _, _| {})
+            .await?;
+        let got_cb = match timeout(Duration::from_secs(3), ro_viewer.recv_aux()).await? {
+            Some(SessionAuxiliary::FileBatchReceived(batch)) => batch,
+            other => panic!("expected viewer clipboard batch in view-only session, got {other:?}"),
+        };
+        assert_eq!(std::fs::read(&got_cb.paths[0])?, b"hello");
+        ro_viewer.disconnect().await;
+
+        // Part B: Interactive host rejects malformed raw AUX_FILE_BATCH streams with NACK [1].
+        let rw_host = SessionHost::bind_dynamic("127.0.0.1:0".parse()?, false)?;
+        let rw_addr = rw_host.address()?;
+        let rw_ticket = Pairing::parse(&rw_host.pairing_code())?;
+        let hd2 = host_dir.clone();
+        let (_rw_session, rw_viewer) = tokio::try_join!(
+            async {
+                let pending = rw_host.accept_pending().await?;
+                pending.start_with_receive_dir(format, Some(hd2)).await
+            },
+            ViewerSession::connect(rw_addr, rw_ticket)
+        )?;
+
+        // 1. Path traversal attempt ("../escape.txt")
+        {
+            let (mut send, mut recv) = rw_viewer.connection.open_bi().await?;
+            let path = b"../escape.txt";
+            let mut hdr = Vec::new();
+            hdr.push(AUX_FILE_BATCH);
+            hdr.push(2); // Clipboard
+            hdr.extend_from_slice(&1001u64.to_be_bytes());
+            hdr.extend_from_slice(&0u32.to_be_bytes());
+            hdr.extend_from_slice(&1u32.to_be_bytes());
+            hdr.extend_from_slice(&(path.len() as u16).to_be_bytes());
+            hdr.extend_from_slice(path);
+            hdr.extend_from_slice(&5u64.to_be_bytes());
+            send.write_all(&hdr).await?;
+            send.write_all(b"hello").await?;
+            send.finish()?;
+            let mut ack = [0u8; 1];
+            timeout(Duration::from_secs(2), recv.read_exact(&mut ack)).await??;
+            assert_eq!(ack[0], 1, "path traversal must NACK");
+        }
+
+        // 2. Out-of-range drop coordinate (1.5, 0.5)
+        {
+            let (mut send, mut recv) = rw_viewer.connection.open_bi().await?;
+            let path = b"ok.txt";
+            let mut hdr = Vec::new();
+            hdr.push(AUX_FILE_BATCH);
+            hdr.push(1); // Drop with coords
+            hdr.extend_from_slice(&1002u64.to_be_bytes());
+            hdr.extend_from_slice(&0u32.to_be_bytes());
+            hdr.extend_from_slice(&1u32.to_be_bytes());
+            hdr.extend_from_slice(&1.5f32.to_be_bytes());
+            hdr.extend_from_slice(&0.5f32.to_be_bytes());
+            hdr.extend_from_slice(&(path.len() as u16).to_be_bytes());
+            hdr.extend_from_slice(path);
+            hdr.extend_from_slice(&5u64.to_be_bytes());
+            send.write_all(&hdr).await?;
+            send.write_all(b"hello").await?;
+            send.finish()?;
+            let mut ack = [0u8; 1];
+            timeout(Duration::from_secs(2), recv.read_exact(&mut ack)).await??;
+            assert_eq!(ack[0], 1, "out-of-range drop coords must NACK");
+        }
+
+        // 3. Clipboard file claiming size > MAX_CLIPBOARD_FILES_TOTAL_BYTES
+        {
+            let (mut send, mut recv) = rw_viewer.connection.open_bi().await?;
+            let path = b"huge.bin";
+            let mut hdr = Vec::new();
+            hdr.push(AUX_FILE_BATCH);
+            hdr.push(2); // Clipboard
+            hdr.extend_from_slice(&1003u64.to_be_bytes());
+            hdr.extend_from_slice(&0u32.to_be_bytes());
+            hdr.extend_from_slice(&1u32.to_be_bytes());
+            hdr.extend_from_slice(&(path.len() as u16).to_be_bytes());
+            hdr.extend_from_slice(path);
+            hdr.extend_from_slice(&(MAX_CLIPBOARD_FILES_TOTAL_BYTES + 1).to_be_bytes());
+            send.write_all(&hdr).await?;
+            send.finish()?;
+            let mut ack = [0u8; 1];
+            timeout(Duration::from_secs(2), recv.read_exact(&mut ack)).await??;
+            assert_eq!(ack[0], 1, "over-limit clipboard file must NACK");
+        }
+
+        // 4. Client-side send_file_batch rejects empty batch & over-count clipboard batch.
+        assert!(
+            rw_viewer
+                .aux_sender()
+                .send_file_batch(FileTransferPurpose::Clipboard, &[], |_, _, _, _| {})
+                .await
+                .is_err()
+        );
+        let too_many: Vec<(String, PathBuf)> = (0..=MAX_CLIPBOARD_FILES_COUNT)
+            .map(|i| (format!("f{i}.txt"), src_file.clone()))
+            .collect();
+        assert!(
+            rw_viewer
+                .aux_sender()
+                .send_file_batch(FileTransferPurpose::Clipboard, &too_many, |_, _, _, _| {})
+                .await
+                .is_err()
+        );
+
+        rw_viewer.disconnect().await;
+        let _ = std::fs::remove_dir_all(&base);
         Ok::<_, anyhow::Error>(())
     })
     .await?

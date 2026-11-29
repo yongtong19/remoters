@@ -1238,3 +1238,123 @@ async fn quic_raw_udp_video_auto_upgrade_and_disabled_fallback() -> Result<()> {
     })
     .await?
 }
+
+#[tokio::test]
+async fn quic_file_batch_drop_at_point_and_bidirectional_clipboard() -> Result<()> {
+    use remoters_core::session::{
+        FileTransferMetadata, FileTransferPurpose, MAX_CLIPBOARD_FILES_COUNT,
+        MAX_CLIPBOARD_FILES_TOTAL_BYTES, default_file_staging_dir, next_file_batch_id,
+    };
+
+    assert_eq!(MAX_CLIPBOARD_FILES_TOTAL_BYTES, 64 * 1024 * 1024);
+    assert_eq!(MAX_CLIPBOARD_FILES_COUNT, 100);
+    assert!(!default_file_staging_dir().as_os_str().is_empty());
+
+    timeout(Duration::from_secs(8), async {
+        let base =
+            std::env::temp_dir().join(format!("remoters-quic-file-batch-{}", next_file_batch_id()));
+        let src_dir = base.join("src");
+        let host_downloads = base.join("downloads");
+        let host_staging = base.join("host-staging");
+        let viewer_staging = base.join("viewer-staging");
+        std::fs::create_dir_all(&src_dir)?;
+        let f1 = src_dir.join("alpha.txt");
+        let f2 = src_dir.join("beta.txt");
+        std::fs::write(&f1, b"alpha payload")?;
+        std::fs::write(&f2, b"beta payload")?;
+
+        let host = SessionHost::bind_dynamic("127.0.0.1:0".parse()?, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let hd = host_downloads.clone();
+        let hs = host_staging.clone();
+
+        let (mut sender, mut receiver) = tokio::try_join!(
+            async {
+                let pending = host.accept_pending().await?;
+                pending
+                    .with_file_staging_dir(Some(hs))
+                    .start_with_receive_dir(FORMAT, Some(hd))
+                    .await
+            },
+            ViewerSession::connect(address, ticket)
+        )?;
+        receiver.set_file_staging_dir(viewer_staging.clone());
+
+        // 1. Viewer -> Host multi-file drop with explicit normalized drop coordinates.
+        let drop_purpose = FileTransferPurpose::Drop {
+            point: Some((0.25, 0.75)),
+        };
+        let batch_id = next_file_batch_id();
+        receiver
+            .aux_sender()
+            .send_file_with_metadata(
+                FileTransferMetadata {
+                    purpose: drop_purpose,
+                    batch_id,
+                    batch_index: 1,
+                    batch_total: 2,
+                },
+                "dropdir/beta.txt",
+                &f2,
+                |_, _| {},
+            )
+            .await?;
+        receiver
+            .aux_sender()
+            .send_file_with_metadata(
+                FileTransferMetadata {
+                    purpose: drop_purpose,
+                    batch_id,
+                    batch_index: 0,
+                    batch_total: 2,
+                },
+                "dropdir/alpha.txt",
+                &f1,
+                |_, _| {},
+            )
+            .await?;
+
+        let drop_batch = match sender.next_input().await? {
+            Some(HostInput::FileBatchReceived(batch)) => batch,
+            other => panic!("expected FileBatchReceived drop, got {other:?}"),
+        };
+        assert_eq!(drop_batch.purpose, drop_purpose);
+        assert_eq!(drop_batch.batch_id, batch_id);
+        assert_eq!(drop_batch.paths.len(), 2);
+        assert_eq!(
+            drop_batch.top_level_paths(),
+            vec![drop_batch.staging_dir.join("dropdir")]
+        );
+        // Deterministic ordering by batch_index even when index 1 arrived before index 0.
+        assert_eq!(std::fs::read(&drop_batch.paths[0])?, b"alpha payload");
+        assert_eq!(std::fs::read(&drop_batch.paths[1])?, b"beta payload");
+
+        // 2. Host -> Viewer clipboard file batch.
+        sender
+            .aux_sender()
+            .send_file_batch(
+                FileTransferPurpose::Clipboard,
+                &[("alpha.txt".into(), f1.clone())],
+                |_, _, _, _| {},
+            )
+            .await?;
+        let clip_batch = match receiver.recv_aux().await {
+            Some(SessionAuxiliary::FileBatchReceived(batch)) => batch,
+            other => panic!("expected viewer FileBatchReceived clipboard, got {other:?}"),
+        };
+        assert_eq!(clip_batch.purpose, FileTransferPurpose::Clipboard);
+        assert!(
+            clip_batch
+                .staging_dir
+                .starts_with(viewer_staging.join("clipboard"))
+        );
+        assert_eq!(std::fs::read(&clip_batch.paths[0])?, b"alpha payload");
+
+        receiver.disconnect().await;
+        assert!(sender.next_input().await?.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

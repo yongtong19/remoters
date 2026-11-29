@@ -1,7 +1,7 @@
 use std::{
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex as StdMutex},
     time::Duration,
 };
 
@@ -15,10 +15,11 @@ use tokio::{
 use super::{
     aux_types::{
         AudioFrame, AudioQueueGuard, AudioSendQueue, ClipboardData, ClipboardImageFormat,
-        CursorImage, CursorShape, CursorUpdate, MAX_CLIPBOARD_IMAGE_BYTES,
-        MAX_CLIPBOARD_TEXT_BYTES, MAX_CURSOR_DIMENSION, MAX_FILE_TRANSFER_BYTES,
-        MAX_RELATIVE_PATH_BYTES, MIC_FRAME_HEADER_BYTES, MicFrame, MicFrameQueue, MicQueueGuard,
-        ReceivedFile, SessionAuxiliary, sanitize_relative_path, unique_destination,
+        CursorImage, CursorShape, CursorUpdate, FileBatchTracker, FileTransferMetadata,
+        FileTransferPurpose, MAX_CLIPBOARD_IMAGE_BYTES, MAX_CLIPBOARD_TEXT_BYTES,
+        MAX_CURSOR_DIMENSION, MAX_FILE_TRANSFER_BYTES, MAX_RELATIVE_PATH_BYTES,
+        MIC_FRAME_HEADER_BYTES, MicFrame, MicFrameQueue, MicQueueGuard, ReceivedFile,
+        SessionAuxiliary, create_safe_destination, next_file_batch_id, sanitize_relative_path,
         validate_audio_params,
     },
     conn::{QuicConnection, QuicReadExactError, QuicRecvStream, QuicSendStream},
@@ -36,7 +37,33 @@ const AUX_CURSOR_MODE: u8 = 5;
 const AUX_CONTROL: u8 = 6;
 pub(super) const AUX_MIC_AUDIO: u8 = 7;
 pub(super) const AUX_MIC_STATE: u8 = 8;
+pub(super) const AUX_FILE_BATCH: u8 = 9;
+const FILE_PURPOSE_DROP_NO_POINT: u8 = 0;
+const FILE_PURPOSE_DROP_POINT: u8 = 1;
+const FILE_PURPOSE_CLIPBOARD: u8 = 2;
 const AUX_FILE_CHUNK_SIZE: usize = 128 * 1024;
+
+#[derive(Clone)]
+pub(super) struct AuxFileConfig {
+    pub(super) receive_dir: Option<PathBuf>,
+    pub(super) staging_dir: Option<Arc<StdMutex<PathBuf>>>,
+    pub(super) allow_drop_batch: bool,
+    pub(super) allow_clipboard_batch: bool,
+}
+
+fn sanitize_wire_path(relative_path: &str) -> Result<String> {
+    let sanitized = sanitize_relative_path(relative_path)?;
+    let wire_path = sanitized
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/");
+    ensure!(
+        wire_path.len() <= MAX_RELATIVE_PATH_BYTES && wire_path.len() <= usize::from(u16::MAX),
+        "Relative file path is too long."
+    );
+    Ok(wire_path)
+}
 
 #[derive(Clone)]
 pub struct AuxSender {
@@ -186,18 +213,8 @@ impl AuxSender {
     where
         F: FnMut(u64, u64),
     {
-        let sanitized = sanitize_relative_path(relative_path)?;
-        let wire_path = sanitized
-            .components()
-            .map(|component| component.as_os_str().to_string_lossy().into_owned())
-            .collect::<Vec<_>>()
-            .join("/");
+        let wire_path = sanitize_wire_path(relative_path)?;
         let path_bytes = wire_path.as_bytes();
-        ensure!(
-            path_bytes.len() <= MAX_RELATIVE_PATH_BYTES
-                && path_bytes.len() <= usize::from(u16::MAX),
-            "Relative file path is too long."
-        );
 
         let src = source_path.to_path_buf();
         let (mut file, file_size) = tokio::task::spawn_blocking(move || -> Result<_> {
@@ -249,6 +266,167 @@ impl AuxSender {
         timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
         ensure!(ack[0] == 0, "Remote host rejected the file transfer.");
         Ok(sent)
+    }
+
+    pub async fn send_file_with_metadata<F>(
+        &self,
+        meta: FileTransferMetadata,
+        relative_path: &str,
+        source_path: &Path,
+        mut on_progress: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(u64, u64),
+    {
+        meta.validate()?;
+        let wire_path = sanitize_wire_path(relative_path)?;
+        let path_bytes = wire_path.as_bytes();
+        let max_bytes = meta.purpose.max_single_file_bytes();
+
+        let src = source_path.to_path_buf();
+        let (mut file, file_size) = tokio::task::spawn_blocking(move || -> Result<_> {
+            let fs_meta = std::fs::metadata(&src)
+                .with_context(|| format!("Cannot access {}.", src.display()))?;
+            ensure!(
+                fs_meta.is_file(),
+                "{} is not a regular file.",
+                src.display()
+            );
+            let len = fs_meta.len();
+            ensure!(
+                len <= max_bytes,
+                "File exceeds the {max_bytes}-byte transfer limit."
+            );
+            let file = std::fs::File::open(&src)
+                .with_context(|| format!("Cannot open {}.", src.display()))?;
+            Ok((file, len))
+        })
+        .await??;
+
+        let (mut send, mut recv) = self.connection.open_bi().await?;
+        let priority = match meta.purpose {
+            FileTransferPurpose::Clipboard => -3,
+            FileTransferPurpose::Drop { .. } => -5,
+        };
+        send.set_priority(priority)?;
+
+        let mut header = Vec::with_capacity(36 + path_bytes.len());
+        header.push(AUX_FILE_BATCH);
+        let (purpose_tag, drop_point) = match meta.purpose {
+            FileTransferPurpose::Drop { point: None } => (FILE_PURPOSE_DROP_NO_POINT, None),
+            FileTransferPurpose::Drop { point: Some(pt) } => (FILE_PURPOSE_DROP_POINT, Some(pt)),
+            FileTransferPurpose::Clipboard => (FILE_PURPOSE_CLIPBOARD, None),
+        };
+        header.push(purpose_tag);
+        header.extend_from_slice(&meta.batch_id.to_be_bytes());
+        header.extend_from_slice(&meta.batch_index.to_be_bytes());
+        header.extend_from_slice(&meta.batch_total.to_be_bytes());
+        if let Some((x, y)) = drop_point {
+            header.extend_from_slice(&x.to_be_bytes());
+            header.extend_from_slice(&y.to_be_bytes());
+        }
+        header.extend_from_slice(&(path_bytes.len() as u16).to_be_bytes());
+        header.extend_from_slice(path_bytes);
+        header.extend_from_slice(&file_size.to_be_bytes());
+        send.write_all(&header).await?;
+
+        on_progress(0, file_size);
+        let mut sent = 0u64;
+        let mut buf = vec![0u8; AUX_FILE_CHUNK_SIZE];
+        while sent < file_size {
+            let (returned_file, returned_buf, count) =
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    let count = file.read(&mut buf)?;
+                    Ok((file, buf, count))
+                })
+                .await??;
+            file = returned_file;
+            buf = returned_buf;
+            if count == 0 {
+                break;
+            }
+            send.write_all(&buf[..count]).await?;
+            sent += count as u64;
+            on_progress(sent, file_size);
+        }
+        ensure!(sent == file_size, "Source file changed size while sending.");
+        send.finish()?;
+        let mut ack = [0u8; 1];
+        timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack)).await??;
+        ensure!(ack[0] == 0, "Remote peer rejected the file batch item.");
+        Ok(sent)
+    }
+
+    pub async fn send_file_batch<F>(
+        &self,
+        purpose: FileTransferPurpose,
+        files: &[(String, PathBuf)],
+        mut on_progress: F,
+    ) -> Result<u64>
+    where
+        F: FnMut(usize, usize, u64, u64),
+    {
+        purpose.validate()?;
+        ensure!(!files.is_empty(), "File transfer batch cannot be empty.");
+        let max_count = purpose.max_batch_count();
+        ensure!(
+            files.len() <= max_count,
+            "File batch count ({}) exceeds limit ({max_count}).",
+            files.len()
+        );
+        let batch_total = u32::try_from(files.len()).context("File batch count exceeds u32.")?;
+
+        let mut validated_paths = Vec::with_capacity(files.len());
+        for (rel, src) in files {
+            let _ = sanitize_wire_path(rel)?;
+            validated_paths.push(src.clone());
+        }
+        let max_single = purpose.max_single_file_bytes();
+        let max_total = purpose.max_batch_total_bytes();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mut total_bytes = 0u64;
+            for src in validated_paths {
+                let meta = std::fs::metadata(&src)
+                    .with_context(|| format!("Cannot access {}.", src.display()))?;
+                ensure!(meta.is_file(), "{} is not a regular file.", src.display());
+                let len = meta.len();
+                ensure!(
+                    len <= max_single,
+                    "File {} exceeds the {max_single}-byte transfer limit.",
+                    src.display()
+                );
+                total_bytes = total_bytes
+                    .checked_add(len)
+                    .context("File batch total size overflow.")?;
+                if let Some(limit) = max_total {
+                    ensure!(
+                        total_bytes <= limit,
+                        "File batch exceeds the {limit}-byte total transfer limit."
+                    );
+                }
+            }
+            Ok(())
+        })
+        .await??;
+
+        let batch_id = next_file_batch_id();
+        let total_files = files.len();
+        let mut total_sent = 0u64;
+        for (index, (rel, src)) in files.iter().enumerate() {
+            let meta = FileTransferMetadata {
+                purpose,
+                batch_id,
+                batch_index: index as u32,
+                batch_total,
+            };
+            let sent = self
+                .send_file_with_metadata(meta, rel, src, |file_sent, file_total| {
+                    on_progress(index, total_files, file_sent, file_total);
+                })
+                .await?;
+            total_sent = total_sent.saturating_add(sent);
+        }
+        Ok(total_sent)
     }
 }
 
@@ -446,17 +624,78 @@ async fn read_mic_frame(recv: &mut QuicRecvStream) -> Result<Option<MicFrame>> {
     }))
 }
 
+async fn stream_incoming_file_to_disk(
+    recv: &mut QuicRecvStream,
+    root: PathBuf,
+    rel_path: PathBuf,
+    file_size: u64,
+) -> Result<PathBuf> {
+    let (dest_path, mut file) =
+        tokio::task::spawn_blocking(move || create_safe_destination(&root, &rel_path)).await??;
+
+    let stream_result: Result<()> = async {
+        let mut written = 0u64;
+        let mut buf = vec![0u8; AUX_FILE_CHUNK_SIZE];
+        while let Some(n) = recv.read(&mut buf).await? {
+            ensure!(
+                written.saturating_add(n as u64) <= file_size,
+                "Received more bytes than declared."
+            );
+            let (returned_file, returned_buf) =
+                tokio::task::spawn_blocking(move || -> Result<_> {
+                    file.write_all(&buf[..n])?;
+                    Ok((file, buf))
+                })
+                .await??;
+            file = returned_file;
+            buf = returned_buf;
+            written += n as u64;
+        }
+        ensure!(written == file_size, "Truncated file transfer.");
+        tokio::task::spawn_blocking(move || file.flush()).await??;
+        Ok(())
+    }
+    .await;
+
+    if let Err(error) = stream_result {
+        let cleanup = dest_path.clone();
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_file(cleanup)).await;
+        Err(error)
+    } else {
+        Ok(dest_path)
+    }
+}
+
+async fn read_relative_path_and_size(recv: &mut QuicRecvStream) -> Result<(String, PathBuf, u64)> {
+    let mut path_len_bytes = [0u8; 2];
+    recv.read_exact(&mut path_len_bytes).await?;
+    let path_len = usize::from(u16::from_be_bytes(path_len_bytes));
+    ensure!(
+        (1..=MAX_RELATIVE_PATH_BYTES).contains(&path_len),
+        "Invalid incoming file path length."
+    );
+    let mut path_bytes = vec![0u8; path_len];
+    recv.read_exact(&mut path_bytes).await?;
+    let raw_path = String::from_utf8(path_bytes).context("Invalid UTF-8 relative path.")?;
+    let rel_path = sanitize_relative_path(&raw_path)?;
+    let mut size_bytes = [0u8; 8];
+    recv.read_exact(&mut size_bytes).await?;
+    let file_size = u64::from_be_bytes(size_bytes);
+    Ok((raw_path, rel_path, file_size))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn accept_aux_loop(
     connection: QuicConnection,
     allow_incoming: bool,
     allow_cursor: bool,
-    receive_dir: Option<PathBuf>,
+    file_config: AuxFileConfig,
     tx: mpsc::Sender<SessionAuxiliary>,
     audio_tx: Option<mpsc::Sender<AudioFrame>>,
     mic_tx: Option<Arc<MicFrameQueue>>,
 ) -> Result<()> {
     let _mic_guard = mic_tx.clone().map(MicQueueGuard);
+    let batch_tracker = Arc::new(StdMutex::new(FileBatchTracker::default()));
     let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
@@ -465,14 +704,16 @@ pub(super) async fn accept_aux_loop(
                     let tx = tx.clone();
                     let audio_tx = audio_tx.clone();
                     let mic_tx = mic_tx.clone();
-                    let receive_dir = receive_dir.clone();
+                    let file_config = file_config.clone();
+                    let batch_tracker = batch_tracker.clone();
                     tasks.spawn(async move {
                         let _ = handle_aux_stream(
                             send,
                             recv,
                             allow_incoming,
                             allow_cursor,
-                            receive_dir,
+                            file_config,
+                            batch_tracker,
                             tx,
                             audio_tx,
                             mic_tx,
@@ -494,7 +735,8 @@ async fn handle_aux_stream(
     mut recv: QuicRecvStream,
     allow_incoming: bool,
     allow_cursor: bool,
-    receive_dir: Option<PathBuf>,
+    file_config: AuxFileConfig,
+    batch_tracker: Arc<StdMutex<FileBatchTracker>>,
     tx: mpsc::Sender<SessionAuxiliary>,
     audio_tx: Option<mpsc::Sender<AudioFrame>>,
     mic_tx: Option<Arc<MicFrameQueue>>,
@@ -576,91 +818,116 @@ async fn handle_aux_stream(
             }
         }
         AUX_FILE => {
-            if !allow_incoming {
-                Err(anyhow::anyhow!("Incoming files disabled."))
-            } else if let Some(root) = receive_dir {
-                let mut path_len_bytes = [0u8; 2];
-                recv.read_exact(&mut path_len_bytes).await?;
-                let path_len = usize::from(u16::from_be_bytes(path_len_bytes));
-                ensure!(
-                    (1..=MAX_RELATIVE_PATH_BYTES).contains(&path_len),
-                    "Invalid incoming file path length."
-                );
-                let mut path_bytes = vec![0u8; path_len];
-                recv.read_exact(&mut path_bytes).await?;
-                let raw_path =
-                    String::from_utf8(path_bytes).context("Invalid UTF-8 relative path.")?;
-                let rel_path = sanitize_relative_path(&raw_path)?;
-                let mut size_bytes = [0u8; 8];
-                recv.read_exact(&mut size_bytes).await?;
-                let file_size = u64::from_be_bytes(size_bytes);
+            async {
+                ensure!(allow_incoming, "Incoming files disabled.");
+                let root = file_config
+                    .receive_dir
+                    .context("No destination folder configured.")?;
+                let (raw_path, rel_path, file_size) =
+                    read_relative_path_and_size(&mut recv).await?;
                 ensure!(
                     file_size <= MAX_FILE_TRANSFER_BYTES,
                     "Incoming file exceeds size limit."
                 );
-
-                let (dest_path, mut file) = tokio::task::spawn_blocking(move || -> Result<_> {
-                    std::fs::create_dir_all(&root)?;
-                    let dest = unique_destination(&root, &rel_path)?;
-                    if let Some(parent) = dest.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    let file = std::fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(&dest)?;
-                    Ok((dest, file))
-                })
-                .await??;
-
-                let stream_result: Result<()> = async {
-                    let mut written = 0u64;
-                    let mut buf = vec![0u8; AUX_FILE_CHUNK_SIZE];
-                    loop {
-                        match recv.read(&mut buf).await? {
-                            Some(n) => {
-                                ensure!(
-                                    written.saturating_add(n as u64) <= file_size,
-                                    "Received more bytes than declared."
-                                );
-                                let (returned_file, returned_buf) =
-                                    tokio::task::spawn_blocking(move || -> Result<_> {
-                                        file.write_all(&buf[..n])?;
-                                        Ok((file, buf))
-                                    })
-                                    .await??;
-                                file = returned_file;
-                                buf = returned_buf;
-                                written += n as u64;
-                            }
-                            None => break,
+                let dest_path =
+                    stream_incoming_file_to_disk(&mut recv, root, rel_path, file_size).await?;
+                tx.send(SessionAuxiliary::FileReceived(ReceivedFile {
+                    relative_path: raw_path,
+                    saved_path: dest_path,
+                    bytes: file_size,
+                }))
+                .await
+                .context("Auxiliary receiver closed.")?;
+                Ok(())
+            }
+            .await
+        }
+        AUX_FILE_BATCH => {
+            async {
+                ensure!(allow_incoming, "Incoming file batches disabled.");
+                let mut fixed = [0u8; 17];
+                recv.read_exact(&mut fixed).await?;
+                let purpose_tag = fixed[0];
+                let batch_id = u64::from_be_bytes(fixed[1..9].try_into()?);
+                let batch_index = u32::from_be_bytes(fixed[9..13].try_into()?);
+                let batch_total = u32::from_be_bytes(fixed[13..17].try_into()?);
+                let purpose = match purpose_tag {
+                    FILE_PURPOSE_DROP_NO_POINT => FileTransferPurpose::Drop { point: None },
+                    FILE_PURPOSE_DROP_POINT => {
+                        let mut coords = [0u8; 8];
+                        recv.read_exact(&mut coords).await?;
+                        let x = f32::from_be_bytes(coords[0..4].try_into()?);
+                        let y = f32::from_be_bytes(coords[4..8].try_into()?);
+                        FileTransferPurpose::Drop {
+                            point: Some((x, y)),
                         }
                     }
-                    ensure!(written == file_size, "Truncated file transfer.");
-                    tokio::task::spawn_blocking(move || file.flush()).await??;
-                    Ok(())
+                    FILE_PURPOSE_CLIPBOARD => FileTransferPurpose::Clipboard,
+                    other => bail!("Invalid file transfer purpose: {other}."),
+                };
+                match purpose {
+                    FileTransferPurpose::Drop { .. } => {
+                        ensure!(
+                            file_config.allow_drop_batch,
+                            "Incoming file drops are disabled on this peer."
+                        );
+                    }
+                    FileTransferPurpose::Clipboard => {
+                        ensure!(
+                            file_config.allow_clipboard_batch,
+                            "Incoming clipboard files are disabled on this peer."
+                        );
+                    }
                 }
-                .await;
+                let meta = FileTransferMetadata {
+                    purpose,
+                    batch_id,
+                    batch_index,
+                    batch_total,
+                };
+                meta.validate()?;
+                let staging_root = file_config
+                    .staging_dir
+                    .as_ref()
+                    .map(|dir| dir.lock().unwrap_or_else(|e| e.into_inner()).clone())
+                    .context("No destination folder configured.")?;
+                let (raw_path, rel_path, file_size) =
+                    read_relative_path_and_size(&mut recv).await?;
+                let batch_dir = batch_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reserve_slot(meta, file_size, &staging_root)?;
 
-                if let Err(error) = stream_result {
-                    let cleanup = dest_path.clone();
-                    let _ =
-                        tokio::task::spawn_blocking(move || std::fs::remove_file(cleanup)).await;
-                    Err(error)
-                } else {
-                    let display_rel = raw_path;
-                    tx.send(SessionAuxiliary::FileReceived(ReceivedFile {
-                        relative_path: display_rel,
-                        saved_path: dest_path,
-                        bytes: file_size,
-                    }))
-                    .await
-                    .context("Auxiliary receiver closed.")?;
-                    Ok(())
+                let write_result =
+                    stream_incoming_file_to_disk(&mut recv, batch_dir, rel_path, file_size).await;
+                let dest_path = match write_result {
+                    Ok(path) => path,
+                    Err(error) => {
+                        batch_tracker
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .abort_slot(meta.batch_id, meta.batch_index, file_size);
+                        return Err(error);
+                    }
+                };
+
+                let received = ReceivedFile {
+                    relative_path: raw_path,
+                    saved_path: dest_path,
+                    bytes: file_size,
+                };
+                let completed_batch = batch_tracker
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .complete_slot(meta.batch_id, meta.batch_index, received)?;
+                if let Some(batch) = completed_batch {
+                    tx.send(SessionAuxiliary::FileBatchReceived(batch))
+                        .await
+                        .context("Auxiliary receiver closed.")?;
                 }
-            } else {
-                Err(anyhow::anyhow!("No destination folder configured."))
+                Ok(())
             }
+            .await
         }
         AUX_CURSOR_MODE => {
             if !allow_incoming {
