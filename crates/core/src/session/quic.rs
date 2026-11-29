@@ -2,6 +2,9 @@
 #[path = "quic_windows.rs"]
 mod windows_runtime;
 
+#[cfg(windows)]
+pub(super) use windows_runtime::{BlockingPacerTimer, TimerWaitOutcome, WindowsShutdownEvent};
+
 mod aux_stream;
 mod aux_types;
 mod conn;

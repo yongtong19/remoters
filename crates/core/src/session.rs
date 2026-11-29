@@ -2,6 +2,7 @@
 mod congestion;
 pub(crate) mod delay_cc;
 mod fec;
+pub(crate) mod input_queue;
 mod quic;
 pub(crate) mod udp_video;
 pub mod webrtc;

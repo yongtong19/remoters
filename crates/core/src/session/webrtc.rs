@@ -35,7 +35,7 @@ use tokio::{
 };
 
 use crate::{
-    Input as DesktopInput,
+    Input as DesktopInput, Point,
     account::IceServerConfig,
     network::{
         self, Pairing,
@@ -44,6 +44,7 @@ use crate::{
     session::{
         AudioFrame, ClipboardData, DisplayPreference, HostInput as SessionHostInput,
         StreamPreference,
+        input_queue::{CoalesceInputItem, MoveCoalescingBuffer},
     },
     video::{AccessUnit, Codec, Format, ReceivedFrame},
     webrtc::{
@@ -51,6 +52,49 @@ use crate::{
         sdp_negotiated_video_codec, sdp_supports_codec,
     },
 };
+
+impl CoalesceInputItem for PublishEvent {
+    fn as_move_point(&self) -> Option<Point> {
+        match self {
+            Self::Input(DesktopInput::Move(at)) => Some(*at),
+            _ => None,
+        }
+    }
+
+    fn from_move_point(at: Point) -> Self {
+        Self::Input(DesktopInput::Move(at))
+    }
+
+    fn is_gamepad(&self) -> bool {
+        matches!(self, Self::Input(DesktopInput::Gamepad(_)))
+    }
+
+    fn is_reliable_input(&self) -> bool {
+        matches!(
+            self,
+            Self::Input(
+                DesktopInput::Button { .. }
+                    | DesktopInput::Key { .. }
+                    | DesktopInput::Scroll { .. }
+                    | DesktopInput::Release
+            )
+        )
+    }
+
+    fn flushes_pending_move(&self) -> bool {
+        matches!(self, Self::Input(event) if !matches!(event, DesktopInput::Move(_)))
+    }
+}
+
+fn drain_ready_publish_events(
+    events: &mut mpsc::Receiver<PublishEvent>,
+    coalesced: &mut MoveCoalescingBuffer<PublishEvent>,
+) -> Option<PublishEvent> {
+    while let Ok(event) = events.try_recv() {
+        coalesced.push(event);
+    }
+    coalesced.pop()
+}
 
 pub use crate::webrtc::MAX_WEB_FILE_BYTES;
 
@@ -122,6 +166,7 @@ impl SessionHost {
             requests,
             address,
             incoming,
+            coalesced: MoveCoalescingBuffer::new(),
         })
     }
 }
@@ -139,6 +184,7 @@ pub struct HostSession {
     requests: mpsc::Sender<()>,
     address: SocketAddr,
     incoming: mpsc::Receiver<PublishEvent>,
+    coalesced: MoveCoalescingBuffer<PublishEvent>,
 }
 
 impl HostSession {
@@ -148,33 +194,49 @@ impl HostSession {
 
     /// The host is the authority for whether a session admits input.
     pub async fn input(&mut self) -> Result<Option<DesktopInput>> {
-        while let Some(event) = self.incoming.recv().await {
-            if let PublishEvent::Input(input) = event {
-                return Ok(Some(input));
+        loop {
+            if let Some(event) = drain_ready_publish_events(&mut self.incoming, &mut self.coalesced)
+            {
+                if let PublishEvent::Input(input) = event {
+                    return Ok(Some(input));
+                }
+                continue;
+            }
+            match self.incoming.recv().await {
+                Some(event) => {
+                    self.coalesced.push(event);
+                }
+                None => {
+                    (&mut self.worker).await??;
+                    return Ok(None);
+                }
             }
         }
-        (&mut self.worker).await??;
-        Ok(None)
     }
 
     pub async fn next_input(&mut self) -> Result<Option<HostInput>> {
         loop {
-            tokio::select! {
-                event = self.incoming.recv() => {
-                    match event {
-                        Some(PublishEvent::Input(input)) => return Ok(Some(HostInput::Remote(input))),
-                        Some(
-                            PublishEvent::Bitrate(_)
-                            | PublishEvent::Clipboard(_)
-                            | PublishEvent::FileReceived(_),
-                        ) => continue,
-                        None => {
-                            (&mut self.worker).await??;
-                            return Ok(None);
-                        }
-                    }
+            if let Some(event) = drain_ready_publish_events(&mut self.incoming, &mut self.coalesced)
+            {
+                match event {
+                    PublishEvent::Input(input) => return Ok(Some(HostInput::Remote(input))),
+                    PublishEvent::Bitrate(_)
+                    | PublishEvent::Clipboard(_)
+                    | PublishEvent::FileReceived(_) => continue,
                 }
+            }
+            tokio::select! {
+                biased;
                 Some(()) = self.feedback.recv() => return Ok(Some(HostInput::Keyframe)),
+                event = self.incoming.recv() => match event {
+                    Some(event) => {
+                        self.coalesced.push(event);
+                    }
+                    None => {
+                        (&mut self.worker).await??;
+                        return Ok(None);
+                    }
+                },
             }
         }
     }
@@ -433,6 +495,7 @@ impl PendingWebRtcPeer {
                     worker: connection.worker,
                     events: events_rx,
                     feedback,
+                    coalesced: MoveCoalescingBuffer::new(),
                 },
             },
         ))
@@ -532,27 +595,35 @@ pub struct WebRtcHostInputReceiver {
     worker: JoinHandle<Result<()>>,
     events: mpsc::Receiver<PublishEvent>,
     feedback: mpsc::Receiver<()>,
+    coalesced: MoveCoalescingBuffer<PublishEvent>,
 }
 
 impl WebRtcHostInputReceiver {
     pub async fn next_input(&mut self) -> Result<Option<SessionHostInput>> {
-        tokio::select! {
-            biased;
-            Some(()) = self.feedback.recv() => Ok(Some(SessionHostInput::Keyframe)),
-            event = self.events.recv() => match event {
-                Some(PublishEvent::Input(remote)) => Ok(Some(SessionHostInput::Remote(remote))),
-                Some(PublishEvent::Bitrate(mbps)) => Ok(Some(SessionHostInput::Bitrate(mbps))),
-                Some(PublishEvent::Clipboard(text)) => {
-                    Ok(Some(SessionHostInput::Clipboard(ClipboardData::Text(text))))
-                }
-                Some(PublishEvent::FileReceived(file)) => {
-                    Ok(Some(SessionHostInput::FileReceived(file)))
-                }
-                None => {
-                    (&mut self.worker).await??;
-                    Ok(None)
-                }
-            },
+        loop {
+            if let Some(event) = drain_ready_publish_events(&mut self.events, &mut self.coalesced) {
+                return Ok(Some(match event {
+                    PublishEvent::Input(remote) => SessionHostInput::Remote(remote),
+                    PublishEvent::Bitrate(mbps) => SessionHostInput::Bitrate(mbps),
+                    PublishEvent::Clipboard(text) => {
+                        SessionHostInput::Clipboard(ClipboardData::Text(text))
+                    }
+                    PublishEvent::FileReceived(file) => SessionHostInput::FileReceived(file),
+                }));
+            }
+            tokio::select! {
+                biased;
+                Some(()) = self.feedback.recv() => return Ok(Some(SessionHostInput::Keyframe)),
+                event = self.events.recv() => match event {
+                    Some(event) => {
+                        self.coalesced.push(event);
+                    }
+                    None => {
+                        (&mut self.worker).await??;
+                        return Ok(None);
+                    }
+                },
+            }
         }
     }
 }
@@ -2059,5 +2130,55 @@ mod tests {
             "expected answer SDP to keep local host candidate alongside srflx"
         );
         drop(session);
+    }
+
+    #[test]
+    fn webrtc_publish_events_coalesce_moves_around_clicks_and_keys() {
+        use super::{
+            DesktopInput, MoveCoalescingBuffer, Point, PublishEvent, drain_ready_publish_events,
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+        let mut coalesced = MoveCoalescingBuffer::new();
+        for i in 1..=10u16 {
+            tx.try_send(PublishEvent::Input(DesktopInput::Move(Point {
+                x: i,
+                y: i,
+            })))
+            .unwrap();
+        }
+        let click = DesktopInput::Button {
+            at: Point { x: 10, y: 10 },
+            button: crate::Button::Left,
+            down: true,
+        };
+        tx.try_send(PublishEvent::Input(click)).unwrap();
+        for i in 20..=30u16 {
+            tx.try_send(PublishEvent::Input(DesktopInput::Move(Point {
+                x: i,
+                y: i,
+            })))
+            .unwrap();
+        }
+        let key = DesktopInput::Key {
+            code: 32,
+            down: true,
+        };
+        tx.try_send(PublishEvent::Input(key)).unwrap();
+
+        let mut drained = Vec::new();
+        while let Some(ev) = drain_ready_publish_events(&mut rx, &mut coalesced) {
+            if let PublishEvent::Input(input) = ev {
+                drained.push(input);
+            }
+        }
+        assert_eq!(
+            drained,
+            vec![
+                DesktopInput::Move(Point { x: 10, y: 10 }),
+                click,
+                DesktopInput::Move(Point { x: 30, y: 30 }),
+                key,
+            ]
+        );
     }
 }

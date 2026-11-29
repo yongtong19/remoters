@@ -89,8 +89,8 @@ pub const UDP_GSO_MAX_BYTES: usize = 16 * 1024;
 /// rather than dumping 48–195 back-to-back UDP packets into consumer Wi-Fi AP/NIC queues.
 pub(crate) const PACING_BURST_DURATION: Duration = Duration::from_micros(600);
 /// Maximum elapsed sleep duration credited after a deliberate pacing wait oversleeps,
-/// keeping wakeups bounded to 2x micro-burst (24 KiB) so OS timer jitter never reintroduces
-/// large multi-packet bursts over Wi-Fi.
+/// keeping wakeups bounded to 2x micro-burst (24 KiB WAN / 128 KiB LAN) so OS timer jitter
+/// never reintroduces large multi-packet bursts.
 const PACING_OVERSLEEP_CAP_DURATION: Duration = Duration::from_millis(4);
 /// Pacing gain: 2.5x target bitrate so frames drain cleanly with headroom while preventing
 /// unpaced line-rate blasts into Wi-Fi airtime.
@@ -102,12 +102,75 @@ const MIN_PACING_BURST_BYTES: usize = 6 * 1024;
 const MAX_PACING_BURST_BYTES: usize = 12 * 1024;
 const MAX_PACING_OVERSLEEP_BYTES: usize = MAX_PACING_BURST_BYTES * 2;
 
+/// Path eligibility threshold for relaxed gigabit-LAN pacing (`min_rtt < 2 ms` and `loss == 0`).
+pub(crate) const LAN_MAX_MIN_RTT: Duration = Duration::from_millis(2);
+/// Cooldown after any loss or queuing spike before re-enabling relaxed LAN pacing.
+pub(crate) const LAN_LOSS_COOLDOWN: Duration = Duration::from_secs(5);
+/// Relaxed LAN pacing window (1 ms, 5x target bitrate, 32–64 KiB burst) so VBR drag
+/// frames and keyframes drain across gigabit LAN without micro-burst stretching.
+pub(crate) const LAN_PACING_BURST_DURATION: Duration = Duration::from_millis(1);
+const LAN_PACING_GAIN_NUM: u64 = 5;
+const LAN_PACING_GAIN_DEN: u64 = 1;
+const LAN_MIN_PACING_BURST_BYTES: usize = 32 * 1024;
+const LAN_MAX_PACING_BURST_BYTES: usize = 64 * 1024;
+const LAN_MAX_PACING_OVERSLEEP_BYTES: usize = LAN_MAX_PACING_BURST_BYTES * 2;
+
+/// Tracks whether the active network path qualifies for relaxed gigabit-LAN pacing
+/// (`min_rtt < 2 ms` and zero recent packet loss or delay-gradient congestion).
+#[derive(Debug, Default)]
+pub(crate) struct LanPathTracker {
+    last_lost_packets: u64,
+    last_erased_frames: u64,
+    last_recovered_frames: u64,
+    last_loss_or_congestion: Option<StdInstant>,
+}
+
+impl LanPathTracker {
+    pub(crate) fn observe(
+        &mut self,
+        min_rtt: Option<Duration>,
+        lost_packets: Option<u64>,
+        erased_frames: u64,
+        recovered_frames: u64,
+        delay_congested: bool,
+        now: StdInstant,
+    ) -> bool {
+        let new_quic_loss = lost_packets.is_some_and(|lost| {
+            let increased = lost > self.last_lost_packets;
+            self.last_lost_packets = self.last_lost_packets.max(lost);
+            increased
+        });
+        let new_fec_loss = erased_frames > self.last_erased_frames
+            || recovered_frames > self.last_recovered_frames;
+        self.last_erased_frames = self.last_erased_frames.max(erased_frames);
+        self.last_recovered_frames = self.last_recovered_frames.max(recovered_frames);
+
+        if new_quic_loss || new_fec_loss || delay_congested {
+            self.last_loss_or_congestion = Some(now);
+            return false;
+        }
+
+        let Some(rtt) = min_rtt else {
+            return false;
+        };
+        if rtt >= LAN_MAX_MIN_RTT {
+            return false;
+        }
+
+        match self.last_loss_or_congestion {
+            None => true,
+            Some(ts) => now.saturating_duration_since(ts) >= LAN_LOSS_COOLDOWN,
+        }
+    }
+}
+
 /// Application-layer token-bucket packet pacer emitting ~0.6 ms (6–12 KiB) micro-bursts
-/// at 2.5x the active target bitrate so both P-frames and keyframes drain smoothly without
-/// saturating Wi-Fi TX/AP queues or tail-dropping FEC blocks.
+/// at 2.5x target bitrate on WAN/Wi-Fi, or relaxed 5x (32–64 KiB) bursts on loss-free
+/// sub-2 ms gigabit LAN so VBR drag frames drain smoothly without stalling.
 #[derive(Clone, Debug)]
 pub(crate) struct PacketPacer {
     target_bitrate_bps: u64,
+    lan_mode: bool,
     rate_bytes_per_sec: f64,
     burst_bytes: f64,
     tokens: f64,
@@ -117,9 +180,10 @@ pub(crate) struct PacketPacer {
 impl PacketPacer {
     pub(crate) fn new(target_bitrate_bps: u64, now: StdInstant) -> Self {
         let clamped = target_bitrate_bps.clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
-        let (rate_bytes_per_sec, burst_bytes) = Self::compute_params(clamped);
+        let (rate_bytes_per_sec, burst_bytes) = Self::compute_params(clamped, false);
         Self {
             target_bitrate_bps: clamped,
+            lan_mode: false,
             rate_bytes_per_sec,
             burst_bytes,
             tokens: burst_bytes,
@@ -127,12 +191,55 @@ impl PacketPacer {
         }
     }
 
-    fn compute_params(target_bitrate_bps: u64) -> (f64, f64) {
-        let paced_bps = target_bitrate_bps.saturating_mul(PACING_GAIN_NUM) / PACING_GAIN_DEN;
+    fn compute_params(target_bitrate_bps: u64, lan_mode: bool) -> (f64, f64) {
+        let (gain_num, gain_den, burst_dur, min_burst, max_burst) = if lan_mode {
+            (
+                LAN_PACING_GAIN_NUM,
+                LAN_PACING_GAIN_DEN,
+                LAN_PACING_BURST_DURATION,
+                LAN_MIN_PACING_BURST_BYTES,
+                LAN_MAX_PACING_BURST_BYTES,
+            )
+        } else {
+            (
+                PACING_GAIN_NUM,
+                PACING_GAIN_DEN,
+                PACING_BURST_DURATION,
+                MIN_PACING_BURST_BYTES,
+                MAX_PACING_BURST_BYTES,
+            )
+        };
+        let paced_bps = target_bitrate_bps.saturating_mul(gain_num) / gain_den;
         let rate_bytes_per_sec = (paced_bps as f64) / 8.0;
-        let burst = (rate_bytes_per_sec * PACING_BURST_DURATION.as_secs_f64())
-            .clamp(MIN_PACING_BURST_BYTES as f64, MAX_PACING_BURST_BYTES as f64);
+        let burst = (rate_bytes_per_sec * burst_dur.as_secs_f64())
+            .clamp(min_burst as f64, max_burst as f64);
         (rate_bytes_per_sec, burst)
+    }
+
+    fn burst_duration(&self) -> Duration {
+        if self.lan_mode {
+            LAN_PACING_BURST_DURATION
+        } else {
+            PACING_BURST_DURATION
+        }
+    }
+
+    pub(crate) fn set_lan_mode(&mut self, lan_mode: bool, now: StdInstant) {
+        if self.lan_mode == lan_mode {
+            return;
+        }
+        let idle = now.saturating_duration_since(self.last_refill) >= self.burst_duration();
+        self.refill(now);
+        self.lan_mode = lan_mode;
+        let (rate_bytes_per_sec, burst_bytes) =
+            Self::compute_params(self.target_bitrate_bps, lan_mode);
+        self.rate_bytes_per_sec = rate_bytes_per_sec;
+        self.burst_bytes = burst_bytes;
+        if idle {
+            self.tokens = self.burst_bytes;
+        } else {
+            self.tokens = self.tokens.min(self.burst_bytes);
+        }
     }
 
     pub(crate) fn set_target_bitrate_bps(&mut self, target_bitrate_bps: u64, now: StdInstant) {
@@ -141,7 +248,7 @@ impl PacketPacer {
             return;
         }
         self.refill(now);
-        let (rate_bytes_per_sec, burst_bytes) = Self::compute_params(clamped);
+        let (rate_bytes_per_sec, burst_bytes) = Self::compute_params(clamped, self.lan_mode);
         self.target_bitrate_bps = clamped;
         self.rate_bytes_per_sec = rate_bytes_per_sec;
         self.burst_bytes = burst_bytes;
@@ -150,6 +257,11 @@ impl PacketPacer {
 
     pub(crate) fn rate_bytes_per_sec(&self) -> f64 {
         self.rate_bytes_per_sec
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_lan_mode(&self) -> bool {
+        self.lan_mode
     }
 
     #[cfg(test)]
@@ -163,17 +275,22 @@ impl PacketPacer {
     }
 
     fn oversleep_cap_bytes(&self) -> f64 {
+        let max_oversleep = if self.lan_mode {
+            LAN_MAX_PACING_OVERSLEEP_BYTES
+        } else {
+            MAX_PACING_OVERSLEEP_BYTES
+        };
         (self.rate_bytes_per_sec * PACING_OVERSLEEP_CAP_DURATION.as_secs_f64())
-            .clamp(self.burst_bytes, MAX_PACING_OVERSLEEP_BYTES as f64)
+            .clamp(self.burst_bytes, max_oversleep as f64)
     }
 
     fn refill(&mut self, now: StdInstant) {
         let elapsed = now.saturating_duration_since(self.last_refill);
         if !elapsed.is_zero() {
             // Preserve earned post-sleep catch-up credit while actively draining packets,
-            // but clamp back to the 6–12 KiB micro-burst after an idle gap (>= 0.6 ms)
-            // so waking from an idle desktop never dumps a large burst.
-            let cap = if elapsed >= PACING_BURST_DURATION {
+            // but clamp back to the configured burst ceiling after an idle gap so waking
+            // from an idle desktop never dumps an unbounded burst.
+            let cap = if elapsed >= self.burst_duration() {
                 self.burst_bytes
             } else {
                 self.burst_bytes.max(self.tokens)
@@ -585,7 +702,12 @@ struct UdpPacerShared {
     queue: StdMutex<PacerQueueState>,
     wake: Condvar,
     shutdown: AtomicBool,
+    #[cfg(windows)]
+    shutdown_event: Option<super::quic::WindowsShutdownEvent>,
+    shutdown_lock: StdMutex<()>,
+    shutdown_wake: Condvar,
     target_bitrate_bps: Arc<AtomicU64>,
+    lan_mode: Arc<AtomicBool>,
     tx_bytes: Arc<AtomicU64>,
     tx_packets: Arc<AtomicU64>,
     gso_batches_sent: Arc<AtomicU64>,
@@ -949,7 +1071,21 @@ fn elevate_pacer_thread_priority() {
 #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 fn elevate_pacer_thread_priority() {}
 
-fn sleep_pacing_until(deadline: StdInstant, shared: &UdpPacerShared) {
+struct PacerSleepTimer {
+    #[cfg(windows)]
+    windows_timer: super::quic::BlockingPacerTimer,
+}
+
+impl PacerSleepTimer {
+    fn new() -> Self {
+        Self {
+            #[cfg(windows)]
+            windows_timer: super::quic::BlockingPacerTimer::new(),
+        }
+    }
+}
+
+fn sleep_pacing_until(deadline: StdInstant, shared: &UdpPacerShared, timer: &PacerSleepTimer) {
     while !shared.shutdown.load(Ordering::Acquire) {
         let now = StdInstant::now();
         if now >= deadline {
@@ -958,11 +1094,29 @@ fn sleep_pacing_until(deadline: StdInstant, shared: &UdpPacerShared) {
         let remaining = deadline.saturating_duration_since(now);
         if remaining > Duration::from_millis(1) {
             let sleep_for = remaining - Duration::from_micros(600);
-            let guard = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.closed || shared.shutdown.load(Ordering::Acquire) {
+            #[cfg(windows)]
+            {
+                match timer
+                    .windows_timer
+                    .wait_for(sleep_for, shared.shutdown_event.as_ref())
+                {
+                    super::quic::TimerWaitOutcome::Elapsed => continue,
+                    super::quic::TimerWaitOutcome::Shutdown => break,
+                    super::quic::TimerWaitOutcome::FallbackRequired => {}
+                }
+            }
+            #[cfg(not(windows))]
+            let _ = timer;
+            // Dedicated shutdown condvar (never notified by `enqueue_frame`) avoids both
+            // spurious wakeups when new frames arrive and queue-lock contention.
+            let guard = shared
+                .shutdown_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if shared.shutdown.load(Ordering::Acquire) {
                 break;
             }
-            let _ = shared.wake.wait_timeout(guard, sleep_for);
+            let _ = shared.shutdown_wake.wait_timeout(guard, sleep_for);
         } else if remaining > Duration::from_micros(250) {
             std::thread::yield_now();
         } else {
@@ -995,6 +1149,7 @@ fn run_udp_pacer_thread(
 
     let initial_bps = shared.target_bitrate_bps.load(Ordering::Relaxed);
     let mut pacer = PacketPacer::new(initial_bps, StdInstant::now());
+    let sleep_timer = PacerSleepTimer::new();
     let mut collected: Vec<QueuedUdpShard> = Vec::with_capacity(UDP_GSO_MAX_SEGMENTS);
     let mut encrypt_scratch = Vec::with_capacity(RAW_UDP_MAX_FEC_SHARD_SIZE + UDP_VIDEO_OVERHEAD);
     let mut batch = GsoBatch::with_capacity(UDP_GSO_MAX_BYTES);
@@ -1042,6 +1197,8 @@ fn run_udp_pacer_thread(
         }
 
         let target_bps = shared.target_bitrate_bps.load(Ordering::Relaxed);
+        let lan_mode = shared.lan_mode.load(Ordering::Acquire);
+        pacer.set_lan_mode(lan_mode, now);
         pacer.set_target_bitrate_bps(target_bps, now);
         let delay = pacer.take_or_delay(first_wire_len, now);
         if !delay.is_zero() {
@@ -1060,7 +1217,7 @@ fn run_udp_pacer_thread(
                 }
                 continue;
             }
-            sleep_pacing_until(wake_at, &shared);
+            sleep_pacing_until(wake_at, &shared, &sleep_timer);
             if shared.shutdown.load(Ordering::Acquire) {
                 break;
             }
@@ -1205,7 +1362,12 @@ impl HostUdpVideoChannel {
             }),
             wake: Condvar::new(),
             shutdown: AtomicBool::new(false),
+            #[cfg(windows)]
+            shutdown_event: crate::session::quic::WindowsShutdownEvent::new(),
+            shutdown_lock: StdMutex::new(()),
+            shutdown_wake: Condvar::new(),
             target_bitrate_bps: Arc::new(AtomicU64::new(MIN_PACING_TARGET_BPS)),
+            lan_mode: Arc::new(AtomicBool::new(false)),
             tx_bytes: Arc::new(AtomicU64::new(0)),
             tx_packets: Arc::new(AtomicU64::new(0)),
             gso_batches_sent: Arc::new(AtomicU64::new(0)),
@@ -1254,6 +1416,10 @@ impl HostUdpVideoChannel {
 
     pub fn target_bitrate_bps_handle(&self) -> Arc<AtomicU64> {
         self.pacer_shared.target_bitrate_bps.clone()
+    }
+
+    pub fn lan_mode_handle(&self) -> Arc<AtomicBool> {
+        self.pacer_shared.lan_mode.clone()
     }
 
     pub fn gso_batches_sent_handle(&self) -> Arc<AtomicU64> {
@@ -1400,6 +1566,18 @@ impl Drop for HostUdpVideoChannel {
         }
         self.pacer_shared.shutdown.store(true, Ordering::Release);
         self.pacer_shared.wake.notify_all();
+        #[cfg(windows)]
+        if let Some(event) = self.pacer_shared.shutdown_event.as_ref() {
+            event.signal();
+        }
+        {
+            let _guard = self
+                .pacer_shared
+                .shutdown_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            self.pacer_shared.shutdown_wake.notify_all();
+        }
         if let Some(handle) = self.pacer_thread.take() {
             let _ = handle.join();
         }
@@ -1909,5 +2087,72 @@ mod tests {
         drop(channel);
         assert!(drop_start.elapsed() < Duration::from_millis(500));
         Ok(())
+    }
+
+    #[test]
+    fn sleep_pacing_until_ignores_shard_wake_notifications_and_exits_on_shutdown() {
+        let shared = Arc::new(UdpPacerShared {
+            queue: StdMutex::new(PacerQueueState {
+                shards: VecDeque::new(),
+                closed: false,
+            }),
+            wake: Condvar::new(),
+            shutdown: AtomicBool::new(false),
+            #[cfg(windows)]
+            shutdown_event: crate::session::quic::WindowsShutdownEvent::new(),
+            shutdown_lock: StdMutex::new(()),
+            shutdown_wake: Condvar::new(),
+            target_bitrate_bps: Arc::new(AtomicU64::new(MIN_PACING_TARGET_BPS)),
+            lan_mode: Arc::new(AtomicBool::new(false)),
+            tx_bytes: Arc::new(AtomicU64::new(0)),
+            tx_packets: Arc::new(AtomicU64::new(0)),
+            gso_batches_sent: Arc::new(AtomicU64::new(0)),
+            gso_enabled: AtomicBool::new(false),
+            gso_fallback_active: Arc::new(AtomicBool::new(false)),
+            dropped_frames: Arc::new(AtomicU64::new(0)),
+            recovery_requested: Arc::new(AtomicBool::new(false)),
+        });
+
+        // 1. Spurious `shared.wake.notify_all()` (as triggered by `enqueue_frame`) must NOT
+        //    wake `sleep_pacing_until` early before `deadline`.
+        let shared_notifier = Arc::clone(&shared);
+        let notifier = std::thread::spawn(move || {
+            for _ in 0..5 {
+                std::thread::sleep(Duration::from_millis(2));
+                let _guard = shared_notifier.queue.lock().unwrap();
+                shared_notifier.wake.notify_all();
+            }
+        });
+        let sleep_timer = PacerSleepTimer::new();
+        let target = Duration::from_millis(16);
+        let start = StdInstant::now();
+        sleep_pacing_until(start + target, &shared, &sleep_timer);
+        let elapsed = start.elapsed();
+        notifier.join().unwrap();
+        assert!(
+            elapsed >= target,
+            "sleep_pacing_until woke prematurely ({elapsed:?} < {target:?}) on enqueue wake"
+        );
+
+        // 2. Shutdown signal must interrupt a long pacing sleep immediately.
+        let shared_shutdown = Arc::clone(&shared);
+        let killer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            shared_shutdown.shutdown.store(true, Ordering::Release);
+            #[cfg(windows)]
+            if let Some(event) = shared_shutdown.shutdown_event.as_ref() {
+                event.signal();
+            }
+            let _guard = shared_shutdown.shutdown_lock.lock().unwrap();
+            shared_shutdown.shutdown_wake.notify_all();
+        });
+        let cancel_start = StdInstant::now();
+        sleep_pacing_until(cancel_start + Duration::from_secs(5), &shared, &sleep_timer);
+        let cancel_elapsed = cancel_start.elapsed();
+        killer.join().unwrap();
+        assert!(
+            cancel_elapsed < Duration::from_millis(200),
+            "shutdown must wake sleep_pacing_until promptly, took {cancel_elapsed:?}"
+        );
     }
 }

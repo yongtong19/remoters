@@ -7,18 +7,41 @@ use std::{
     ptr::{null, null_mut},
     sync::{Arc, Mutex},
     task::{Context, Poll, Waker},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use quinn::{AsyncTimer, AsyncUdpSocket, Runtime, TokioRuntime};
 use windows_sys::Win32::{
-    Foundation::{CloseHandle, HANDLE},
+    Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
     System::Threading::{
-        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CloseThreadpoolWait, CreateThreadpoolWait,
-        CreateWaitableTimerExW, PTP_CALLBACK_INSTANCE, PTP_WAIT, SYNCHRONIZATION_SYNCHRONIZE,
-        SetThreadpoolWait, SetWaitableTimer, TIMER_MODIFY_STATE, WaitForThreadpoolWaitCallbacks,
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CloseThreadpoolWait, CreateEventW,
+        CreateThreadpoolWait, CreateWaitableTimerExW, INFINITE, PTP_CALLBACK_INSTANCE, PTP_WAIT,
+        SYNCHRONIZATION_SYNCHRONIZE, SetEvent, SetThreadpoolWait, SetWaitableTimer,
+        TIMER_MODIFY_STATE, WaitForMultipleObjects, WaitForSingleObject,
+        WaitForThreadpoolWaitCallbacks,
     },
 };
+
+fn duration_to_relative_100ns_ticks(duration: Duration) -> i64 {
+    let ticks = duration.as_nanos().div_ceil(100).clamp(1, i64::MAX as u128) as i64;
+    -ticks
+}
+
+fn create_waitable_timer(high_resolution: bool) -> HANDLE {
+    let flags = if high_resolution {
+        CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+    } else {
+        0
+    };
+    unsafe {
+        CreateWaitableTimerExW(
+            null(),
+            null(),
+            flags,
+            TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
+        )
+    }
+}
 
 /// Quinn's send pacing needs a finer wakeup than the default Windows sleep.
 #[derive(Debug)]
@@ -60,14 +83,7 @@ unsafe impl Send for Wait {}
 
 impl Wait {
     fn new() -> Option<Self> {
-        let timer = unsafe {
-            CreateWaitableTimerExW(
-                null(),
-                null(),
-                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
-                TIMER_MODIFY_STATE | SYNCHRONIZATION_SYNCHRONIZE,
-            )
-        };
+        let timer = create_waitable_timer(true);
         if timer.is_null() {
             return None;
         }
@@ -91,14 +107,12 @@ impl Wait {
     }
 
     fn arm(&self, deadline: Instant) -> bool {
-        let nanos = deadline
-            .saturating_duration_since(Instant::now())
-            .as_nanos();
-        let ticks = nanos.div_ceil(100).clamp(1, i64::MAX as u128) as i64;
+        let due_time =
+            duration_to_relative_100ns_ticks(deadline.saturating_duration_since(Instant::now()));
         unsafe {
             SetThreadpoolWait(self.registration, null_mut(), null());
             // A negative due time is relative and measured in 100 ns units.
-            if SetWaitableTimer(self.timer, &-ticks, 0, None, null(), 0) == 0 {
+            if SetWaitableTimer(self.timer, &due_time, 0, None, null(), 0) == 0 {
                 return false;
             }
             SetThreadpoolWait(self.registration, self.timer, null());
@@ -230,6 +244,137 @@ impl PacingTimer {
     }
 }
 
+/// Manual-reset Win32 event shared with the dedicated UDP pacer thread so shutdown can
+/// interrupt a pacing sleep immediately without using the shard-arrival condvar.
+#[derive(Debug)]
+pub(crate) struct WindowsShutdownEvent {
+    handle: HANDLE,
+}
+
+// Win32 event HANDLE is safe to signal via SetEvent from the host thread while the
+// pacer thread waits on it; CloseHandle runs only in Drop after the pacer thread joins.
+unsafe impl Send for WindowsShutdownEvent {}
+unsafe impl Sync for WindowsShutdownEvent {}
+
+impl WindowsShutdownEvent {
+    pub(crate) fn new() -> Option<Self> {
+        let handle = unsafe { CreateEventW(null(), 1, 0, null()) };
+        (!handle.is_null()).then_some(Self { handle })
+    }
+
+    pub(crate) fn signal(&self) {
+        unsafe {
+            let _ = SetEvent(self.handle);
+        }
+    }
+
+    fn raw_handle(&self) -> HANDLE {
+        self.handle
+    }
+}
+
+impl Drop for WindowsShutdownEvent {
+    fn drop(&mut self) {
+        unsafe {
+            CloseHandle(self.handle);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TimerWaitOutcome {
+    Elapsed,
+    Shutdown,
+    FallbackRequired,
+}
+
+/// Synchronous high-resolution waitable timer owned by the dedicated OS UDP pacer thread,
+/// falling back to a standard waitable timer (and signaling `FallbackRequired` if Win32
+/// timer APIs fail) so `sleep_pacing_until` avoids coarse millisecond sleep quantization.
+#[derive(Debug)]
+pub(crate) struct BlockingPacerTimer {
+    timer: Option<HANDLE>,
+    #[cfg_attr(not(test), allow(dead_code))]
+    high_resolution: bool,
+}
+
+// Owned exclusively by a single thread; Win32 timer HANDLE is safe to transfer at spawn.
+unsafe impl Send for BlockingPacerTimer {}
+
+impl BlockingPacerTimer {
+    pub(crate) fn new() -> Self {
+        let high_res = create_waitable_timer(true);
+        if !high_res.is_null() {
+            return Self {
+                timer: Some(high_res),
+                high_resolution: true,
+            };
+        }
+        let standard = create_waitable_timer(false);
+        if !standard.is_null() {
+            return Self {
+                timer: Some(standard),
+                high_resolution: false,
+            };
+        }
+        Self {
+            timer: None,
+            high_resolution: false,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_high_resolution(&self) -> bool {
+        self.high_resolution
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_handle(&self) -> bool {
+        self.timer.is_some()
+    }
+
+    pub(crate) fn wait_for(
+        &self,
+        duration: Duration,
+        shutdown: Option<&WindowsShutdownEvent>,
+    ) -> TimerWaitOutcome {
+        let Some(timer) = self.timer else {
+            return TimerWaitOutcome::FallbackRequired;
+        };
+        let due_time = duration_to_relative_100ns_ticks(duration);
+        unsafe {
+            if SetWaitableTimer(timer, &due_time, 0, None, null(), 0) == 0 {
+                return TimerWaitOutcome::FallbackRequired;
+            }
+            if let Some(event) = shutdown {
+                let handles = [timer, event.raw_handle()];
+                let wait_res = WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE);
+                if wait_res == WAIT_OBJECT_0 {
+                    TimerWaitOutcome::Elapsed
+                } else if wait_res == WAIT_OBJECT_0 + 1 {
+                    TimerWaitOutcome::Shutdown
+                } else {
+                    TimerWaitOutcome::FallbackRequired
+                }
+            } else if WaitForSingleObject(timer, INFINITE) == WAIT_OBJECT_0 {
+                TimerWaitOutcome::Elapsed
+            } else {
+                TimerWaitOutcome::FallbackRequired
+            }
+        }
+    }
+}
+
+impl Drop for BlockingPacerTimer {
+    fn drop(&mut self) {
+        if let Some(timer) = self.timer.take() {
+            unsafe {
+                CloseHandle(timer);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,5 +420,52 @@ mod tests {
             .expect("The Windows pacing timer did not wake.");
             assert!(Instant::now() >= deadline);
         }
+    }
+
+    #[test]
+    fn blocking_pacer_timer_sleeps_accurately_and_wakes_on_shutdown() {
+        let timer = BlockingPacerTimer::new();
+        assert!(
+            timer.has_handle(),
+            "expected valid Win32 waitable timer handle"
+        );
+        let shutdown = WindowsShutdownEvent::new().expect("CreateEventW shutdown handle");
+
+        let start = Instant::now();
+        let outcome = timer.wait_for(Duration::from_millis(3), Some(&shutdown));
+        let elapsed = start.elapsed();
+        assert_eq!(outcome, TimerWaitOutcome::Elapsed);
+        assert!(
+            elapsed >= Duration::from_millis(2) && elapsed < Duration::from_millis(20),
+            "expected ~3ms high-res timer wakeup, got {elapsed:?} (high_res={})",
+            timer.is_high_resolution()
+        );
+
+        // Shutdown event must interrupt a long pacing sleep immediately.
+        let shutdown_ref = Arc::new(shutdown);
+        let signaler = Arc::clone(&shutdown_ref);
+        let handle = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            signaler.signal();
+        });
+        let cancel_start = Instant::now();
+        let cancel_outcome = timer.wait_for(Duration::from_secs(5), Some(&shutdown_ref));
+        let cancel_elapsed = cancel_start.elapsed();
+        handle.join().unwrap();
+        assert_eq!(cancel_outcome, TimerWaitOutcome::Shutdown);
+        assert!(
+            cancel_elapsed < Duration::from_millis(200),
+            "shutdown signal should wake blocking timer promptly, took {cancel_elapsed:?}"
+        );
+
+        // Missing handle cleanly requests condvar fallback.
+        let no_handle = BlockingPacerTimer {
+            timer: None,
+            high_resolution: false,
+        };
+        assert_eq!(
+            no_handle.wait_for(Duration::from_millis(2), None),
+            TimerWaitOutcome::FallbackRequired
+        );
     }
 }

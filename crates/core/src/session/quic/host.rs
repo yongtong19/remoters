@@ -61,15 +61,18 @@ use crate::{
     session::{
         delay_cc::HostDelayState,
         fec,
-        udp_video::{HostUdpVideoChannel, RAW_UDP_MAX_FEC_SHARD_SIZE, UdpVideoOffer},
+        input_queue::{
+            CoalescingInputReceiver, HostControlInput, HostInputSender, host_input_channel,
+        },
+        udp_video::{
+            HostUdpVideoChannel, LanPathTracker, RAW_UDP_MAX_FEC_SHARD_SIZE, UdpVideoOffer,
+        },
     },
     static_frame::StaticFrameBatch,
     ui_tree::UiTreeHandler,
     video::{AccessUnit, Format},
 };
 
-const HOST_INPUT_CHANNEL_CAPACITY: usize = 128;
-const HOST_INPUT_RELIABLE_RESERVE: usize = 32;
 const MAX_FRAME_PACING_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub struct SessionHost {
@@ -669,6 +672,10 @@ impl PendingHostSession {
             .as_ref()
             .map(HostUdpVideoChannel::target_bitrate_bps_handle)
             .unwrap_or_else(|| Arc::new(AtomicU64::new(initial_bitrate_bps)));
+        let udp_lan_mode = udp_video
+            .as_ref()
+            .map(HostUdpVideoChannel::lan_mode_handle)
+            .unwrap_or_else(|| Arc::new(AtomicBool::new(false)));
         target_bitrate_bps.store(initial_bitrate_bps, Ordering::Relaxed);
         let now = StdInstant::now();
         let telemetry = Arc::new(HostTransportTelemetry {
@@ -680,6 +687,8 @@ impl PendingHostSession {
             fec_erased_frames: AtomicU64::new(0),
             default_bitrate_bps,
             target_bitrate_bps,
+            udp_lan_mode,
+            lan_tracker: StdMutex::new(LanPathTracker::default()),
             adaptive_fec: StdMutex::new(fec::AdaptiveFecController::new(now)),
             udp_video_active,
             udp_tx_bytes,
@@ -691,7 +700,7 @@ impl PendingHostSession {
             pending_recovery: StdMutex::new(None),
             supports_rfi: self.supports_rfi && !input_only,
         });
-        let (incoming, input) = mpsc::channel(HOST_INPUT_CHANNEL_CAPACITY);
+        let (incoming, input) = host_input_channel();
         let (requests, feedback) = mpsc::channel(1);
         let (aux_tx, aux_rx) = mpsc::channel(64);
         let (cursor_tx, cursor_rx) = watch::channel(None);
@@ -817,11 +826,6 @@ pub enum HostInput {
     Kvm(crate::kvm::KvmControlMessage),
 }
 
-enum ControlInput {
-    Remote(Input),
-    Bitrate(Option<u16>),
-}
-
 struct HostConnectionGuard {
     connection: QuicConnection,
     _iroh_endpoint: Option<iroh::Endpoint>,
@@ -842,6 +846,8 @@ struct HostTransportTelemetry {
     fec_erased_frames: AtomicU64,
     default_bitrate_bps: u64,
     target_bitrate_bps: Arc<AtomicU64>,
+    udp_lan_mode: Arc<AtomicBool>,
+    lan_tracker: StdMutex<LanPathTracker>,
     adaptive_fec: StdMutex<fec::AdaptiveFecController>,
     udp_video_active: Arc<AtomicBool>,
     udp_tx_bytes: Arc<AtomicU64>,
@@ -855,6 +861,31 @@ struct HostTransportTelemetry {
 }
 
 impl HostTransportTelemetry {
+    fn update_lan_mode(&self, lost_packets: Option<u64>, now: StdInstant) -> bool {
+        let min_rtt = self.min_rtt.get();
+        let erased_frames = self.fec_erased_frames.load(Ordering::Relaxed);
+        let recovered_frames = self.fec_recovered_frames.load(Ordering::Relaxed);
+        let delay_congested = self
+            .delay_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .delay_congested(now);
+        let lan_mode = self
+            .lan_tracker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(
+                min_rtt,
+                lost_packets,
+                erased_frames,
+                recovered_frames,
+                delay_congested,
+                now,
+            );
+        self.udp_lan_mode.store(lan_mode, Ordering::Release);
+        lan_mode
+    }
+
     fn sync_udp_recovery(&self, requests: &mpsc::Sender<()>) {
         if self.udp_recovery_requested.swap(false, Ordering::AcqRel) {
             self.record_keyframe_recovery();
@@ -1231,6 +1262,10 @@ impl HostVideoSender {
         };
 
         let target_bps = self.telemetry.target_bitrate_bps.load(Ordering::Relaxed);
+        let lan_mode = self
+            .telemetry
+            .update_lan_mode(Some(conn_stats.path.lost_packets), now);
+        self.pacer.set_lan_mode(lan_mode, now);
         self.pacer.set_target_bitrate_bps(target_bps, now);
 
         let timestamp = unit.rtp_timestamp().unwrap_or_else(|| {
@@ -1418,7 +1453,7 @@ pub struct HostInputReceiver {
     cursor_worker: Option<JoinHandle<Result<()>>>,
     static_frame_worker: Option<JoinHandle<Result<()>>>,
     audio_worker: Option<JoinHandle<Result<()>>>,
-    input: mpsc::Receiver<ControlInput>,
+    input: CoalescingInputReceiver<HostControlInput>,
     feedback: mpsc::Receiver<()>,
     aux: Option<mpsc::Receiver<SessionAuxiliary>>,
     mic: Option<MicFrameReceiver>,
@@ -1471,8 +1506,8 @@ impl HostInputReceiver {
                     self.aux = None;
                 }
                 event = self.input.recv() => return Ok(match event {
-                    Some(ControlInput::Remote(event)) => Some(HostInput::Remote(event)),
-                    Some(ControlInput::Bitrate(mbps)) => Some(HostInput::Bitrate(mbps)),
+                    Some(HostControlInput::Remote(event)) => Some(HostInput::Remote(event)),
+                    Some(HostControlInput::Bitrate(mbps)) => Some(HostInput::Bitrate(mbps)),
                     None => {
                         (&mut self.worker).await??;
                         None
@@ -1646,27 +1681,19 @@ impl HostSession {
     }
 }
 
-fn try_send_input(input: &mpsc::Sender<ControlInput>, event: ControlInput) -> bool {
-    match input.try_send(event) {
-        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => true,
-        Err(mpsc::error::TrySendError::Closed(_)) => false,
-    }
+fn try_send_input(input: &HostInputSender<HostControlInput>, event: HostControlInput) -> bool {
+    input.send(event)
 }
 
-fn try_send_move(input: &mpsc::Sender<ControlInput>, event: Input) -> bool {
-    // Keep headroom reserved in the bounded input queue so high-frequency mouse-move
-    // datagrams can never starve reliable clicks, keys, or bitrate control messages.
-    if input.capacity() <= HOST_INPUT_RELIABLE_RESERVE {
-        return !input.is_closed();
-    }
-    try_send_input(input, ControlInput::Remote(event))
+fn try_send_move(input: &HostInputSender<HostControlInput>, event: Input) -> bool {
+    input.send(HostControlInput::Remote(event))
 }
 
 async fn read_input(
     connection: QuicConnection,
     mut control: QuicRecvStream,
     view_only: bool,
-    input: mpsc::Sender<ControlInput>,
+    input: HostInputSender<HostControlInput>,
     feedback: mpsc::Sender<()>,
     telemetry: Arc<HostTransportTelemetry>,
 ) -> Result<()> {
@@ -1718,11 +1745,13 @@ async fn read_input(
                         }
                         DELAY_FEEDBACK => {
                             let report = decode_delay_feedback(&msg[1..])?;
+                            let now = StdInstant::now();
                             telemetry
                                 .delay_state
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .record_feedback(report, StdInstant::now());
+                                .record_feedback(report, now);
+                            let _ = telemetry.update_lan_mode(None, now);
                         }
                         RFI_REQUEST => {
                             let (last_good_seq, first_lost_seq) = decode_rfi_request(&msg[1..])?;
@@ -1740,12 +1769,13 @@ async fn read_input(
                                 .unwrap_or(telemetry.default_bitrate_bps)
                                 .clamp(MIN_PACING_TARGET_BPS, MAX_PACING_TARGET_BPS);
                             telemetry.target_bitrate_bps.store(bps, Ordering::Relaxed);
-                            if !try_send_input(&input, ControlInput::Bitrate(mbps)) {
+                            if !try_send_input(&input, HostControlInput::Bitrate(mbps)) {
                                 return Ok(());
                             }
                         }
                         FEC_FEEDBACK => {
                             let report = decode_fec_feedback(&msg[1..])?;
+                            let now = StdInstant::now();
                             telemetry.min_rtt.observe(connection.rtt());
                             if report.recovered_frames > 0 {
                                 telemetry.fec_recovered_frames.fetch_add(
@@ -1768,8 +1798,9 @@ async fn read_input(
                                     report.erased_frames,
                                     report.recovered_shards,
                                     report.total_data_shards,
-                                    StdInstant::now(),
+                                    now,
                                 );
+                            let _ = telemetry.update_lan_mode(None, now);
                         }
                         INPUT_REQUEST => {
                             let packet = &msg[1..];
@@ -1785,7 +1816,7 @@ async fn read_input(
                                 "Invalid ordered input."
                             );
                             epoch = next;
-                            if !view_only && !try_send_input(&input, ControlInput::Remote(parsed)) {
+                            if !view_only && !try_send_input(&input, HostControlInput::Remote(parsed)) {
                                 return Ok(());
                             }
                             if let Some((event_epoch, index, event)) = early {

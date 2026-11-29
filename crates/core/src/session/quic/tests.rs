@@ -29,7 +29,10 @@ use super::{
 };
 use crate::{
     network::Pairing,
-    session::fec,
+    session::{
+        fec,
+        udp_video::{LAN_LOSS_COOLDOWN, LanPathTracker},
+    },
     video::{AccessUnit, Codec, Format},
 };
 
@@ -1111,6 +1114,76 @@ fn packet_pacer_credits_oversleeps_while_capping_idle_and_stall_bursts() {
 }
 
 #[test]
+fn packet_pacer_relaxes_gain_and_burst_in_lan_mode_and_gates_on_rtt_and_loss() {
+    let t0 = std::time::Instant::now();
+    let mut pacer = PacketPacer::new(80_000_000, t0);
+    assert!(!pacer.is_lan_mode());
+    assert_eq!(pacer.pacing_rate_bps(), 200_000_000);
+    assert_eq!(pacer.burst_bytes(), 12 * 1024);
+
+    // Enabling LAN mode relaxes gain to 5x (400 Mbps) and burst to 50,000 B (within 32–64 KiB).
+    let mut now = t0 + Duration::from_millis(5);
+    pacer.set_lan_mode(true, now);
+    assert!(pacer.is_lan_mode());
+    assert_eq!(pacer.pacing_rate_bps(), 400_000_000);
+    let lan_burst = pacer.burst_bytes();
+    assert!(
+        (32 * 1024..=64 * 1024).contains(&lan_burst),
+        "expected LAN burst in 32..=64 KiB, got {lan_burst}"
+    );
+    assert_eq!(lan_burst, 50_000);
+
+    // Higher bitrate clamps LAN burst at 64 KiB; lower bitrate clamps at 32 KiB.
+    pacer.set_target_bitrate_bps(120_000_000, now);
+    assert_eq!(pacer.pacing_rate_bps(), 600_000_000);
+    assert_eq!(pacer.burst_bytes(), 64 * 1024);
+
+    pacer.set_target_bitrate_bps(30_000_000, now);
+    assert_eq!(pacer.pacing_rate_bps(), 150_000_000);
+    assert_eq!(pacer.burst_bytes(), 32 * 1024);
+
+    // At 80 Mbps, a 48 KiB VBR drag P-frame drains with ZERO pacing sleep in LAN mode
+    // (whereas WAN mode would stretch it across 4 separate micro-burst sleeps).
+    pacer.set_target_bitrate_bps(80_000_000, now);
+    now += Duration::from_millis(2);
+    for _ in 0..40 {
+        assert_eq!(pacer.take_or_delay(1200, now), Duration::ZERO);
+    }
+
+    // Disabling LAN mode restores conservative 2.5x / 12 KiB WAN pacing immediately.
+    pacer.set_lan_mode(false, now);
+    assert!(!pacer.is_lan_mode());
+    assert_eq!(pacer.pacing_rate_bps(), 200_000_000);
+    assert_eq!(pacer.burst_bytes(), 12 * 1024);
+
+    // Verify LanPathTracker requires min_rtt < 2ms && loss == 0 (and cools down on loss).
+    let mut tracker = LanPathTracker::default();
+    let mut t = t0;
+    assert!(!tracker.observe(None, Some(0), 0, 0, false, t));
+    assert!(!tracker.observe(Some(Duration::from_millis(2)), Some(0), 0, 0, false, t));
+    assert!(!tracker.observe(Some(Duration::from_millis(5)), Some(0), 0, 0, false, t));
+    assert!(tracker.observe(Some(Duration::from_micros(600)), Some(0), 0, 0, false, t));
+
+    // Any QUIC loss, FEC erasure/recovery, or delay congestion drops LAN mode immediately.
+    t += Duration::from_millis(10);
+    assert!(!tracker.observe(Some(Duration::from_micros(600)), Some(1), 0, 0, false, t));
+    t += Duration::from_secs(1);
+    assert!(!tracker.observe(Some(Duration::from_micros(600)), Some(1), 0, 0, false, t));
+
+    // Recovers after LAN_LOSS_COOLDOWN with zero new loss.
+    t += LAN_LOSS_COOLDOWN;
+    assert!(tracker.observe(Some(Duration::from_micros(600)), Some(1), 0, 0, false, t));
+
+    // FEC erasure or delay congestion also drops LAN mode immediately.
+    t += Duration::from_millis(10);
+    assert!(!tracker.observe(Some(Duration::from_micros(600)), Some(1), 1, 0, false, t));
+    t += LAN_LOSS_COOLDOWN;
+    assert!(tracker.observe(Some(Duration::from_micros(600)), Some(1), 1, 0, false, t));
+    t += Duration::from_millis(10);
+    assert!(!tracker.observe(Some(Duration::from_micros(600)), Some(1), 1, 0, true, t));
+}
+
+#[test]
 fn min_rtt_tracker_backlog_limit_and_fec_feedback_wire_round_trip() {
     let tracker = MinRttTracker::default();
     assert_eq!(tracker.get(), None);
@@ -1361,6 +1434,111 @@ async fn quic_host_input_loop_stays_nonblocking_under_move_flood() -> Result<()>
             saw_bitrate,
             "Bitrate control message must not be starved by move flood"
         );
+
+        receiver.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}
+
+#[tokio::test]
+async fn quic_host_coalesces_move_bursts_around_clicks_and_keys() -> Result<()> {
+    timeout(Duration::from_secs(6), async {
+        let format = Format {
+            codec: Codec::H264,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let host = SessionHost::bind("127.0.0.1:0".parse()?, format, false)?;
+        let address = host.address()?;
+        let ticket = Pairing::parse(&host.pairing_code())?;
+        let (mut sender, mut receiver) =
+            tokio::try_join!(host.accept(), ViewerSession::connect(address, ticket))?;
+
+        // Send a burst of moves, then a reliable click, then another burst of moves, then a key.
+        for i in 1..=25u16 {
+            receiver
+                .input(crate::Input::Move(crate::Point { x: i, y: i }))
+                .await?;
+        }
+        // Give UDP datagrams a brief moment to arrive before reliable ordered click so the
+        // click epoch advances after the first move burst.
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let down = crate::Input::Button {
+            at: crate::Point { x: 25, y: 25 },
+            button: crate::Button::Left,
+            down: true,
+        };
+        receiver.input(down).await?;
+        for i in 100..=125u16 {
+            receiver
+                .input(crate::Input::Move(crate::Point { x: i, y: i }))
+                .await?;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let key = crate::Input::Key {
+            code: 65,
+            down: true,
+        };
+        receiver.input(key).await?;
+        tokio::time::sleep(Duration::from_millis(25)).await;
+
+        let mut remote_events = Vec::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while tokio::time::Instant::now() < deadline {
+            match timeout(Duration::from_millis(60), sender.next_input()).await {
+                Ok(Ok(Some(HostInput::Remote(ev)))) => {
+                    let done = ev == key;
+                    remote_events.push(ev);
+                    if done {
+                        break;
+                    }
+                }
+                Ok(Ok(Some(_))) => {}
+                Ok(Ok(None)) => break,
+                Err(_) => {
+                    if remote_events.contains(&key) {
+                        break;
+                    }
+                }
+                Ok(Err(err)) => return Err(err),
+            }
+        }
+
+        let click_idx = remote_events
+            .iter()
+            .position(|ev| *ev == down)
+            .expect("reliable click must be delivered");
+        let key_idx = remote_events
+            .iter()
+            .position(|ev| *ev == key)
+            .expect("reliable key must be delivered");
+        assert!(click_idx < key_idx);
+        // Coalescing must collapse the 50 moves into at most a few events instead of 50.
+        let move_count = remote_events
+            .iter()
+            .filter(|ev| matches!(ev, crate::Input::Move(_)))
+            .count();
+        assert!(
+            move_count <= 4,
+            "expected coalesced moves <= 4, got {move_count} ({remote_events:?})"
+        );
+        // Any move before click must have coordinates <= 25; any move between click and key must be >= 100.
+        for ev in &remote_events[..click_idx] {
+            if let crate::Input::Move(p) = ev {
+                assert!(p.x <= 25 && p.y <= 25, "move reordered across click: {p:?}");
+            }
+        }
+        for ev in &remote_events[click_idx + 1..key_idx] {
+            if let crate::Input::Move(p) = ev {
+                assert!(
+                    p.x >= 100 && p.y >= 100,
+                    "stale pre-click move after click: {p:?}"
+                );
+            }
+        }
 
         receiver.disconnect().await;
         Ok::<_, anyhow::Error>(())
