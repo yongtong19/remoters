@@ -11,9 +11,9 @@ on:
         required: false
         type: string
       include_macos:
-        description: 'Build macOS DMG on GitHub runner (manual opt-in only; routine releases upload macOS DMG from a local Mac)'
+        description: 'Build macOS DMG on GitHub runner (enabled by default; set false to skip macOS on manual dispatch)'
         required: false
-        default: false
+        default: true
         type: boolean
       mirror_only:
         description: 'Skip building and only mirror the existing GitHub Release (e.g. after uploading a local macOS DMG) to CNB.cool'
@@ -364,11 +364,11 @@ jobs:
           if-no-files-found: error
 
   macos:
-    # Keep macOS CI strictly manually triggered (AGENTS.md).
-    # Routine tag releases package and upload the macOS DMG from a local Mac (see docs/INSTALL.md).
-    if: github.event_name == 'workflow_dispatch' && inputs.include_macos == true && inputs.mirror_only != true
+    # Automatically build and persistently sign the macOS DMG on v* tag releases (AGENTS.md).
+    # Manual workflow_dispatch runs also include macOS by default unless include_macos=false or mirror_only=true.
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.include_macos == true && inputs.mirror_only != true)
     needs: prepare
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Select Rust
@@ -380,13 +380,19 @@ jobs:
       - name: Build desktop app
         run: cargo build --release --locked -p remoters
       - name: Package .dmg
-        run: bash scripts/package-macos-dmg.sh --skip-build
+        env:
+          REMOTERS_MACOS_CERT_P12_BASE64: ${{ secrets.REMOTERS_MACOS_CERT_P12_BASE64 }}
+          REMOTERS_MACOS_CERT_PASSWORD: ${{ secrets.REMOTERS_MACOS_CERT_PASSWORD }}
+        run: |
+          set +x
+          set -euo pipefail
+          bash scripts/package-macos-dmg.sh --skip-build
       - uses: actions/upload-artifact@v4
         with:
-          name: remoters-macos-dmg
+          name: remoters-macos-arm64
           path: |
-            dist/Remote.rs-*.dmg
-            dist/Remote.rs-*.dmg.sha256
+            dist/Remote.rs-*-macos-*.dmg
+            dist/Remote.rs-*-macos-*.dmg.sha256
           if-no-files-found: error
 
   publish-release:

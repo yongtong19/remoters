@@ -42,7 +42,41 @@ CERT_FILE="${SIGNING_DIR}/Remote.rs-Local-Sign.cer"
 mkdir -p "${APP_SUPPORT_DIR}" "${SIGNING_DIR}" "$(dirname "${APP_BUNDLE}")"
 chmod 700 "${APP_SUPPORT_DIR}" "${SIGNING_DIR}"
 
-if [ ! -f "${KEYCHAIN}" ] || [ ! -s "${PASS_FILE}" ] || ! security find-identity -p codesigning "${KEYCHAIN}" 2>/dev/null | grep -Fq "\"${CERT_CN}\""; then
+set +x
+if [ -n "${REMOTERS_MACOS_CERT_P12_BASE64:-}" ]; then
+  echo "==> Importing CI signing certificate '${CERT_CN}'"
+  if [ -z "${REMOTERS_MACOS_CERT_PASSWORD:-}" ]; then
+    echo "REMOTERS_MACOS_CERT_P12_BASE64 is set, but REMOTERS_MACOS_CERT_PASSWORD is empty." >&2
+    exit 1
+  fi
+  security delete-keychain "${KEYCHAIN}" >/dev/null 2>&1 || true
+  rm -f "${KEYCHAIN}" "${PASS_FILE}" "${CERT_FILE}"
+  PASS="$(openssl rand -hex 24)"
+  (
+    umask 077
+    printf '%s' "${PASS}" > "${PASS_FILE}"
+  )
+  chmod 600 "${PASS_FILE}"
+  TMP_SIGN_DIR="$(mktemp -d)"
+  chmod 700 "${TMP_SIGN_DIR}"
+  trap 'rm -rf "${TMP_SIGN_DIR}"' EXIT
+  (
+    umask 077
+    printf '%s' "${REMOTERS_MACOS_CERT_P12_BASE64}" | tr -d '[:space:]' | base64 --decode > "${TMP_SIGN_DIR}/cert.p12"
+  )
+  chmod 600 "${TMP_SIGN_DIR}/cert.p12"
+  security create-keychain -p "${PASS}" "${KEYCHAIN}"
+  security unlock-keychain -p "${PASS}" "${KEYCHAIN}"
+  security set-keychain-settings "${KEYCHAIN}"
+  security import "${TMP_SIGN_DIR}/cert.p12" -k "${KEYCHAIN}" -P "${REMOTERS_MACOS_CERT_PASSWORD}" -T /usr/bin/codesign >/dev/null
+  security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${PASS}" "${KEYCHAIN}" >/dev/null
+  if ! security find-identity -p codesigning "${KEYCHAIN}" 2>/dev/null | grep -Fq "\"${CERT_CN}\""; then
+    echo "Imported .p12 did not contain codesigning identity '${CERT_CN}'." >&2
+    exit 1
+  fi
+  rm -rf "${TMP_SIGN_DIR}"
+  trap - EXIT
+elif [ ! -f "${KEYCHAIN}" ] || [ ! -s "${PASS_FILE}" ] || ! security find-identity -p codesigning "${KEYCHAIN}" 2>/dev/null | grep -Fq "\"${CERT_CN}\""; then
   echo "==> Creating persistent local signing certificate '${CERT_CN}'"
   rm -f "${KEYCHAIN}" "${PASS_FILE}" "${CERT_FILE}"
   PASS="$(openssl rand -hex 24)"
@@ -75,6 +109,7 @@ fi
 PASS="$(cat "${PASS_FILE}")"
 security unlock-keychain -p "${PASS}" "${KEYCHAIN}"
 security set-keychain-settings "${KEYCHAIN}"
+unset PASS
 
 EXISTING_KEYCHAINS=()
 while IFS= read -r kc; do
@@ -82,14 +117,20 @@ while IFS= read -r kc; do
   [ -n "${kc}" ] && EXISTING_KEYCHAINS+=("${kc}")
 done < <(security list-keychains -d user)
 HAS_SIGNING_KC=0
-for kc in "${EXISTING_KEYCHAINS[@]}"; do
-  if [ "${kc}" = "${KEYCHAIN}" ]; then
-    HAS_SIGNING_KC=1
-    break
-  fi
-done
+if [ "${#EXISTING_KEYCHAINS[@]}" -gt 0 ]; then
+  for kc in "${EXISTING_KEYCHAINS[@]}"; do
+    if [ "${kc}" = "${KEYCHAIN}" ]; then
+      HAS_SIGNING_KC=1
+      break
+    fi
+  done
+fi
 if [ "${HAS_SIGNING_KC}" -eq 0 ]; then
-  security list-keychains -d user -s "${EXISTING_KEYCHAINS[@]}" "${KEYCHAIN}"
+  if [ "${#EXISTING_KEYCHAINS[@]}" -gt 0 ]; then
+    security list-keychains -d user -s "${EXISTING_KEYCHAINS[@]}" "${KEYCHAIN}"
+  else
+    security list-keychains -d user -s "${KEYCHAIN}"
+  fi
 fi
 if [ -f "$HOME/Library/Keychains/login.keychain-db" ]; then
   security default-keychain -d user -s "$HOME/Library/Keychains/login.keychain-db"
