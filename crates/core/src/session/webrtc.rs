@@ -2,6 +2,7 @@
 use std::{
     convert::Infallible,
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::{Path, PathBuf},
     pin::Pin,
     sync::{
         Arc,
@@ -46,10 +47,12 @@ use crate::{
     },
     video::{AccessUnit, Codec, Format, ReceivedFrame},
     webrtc::{
-        AUDIO_QUEUE_CAPACITY, Command, Peer, PublishEvent, sdp_negotiated_video_codec,
-        sdp_supports_codec,
+        AUDIO_QUEUE_CAPACITY, Command, Peer, PublishEvent, default_web_receive_dir,
+        sdp_negotiated_video_codec, sdp_supports_codec,
     },
 };
+
+pub use crate::webrtc::MAX_WEB_FILE_BYTES;
 
 const SEND_TIMEOUT: Duration = Duration::from_millis(100);
 const HTTP_OFFER_MAX_BYTES: usize = 128 * 1024;
@@ -160,7 +163,11 @@ impl HostSession {
                 event = self.incoming.recv() => {
                     match event {
                         Some(PublishEvent::Input(input)) => return Ok(Some(HostInput::Remote(input))),
-                        Some(PublishEvent::Bitrate(_) | PublishEvent::Clipboard(_)) => continue,
+                        Some(
+                            PublishEvent::Bitrate(_)
+                            | PublishEvent::Clipboard(_)
+                            | PublishEvent::FileReceived(_),
+                        ) => continue,
                         None => {
                             (&mut self.worker).await??;
                             return Ok(None);
@@ -285,6 +292,7 @@ pub struct PendingWebRtcPeer {
     view_only: bool,
     ice_servers: Vec<IceServerConfig>,
     allow_public_peers: bool,
+    receive_dir: Option<PathBuf>,
 }
 
 impl PendingWebRtcPeer {
@@ -300,6 +308,7 @@ impl PendingWebRtcPeer {
             view_only: false,
             ice_servers: Vec::new(),
             allow_public_peers: false,
+            receive_dir: None,
         }
     }
 
@@ -318,8 +327,17 @@ impl PendingWebRtcPeer {
         self
     }
 
+    pub fn with_receive_dir(mut self, receive_dir: Option<PathBuf>) -> Self {
+        self.receive_dir = receive_dir;
+        self
+    }
+
     pub fn view_only(&self) -> bool {
         self.view_only
+    }
+
+    pub fn receive_dir(&self) -> Option<&Path> {
+        self.receive_dir.as_deref()
     }
 
     pub fn ice_servers(&self) -> &[IceServerConfig] {
@@ -389,12 +407,15 @@ impl PendingWebRtcPeer {
         let (events_tx, events_rx) = mpsc::channel(96);
         let (audio_tx, audio_rx) = mpsc::channel(AUDIO_QUEUE_CAPACITY);
         let effective_view_only = view_only || self.view_only;
+        let receive_dir = (!effective_view_only)
+            .then(|| self.receive_dir.unwrap_or_else(default_web_receive_dir));
         let connection = peer.publish_async(
             format,
             requests.clone(),
             events_tx,
             audio_rx,
             !effective_view_only,
+            receive_dir,
         );
 
         Ok((
@@ -523,6 +544,9 @@ impl WebRtcHostInputReceiver {
                 Some(PublishEvent::Bitrate(mbps)) => Ok(Some(SessionHostInput::Bitrate(mbps))),
                 Some(PublishEvent::Clipboard(text)) => {
                     Ok(Some(SessionHostInput::Clipboard(ClipboardData::Text(text))))
+                }
+                Some(PublishEvent::FileReceived(file)) => {
+                    Ok(Some(SessionHostInput::FileReceived(file)))
                 }
                 None => {
                     (&mut self.worker).await??;

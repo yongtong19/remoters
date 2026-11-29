@@ -15,6 +15,44 @@ import {
 
 export type SessionStatus = 'connecting' | 'live' | 'closed';
 
+export const MAX_WEB_FILE_BYTES = 64 * 1024 * 1024;
+const FILE_CHUNK_BYTES = 16 * 1024;
+const FILE_DC_HIGH_WATER_BYTES = 256 * 1024;
+const FILE_DC_LOW_WATER_BYTES = 64 * 1024;
+const FILE_ACK_TIMEOUT_MS = 15_000;
+const FILE_DONE_DISMISS_MS = 3_000;
+const FILE_ERR_DISMISS_MS = 5_000;
+
+export type FileTransferStatus = 'sending' | 'done' | 'error' | 'cancelled';
+
+export interface FileTransferState {
+  id: string;
+  name: string;
+  totalBytes: number;
+  sentBytes: number;
+  bytesPerSec: number;
+  status: FileTransferStatus;
+  savedPath?: string;
+  error?: string;
+}
+
+interface FileAckMessage {
+  type: 'file_ack';
+  id: string;
+  ok: boolean;
+  saved_path?: string;
+  error?: string;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunk = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
 export interface SessionStats {
   iceState: string;
   connState: string;
@@ -104,6 +142,7 @@ export class WebRtcSession {
   };
 
   public logs: LogEntry[] = [];
+  public fileTransfer: FileTransferState | null = null;
 
   private pc: RTCPeerConnection | null = null;
   private controlDc: RTCDataChannel | null = null;
@@ -112,6 +151,16 @@ export class WebRtcSession {
   private lastBytes = 0;
   private lastBytesTs = 0;
   private connectEpoch = 0;
+  private fileSeq = 0;
+  private fileQueue: File[] = [];
+  private fileSending = false;
+  private activeFileAbort: {
+    id: string;
+    cancelled: boolean;
+    resolveAck?: (ack: FileAckMessage) => void;
+    earlyAck?: FileAckMessage;
+  } | null = null;
+  private fileDismissTimer: number | null = null;
   private readonly onUpdate: () => void;
 
   constructor(opts: SessionOptions) {
@@ -218,6 +267,7 @@ export class WebRtcSession {
 
     const controlDc = pc.createDataChannel('remoters-control', { ordered: true });
     controlDc.binaryType = 'arraybuffer';
+    controlDc.bufferedAmountLowThreshold = FILE_DC_LOW_WATER_BYTES;
     this.controlDc = controlDc;
 
     const audioDc = pc.createDataChannel('remoters-audio', {
@@ -432,6 +482,16 @@ export class WebRtcSession {
       if (!isActive()) return;
       this.stats.ctrlState = 'closed';
       this.log('DC remoters-control closed');
+      if (this.activeFileAbort?.resolveAck) {
+        const resolve = this.activeFileAbort.resolveAck;
+        this.activeFileAbort.resolveAck = undefined;
+        resolve({
+          type: 'file_ack',
+          id: this.activeFileAbort.id,
+          ok: false,
+          error: 'channel_closed',
+        });
+      }
       if (this.status === 'live' && !this.reoffering) {
         this.status = 'closed';
         this.onUpdate();
@@ -455,9 +515,24 @@ export class WebRtcSession {
         }
       } else if (typeof ev.data === 'string') {
         try {
-          const msg = JSON.parse(ev.data) as { type?: string; text?: string };
+          const msg = JSON.parse(ev.data) as {
+            type?: string;
+            text?: string;
+            id?: string;
+            ok?: boolean;
+            saved_path?: string;
+            error?: string;
+          };
           if (msg.type === 'clipboard' && typeof msg.text === 'string') {
             navigator.clipboard?.writeText(msg.text).catch(() => {});
+          } else if (msg.type === 'file_ack' && typeof msg.id === 'string') {
+            this.handleFileAck({
+              type: 'file_ack',
+              id: msg.id,
+              ok: Boolean(msg.ok),
+              saved_path: msg.saved_path,
+              error: msg.error,
+            });
           }
         } catch {
           // ignore malformed json
@@ -608,7 +683,363 @@ export class WebRtcSession {
     this.sendBinary(encodeRelease());
   }
 
+  private clearFileDismissTimer(): void {
+    if (this.fileDismissTimer !== null) {
+      window.clearTimeout(this.fileDismissTimer);
+      this.fileDismissTimer = null;
+    }
+  }
+
+  private scheduleFileDismiss(delayMs: number, transferId: string): void {
+    this.clearFileDismissTimer();
+    this.fileDismissTimer = window.setTimeout(() => {
+      this.fileDismissTimer = null;
+      if (this.fileTransfer && this.fileTransfer.id === transferId) {
+        this.fileTransfer = null;
+        this.onUpdate();
+      }
+    }, delayMs);
+  }
+
+  private handleFileAck(ack: FileAckMessage): void {
+    const active = this.activeFileAbort;
+    if (active && active.id === ack.id) {
+      if (active.resolveAck) {
+        const resolve = active.resolveAck;
+        active.resolveAck = undefined;
+        resolve(ack);
+      } else {
+        active.earlyAck = ack;
+      }
+    }
+  }
+
+  private waitForBackpressure(dc: RTCDataChannel, abortState: { cancelled: boolean }): Promise<boolean> {
+    if (dc.readyState !== 'open' || abortState.cancelled) {
+      return Promise.resolve(false);
+    }
+    if (dc.bufferedAmount <= FILE_DC_HIGH_WATER_BYTES) {
+      return Promise.resolve(true);
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        window.clearInterval(poll);
+        dc.removeEventListener('bufferedamountlow', onLow);
+        dc.removeEventListener('close', onClose);
+        resolve(ok);
+      };
+      const onLow = () => {
+        if (dc.bufferedAmount <= FILE_DC_HIGH_WATER_BYTES) done(true);
+      };
+      const onClose = () => done(false);
+      const poll = window.setInterval(() => {
+        if (abortState.cancelled || dc.readyState !== 'open') {
+          done(false);
+        } else if (dc.bufferedAmount <= FILE_DC_HIGH_WATER_BYTES) {
+          done(true);
+        }
+      }, 25);
+      dc.addEventListener('bufferedamountlow', onLow);
+      dc.addEventListener('close', onClose);
+    });
+  }
+
+  public sendFiles(files: FileList | File[]): void {
+    const list = Array.from(files);
+    if (list.length === 0) return;
+    this.fileQueue.push(...list);
+    if (!this.fileSending) {
+      void this.drainFileQueue();
+    }
+  }
+
+  public cancelFileTransfer(): void {
+    this.fileQueue = [];
+    const active = this.activeFileAbort;
+    if (active && !active.cancelled) {
+      active.cancelled = true;
+      this.sendJsonControl({ type: 'file_cancel', id: active.id });
+      if (active.resolveAck) {
+        const resolve = active.resolveAck;
+        active.resolveAck = undefined;
+        resolve({ type: 'file_ack', id: active.id, ok: false, error: 'cancelled' });
+      }
+      if (this.fileTransfer && this.fileTransfer.id === active.id) {
+        this.fileTransfer = {
+          ...this.fileTransfer,
+          status: 'cancelled',
+          bytesPerSec: 0,
+        };
+        this.scheduleFileDismiss(1800, active.id);
+        this.onUpdate();
+      }
+    } else if (this.fileTransfer) {
+      this.dismissFileTransfer();
+    }
+  }
+
+  public dismissFileTransfer(): void {
+    this.clearFileDismissTimer();
+    this.fileTransfer = null;
+    this.onUpdate();
+  }
+
+  private async drainFileQueue(): Promise<void> {
+    if (this.fileSending) return;
+    this.fileSending = true;
+    try {
+      while (this.fileQueue.length > 0) {
+        const next = this.fileQueue.shift();
+        if (!next) break;
+        await this.sendSingleFile(next);
+      }
+    } finally {
+      this.fileSending = false;
+    }
+  }
+
+  private async sendSingleFile(file: File): Promise<void> {
+    const id = `wf-${this.id}-${++this.fileSeq}`;
+    this.clearFileDismissTimer();
+
+    if (!this.canControl) {
+      this.fileTransfer = {
+        id,
+        name: file.name,
+        totalBytes: file.size,
+        sentBytes: 0,
+        bytesPerSec: 0,
+        status: 'error',
+        error: 'view_only',
+      };
+      this.scheduleFileDismiss(FILE_ERR_DISMISS_MS, id);
+      this.onUpdate();
+      return;
+    }
+
+    const dc = this.controlDc;
+    if (!dc || dc.readyState !== 'open') {
+      this.fileTransfer = {
+        id,
+        name: file.name,
+        totalBytes: file.size,
+        sentBytes: 0,
+        bytesPerSec: 0,
+        status: 'error',
+        error: 'channel_closed',
+      };
+      this.scheduleFileDismiss(FILE_ERR_DISMISS_MS, id);
+      this.onUpdate();
+      return;
+    }
+
+    if (file.size > MAX_WEB_FILE_BYTES) {
+      this.fileTransfer = {
+        id,
+        name: file.name,
+        totalBytes: file.size,
+        sentBytes: 0,
+        bytesPerSec: 0,
+        status: 'error',
+        error: 'too_large',
+      };
+      this.log(`File rejected (>64 MiB): ${file.name}`, true);
+      this.scheduleFileDismiss(FILE_ERR_DISMISS_MS, id);
+      this.onUpdate();
+      return;
+    }
+
+    const abortState: {
+      id: string;
+      cancelled: boolean;
+      resolveAck?: (ack: FileAckMessage) => void;
+      earlyAck?: FileAckMessage;
+    } = { id, cancelled: false };
+    this.activeFileAbort = abortState;
+
+    const startMs = performance.now();
+    let lastUiMs = startMs;
+    this.fileTransfer = {
+      id,
+      name: file.name,
+      totalBytes: file.size,
+      sentBytes: 0,
+      bytesPerSec: 0,
+      status: 'sending',
+    };
+    this.log(`Sending file: ${file.name} (${file.size} B)`);
+    this.onUpdate();
+
+    try {
+      dc.send(
+        JSON.stringify({
+          type: 'file_start',
+          id,
+          name: file.name,
+          size: file.size,
+        })
+      );
+
+      let offset = 0;
+      while (offset < file.size) {
+        if (abortState.cancelled || abortState.earlyAck || dc.readyState !== 'open') {
+          break;
+        }
+        const ok = await this.waitForBackpressure(dc, abortState);
+        if (!ok || abortState.cancelled || abortState.earlyAck) {
+          break;
+        }
+        const slice = file.slice(offset, Math.min(file.size, offset + FILE_CHUNK_BYTES));
+        const buf = await slice.arrayBuffer();
+        if (abortState.cancelled || abortState.earlyAck || dc.readyState !== 'open') {
+          break;
+        }
+        const bytes = new Uint8Array(buf);
+        dc.send(
+          JSON.stringify({
+            type: 'file_chunk',
+            id,
+            data: bytesToBase64(bytes),
+          })
+        );
+        offset += bytes.length;
+
+        const now = performance.now();
+        if (now - lastUiMs >= 80 || offset >= file.size) {
+          const elapsedSec = Math.max(0.05, (now - startMs) / 1000);
+          this.fileTransfer = {
+            id,
+            name: file.name,
+            totalBytes: file.size,
+            sentBytes: offset,
+            bytesPerSec: offset / elapsedSec,
+            status: 'sending',
+          };
+          lastUiMs = now;
+          this.onUpdate();
+        }
+      }
+
+      if (abortState.cancelled) {
+        return;
+      }
+
+      if (abortState.earlyAck) {
+        const ack = abortState.earlyAck;
+        this.finishFileTransferFromAck(id, file, ack);
+        return;
+      }
+
+      if (dc.readyState !== 'open') {
+        this.fileTransfer = {
+          id,
+          name: file.name,
+          totalBytes: file.size,
+          sentBytes: offset,
+          bytesPerSec: 0,
+          status: 'error',
+          error: 'channel_closed',
+        };
+        this.scheduleFileDismiss(FILE_ERR_DISMISS_MS, id);
+        this.onUpdate();
+        return;
+      }
+
+      const ackPromise = new Promise<FileAckMessage>((resolve) => {
+        if (abortState.earlyAck) {
+          resolve(abortState.earlyAck);
+          return;
+        }
+        const timer = window.setTimeout(() => {
+          if (abortState.resolveAck) {
+            abortState.resolveAck = undefined;
+            resolve({ type: 'file_ack', id, ok: false, error: 'Timed out waiting for host.' });
+          }
+        }, FILE_ACK_TIMEOUT_MS);
+        abortState.resolveAck = (ack) => {
+          window.clearTimeout(timer);
+          resolve(ack);
+        };
+      });
+
+      dc.send(JSON.stringify({ type: 'file_end', id }));
+      const ack = await ackPromise;
+      if (abortState.cancelled) return;
+      this.finishFileTransferFromAck(id, file, ack);
+    } catch (err) {
+      if (abortState.cancelled) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.fileTransfer = {
+        id,
+        name: file.name,
+        totalBytes: file.size,
+        sentBytes: this.fileTransfer?.sentBytes ?? 0,
+        bytesPerSec: 0,
+        status: 'error',
+        error: msg,
+      };
+      this.log(`File transfer error: ${msg}`, true);
+      this.scheduleFileDismiss(FILE_ERR_DISMISS_MS, id);
+      this.onUpdate();
+    } finally {
+      if (this.activeFileAbort === abortState) {
+        this.activeFileAbort = null;
+      }
+    }
+  }
+
+  private finishFileTransferFromAck(id: string, file: File, ack: FileAckMessage): void {
+    if (ack.ok) {
+      this.fileTransfer = {
+        id,
+        name: file.name,
+        totalBytes: file.size,
+        sentBytes: file.size,
+        bytesPerSec: 0,
+        status: 'done',
+        savedPath: ack.saved_path,
+      };
+      this.log(`File saved on host: ${ack.saved_path || file.name}`);
+      this.scheduleFileDismiss(FILE_DONE_DISMISS_MS, id);
+    } else {
+      this.fileTransfer = {
+        id,
+        name: file.name,
+        totalBytes: file.size,
+        sentBytes: this.fileTransfer?.sentBytes ?? 0,
+        bytesPerSec: 0,
+        status: 'error',
+        error: ack.error || 'Transfer failed.',
+      };
+      this.log(`File transfer rejected: ${ack.error || 'unknown error'}`, true);
+      this.scheduleFileDismiss(FILE_ERR_DISMISS_MS, id);
+    }
+    this.onUpdate();
+  }
+
   private teardownPeer(sendDisconnectMsg: boolean): void {
+    this.fileQueue = [];
+    this.clearFileDismissTimer();
+    if (this.activeFileAbort) {
+      this.activeFileAbort.cancelled = true;
+      if (this.activeFileAbort.resolveAck) {
+        const resolve = this.activeFileAbort.resolveAck;
+        this.activeFileAbort.resolveAck = undefined;
+        resolve({
+          type: 'file_ack',
+          id: this.activeFileAbort.id,
+          ok: false,
+          error: 'channel_closed',
+        });
+      }
+      this.activeFileAbort = null;
+    }
+    if (this.fileTransfer && this.fileTransfer.status === 'sending') {
+      this.fileTransfer = null;
+    }
     if (this.statsTimer !== null) {
       window.clearInterval(this.statsTimer);
       this.statsTimer = null;

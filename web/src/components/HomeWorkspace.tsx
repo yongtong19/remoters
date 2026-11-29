@@ -197,6 +197,8 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   const [activeModal, setActiveModal] = useState<ActiveModal>(null);
   const [wolTargetDevice, setWolTargetDevice] = useState<DeviceRecord | null>(null);
   const [confirmRemoveDevice, setConfirmRemoveDevice] = useState<DeviceRecord | null>(null);
+  const [confirmDisconnectPeerDevice, setConfirmDisconnectPeerDevice] =
+    useState<DeviceRecord | null>(null);
   const [cmdBusy, setCmdBusy] = useState<string | null>(null);
   const [cmdNotice, setCmdNotice] = useState<{ text: string; isError: boolean } | null>(null);
   const [liveSnapshots, setLiveSnapshots] = useState<Record<string, HostControlSnapshot>>({});
@@ -213,6 +215,7 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     setCmdNotice(null);
     setActiveModal(null);
     setConfirmRemoveDevice(null);
+    setConfirmDisconnectPeerDevice(null);
   }, [selectedDeviceId]);
 
   const filteredDevices = useMemo(() => {
@@ -1084,6 +1087,15 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                   <button
                     type="button"
                     className="btn btn-secondary btn-sm"
+                    disabled={!ctrlReady || cmdBusy !== null}
+                    onClick={() => setConfirmDisconnectPeerDevice(dev)}
+                  >
+                    {t('actionDisconnectPeer')}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
                     disabled={cmdBusy !== null}
                     onClick={() => {
                       setWolTargetDevice(dev);
@@ -1441,6 +1453,27 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
             const targetId = confirmRemoveDevice.device_id;
             setConfirmRemoveDevice(null);
             onDeleteDevice(targetId);
+          }}
+        />
+      )}
+
+      {confirmDisconnectPeerDevice && (
+        <ConfirmDialog
+          title={t('confirmDisconnectPeerTitle')}
+          description={`${confirmDisconnectPeerDevice.name} — ${t('confirmDisconnectPeerDesc')}`}
+          confirmLabel={t('actionDisconnectPeer')}
+          cancelLabel={t('cancel')}
+          busy={cmdBusy === 'disconnect_peer'}
+          onCancel={() => setConfirmDisconnectPeerDevice(null)}
+          onConfirm={() => {
+            const target = confirmDisconnectPeerDevice;
+            setConfirmDisconnectPeerDevice(null);
+            void handleRunCommand(
+              target,
+              'disconnect_peer',
+              { type: 'disconnect_peer' },
+              t('peerDisconnectedOk')
+            );
           }}
         />
       )}

@@ -1,8 +1,10 @@
 //! Drives str0m's ICE, DTLS, RTP, RTCP, and data channel state.
+mod file_transfer;
 mod video;
 
 use std::{
     net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -32,9 +34,12 @@ use crate::{
     Input as DesktopInput,
     network::{is_allowed_ip, is_allowed_peer, local_route, local_route_any},
     protocol,
-    session::{AudioFrame, MAX_CLIPBOARD_TEXT_BYTES},
+    session::{AudioFrame, MAX_CLIPBOARD_TEXT_BYTES, ReceivedFile},
     video::{AccessUnit, Codec, Format, ReceivedFrame},
 };
+pub use file_transfer::MAX_WEB_FILE_BYTES;
+pub(crate) use file_transfer::default_web_receive_dir;
+use file_transfer::{OutgoingFileAck, WebFileReceiver};
 use video::VideoOutput;
 
 pub(crate) const CONTROL: &str = "remoters-control";
@@ -224,6 +229,7 @@ impl Peer {
             events,
             can_control,
             wall_clock_rtp: None,
+            file_receiver: WebFileReceiver::new(can_control, None),
         };
         start(
             self.rtc,
@@ -246,6 +252,7 @@ impl Peer {
         events: mpsc::Sender<PublishEvent>,
         audio_rx: mpsc::Receiver<AudioFrame>,
         can_control: bool,
+        receive_dir: Option<PathBuf>,
     ) -> BackgroundConnection {
         let (control, commands) = mpsc::channel(2);
         let connected_flag = Arc::new(AtomicBool::new(false));
@@ -256,6 +263,7 @@ impl Peer {
             events,
             can_control,
             wall_clock_rtp: Some(WallClockRtp::new()),
+            file_receiver: WebFileReceiver::new(can_control, receive_dir),
         };
         let worker = tokio::spawn(run(
             self.rtc,
@@ -315,6 +323,7 @@ pub(crate) enum PublishEvent {
     Input(DesktopInput),
     Bitrate(Option<u16>),
     Clipboard(String),
+    FileReceived(ReceivedFile),
 }
 
 struct WallClockRtp {
@@ -356,12 +365,13 @@ enum Role {
         events: mpsc::Sender<PublishEvent>,
         can_control: bool,
         wall_clock_rtp: Option<WallClockRtp>,
+        file_receiver: WebFileReceiver,
     },
     Subscribe(VideoOutput),
 }
 
 #[derive(Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "snake_case")]
 enum WebControlMessage {
     Keyframe,
     Bitrate {
@@ -370,6 +380,21 @@ enum WebControlMessage {
     },
     Clipboard {
         text: String,
+    },
+    FileStart {
+        id: String,
+        name: String,
+        size: u64,
+    },
+    FileChunk {
+        id: String,
+        data: String,
+    },
+    FileEnd {
+        id: String,
+    },
+    FileCancel {
+        id: String,
     },
 }
 
@@ -632,10 +657,20 @@ async fn run(
                         can_control,
                         requests,
                         events,
+                        file_receiver,
                         ..
-                    } = &role
+                    } = &mut role
+                        && let Some(ack) = handle_text_control(
+                            *can_control,
+                            requests,
+                            events,
+                            file_receiver,
+                            &message.data,
+                        )
+                        && let Some(mut channel) = rtc.channel(message.id)
+                        && let Ok(payload) = serde_json::to_vec(&ack)
                     {
-                        handle_text_control(*can_control, requests, events, &message.data);
+                        let _ = channel.write(false, &payload);
                     }
                 }
                 Output::Event(event) => handle_event(&mut role, event)?,
@@ -789,27 +824,43 @@ fn handle_text_control(
     can_control: bool,
     requests: &mpsc::Sender<()>,
     events: &mpsc::Sender<PublishEvent>,
+    file_receiver: &mut WebFileReceiver,
     data: &[u8],
-) {
+) -> Option<OutgoingFileAck> {
     let Ok(text) = std::str::from_utf8(data) else {
-        return;
+        return None;
     };
     let Ok(message) = serde_json::from_str::<WebControlMessage>(text) else {
-        return;
+        return None;
     };
     match message {
         WebControlMessage::Keyframe => {
             let _ = requests.try_send(());
+            None
         }
         WebControlMessage::Bitrate { mbps } => {
             let clamped = mbps.map(|m| m.clamp(MIN_BITRATE_MBPS, MAX_BITRATE_MBPS));
             let _ = events.try_send(PublishEvent::Bitrate(clamped));
+            None
         }
         WebControlMessage::Clipboard { text } => {
             if can_control && text.len() <= MAX_CLIPBOARD_TEXT_BYTES {
                 let _ = events.try_send(PublishEvent::Clipboard(text));
             }
+            None
         }
+        WebControlMessage::FileStart { id, name, size } => {
+            file_receiver.handle_start(id, name, size).ack
+        }
+        WebControlMessage::FileChunk { id, data } => file_receiver.handle_chunk(id, data).ack,
+        WebControlMessage::FileEnd { id } => {
+            let outcome = file_receiver.handle_end(id);
+            if let Some(file) = outcome.completed {
+                let _ = events.try_send(PublishEvent::FileReceived(file));
+            }
+            outcome.ack
+        }
+        WebControlMessage::FileCancel { id } => file_receiver.handle_cancel(id).ack,
     }
 }
 
@@ -891,8 +942,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::{
-        Peer, PublishEvent, WallClockRtp, encode_webrtc_audio, handle_text_control,
-        sdp_negotiated_video_codec, sdp_supports_codec,
+        Peer, PublishEvent, WallClockRtp, WebFileReceiver, encode_webrtc_audio,
+        handle_text_control, sdp_negotiated_video_codec, sdp_supports_codec,
     };
     use crate::{session::AudioFrame, video::Codec};
 
@@ -1198,18 +1249,44 @@ mod tests {
     fn json_text_control_messages_parse_and_gate_properly() {
         let (req_tx, mut req_rx) = mpsc::channel(4);
         let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let mut fr_ro = WebFileReceiver::new(false, None);
+        let mut fr_rw = WebFileReceiver::new(true, None);
 
-        handle_text_control(false, &req_tx, &ev_tx, br#"{"type":"keyframe"}"#);
+        handle_text_control(
+            false,
+            &req_tx,
+            &ev_tx,
+            &mut fr_ro,
+            br#"{"type":"keyframe"}"#,
+        );
         assert!(req_rx.try_recv().is_ok());
 
-        handle_text_control(true, &req_tx, &ev_tx, br#"{"type":"bitrate","mbps":50}"#);
+        handle_text_control(
+            true,
+            &req_tx,
+            &ev_tx,
+            &mut fr_rw,
+            br#"{"type":"bitrate","mbps":50}"#,
+        );
         assert_eq!(ev_rx.try_recv().unwrap(), PublishEvent::Bitrate(Some(50)));
 
-        handle_text_control(true, &req_tx, &ev_tx, br#"{"type":"bitrate","mbps":null}"#);
+        handle_text_control(
+            true,
+            &req_tx,
+            &ev_tx,
+            &mut fr_rw,
+            br#"{"type":"bitrate","mbps":null}"#,
+        );
         assert_eq!(ev_rx.try_recv().unwrap(), PublishEvent::Bitrate(None));
 
         // Clamped out-of-range bitrate.
-        handle_text_control(true, &req_tx, &ev_tx, br#"{"type":"bitrate","mbps":999}"#);
+        handle_text_control(
+            true,
+            &req_tx,
+            &ev_tx,
+            &mut fr_rw,
+            br#"{"type":"bitrate","mbps":999}"#,
+        );
         assert_eq!(ev_rx.try_recv().unwrap(), PublishEvent::Bitrate(Some(150)));
 
         // Clipboard allowed when can_control=true, ignored when can_control=false.
@@ -1217,6 +1294,7 @@ mod tests {
             false,
             &req_tx,
             &ev_tx,
+            &mut fr_ro,
             br#"{"type":"clipboard","text":"blocked"}"#,
         );
         assert!(ev_rx.try_recv().is_err());
@@ -1225,6 +1303,7 @@ mod tests {
             true,
             &req_tx,
             &ev_tx,
+            &mut fr_rw,
             br#"{"type":"clipboard","text":"hello safari"}"#,
         );
         assert_eq!(
@@ -1233,9 +1312,86 @@ mod tests {
         );
 
         // Unknown/malformed JSON is safely ignored.
-        handle_text_control(true, &req_tx, &ev_tx, br#"{"type":"future_cmd"}"#);
-        handle_text_control(true, &req_tx, &ev_tx, b"not json");
+        handle_text_control(
+            true,
+            &req_tx,
+            &ev_tx,
+            &mut fr_rw,
+            br#"{"type":"future_cmd"}"#,
+        );
+        handle_text_control(true, &req_tx, &ev_tx, &mut fr_rw, b"not json");
         assert!(ev_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn json_text_control_file_transfer_emits_received_file_and_ack() {
+        let mut nonce = [0u8; 8];
+        getrandom::fill(&mut nonce).expect("fill nonce");
+        let hex: String = nonce.iter().map(|b| format!("{b:02x}")).collect();
+        let dir = std::env::temp_dir().join(format!("remoters-webrtc-ctrl-ft-{hex}"));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let (req_tx, _req_rx) = mpsc::channel(4);
+        let (ev_tx, mut ev_rx) = mpsc::channel(8);
+        let mut fr = WebFileReceiver::new(true, Some(dir.clone()));
+
+        assert!(
+            handle_text_control(
+                true,
+                &req_tx,
+                &ev_tx,
+                &mut fr,
+                br#"{"type":"file_start","id":"f1","name":"notes.txt","size":11}"#,
+            )
+            .is_none()
+        );
+        // "hello " -> "aGVsbG8g", "world" -> "d29ybGQ="
+        assert!(
+            handle_text_control(
+                true,
+                &req_tx,
+                &ev_tx,
+                &mut fr,
+                br#"{"type":"file_chunk","id":"f1","data":"aGVsbG8g"}"#,
+            )
+            .is_none()
+        );
+        assert!(
+            handle_text_control(
+                true,
+                &req_tx,
+                &ev_tx,
+                &mut fr,
+                br#"{"type":"file_chunk","id":"f1","data":"d29ybGQ="}"#,
+            )
+            .is_none()
+        );
+        let ack = handle_text_control(
+            true,
+            &req_tx,
+            &ev_tx,
+            &mut fr,
+            br#"{"type":"file_end","id":"f1"}"#,
+        )
+        .expect("expected file_ack");
+        assert!(ack.ok);
+        assert_eq!(ack.kind, "file_ack");
+        assert_eq!(ack.id, "f1");
+        assert!(ack.saved_path.is_some());
+
+        match ev_rx
+            .try_recv()
+            .expect("expected PublishEvent::FileReceived")
+        {
+            PublishEvent::FileReceived(received) => {
+                assert_eq!(received.relative_path, "notes.txt");
+                assert_eq!(received.bytes, 11);
+                assert_eq!(std::fs::read(&received.saved_path).unwrap(), b"hello world");
+            }
+            other => panic!("expected FileReceived, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

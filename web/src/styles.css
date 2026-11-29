@@ -34,8 +34,36 @@
   --safe-left: env(safe-area-inset-left, 0px);
 }
 
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --canvas: #111111;
+  --sidebar: #0B0B0B;
+  --surface: #1A1A1A;
+  --surface-hover: #242424;
+  --surface-active: #2D2D2D;
+  --input-bg: #171717;
+  --border: #262626;
+  --ink: #F4F4F4;
+  --muted: #8E8E8E;
+  --subtle: #5C5C5C;
+  --cta-bg: #FFFFFF;
+  --cta-hover: #E5E5E5;
+  --cta-text: #111111;
+  --online: #30D158;
+  --danger: #F87171;
+  --danger-light: #2B1619;
+  --focus-ring: rgba(255, 255, 255, 0.18);
+  --menu-bg: #1A1A1A;
+  --menu-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  --select-chevron: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238E8E8E' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
 @media (prefers-color-scheme: dark) {
-  :root {
+  :root:not([data-theme="light"]) {
     --canvas: #111111;
     --sidebar: #0B0B0B;
     --surface: #1A1A1A;
@@ -297,7 +325,38 @@ button:disabled {
   color: var(--ink);
 }
 
-/* Quiet Language Switcher */
+/* Quiet Theme & Language Switchers */
+.theme-toggle {
+  height: 26px;
+  border-radius: 6px;
+  padding: 0 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--muted);
+  transition: background-color 0.12s ease, color 0.12s ease;
+  white-space: nowrap;
+}
+
+.theme-toggle:hover {
+  background: var(--surface-hover);
+  color: var(--ink);
+}
+
+.theme-toggle svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+}
+
+@media (max-width: 520px) {
+  .theme-toggle-label {
+    display: none;
+  }
+}
+
 .lang-wrap {
   position: relative;
   flex: none;
@@ -1694,6 +1753,165 @@ button:disabled {
   user-select: none;
   -webkit-user-select: none;
   touch-action: none;
+}
+
+.session-stage.drag-over::after {
+  content: "";
+  position: absolute;
+  inset: 8px;
+  border: 2px dashed rgba(59, 130, 246, 0.9);
+  border-radius: 12px;
+  background: rgba(37, 99, 235, 0.08);
+  pointer-events: none;
+  z-index: 42;
+}
+
+.session-drop-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: none;
+  z-index: 43;
+}
+
+.session-drop-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 16px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(96, 165, 250, 0.55);
+  color: #FFFFFF;
+  font-size: 13px;
+  font-weight: 500;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+}
+
+/* Floating File Transfer Progress Pill */
+.file-transfer-pill {
+  position: absolute;
+  top: 12px;
+  left: calc(12px + var(--safe-left));
+  max-width: min(320px, calc(100% - 120px - var(--safe-left) - var(--safe-right)));
+  min-width: 196px;
+  z-index: 36;
+  border-radius: 10px;
+  padding: 8px 10px;
+  background: rgba(18, 19, 22, 0.92);
+  -webkit-backdrop-filter: blur(14px);
+  backdrop-filter: blur(14px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.42);
+  color: #FFFFFF;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.file-transfer-pill.done {
+  border-color: rgba(48, 209, 88, 0.45);
+}
+
+.file-transfer-pill.error {
+  border-color: rgba(248, 113, 113, 0.5);
+}
+
+.file-transfer-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.file-transfer-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  flex: none;
+  background: #3B82F6;
+}
+
+.file-transfer-dot.done {
+  background: #30D158;
+}
+
+.file-transfer-dot.error {
+  background: #F87171;
+}
+
+.file-transfer-dot.cancelled {
+  background: #A1A1AA;
+}
+
+.file-transfer-name {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  font-weight: 500;
+  color: #FFFFFF;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-transfer-meta {
+  flex: none;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: rgba(255, 255, 255, 0.72);
+  white-space: nowrap;
+  max-width: 145px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.file-transfer-pill.error .file-transfer-meta {
+  color: #FCA5A5;
+  font-family: var(--font-sans);
+}
+
+.file-transfer-pill.done .file-transfer-meta {
+  color: #86EFAC;
+  font-family: var(--font-sans);
+}
+
+.file-transfer-cancel {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  line-height: 1;
+  color: rgba(255, 255, 255, 0.7);
+  transition: background-color 0.12s ease, color 0.12s ease;
+}
+
+.file-transfer-cancel:hover {
+  background: rgba(255, 255, 255, 0.14);
+  color: #FFFFFF;
+}
+
+.file-transfer-track {
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.file-transfer-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: #3B82F6;
+  transition: width 0.08s linear;
 }
 
 .session-stage .btn-primary {

@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { LOCALES, LocaleCode, StringKey, getLocaleMeta } from '../i18n';
+import { ThemePreference } from '../theme';
 import { WebRtcSession } from '../webrtc/session';
 
 interface TopBarProps {
   locale: LocaleCode;
+  theme: ThemePreference;
   t: (key: StringKey) => string;
   serverMode: boolean;
   guestMode?: boolean;
@@ -13,11 +15,13 @@ interface TopBarProps {
   onSelectSession: (id: number) => void;
   onCloseSession: (id: number) => void;
   onNewConnection: () => void;
+  onCycleTheme: () => void;
   onChangeLocale: (loc: LocaleCode) => void;
 }
 
 export const TopBar: React.FC<TopBarProps> = ({
   locale,
+  theme,
   t,
   serverMode: _serverMode,
   guestMode = false,
@@ -27,6 +31,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onSelectSession,
   onCloseSession,
   onNewConnection,
+  onCycleTheme,
   onChangeLocale,
 }) => {
   const [langOpen, setLangOpen] = useState(false);
@@ -44,6 +49,8 @@ export const TopBar: React.FC<TopBarProps> = ({
   }, [langOpen]);
 
   const locMeta = getLocaleMeta(locale);
+  const themeLabel =
+    theme === 'light' ? t('themeLight') : theme === 'dark' ? t('themeDark') : t('themeSystem');
 
   return (
     <header className="topbar">
@@ -137,6 +144,55 @@ export const TopBar: React.FC<TopBarProps> = ({
       </div>
 
       <div className="topbar-right">
+        <button
+          type="button"
+          className="theme-toggle"
+          title={`${t('themeLabel')}: ${themeLabel}`}
+          aria-label={`${t('themeLabel')}: ${themeLabel}`}
+          onClick={onCycleTheme}
+        >
+          {theme === 'light' ? (
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+          ) : theme === 'dark' ? (
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />
+            </svg>
+          ) : (
+            <svg
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="2" y="3" width="20" height="14" rx="2" />
+              <path d="M8 21h8M12 17v4" />
+            </svg>
+          )}
+          <span className="theme-toggle-label">{themeLabel}</span>
+        </button>
+
         <div className="lang-wrap" ref={langWrapRef}>
           <button
             type="button"

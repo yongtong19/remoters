@@ -31,6 +31,13 @@ import {
   saveLocale,
   translate,
 } from './i18n';
+import {
+  ThemePreference,
+  applyThemePreference,
+  loadThemePreference,
+  nextThemePreference,
+  saveThemePreference,
+} from './theme';
 import { CodecChoice, InputMode, ResolutionPreset } from './webrtc/protocol';
 import { WebRtcSession } from './webrtc/session';
 
@@ -84,6 +91,12 @@ export const App: React.FC = () => {
   const [locale, setLocale] = useState<LocaleCode>(() => {
     const initial = detectInitialLocale();
     if (typeof document !== 'undefined') document.documentElement.lang = initial;
+    return initial;
+  });
+
+  const [theme, setTheme] = useState<ThemePreference>(() => {
+    const initial = loadThemePreference();
+    applyThemePreference(initial);
     return initial;
   });
 
@@ -279,6 +292,20 @@ export const App: React.FC = () => {
     return () => window.clearInterval(id);
   }, [serverMode, user, token, activeTab, guestCode, refreshDevicesList]);
 
+  // Apply theme preference and track OS color-scheme changes in "system" mode
+  useEffect(() => {
+    applyThemePreference(theme);
+    if (theme !== 'system' || typeof window === 'undefined' || !window.matchMedia) return;
+    const mq = window.matchMedia('(prefers-color-scheme: dark)');
+    const onChange = () => applyThemePreference('system');
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', onChange);
+      return () => mq.removeEventListener('change', onChange);
+    }
+    mq.addListener(onChange);
+    return () => mq.removeListener(onChange);
+  }, [theme]);
+
   // Body dark background class while in-session
   useEffect(() => {
     document.body.classList.toggle('in-session', activeTab !== 'home');
@@ -296,6 +323,14 @@ export const App: React.FC = () => {
   const handleChangeLocale = (next: LocaleCode) => {
     saveLocale(next);
     setLocale(next);
+  };
+
+  const handleCycleTheme = () => {
+    setTheme((prev) => {
+      const next = nextThemePreference(prev);
+      saveThemePreference(next);
+      return next;
+    });
   };
 
   const handleChangeInputMode = (next: InputMode) => {
@@ -563,6 +598,7 @@ export const App: React.FC = () => {
     <div className="app-shell">
       <TopBar
         locale={locale}
+        theme={theme}
         t={t}
         serverMode={serverMode}
         guestMode={Boolean(guestCode)}
@@ -582,6 +618,7 @@ export const App: React.FC = () => {
           setHomeSection('connect');
           setActiveTab('home');
         }}
+        onCycleTheme={handleCycleTheme}
         onChangeLocale={handleChangeLocale}
       />
 

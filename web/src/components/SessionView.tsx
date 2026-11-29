@@ -45,11 +45,29 @@ const INITIAL_STICKY_MODS: StickyModsMap = {
 const QUICK_COMBOS: { label: string; mods: ModifierId[]; keyVk: number }[] = [
   { label: 'Ctrl+C', mods: ['ctrl'], keyVk: 0x43 },
   { label: 'Ctrl+V', mods: ['ctrl'], keyVk: 0x56 },
-  { label: 'Ctrl+A', mods: ['ctrl'], keyVk: 0x41 },
-  { label: 'Ctrl+Z', mods: ['ctrl'], keyVk: 0x5a },
   { label: 'Alt+Tab', mods: ['alt'], keyVk: 0x09 },
   { label: 'Win+D', mods: ['win'], keyVk: 0x44 },
+  { label: 'Ctrl+Z', mods: ['ctrl'], keyVk: 0x5a },
+  { label: 'Ctrl+A', mods: ['ctrl'], keyVk: 0x41 },
 ];
+
+function formatTransferSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '';
+  if (bytesPerSec >= 1024 * 1024) {
+    return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  }
+  if (bytesPerSec >= 1024) {
+    return `${Math.round(bytesPerSec / 1024)} KB/s`;
+  }
+  return `${Math.round(bytesPerSec)} B/s`;
+}
+
+function formatTransferError(error: string | undefined, t: (key: StringKey) => string): string {
+  if (error === 'too_large') return t('fileTransferTooLarge');
+  if (error === 'view_only') return t('fileTransferViewOnly');
+  if (error === 'channel_closed') return t('fileTransferChannelClosed');
+  return error || t('fileTransferFailed');
+}
 
 const PC_SPECIAL_KEYS: { label: string; vk: number }[] = [
   { label: 'Esc', vk: 0x1b },
@@ -122,7 +140,10 @@ export const SessionView: React.FC<SessionViewProps> = ({
   const inputLayerRef = useRef<HTMLDivElement>(null);
   const cursorRef = useRef<SVGSVGElement>(null);
   const kbdProxyRef = useRef<HTMLInputElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
 
+  const [fileDragOver, setFileDragOver] = useState(false);
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [debugOpen, setDebugOpen] = useState(false);
   const [mouseBarMin, setMouseBarMin] = useState(false);
@@ -434,6 +455,8 @@ export const SessionView: React.FC<SessionViewProps> = ({
     setDrawerOpen(false);
     setDragLocked(false);
     dragLockedRef.current = false;
+    dragDepthRef.current = 0;
+    setFileDragOver(false);
     setControlBarHidden(false);
     setPillDimmed(false);
     releaseAllStickyModifiers();
@@ -1060,8 +1083,75 @@ export const SessionView: React.FC<SessionViewProps> = ({
     { v: 100, l: '100M' },
   ];
 
+  const hasFilePayload = (dt: DataTransfer | null): boolean =>
+    Boolean(dt && Array.from(dt.types || []).includes('Files'));
+
+  const handleStageDragEnter = (e: React.DragEvent<HTMLElement>) => {
+    if (!canControl || session.status !== 'live' || !hasFilePayload(e.dataTransfer)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setFileDragOver(true);
+  };
+
+  const handleStageDragOver = (e: React.DragEvent<HTMLElement>) => {
+    if (!canControl || session.status !== 'live' || !hasFilePayload(e.dataTransfer)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const handleStageDragLeave = (e: React.DragEvent<HTMLElement>) => {
+    if (dragDepthRef.current <= 0) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) {
+      setFileDragOver(false);
+    }
+  };
+
+  const handleStageDrop = (e: React.DragEvent<HTMLElement>) => {
+    dragDepthRef.current = 0;
+    setFileDragOver(false);
+    if (!canControl || session.status !== 'live') return;
+    if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
+      e.preventDefault();
+      session.sendFiles(e.dataTransfer.files);
+    }
+  };
+
+  const activeTransfer = session.fileTransfer;
+  const transferPct =
+    activeTransfer && activeTransfer.totalBytes > 0
+      ? Math.min(100, Math.round((activeTransfer.sentBytes / activeTransfer.totalBytes) * 100))
+      : activeTransfer?.status === 'done'
+        ? 100
+        : 0;
+  const transferSpeed =
+    activeTransfer && activeTransfer.status === 'sending'
+      ? formatTransferSpeed(activeTransfer.bytesPerSec)
+      : '';
+
   return (
-    <section className="session-stage" ref={stageRef}>
+    <section
+      className={`session-stage ${fileDragOver ? 'drag-over' : ''}`}
+      ref={stageRef}
+      onDragEnter={handleStageDragEnter}
+      onDragOver={handleStageDragOver}
+      onDragLeave={handleStageDragLeave}
+      onDrop={handleStageDrop}
+    >
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        className="hidden"
+        onChange={(e) => {
+          const files = e.currentTarget.files;
+          if (files && files.length > 0) {
+            session.sendFiles(files);
+          }
+          e.currentTarget.value = '';
+        }}
+      />
       <video
         ref={videoRef}
         className="session-video"
@@ -1085,6 +1175,74 @@ export const SessionView: React.FC<SessionViewProps> = ({
       />
 
       <div ref={inputLayerRef} className="session-input-layer" />
+
+      {/* Drag-and-Drop File Upload Overlay */}
+      {fileDragOver && canControl && session.status === 'live' && (
+        <div className="session-drop-overlay" aria-hidden="true">
+          <div className="session-drop-badge">
+            <svg
+              width="18"
+              height="18"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            >
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+              <polyline points="17 8 12 3 7 8" />
+              <line x1="12" y1="3" x2="12" y2="15" />
+            </svg>
+            <span>{t('dropFilesHint')}</span>
+          </div>
+        </div>
+      )}
+
+      {/* Floating File Transfer Progress Pill */}
+      {activeTransfer && (
+        <div
+          className={`file-transfer-pill ${activeTransfer.status}`}
+          role="status"
+          aria-live="polite"
+        >
+          <div className="file-transfer-row">
+            <span className={`file-transfer-dot ${activeTransfer.status}`} aria-hidden="true" />
+            <span className="file-transfer-name" title={activeTransfer.name}>
+              {activeTransfer.name}
+            </span>
+            <span className="file-transfer-meta">
+              {activeTransfer.status === 'sending'
+                ? `${transferPct}%${transferSpeed ? ` · ${transferSpeed}` : ''}`
+                : activeTransfer.status === 'done'
+                  ? t('fileTransferSent')
+                  : activeTransfer.status === 'cancelled'
+                    ? t('fileTransferCancelled')
+                    : formatTransferError(activeTransfer.error, t)}
+            </span>
+            <button
+              type="button"
+              className="file-transfer-cancel"
+              title={activeTransfer.status === 'sending' ? t('cancel') : t('close')}
+              aria-label={activeTransfer.status === 'sending' ? t('cancel') : t('close')}
+              onClick={() => {
+                if (activeTransfer.status === 'sending') {
+                  session.cancelFileTransfer();
+                } else {
+                  session.dismissFileTransfer();
+                }
+              }}
+            >
+              ×
+            </button>
+          </div>
+          {activeTransfer.status === 'sending' && (
+            <div className="file-transfer-track">
+              <div className="file-transfer-fill" style={{ width: `${transferPct}%` }} />
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Virtual Mouse Cursor (for Touch/Mobile Mouse Mode) */}
       <svg
@@ -1333,6 +1491,20 @@ export const SessionView: React.FC<SessionViewProps> = ({
                 }}
               >
                 {t('pcKeyboard')}
+              </button>
+            )}
+
+            {canControl && (
+              <button
+                type="button"
+                className="dark-chip"
+                disabled={session.status !== 'live'}
+                onClick={() => {
+                  setDrawerOpen(false);
+                  fileInputRef.current?.click();
+                }}
+              >
+                {t('sendFile')}
               </button>
             )}
 
