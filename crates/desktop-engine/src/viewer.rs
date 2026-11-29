@@ -182,6 +182,20 @@ struct SessionMeta {
 
 /// Thread-safe handle for one live viewer session.
 ///
+struct RewindWakeForwarder {
+    stop: Arc<AtomicBool>,
+    wake: Arc<Notify>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl RewindWakeForwarder {
+    fn stop(self) {
+        self.stop.store(true, Ordering::Release);
+        self.wake.notify_one();
+        self.handle.abort();
+    }
+}
+
 /// Video, rewind, and static-RGB mailboxes are lock-isolated from `meta` and `connection`
 /// so 120/144/360 Hz frame presentation never contends with UI settings or network control.
 pub struct ViewerSessionSlot {
@@ -189,6 +203,7 @@ pub struct ViewerSessionSlot {
     meta: Mutex<SessionMeta>,
     connection: Mutex<Option<Connection>>,
     rewind_ctrl: Mutex<Option<RewindController>>,
+    rewind_wake_task: Mutex<Option<RewindWakeForwarder>>,
     static_state: Mutex<EngineStaticOverlayState>,
     frame_seq_counter: AtomicU64,
     rewind_seq_counter: AtomicU64,
@@ -250,6 +265,7 @@ impl ViewerSessionSlot {
             }),
             connection: Mutex::new(None),
             rewind_ctrl: Mutex::new(None),
+            rewind_wake_task: Mutex::new(None),
             static_state: Mutex::new(EngineStaticOverlayState::new()),
             frame_seq_counter: AtomicU64::new(0),
             rewind_seq_counter: AtomicU64::new(0),
@@ -1163,6 +1179,42 @@ impl ViewerSessionSlot {
         });
     }
 
+    fn spawn_rewind_wake_forwarder(&self, wake: Arc<Notify>) {
+        self.stop_rewind_wake_forwarder();
+        let stop = Arc::new(AtomicBool::new(false));
+        let task_stop = Arc::clone(&stop);
+        let task_wake = Arc::clone(&wake);
+        let events = Arc::clone(&self.events);
+        let session_id = self.session_id;
+        let handle = self.runtime.spawn(async move {
+            loop {
+                if task_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                task_wake.notified().await;
+                if task_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                events.notify_video_frame(session_id, FrameSource::Rewind as u32);
+            }
+        });
+        *self
+            .rewind_wake_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(RewindWakeForwarder { stop, wake, handle });
+    }
+
+    fn stop_rewind_wake_forwarder(&self) {
+        if let Some(prev) = self
+            .rewind_wake_task
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .take()
+        {
+            prev.stop();
+        }
+    }
+
     pub fn rewind_enter(&self) -> Result<ReplayStatusDto> {
         let snapshot_and_fmt = {
             let guard = self.connection.lock().unwrap_or_else(|p| p.into_inner());
@@ -1186,6 +1238,7 @@ impl ViewerSessionSlot {
                 device,
             )?;
             *self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = Some(ctrl);
+            self.spawn_rewind_wake_forwarder(wake);
             let status = self.replay_status();
             self.events.emit_json(
                 EngineEventKind::ReplayStatusUpdated,
@@ -1204,6 +1257,7 @@ impl ViewerSessionSlot {
     }
 
     pub fn rewind_exit(&self) -> ReplayStatusDto {
+        self.stop_rewind_wake_forwarder();
         *self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.rewind_mailbox.clear();
         let _ = self.replay.exit_rewind();
@@ -1217,13 +1271,16 @@ impl ViewerSessionSlot {
     }
 
     pub fn rewind_seek(&self, position_us: u64) -> Result<ReplayStatusDto> {
-        if let Some(ctrl) = self
-            .rewind_ctrl
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_mut()
-        {
-            ctrl.seek_to_us(position_us);
+        let handled_live = {
+            let mut guard = self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ctrl) = guard.as_mut() {
+                ctrl.seek_to_us(position_us);
+                true
+            } else {
+                false
+            }
+        };
+        if handled_live {
             let status = self.replay_status();
             self.events.emit_json(
                 EngineEventKind::ReplayStatusUpdated,
@@ -1242,15 +1299,18 @@ impl ViewerSessionSlot {
     }
 
     pub fn rewind_set_playing(&self, playing: bool) -> Result<ReplayStatusDto> {
-        if let Some(ctrl) = self
-            .rewind_ctrl
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_mut()
-        {
-            if ctrl.playing != playing {
-                ctrl.toggle_playing();
+        let handled_live = {
+            let mut guard = self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ctrl) = guard.as_mut() {
+                if ctrl.playing != playing {
+                    ctrl.toggle_playing();
+                }
+                true
+            } else {
+                false
             }
+        };
+        if handled_live {
             let status = self.replay_status();
             self.events.emit_json(
                 EngineEventKind::ReplayStatusUpdated,
@@ -1372,6 +1432,7 @@ impl ViewerSessionSlot {
 
     pub fn close(&self) {
         self.closed.store(true, Ordering::Release);
+        self.stop_rewind_wake_forwarder();
         *self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = None;
         *self.connection.lock().unwrap_or_else(|p| p.into_inner()) = None;
         self.video_mailbox.clear();
@@ -1626,5 +1687,108 @@ pub fn make_gamepad(
         left_y,
         right_x,
         right_y,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        ffi::c_void,
+        sync::{
+            Arc,
+            atomic::{AtomicU32, AtomicU64, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use tokio::sync::Notify;
+
+    use super::*;
+
+    #[test]
+    fn live_rewind_seek_play_does_not_deadlock_and_forwards_video_wake() {
+        struct WakeCapture {
+            count: AtomicU64,
+            last_sid: AtomicU64,
+            last_source: AtomicU32,
+        }
+
+        unsafe extern "C" fn on_video_wake(sid: u64, source: u32, ctx: *mut c_void) {
+            let cap = unsafe { &*(ctx.cast::<WakeCapture>()) };
+            cap.last_sid.store(sid, Ordering::Relaxed);
+            cap.last_source.store(source, Ordering::Relaxed);
+            cap.count.fetch_add(1, Ordering::Release);
+        }
+
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        let cap = Box::new(WakeCapture {
+            count: AtomicU64::new(0),
+            last_sid: AtomicU64::new(0),
+            last_source: AtomicU32::new(0),
+        });
+        let events = Arc::new(EventBus::new(
+            None,
+            std::ptr::null_mut(),
+            Some(on_video_wake),
+            (&*cap as *const WakeCapture).cast_mut().cast(),
+        ));
+        let gpu = Arc::new(EngineGpuContext::new());
+        let params = ConnectParams {
+            address: "198.51.100.10:47821".to_owned(),
+            pairing_code: "A".repeat(75),
+            ..ConnectParams::default()
+        };
+        let slot = ViewerSessionSlot::new(77, &params, Arc::clone(&events), gpu, rt.handle().clone());
+
+        // Attach a live RewindController fixture + wake forwarder.
+        let wake = Arc::new(Notify::new());
+        *slot.rewind_ctrl.lock().unwrap() = Some(RewindController::fixture(60, 5_000, false));
+        slot.spawn_rewind_wake_forwarder(Arc::clone(&wake));
+
+        // 1. Live rewind_seek and rewind_set_playing must NOT self-deadlock on rewind_ctrl.lock().
+        let s1 = slot.rewind_seek(12_000_000).expect("live rewind seek");
+        assert!(s1.rewind_active);
+        assert_eq!(s1.rewind_position_us, 12_000_000);
+        assert!(!s1.rewind_playing);
+
+        let s2 = slot.rewind_set_playing(true).expect("live rewind play");
+        assert!(s2.rewind_active);
+        assert!(s2.rewind_playing);
+
+        let s3 = slot.rewind_set_playing(false).expect("live rewind pause");
+        assert!(s3.rewind_active);
+        assert!(!s3.rewind_playing);
+
+        // 2. Notifying the RewindController wake must trigger video_wake_callback with FrameSource::Rewind.
+        wake.notify_one();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while cap.count.load(Ordering::Acquire) == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "rewind wake forwarder did not trigger video_wake_callback"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(cap.last_sid.load(Ordering::Relaxed), 77);
+        assert_eq!(
+            cap.last_source.load(Ordering::Relaxed),
+            FrameSource::Rewind as u32
+        );
+
+        // 3. rewind_exit stops the forwarder cleanly and clears live rewind state.
+        let exited = slot.rewind_exit();
+        assert!(!exited.rewind_active);
+        let count_after_exit = cap.count.load(Ordering::Acquire);
+        wake.notify_one();
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(cap.count.load(Ordering::Acquire), count_after_exit);
+
+        events.silence_wake();
+        rt.shutdown_timeout(Duration::from_secs(1));
     }
 }
