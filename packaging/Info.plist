@@ -18,6 +18,8 @@
     <string>0.2.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Remote.rs accesses your microphone only when you enable microphone sharing in an active remote session.</string>
     <key>NSLocalNetworkUsageDescription</key>
     <string>Connect directly to paired computers on your local network.</string>
 </dict>

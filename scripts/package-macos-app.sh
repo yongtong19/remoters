@@ -26,6 +26,12 @@ if [ ! -x "${BIN_PATH}" ]; then
 fi
 
 BUNDLE_ID="com.remoters.desktop"
+APP_VERSION="$(awk '
+  /^\[workspace\.package\]/ { in_pkg = 1; next }
+  /^\[/ { in_pkg = 0 }
+  in_pkg && $1 == "version" { gsub(/"/, "", $3); print $3; exit }
+' "${REPO_ROOT}/Cargo.toml")"
+APP_VERSION="${APP_VERSION:-0.2.0}"
 CERT_CN="Remote.rs Local Sign"
 APP_SUPPORT_DIR="$HOME/Library/Application Support/remoters"
 SIGNING_DIR="${APP_SUPPORT_DIR}/signing"
@@ -124,9 +130,15 @@ cat > "${STAGING_BUNDLE}/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.0</string>
+  <string>${APP_VERSION}</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>14.0</string>
   <key>NSHighResolutionCapable</key>
   <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Remote.rs accesses your microphone only when you enable microphone sharing in an active remote session.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Remote.rs discovers and connects to nearby remote desktop hosts on your local network.</string>
 ${ICON_PLIST}
 </dict>
 </plist>
