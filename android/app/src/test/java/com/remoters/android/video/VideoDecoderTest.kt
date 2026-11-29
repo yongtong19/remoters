@@ -659,4 +659,28 @@ class VideoDecoderTest {
         assertEquals(2.toByte(), queue.pollNow()!!.data[0])
         assertNull(queue.pollNow())
     }
+
+    @Test
+    fun vfrStaticDesktopIntervalsDoNotCountAsStuttersOrInflatePresentP95() {
+        val tracker = VideoDecoder.VideoTelemetryTracker()
+        val ms = 1_000_000L
+        var nowNs = 20_000_000_000L
+
+        // Initial active burst at 60 fps (~16.6ms cadence)
+        tracker.recordPresentInterval(nowNs, targetFps = 60)
+        for (i in 0 until 10) {
+            nowNs += 16_667_000L
+            tracker.recordPresentInterval(nowNs, targetFps = 60)
+        }
+
+        // Simulate idle / static screen VFR gaps (100ms, 166ms, 240ms) plus isolated cursor wake-ups (70ms)
+        for (gapMs in longArrayOf(100, 166, 240, 166, 70, 180, 166, 65, 220)) {
+            nowNs += gapMs * ms
+            tracker.recordPresentInterval(nowNs, targetFps = 60)
+        }
+
+        val snap = tracker.snapshot()
+        assertEquals(0L, snap.presentStutters)
+        assertTrue(snap.presentIntervalP95Ms <= 20.0)
+    }
 }

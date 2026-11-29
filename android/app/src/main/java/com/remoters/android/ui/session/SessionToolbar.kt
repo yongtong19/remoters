@@ -232,7 +232,8 @@ internal fun SessionFloatingChrome(
                 onSelectBitrate = onSelectBitrate,
                 onSelectFramePacing = onSelectFramePacing,
                 onGoHome = onGoHome,
-                onDisconnect = onDisconnect
+                onDisconnect = onDisconnect,
+                modifier = Modifier.weight(1f, fill = false)
             )
         }
     }

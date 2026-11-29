@@ -1448,6 +1448,7 @@ class VideoDecoder {
         private val viewerRing = LatencySampleRing(capacity)
         private val presentIntervalRing = LatencySampleRing(capacity)
         private var lastPresentNs: Long = 0L
+        private var consecutiveActiveFrames: Int = 0
         private val droppedQueue = AtomicLong(0L)
         private val droppedDecoder = AtomicLong(0L)
         private val droppedPacer = AtomicLong(0L)
@@ -1470,15 +1471,38 @@ class VideoDecoder {
             synchronized(lock) {
                 val prev = lastPresentNs
                 lastPresentNs = nowNs
-                if (prev == 0L) return
+                if (prev == 0L) {
+                    consecutiveActiveFrames = 0
+                    return
+                }
                 val dtNs = nowNs - prev
-                if (dtNs <= 0L || dtNs > PRESENT_IDLE_GAP_NS) return
+                if (dtNs <= 0L) {
+                    consecutiveActiveFrames = 0
+                    return
+                }
                 val dtUs = dtNs / 1_000L
-                presentIntervalRing.push(dtUs)
                 val fps = targetFps.coerceIn(1, 120).toLong()
                 val nominalUs = 1_000_000L / fps
                 val stutterThresholdUs = ((nominalUs * 7L) / 4L).coerceAtLeast(15_000L)
-                isStutter = dtUs > stutterThresholdUs
+                // Damage-driven / VFR desktop capture (e.g. Wayland PipeWire on a mostly idle page)
+                // emits infrequent wake-up frames (6-12 fps) that are normal idle cadence, not stutters.
+                val idleGapUs = (nominalUs * 4L)
+                    .coerceAtLeast(80_000L)
+                    .coerceAtMost(PRESENT_IDLE_GAP_NS / 1_000L)
+                if (dtUs > idleGapUs) {
+                    consecutiveActiveFrames = 0
+                    return
+                }
+                if (dtUs <= stutterThresholdUs) {
+                    presentIntervalRing.push(dtUs)
+                    consecutiveActiveFrames = (consecutiveActiveFrames + 1).coerceAtMost(1_000)
+                } else {
+                    if (consecutiveActiveFrames >= 2) {
+                        presentIntervalRing.push(dtUs)
+                        isStutter = true
+                    }
+                    consecutiveActiveFrames = 0
+                }
             }
             if (isStutter) {
                 presentStutters.incrementAndGet()

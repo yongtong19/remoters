@@ -84,9 +84,7 @@ internal fun SessionSettingsSheet(
         modifier = modifier.widthIn(min = 276.dp, max = 332.dp)
     ) {
         Column(
-            modifier = Modifier
-                .verticalScroll(rememberScrollState())
-                .padding(12.dp),
+            modifier = Modifier.padding(12.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             Row(
@@ -129,6 +127,12 @@ internal fun SessionSettingsSheet(
                 }
             }
 
+            Column(
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -284,6 +288,7 @@ internal fun SessionSettingsSheet(
                         )
                     }
                 }
+            }
             }
         }
     }
