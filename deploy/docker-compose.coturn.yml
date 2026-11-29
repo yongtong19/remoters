@@ -8,7 +8,7 @@
 #   3. Set matching env vars (or create a `.env` file alongside this compose file):
 #        TURN_PUBLIC_HOST=turn.example.com
 #        TURN_SHARED_SECRET=<same secret as turnserver.conf>
-#   4. mkdir -p data && chmod 777 data
+#   4. mkdir -p deploy/data && chmod 777 deploy/data
 #   5. docker compose -f deploy/docker-compose.coturn.yml up -d
 #
 # Firewall ports to open on your VPS security group:

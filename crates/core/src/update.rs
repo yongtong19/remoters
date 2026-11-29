@@ -451,6 +451,40 @@ pub async fn resolve_asset_sha256(release: &ReleaseInfo, asset: &ReleaseAsset) -
     )
 }
 
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("TempFileGuard path active")
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Streams a release asset from `url` (following HTTP 301/302/303/307/308 redirects) to a
 /// temporary sibling file, verifies its SHA-256 digest against `expected_sha256`, and atomically
 /// renames it into `dest_path`.
@@ -480,18 +514,19 @@ where
 
     let (response, conn_driver) =
         open_http_get_following_redirects(url, "*/*", DOWNLOAD_CONNECT_TIMEOUT).await?;
+    let _conn_guard = AbortOnDrop(conn_driver);
     let total_bytes = response
         .headers()
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<u64>().ok());
 
-    let temp_path = make_temp_part_path(dest_path);
-    let download_result: Result<String> = async {
-        let file = fs::File::create(&temp_path).with_context(|| {
+    let mut temp_guard = TempFileGuard::new(make_temp_part_path(dest_path));
+    let actual_hex: String = {
+        let file = fs::File::create(temp_guard.path()).with_context(|| {
             format!(
                 "Could not create temporary download file `{}`.",
-                temp_path.display()
+                temp_guard.path().display()
             )
         })?;
         let mut writer = BufWriter::new(file);
@@ -528,32 +563,18 @@ where
             .context("Failed syncing temporary download file to disk.")?;
         drop(file);
 
-        Ok(bytes_to_hex(&hasher.finalize()))
-    }
-    .await;
-
-    conn_driver.abort();
-
-    let actual_hex = match download_result {
-        Ok(hex) => hex,
-        Err(err) => {
-            let _ = fs::remove_file(&temp_path);
-            return Err(err);
-        }
+        bytes_to_hex(&hasher.finalize())
     };
 
     if actual_hex != expected {
-        let _ = fs::remove_file(&temp_path);
         bail!(
             "SHA-256 verification failed for `{}`: expected {expected}, got {actual_hex}.",
             dest_path.display()
         );
     }
 
-    if let Err(err) = atomic_replace_file(&temp_path, dest_path) {
-        let _ = fs::remove_file(&temp_path);
-        return Err(err);
-    }
+    atomic_replace_file(temp_guard.path(), dest_path)?;
+    temp_guard.defuse();
 
     Ok(dest_path.to_path_buf())
 }
@@ -884,21 +905,31 @@ fn parse_http_url(raw: &str) -> Result<ParsedHttpUrl> {
 fn resolve_redirect_url(base: &ParsedHttpUrl, location: &str) -> Result<String> {
     let loc = location.trim();
     ensure!(!loc.is_empty(), "HTTP redirect had empty Location header.");
-    if loc.starts_with("http://") || loc.starts_with("https://") {
-        return Ok(loc.to_owned());
-    }
-    if let Some(rest) = loc.strip_prefix("//") {
-        return Ok(format!("{}:{rest}", base.scheme));
-    }
-    if loc.starts_with('/') {
-        return Ok(format!("{}://{}{loc}", base.scheme, base.host_header));
-    }
-    let base_path = base.path_and_query.split('?').next().unwrap_or("/");
-    let dir = match base_path.rfind('/') {
-        Some(idx) => &base_path[..=idx],
-        None => "/",
+    let resolved = if loc.starts_with("http://") || loc.starts_with("https://") {
+        loc.to_owned()
+    } else if let Some(rest) = loc.strip_prefix("//") {
+        format!("{}://{rest}", base.scheme)
+    } else if loc.starts_with('/') {
+        format!("{}://{}{loc}", base.scheme, base.host_header)
+    } else {
+        let base_path = base.path_and_query.split('?').next().unwrap_or("/");
+        let dir = match base_path.rfind('/') {
+            Some(idx) => &base_path[..=idx],
+            None => "/",
+        };
+        format!("{}://{}{dir}{loc}", base.scheme, base.host_header)
     };
-    Ok(format!("{}://{}{dir}{loc}", base.scheme, base.host_header))
+
+    let next_parsed = parse_http_url(&resolved)?;
+    if base.use_tls && !next_parsed.use_tls {
+        bail!(
+            "Refusing insecure HTTPS -> HTTP redirect downgrade from `{}://{}` to `{resolved}`.",
+            base.scheme,
+            base.host_header
+        );
+    }
+
+    Ok(resolved)
 }
 
 async fn connect_http_stream(parsed: &ParsedHttpUrl) -> Result<UpdateStream> {
@@ -969,6 +1000,7 @@ async fn open_http_get_following_redirects(
                 | StatusCode::TEMPORARY_REDIRECT
                 | StatusCode::PERMANENT_REDIRECT
         ) {
+            conn_driver.abort();
             ensure!(
                 hop < MAX_REDIRECTS,
                 "Exceeded maximum redirect limit ({MAX_REDIRECTS}) while fetching `{initial_url}`."
@@ -978,8 +1010,13 @@ async fn open_http_get_following_redirects(
                 .get(LOCATION)
                 .and_then(|v| v.to_str().ok())
                 .ok_or_else(|| anyhow!("HTTP {status} redirect missing Location header."))?;
-            current_url = resolve_redirect_url(&parsed, location)?;
-            conn_driver.abort();
+            let next_url = resolve_redirect_url(&parsed, location)?;
+            let next_parsed = parse_http_url(&next_url)?;
+            ensure!(
+                !(parsed.use_tls && !next_parsed.use_tls),
+                "Refusing insecure HTTPS -> HTTP redirect downgrade to `{next_url}`."
+            );
+            current_url = next_url;
             continue;
         }
 
@@ -1028,7 +1065,8 @@ mod tests {
     use super::{
         ReleaseAsset, ReleaseInfo, SemVer, UpdateSource, bytes_to_hex,
         check_for_update_with_endpoints, download_and_verify_asset, is_newer_version,
-        parse_release_json, parse_semver, parse_sha256sums, select_asset_for_target,
+        parse_http_url, parse_release_json, parse_semver, parse_sha256sums, resolve_redirect_url,
+        select_asset_for_target,
     };
 
     static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1428,5 +1466,102 @@ badhash  ignored.bin
             sha256sums_url: None,
         };
         assert!(select_asset_for_target(&release, "macos", "aarch64").is_none());
+    }
+
+    #[test]
+    fn resolve_redirect_handles_scheme_relative_and_blocks_https_downgrade() {
+        let https_base =
+            parse_http_url("https://cnb.cool/yongtong.me/remote.rs/-/releases/latest").unwrap();
+
+        assert_eq!(
+            resolve_redirect_url(&https_base, "//asset.cnb.cool/assets/t/abc123").unwrap(),
+            "https://asset.cnb.cool/assets/t/abc123"
+        );
+        assert_eq!(
+            resolve_redirect_url(&https_base, "/other/path?x=1").unwrap(),
+            "https://cnb.cool/other/path?x=1"
+        );
+        assert_eq!(
+            resolve_redirect_url(&https_base, "v0.3.0").unwrap(),
+            "https://cnb.cool/yongtong.me/remote.rs/-/releases/v0.3.0"
+        );
+        assert_eq!(
+            resolve_redirect_url(
+                &https_base,
+                "https://objects.githubusercontent.com/file.dmg"
+            )
+            .unwrap(),
+            "https://objects.githubusercontent.com/file.dmg"
+        );
+
+        let downgrade_err =
+            resolve_redirect_url(&https_base, "http://insecure.example.com/asset.dmg")
+                .expect_err("HTTPS -> HTTP redirect downgrade must be rejected");
+        assert!(
+            downgrade_err.to_string().contains("downgrade"),
+            "unexpected downgrade error: {downgrade_err}"
+        );
+
+        // HTTP -> HTTPS upgrade is allowed.
+        let http_base = parse_http_url("http://127.0.0.1:8080/start").unwrap();
+        assert_eq!(
+            resolve_redirect_url(&http_base, "https://example.com/file.dmg").unwrap(),
+            "https://example.com/file.dmg"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_download_mid_stream_cleans_up_part_file() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (_release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            // Advertise 1024 bytes, send only 16 bytes, then stall until cancelled.
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n0123456789abcdef";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.flush().await;
+            let _ = release_rx.await;
+        });
+
+        let dir = temp_test_dir("cancel");
+        let dest = dir.join("cancelled.dmg");
+        let sha = "a".repeat(64);
+        let url = format!("http://{addr}/slow");
+        let dest_clone = dest.clone();
+
+        let mut started_tx = Some(started_tx);
+        let handle = tokio::spawn(async move {
+            let _ = download_and_verify_asset(&url, &sha, &dest_clone, move |done, _| {
+                if done > 0 {
+                    if let Some(tx) = started_tx.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            })
+            .await;
+        });
+
+        started_rx.await.expect("first chunk should arrive");
+        handle.abort();
+        let _ = handle.await;
+
+        let leftover: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".part."))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "orphan .part files remained after cancellation: {leftover:?}"
+        );
+        assert!(!dest.exists());
+
+        server.abort();
+        let _ = fs::remove_dir_all(&dir);
     }
 }
