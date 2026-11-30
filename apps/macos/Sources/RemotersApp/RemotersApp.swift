@@ -112,6 +112,7 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate {
         window.title = "Remote.rs"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
+        window.titlebarSeparatorStyle = .none
         window.isMovableByWindowBackground = false
         window.minSize = NSSize(width: 860, height: 560)
         window.appearance = store.themePreference.nsAppearance
@@ -119,6 +120,7 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate {
 
         let hosting = NSHostingController(rootView: MainWindowView(store: store))
         hosting.sizingOptions = []
+        hosting.safeAreaRegions = []
         window.contentViewController = hosting
         window.setContentSize(NSSize(width: launchOptions.windowWidth, height: launchOptions.windowHeight))
         window.center()

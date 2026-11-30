@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 public struct MainWindowView: View {
@@ -47,7 +48,7 @@ public struct MainWindowView: View {
                     HStack {
                         Spacer()
                         UpdatePopoverView(store: store, palette: p)
-                            .padding(.top, 46)
+                            .padding(.top, 42)
                             .padding(.trailing, 14)
                     }
                     Spacer()
@@ -100,15 +101,16 @@ public struct MainWindowView: View {
                 }
             }
         }
+        .ignoresSafeArea(.container, edges: .top)
         .preferredColorScheme(store.themePreference.preferredColorScheme)
     }
 
     private func titleBar(p: AppPalette) -> some View {
         let hasSidebar = store.activeTab == .home
         return HStack(spacing: 0) {
-            // Left brand slot aligned with sidebar (leaving 78pt for macOS traffic lights)
+            // Left brand slot aligned with sidebar (leaving 74pt for macOS traffic lights)
             HStack(spacing: 7) {
-                Spacer().frame(width: 72)
+                Spacer().frame(width: 74)
                 Image(systemName: "rectangle.on.rectangle")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(p.ink)
@@ -117,9 +119,10 @@ public struct MainWindowView: View {
                     .foregroundStyle(p.ink)
                     .lineLimit(1)
                     .fixedSize(horizontal: true, vertical: false)
-                Spacer(minLength: 0)
+                TitleBarDragArea()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(width: hasSidebar ? 248 : 196, height: 40)
+            .frame(width: hasSidebar ? 248 : 196, height: 36)
             .background(hasSidebar ? p.sidebar : p.canvas)
             .overlay(alignment: .trailing) {
                 if hasSidebar {
@@ -167,7 +170,8 @@ public struct MainWindowView: View {
                 .buttonStyle(.plain)
                 .help(s.newSession)
 
-                Spacer(minLength: 8)
+                TitleBarDragArea()
+                    .frame(minWidth: 16, maxWidth: .infinity, maxHeight: .infinity)
 
                 // Update pill when available
                 if case .available(let version, _, _, _) = store.updatePhase {
@@ -235,10 +239,10 @@ public struct MainWindowView: View {
                 .fixedSize()
             }
             .padding(.horizontal, 10)
-            .frame(maxWidth: .infinity, maxHeight: 40)
+            .frame(maxWidth: .infinity, maxHeight: 36)
             .background(p.canvas)
         }
-        .frame(height: 40)
+        .frame(height: 36)
     }
 
     private func tabPill(
@@ -270,7 +274,7 @@ public struct MainWindowView: View {
         }
         .padding(.leading, 10)
         .padding(.trailing, onClose == nil ? 10 : 6)
-        .frame(height: 26)
+        .frame(height: 24)
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .fill(active ? p.surface : Color.clear)
@@ -318,4 +322,24 @@ public struct MainWindowView: View {
             .background(p.canvas)
         }
     }
+}
+
+private final class TitleBarDragNSView: NSView {
+    override var mouseDownCanMoveWindow: Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            window?.zoom(nil)
+            return
+        }
+        window?.performDrag(with: event)
+    }
+}
+
+private struct TitleBarDragArea: NSViewRepresentable {
+    func makeNSView(context: Context) -> TitleBarDragNSView {
+        TitleBarDragNSView(frame: .zero)
+    }
+
+    func updateNSView(_ nsView: TitleBarDragNSView, context: Context) {}
 }
