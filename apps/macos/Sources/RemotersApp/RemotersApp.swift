@@ -44,8 +44,45 @@ public struct CliLaunchOptions: Equatable, Sendable {
 }
 
 @MainActor
-final class RemotersAppDelegate: NSObject, NSApplicationDelegate {
-    private var mainWindow: NSWindow?
+final class RemotersMainWindow: NSWindow {
+    func positionTrafficLights(centerFromTop: CGFloat = 18.0, leadingInset: CGFloat = 14.0) {
+        guard !styleMask.contains(.fullScreen) else { return }
+        guard let closeBtn = standardWindowButton(.closeButton),
+              let minBtn = standardWindowButton(.miniaturizeButton),
+              let zoomBtn = standardWindowButton(.zoomButton),
+              let container = closeBtn.superview else {
+            return
+        }
+
+        var closeFrame = closeBtn.frame
+        var minFrame = minBtn.frame
+        var zoomFrame = zoomBtn.frame
+
+        let rawDx = minFrame.origin.x - closeFrame.origin.x
+        let spacing = rawDx > 0 ? rawDx : 20.0
+        let btnHeight = closeFrame.size.height > 0 ? closeFrame.size.height : 12.0
+        let targetY = container.isFlipped
+            ? (centerFromTop - btnHeight * 0.5)
+            : (container.bounds.height - centerFromTop - btnHeight * 0.5)
+
+        closeFrame.origin = NSPoint(x: leadingInset, y: targetY)
+        minFrame.origin = NSPoint(x: leadingInset + spacing, y: targetY)
+        zoomFrame.origin = NSPoint(x: leadingInset + spacing * 2.0, y: targetY)
+
+        closeBtn.setFrameOrigin(closeFrame.origin)
+        minBtn.setFrameOrigin(minFrame.origin)
+        zoomBtn.setFrameOrigin(zoomFrame.origin)
+    }
+
+    override func layoutIfNeeded() {
+        super.layoutIfNeeded()
+        positionTrafficLights()
+    }
+}
+
+@MainActor
+final class RemotersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var mainWindow: RemotersMainWindow?
     private var statusItem: NSStatusItem?
     private let store: AppStore
     private let launchOptions: CliLaunchOptions
@@ -103,12 +140,13 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate {
             width: launchOptions.windowWidth,
             height: launchOptions.windowHeight
         )
-        let window = NSWindow(
+        let window = RemotersMainWindow(
             contentRect: contentRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
+        window.delegate = self
         window.title = "Remote.rs"
         window.titleVisibility = .hidden
         window.titlebarAppearsTransparent = true
@@ -125,8 +163,15 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate {
         window.setContentSize(NSSize(width: launchOptions.windowWidth, height: launchOptions.windowHeight))
         window.center()
         window.makeKeyAndOrderFront(nil)
+        window.positionTrafficLights()
         self.mainWindow = window
     }
+
+    func windowDidResize(_ notification: Notification) { mainWindow?.positionTrafficLights() }
+    func windowDidEndLiveResize(_ notification: Notification) { mainWindow?.positionTrafficLights() }
+    func windowDidExitFullScreen(_ notification: Notification) { mainWindow?.positionTrafficLights() }
+    func windowDidBecomeKey(_ notification: Notification) { mainWindow?.positionTrafficLights() }
+    func windowDidResignKey(_ notification: Notification) { mainWindow?.positionTrafficLights() }
 
     private func setupMainMenu() {
         let mainMenu = NSMenu()
@@ -206,6 +251,7 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate {
         guard let window = mainWindow, let frameView = window.contentView?.superview else { return }
         window.displayIfNeeded()
         frameView.layoutSubtreeIfNeeded()
+        window.positionTrafficLights()
         let bounds = frameView.bounds
         guard let rep = frameView.bitmapImageRepForCachingDisplay(in: bounds) else { return }
         frameView.cacheDisplay(in: bounds, to: rep)
