@@ -87,7 +87,7 @@ public struct CoherenceWorkspaceView: View {
             // Top-right badge
             HStack {
                 Spacer()
-                Text("198.51.100.14:47821 · Multi-Window Projection")
+                Text("198.51.100.14:47821 · Atlas Multi-Window Projection")
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(p.subtle)
                     .padding(.horizontal, 10)
@@ -98,78 +98,85 @@ public struct CoherenceWorkspaceView: View {
                     .padding(.trailing, 20)
             }
 
-            // Projected Window #1: Visual Studio Code (focused)
+            // Projected Window #1: Visual Studio Code (focused, single native titlebar + hover drag pill)
             if let win = editorWin {
-                VStack(spacing: 0) {
-                    HStack {
-                        HStack(spacing: 6) {
-                            Circle().fill(p.online).frame(width: 7, height: 7)
-                            Text(win.title)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(p.ink)
-                            Text("Remote")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(p.accent)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(p.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
-                        }
-                        Spacer()
+                ZStack(alignment: .top) {
+                    VStack(spacing: 0) {
+                        // Native Windows app titlebar (no redundant macOS chrome strip)
                         HStack(spacing: 8) {
-                            Image(systemName: "minus").font(.system(size: 9))
-                            Image(systemName: "square").font(.system(size: 9))
-                            Image(systemName: "xmark").font(.system(size: 9))
-                        }
-                        .foregroundStyle(p.muted)
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(p.surface)
-                    Divider().overlay(p.border)
-
-                    HStack(spacing: 0) {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("EXPLORER")
-                                .font(.system(size: 9.5, weight: .semibold))
-                                .foregroundStyle(p.subtle)
-                            Text("coherence.rs").font(.system(size: 11.5)).foregroundStyle(p.ink)
-                            Text("aux_stream.rs").font(.system(size: 11.5)).foregroundStyle(p.muted)
-                            Text("macos.rs").font(.system(size: 11.5)).foregroundStyle(p.muted)
-                            Text("windows.rs").font(.system(size: 11.5)).foregroundStyle(p.muted)
+                            HStack(spacing: 6) {
+                                Image(systemName: "chevron.left.forwardslash.chevron.right")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(p.accent)
+                                Text(win.title)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(p.ink)
+                                    .lineLimit(1)
+                            }
                             Spacer()
+                            HStack(spacing: 12) {
+                                Image(systemName: "minus").font(.system(size: 9))
+                                Image(systemName: "square").font(.system(size: 8.5))
+                                Image(systemName: "xmark").font(.system(size: 9))
+                            }
+                            .foregroundStyle(p.muted)
                         }
-                        .padding(10)
-                        .frame(width: 130, alignment: .leading)
-                        .background(editorSidebar)
-
+                        .padding(.horizontal, 10)
+                        .frame(height: 28)
+                        .background(p.surface)
                         Divider().overlay(p.border)
 
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("pub enum CoherenceHostEvent {")
-                                .foregroundStyle(p.accent)
-                            Text("    Snapshot { generation, windows },")
-                                .foregroundStyle(p.ink)
-                            Text("    AppsList { apps },")
-                                .foregroundStyle(p.ink)
-                            Text("    ModeChanged { enabled },")
-                                .foregroundStyle(p.ink)
-                            Text("}")
-                                .foregroundStyle(p.accent)
-                            Text("// Zero-copy CVPixelBuffer crop per NSWindow")
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(p.subtle)
-                                .padding(.top, 6)
-                            Spacer()
+                        HStack(spacing: 0) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("EXPLORER")
+                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .foregroundStyle(p.subtle)
+                                Text("coherence.rs").font(.system(size: 11.5)).foregroundStyle(p.ink)
+                                Text("atlas_capture.rs").font(.system(size: 11.5)).foregroundStyle(p.muted)
+                                Text("macos.rs").font(.system(size: 11.5)).foregroundStyle(p.muted)
+                                Text("windows.rs").font(.system(size: 11.5)).foregroundStyle(p.muted)
+                                Spacer()
+                            }
+                            .padding(10)
+                            .frame(width: 130, alignment: .leading)
+                            .background(editorSidebar)
+
+                            Divider().overlay(p.border)
+
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("pub enum CoherenceHostEvent {")
+                                    .foregroundStyle(p.accent)
+                                Text("    Snapshot { atlas_width, windows },")
+                                    .foregroundStyle(p.ink)
+                                Text("    AppsList { apps },")
+                                    .foregroundStyle(p.ink)
+                                Text("    ModeChanged { enabled },")
+                                    .foregroundStyle(p.ink)
+                                Text("}")
+                                    .foregroundStyle(p.accent)
+                                Text("// Zero-copy Atlas CVPixelBuffer crop per NSWindow")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(p.subtle)
+                                    .padding(.top, 6)
+                                Spacer()
+                            }
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .padding(14)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(editorBg)
                         }
-                        .font(.system(size: 11.5, design: .monospaced))
-                        .padding(14)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(editorBg)
                     }
+
+                    // Hover-only micro drag pill preview at top-center edge
+                    Capsule()
+                        .fill(Color.black.opacity(p.isDark ? 0.65 : 0.45))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.45), lineWidth: 0.75))
+                        .frame(width: 36, height: 4.5)
+                        .padding(.top, 3)
                 }
                 .frame(width: 540, height: 320)
                 .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.accent, lineWidth: 1.5))
+                .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.accent.opacity(0.75), lineWidth: 1))
                 .shadow(color: .black.opacity(p.isDark ? 0.45 : 0.16), radius: 18, y: 8)
                 .offset(x: 28, y: 24)
             }
@@ -204,28 +211,40 @@ public struct CoherenceWorkspaceView: View {
                 .offset(x: 290, y: 120)
             }
 
-            // Projected Window #2: Windows Terminal
+            // Projected Window #2: Windows Terminal (native integrated tab strip, no double titlebar)
             if let term = termWin {
                 VStack(spacing: 0) {
-                    HStack {
+                    HStack(spacing: 8) {
                         HStack(spacing: 6) {
-                            Circle().fill(p.subtle).frame(width: 7, height: 7)
+                            Image(systemName: "terminal")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(Color(hex: 0x34D399))
                             Text(term.title)
                                 .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(p.ink)
+                                .foregroundStyle(Color.white.opacity(0.88))
+                                .lineLimit(1)
                         }
+                        .padding(.horizontal, 8)
+                        .frame(height: 22)
+                        .background(termBg, in: RoundedRectangle(cornerRadius: 5, style: .continuous))
                         Spacer()
+                        HStack(spacing: 12) {
+                            Image(systemName: "minus").font(.system(size: 8.5))
+                            Image(systemName: "square").font(.system(size: 8))
+                            Image(systemName: "xmark").font(.system(size: 8.5))
+                        }
+                        .foregroundStyle(Color.white.opacity(0.55))
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 8)
                     .frame(height: 28)
-                    .background(p.sidebar)
+                    .background(Color(hex: 0x1A202C))
 
                     VStack(alignment: .leading, spacing: 5) {
-                        Text("PS C:\\remoters> cargo test -p remoters-desktop-ffi")
+                        Text("PS C:\\remoters> cargo test -p remoters-desktop-engine")
                             .foregroundStyle(Color(hex: 0x34D399))
                         Text("running 28 tests")
                             .foregroundStyle(Color.white.opacity(0.75))
-                        Text("test coherence::multi_window_crop ... ok")
+                        Text("test coherence::atlas_window_crop ... ok")
                             .foregroundStyle(Color.white.opacity(0.85))
                         Text("test video::srgb_sdr_and_pq_hdr ... ok")
                             .foregroundStyle(Color.white.opacity(0.85))
@@ -382,22 +401,44 @@ public struct CoherenceWorkspaceView: View {
 
             Divider().frame(height: 16).overlay(p.hudDivider)
 
-            ForEach(windows.prefix(4)) { win in
+            ForEach(windows.prefix(5)) { win in
+                let isMinimized = win.state == .minimized
+                let isFocused = win.isFocused && !isMinimized
                 Button {
+                    if isMinimized {
+                        store.bridge.sendCoherenceCommand(
+                            sessionId: tab.id,
+                            command: ["type": "set_window_state", "window_id": win.windowId, "state": "normal"]
+                        )
+                    }
                     store.focusCoherenceWindow(sessionId: tab.id, windowId: win.windowId)
                 } label: {
                     HStack(spacing: 5) {
-                        Circle().fill(win.isFocused ? p.online : p.subtle).frame(width: 6, height: 6)
+                        if isMinimized {
+                            Circle()
+                                .strokeBorder(p.subtle, lineWidth: 1.2)
+                                .frame(width: 6, height: 6)
+                        } else {
+                            Circle().fill(isFocused ? p.online : p.subtle).frame(width: 6, height: 6)
+                        }
                         Text(win.appName)
-                            .font(.system(size: 11.5, weight: win.isFocused ? .semibold : .regular))
-                            .foregroundStyle(p.ink)
+                            .font(.system(size: 11.5, weight: isFocused ? .semibold : .regular))
+                            .foregroundStyle(isMinimized ? p.muted : p.ink)
                             .lineLimit(1)
                     }
                     .padding(.horizontal, 9)
                     .frame(height: 26)
                     .background(
-                        Capsule().fill(win.isFocused ? p.hudBadgeActiveBg : p.hudBadgeBg)
+                        Capsule().fill(isMinimized ? Color.clear : (isFocused ? p.hudBadgeActiveBg : p.hudBadgeBg))
                     )
+                    .overlay {
+                        if isMinimized {
+                            Capsule().stroke(p.subtle.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                        } else if isFocused {
+                            Capsule().stroke(p.accent.opacity(0.5), lineWidth: 1)
+                        }
+                    }
+                    .opacity(isMinimized ? 0.78 : 1.0)
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
@@ -408,12 +449,16 @@ public struct CoherenceWorkspaceView: View {
             Button {
                 store.toggleActiveCoherence()
             } label: {
-                Text(s.coherenceFullDesktop)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(p.ink)
-                    .padding(.horizontal, 10)
-                    .frame(height: 26)
-                    .background(p.hudBadgeBg, in: Capsule())
+                HStack(spacing: 5) {
+                    Image(systemName: "macwindow")
+                        .font(.system(size: 11, weight: .medium))
+                    Text(s.coherenceFullDesktop)
+                        .font(.system(size: 11.5, weight: .medium))
+                }
+                .foregroundStyle(p.ink)
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(p.hudBadgeBg, in: Capsule())
             }
             .buttonStyle(.plain)
         }

@@ -355,6 +355,22 @@ public struct CoherenceWindowRect: Codable, Equatable, Sendable {
     public var y: Int
     public var width: Int
     public var height: Int
+
+    public init(x: Int, y: Int, width: Int, height: Int) {
+        self.x = x
+        self.y = y
+        self.width = width
+        self.height = height
+    }
+
+    public static func fromJSONDict(_ raw: [String: Any]) -> CoherenceWindowRect {
+        CoherenceWindowRect(
+            x: (raw["x"] as? NSNumber)?.intValue ?? 0,
+            y: (raw["y"] as? NSNumber)?.intValue ?? 0,
+            width: (raw["width"] as? NSNumber)?.intValue ?? 0,
+            height: (raw["height"] as? NSNumber)?.intValue ?? 0
+        )
+    }
 }
 
 public enum CoherenceWindowState: String, Codable, Equatable, Sendable {
@@ -371,25 +387,252 @@ public struct CoherenceWindowDescriptor: Identifiable, Codable, Equatable, Senda
     public var title: String
     public var appName: String
     public var bounds: CoherenceWindowRect
+    public var atlasRect: CoherenceWindowRect?
     public var zOrder: UInt32
     public var state: CoherenceWindowState
     public var isPopup: Bool
     public var isFocused: Bool
+
+    public enum CodingKeys: String, CodingKey {
+        case windowId = "window_id"
+        case ownerId = "owner_id"
+        case pid
+        case title
+        case appName = "app_name"
+        case bounds
+        case atlasRect = "atlas_rect"
+        case zOrder = "z_order"
+        case state
+        case isPopup = "is_popup"
+        case isFocused = "is_focused"
+    }
+
+    public init(
+        windowId: UInt64,
+        ownerId: UInt64?,
+        pid: UInt32,
+        title: String,
+        appName: String,
+        bounds: CoherenceWindowRect,
+        atlasRect: CoherenceWindowRect? = nil,
+        zOrder: UInt32,
+        state: CoherenceWindowState,
+        isPopup: Bool,
+        isFocused: Bool
+    ) {
+        self.windowId = windowId
+        self.ownerId = ownerId
+        self.pid = pid
+        self.title = title
+        self.appName = appName
+        self.bounds = bounds
+        self.atlasRect = atlasRect
+        self.zOrder = zOrder
+        self.state = state
+        self.isPopup = isPopup
+        self.isFocused = isFocused
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.windowId = try c.decode(UInt64.self, forKey: .windowId)
+        self.ownerId = try c.decodeIfPresent(UInt64.self, forKey: .ownerId)
+        self.pid = try c.decodeIfPresent(UInt32.self, forKey: .pid) ?? 0
+        self.title = try c.decodeIfPresent(String.self, forKey: .title) ?? ""
+        self.appName = try c.decodeIfPresent(String.self, forKey: .appName) ?? ""
+        self.bounds = try c.decode(CoherenceWindowRect.self, forKey: .bounds)
+        self.atlasRect = try c.decodeIfPresent(CoherenceWindowRect.self, forKey: .atlasRect)
+        self.zOrder = try c.decodeIfPresent(UInt32.self, forKey: .zOrder) ?? 0
+        self.state = try c.decodeIfPresent(CoherenceWindowState.self, forKey: .state) ?? .normal
+        self.isPopup = try c.decodeIfPresent(Bool.self, forKey: .isPopup) ?? false
+        self.isFocused = try c.decodeIfPresent(Bool.self, forKey: .isFocused) ?? false
+    }
+
+    public static func fromJSONDict(_ raw: [String: Any]) -> CoherenceWindowDescriptor? {
+        guard let wid = (raw["window_id"] as? NSNumber)?.uint64Value,
+              let boundsRaw = raw["bounds"] as? [String: Any] else {
+            return nil
+        }
+        let stateStr = (raw["state"] as? String) ?? "normal"
+        let atlasRect: CoherenceWindowRect? = (raw["atlas_rect"] as? [String: Any]).map {
+            CoherenceWindowRect.fromJSONDict($0)
+        }
+        return CoherenceWindowDescriptor(
+            windowId: wid,
+            ownerId: (raw["owner_id"] as? NSNumber)?.uint64Value,
+            pid: (raw["pid"] as? NSNumber)?.uint32Value ?? 0,
+            title: (raw["title"] as? String) ?? "",
+            appName: (raw["app_name"] as? String) ?? "",
+            bounds: CoherenceWindowRect.fromJSONDict(boundsRaw),
+            atlasRect: atlasRect,
+            zOrder: (raw["z_order"] as? NSNumber)?.uint32Value ?? 0,
+            state: CoherenceWindowState(rawValue: stateStr) ?? .normal,
+            isPopup: (raw["is_popup"] as? Bool) ?? false,
+            isFocused: (raw["is_focused"] as? Bool) ?? false
+        )
+    }
 }
 
 public struct CoherenceAppEntry: Identifiable, Codable, Equatable, Sendable {
     public var id: String
     public var name: String
     public var execHint: String
+
+    public enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case execHint = "exec_hint"
+    }
+
+    public init(id: String, name: String, execHint: String) {
+        self.id = id
+        self.name = name
+        self.execHint = execHint
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decode(String.self, forKey: .id)
+        self.name = try c.decode(String.self, forKey: .name)
+        self.execHint = try c.decodeIfPresent(String.self, forKey: .execHint) ?? ""
+    }
+
+    public static func fromJSONDict(_ raw: [String: Any]) -> CoherenceAppEntry? {
+        guard let id = raw["id"] as? String,
+              let name = raw["name"] as? String else {
+            return nil
+        }
+        return CoherenceAppEntry(
+            id: id,
+            name: name,
+            execHint: (raw["exec_hint"] as? String) ?? ""
+        )
+    }
 }
 
-public struct CoherenceState: Equatable, Sendable {
+public struct CoherenceState: Codable, Equatable, Sendable {
     public var screenWidth: Int
     public var screenHeight: Int
+    public var atlasWidth: Int?
+    public var atlasHeight: Int?
     public var windows: [CoherenceWindowDescriptor]
     public var apps: [CoherenceAppEntry]
     public var launcherOpen: Bool
     public var isFixtureStage: Bool
+
+    public enum CodingKeys: String, CodingKey {
+        case screenWidth = "screen_width"
+        case screenHeight = "screen_height"
+        case atlasWidth = "atlas_width"
+        case atlasHeight = "atlas_height"
+        case windows
+        case apps
+    }
+
+    public init(
+        screenWidth: Int,
+        screenHeight: Int,
+        atlasWidth: Int? = nil,
+        atlasHeight: Int? = nil,
+        windows: [CoherenceWindowDescriptor],
+        apps: [CoherenceAppEntry],
+        launcherOpen: Bool,
+        isFixtureStage: Bool
+    ) {
+        self.screenWidth = screenWidth
+        self.screenHeight = screenHeight
+        self.atlasWidth = atlasWidth
+        self.atlasHeight = atlasHeight
+        self.windows = windows
+        self.apps = apps
+        self.launcherOpen = launcherOpen
+        self.isFixtureStage = isFixtureStage
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.screenWidth = try c.decodeIfPresent(Int.self, forKey: .screenWidth) ?? 0
+        self.screenHeight = try c.decodeIfPresent(Int.self, forKey: .screenHeight) ?? 0
+        let rawAw = try c.decodeIfPresent(Int.self, forKey: .atlasWidth)
+        let rawAh = try c.decodeIfPresent(Int.self, forKey: .atlasHeight)
+        self.atlasWidth = (rawAw ?? 0) > 0 ? rawAw : nil
+        self.atlasHeight = (rawAh ?? 0) > 0 ? rawAh : nil
+        self.windows = try c.decodeIfPresent([CoherenceWindowDescriptor].self, forKey: .windows) ?? []
+        self.apps = try c.decodeIfPresent([CoherenceAppEntry].self, forKey: .apps) ?? []
+        self.launcherOpen = false
+        self.isFixtureStage = false
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(screenWidth, forKey: .screenWidth)
+        try c.encode(screenHeight, forKey: .screenHeight)
+        try c.encodeIfPresent(atlasWidth, forKey: .atlasWidth)
+        try c.encodeIfPresent(atlasHeight, forKey: .atlasHeight)
+        try c.encode(windows, forKey: .windows)
+        try c.encode(apps, forKey: .apps)
+    }
+
+    /// Parses a `CoherenceSnapshotDto` JSON dictionary emitted by `remoters-desktop-engine`
+    /// while preserving UI-local fields (`launcherOpen`) and backwards compatibility when
+    /// `atlas_width`/`atlas_height`/`atlas_rect` are absent.
+    public static func fromSnapshotDict(
+        _ dict: [String: Any],
+        fallbackWidth: Int,
+        fallbackHeight: Int,
+        existing: CoherenceState?
+    ) -> CoherenceState? {
+        let enabled = (dict["enabled"] as? Bool) ?? false
+        guard enabled else { return nil }
+
+        let rawSw = (dict["screen_width"] as? NSNumber)?.intValue ?? 0
+        let rawSh = (dict["screen_height"] as? NSNumber)?.intValue ?? 0
+        let sw = rawSw > 0 ? rawSw : (existing?.screenWidth ?? fallbackWidth)
+        let sh = rawSh > 0 ? rawSh : (existing?.screenHeight ?? fallbackHeight)
+
+        let rawAw = (dict["atlas_width"] as? NSNumber)?.intValue
+        let rawAh = (dict["atlas_height"] as? NSNumber)?.intValue
+        let hasWindowsUpdate = dict["windows"] != nil
+        let aw: Int? = if let rawAw, rawAw > 0 {
+            rawAw
+        } else if hasWindowsUpdate {
+            nil
+        } else {
+            existing?.atlasWidth
+        }
+        let ah: Int? = if let rawAh, rawAh > 0 {
+            rawAh
+        } else if hasWindowsUpdate {
+            nil
+        } else {
+            existing?.atlasHeight
+        }
+
+        let windows: [CoherenceWindowDescriptor]
+        if let winArr = dict["windows"] as? [[String: Any]] {
+            windows = winArr.compactMap { CoherenceWindowDescriptor.fromJSONDict($0) }
+        } else {
+            windows = existing?.windows ?? []
+        }
+
+        let apps: [CoherenceAppEntry]
+        if let appArr = dict["apps"] as? [[String: Any]] {
+            apps = appArr.compactMap { CoherenceAppEntry.fromJSONDict($0) }
+        } else {
+            apps = existing?.apps ?? []
+        }
+
+        return CoherenceState(
+            screenWidth: sw,
+            screenHeight: sh,
+            atlasWidth: aw,
+            atlasHeight: ah,
+            windows: windows,
+            apps: apps,
+            launcherOpen: existing?.launcherOpen ?? false,
+            isFixtureStage: false
+        )
+    }
 }
 
 public enum SessionStatus: Equatable, Sendable {

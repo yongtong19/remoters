@@ -190,6 +190,15 @@ public struct SessionView: View {
             configureCoherenceManager(tab: tab, coherenceManager: coherenceManager)
             coherenceManager.syncSnapshot(next)
         }
+        .onChange(of: tab.status) { _, nextStatus in
+            if nextStatus == .closed || nextStatus == .reconnecting {
+                if let idx = store.sessions.firstIndex(where: { $0.id == tab.id }),
+                   store.sessions[idx].coherence != nil {
+                    store.sessions[idx].coherence = nil
+                }
+                coherenceManager.teardownAll()
+            }
+        }
         .onChange(of: tab.canControl) { _, _ in
             configureCoherenceManager(tab: tab, coherenceManager: coherenceManager)
         }
@@ -200,7 +209,22 @@ public struct SessionView: View {
             configureCoherenceManager(tab: tab, coherenceManager: coherenceManager)
         }
         .onDisappear {
-            coherenceManager.teardownAll()
+            // Do not tear down live Coherence Mode if onDisappear fired solely because
+            // CoherenceWindowManager hid the main Remote.rs window via orderOut(nil).
+            let hiddenForActiveLiveCoherence: Bool = {
+                guard case .session(let activeSid) = store.activeTab,
+                      activeSid == tab.id,
+                      let current = store.sessions.first(where: { $0.id == tab.id }),
+                      current.status == .live,
+                      let coh = current.coherence,
+                      !coh.isFixtureStage else {
+                    return false
+                }
+                return coherenceManager.hasHiddenMainWindow
+            }()
+            if !hiddenForActiveLiveCoherence {
+                coherenceManager.teardownAll()
+            }
         }
     }
 
@@ -212,10 +236,11 @@ public struct SessionView: View {
             hostOs: tab.hostOs,
             canControl: tab.canControl && tab.controlling,
             swapCmdCtrl: store.swapCmdCtrlForNonMac,
+            store: store,
             onExitCoherence: {
-                store.updateActiveSession { s in
-                    guard s.id == sid, s.coherence != nil else { return }
-                    s.coherence = nil
+                if let idx = store.sessions.firstIndex(where: { $0.id == sid }) {
+                    guard store.sessions[idx].coherence != nil else { return }
+                    store.sessions[idx].coherence = nil
                     store.bridge.setCoherenceEnabled(sessionId: sid, enabled: false)
                 }
             }

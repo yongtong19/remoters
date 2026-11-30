@@ -563,4 +563,214 @@ struct RemotersAppTests {
         #expect(CoherenceCropPlacement.shouldProjectWindow(ownedDropdown, screenWidth: screenW, screenHeight: screenH, visibleTopLevelIds: visibleIds, visibleTopLevelPids: visiblePids))
         #expect(CoherenceCropPlacement.shouldProjectWindow(compactMenu, screenWidth: screenW, screenHeight: screenH, visibleTopLevelIds: visibleIds, visibleTopLevelPids: visiblePids))
     }
+
+    @Test("Atlas-aware video crop uses atlasRect while pointer mapping strictly uses desktop bounds")
+    func coherenceAtlasCropVsDesktopPointerMapping() {
+        // Window sits at (1000, 400, 800x600) on a 2560x1440 desktop,
+        // but is packed in the GPU Atlas at (0, 0, 800x600) inside a 1920x1080 Atlas texture.
+        let desc = CoherenceWindowDescriptor(
+            windowId: 501,
+            ownerId: nil,
+            pid: 4242,
+            title: "Edge",
+            appName: "msedge",
+            bounds: CoherenceWindowRect(x: 1000, y: 400, width: 800, height: 600),
+            atlasRect: CoherenceWindowRect(x: 0, y: 0, width: 800, height: 600),
+            zOrder: 0,
+            state: .normal,
+            isPopup: false,
+            isFocused: true
+        )
+
+        // 1. Video display crop MUST use atlasRect inside (1920, 1080)
+        let atlasCrop = CoherenceCropPlacement.computeVideoCrop(
+            descriptor: desc,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            atlasWidth: 1920,
+            atlasHeight: 1080,
+            canvasWidth: 400,
+            canvasHeight: 300
+        )
+        #expect(atlasCrop != nil)
+        if let atlasCrop {
+            // scaleX = 400 / 800 = 0.5, scaleY = 300 / 600 = 0.5
+            // drawW = 1920 * 0.5 = 960, drawH = 1080 * 0.5 = 540
+            // offsetX = 0, hostBottom = 600 -> offsetY = -(1080 - 600) * 0.5 = -240
+            #expect(abs(atlasCrop.drawWidth - 960) < 0.1)
+            #expect(abs(atlasCrop.drawHeight - 540) < 0.1)
+            #expect(abs(atlasCrop.offsetX - 0) < 0.1)
+            #expect(abs(atlasCrop.offsetY - (-240)) < 0.1)
+        }
+
+        // 2. Fallback when atlasWidth/atlasHeight is nil or 0 MUST use descriptor.bounds inside (2560, 1440)
+        let fallbackCrop = CoherenceCropPlacement.computeVideoCrop(
+            descriptor: desc,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            atlasWidth: nil,
+            atlasHeight: nil,
+            canvasWidth: 400,
+            canvasHeight: 300
+        )
+        #expect(fallbackCrop != nil)
+        if let fallbackCrop {
+            #expect(abs(fallbackCrop.drawWidth - 1280) < 0.1)
+            #expect(abs(fallbackCrop.drawHeight - 720) < 0.1)
+            #expect(abs(fallbackCrop.offsetX - (-500)) < 0.1)
+            // hostBottom = 400 + 600 = 1000 -> -(1440 - 1000) * 0.5 = -220
+            #expect(abs(fallbackCrop.offsetY - (-220)) < 0.1)
+        }
+
+        // 3. Pointer mapping MUST ALWAYS use descriptor.bounds inside (2560, 1440), NOT atlasRect!
+        // Local top-left (0, 300) maps to host desktop (1000, 400) on 2560x1440 -> (1000/2560, 400/1440)
+        let pointerTopLeft = CoherenceCropPlacement.mapLocalPointToHostNormalized(
+            localPoint: CGPoint(x: 0, y: 300),
+            canvasSize: CGSize(width: 400, height: 300),
+            windowRect: desc.bounds,
+            screenWidth: 2560,
+            screenHeight: 1440,
+            clamp: false
+        )
+        #expect(pointerTopLeft != nil)
+        if let pointerTopLeft {
+            let expectedX = Int(((1000.0 / 2560.0) * 65535.0).rounded())
+            let expectedY = Int(((400.0 / 1440.0) * 65535.0).rounded())
+            #expect(abs(Int(pointerTopLeft.0) - expectedX) <= 2)
+            #expect(abs(Int(pointerTopLeft.1) - expectedY) <= 2)
+        }
+    }
+
+    @Test("Single-titlebar Coherence windows have zero chrome height and accurate frame/resize math")
+    @MainActor
+    func coherenceSingleTitlebarFrameAndResizeMath() {
+        #expect(CoherenceWindowManager.chromeHeight == 0)
+
+        let visibleFrame = CGRect(x: 0, y: 40, width: 1728, height: 1040)
+        let hostBounds = CoherenceWindowRect(x: 200, y: 120, width: 1200, height: 800)
+        let frame = CoherenceCropPlacement.computeTopLevelWindowFrame(
+            bounds: hostBounds,
+            scale: 0.5,
+            visibleFrame: visibleFrame,
+            chromeHeight: CoherenceWindowManager.chromeHeight
+        )
+        // 1200 * 0.5 = 600, 800 * 0.5 = 400 (0 extra titlebar height)
+        #expect(abs(frame.width - 600) < 0.1)
+        #expect(abs(frame.height - 400) < 0.1)
+        #expect(abs(frame.origin.x - 100) < 0.1)
+        // topOffset = 120 * 0.5 = 60 -> y = 1080 - 60 - 400 = 620
+        #expect(abs(frame.origin.y - 620) < 0.1)
+
+        // Resizing local frame to 700x450 at 0.5 scale maps cleanly back to 1400x900 on host
+        let resized = CoherenceCropPlacement.computeResizedHostBounds(
+            localFrameSize: CGSize(width: 700, height: 450),
+            scale: 0.5,
+            originX: hostBounds.x,
+            originY: hostBounds.y,
+            chromeHeight: CoherenceWindowManager.chromeHeight
+        )
+        #expect(resized == CoherenceWindowRect(x: 200, y: 120, width: 1400, height: 900))
+
+        // Floating CoherenceDockPanel is borderless, non-activating, floating, and stays visible on deactivate
+        let dock = CoherenceDockPanel(contentRect: NSRect(x: 0, y: 0, width: 320, height: 42))
+        #expect(dock.styleMask.contains(.borderless))
+        #expect(dock.styleMask.contains(.nonactivatingPanel))
+        #expect(dock.level == .floating)
+        #expect(dock.hidesOnDeactivate == false)
+        #expect(dock.canBecomeMain == false)
+    }
+
+    @Test("CoherenceState and CoherenceWindowDescriptor JSON decoding with and without Atlas fields")
+    func coherenceJsonDecodingWithAndWithoutAtlasFields() throws {
+        // 1. Payload WITH atlas_width, atlas_height, and per-window atlas_rect
+        let atlasJSON = """
+        {
+          "enabled": true,
+          "generation": 7,
+          "screen_width": 2560,
+          "screen_height": 1440,
+          "atlas_width": 1920,
+          "atlas_height": 1080,
+          "windows": [
+            {
+              "window_id": 1001,
+              "owner_id": null,
+              "pid": 4120,
+              "title": "Visual Studio Code",
+              "app_name": "Code",
+              "bounds": { "x": 120, "y": 80, "width": 1120, "height": 700 },
+              "atlas_rect": { "x": 0, "y": 0, "width": 1120, "height": 700 },
+              "z_order": 0,
+              "state": "normal",
+              "is_popup": false,
+              "is_focused": true
+            }
+          ],
+          "apps": [
+            { "id": "vscode", "name": "Visual Studio Code", "exec_hint": "code" }
+          ]
+        }
+        """
+        let atlasData = Data(atlasJSON.utf8)
+        let decodedAtlas = try JSONDecoder().decode(CoherenceState.self, from: atlasData)
+        #expect(decodedAtlas.screenWidth == 2560)
+        #expect(decodedAtlas.screenHeight == 1440)
+        #expect(decodedAtlas.atlasWidth == 1920)
+        #expect(decodedAtlas.atlasHeight == 1080)
+        #expect(decodedAtlas.windows.count == 1)
+        #expect(decodedAtlas.windows[0].atlasRect == CoherenceWindowRect(x: 0, y: 0, width: 1120, height: 700))
+        #expect(decodedAtlas.windows[0].bounds == CoherenceWindowRect(x: 120, y: 80, width: 1120, height: 700))
+        #expect(decodedAtlas.apps.count == 1)
+        #expect(decodedAtlas.apps[0].execHint == "code")
+
+        // Verify fromSnapshotDict matches JSONDecoder
+        let atlasDict = try #require(try JSONSerialization.jsonObject(with: atlasData) as? [String: Any])
+        let fromDictAtlas = try #require(
+            CoherenceState.fromSnapshotDict(atlasDict, fallbackWidth: 1920, fallbackHeight: 1080, existing: nil)
+        )
+        #expect(fromDictAtlas.atlasWidth == 1920)
+        #expect(fromDictAtlas.atlasHeight == 1080)
+        #expect(fromDictAtlas.windows[0].atlasRect == CoherenceWindowRect(x: 0, y: 0, width: 1120, height: 700))
+
+        // 2. Legacy payload WITHOUT atlas_width, atlas_height, or atlas_rect (backwards-compatible)
+        let legacyJSON = """
+        {
+          "enabled": true,
+          "generation": 8,
+          "screen_width": 2560,
+          "screen_height": 1440,
+          "windows": [
+            {
+              "window_id": 1002,
+              "pid": 5192,
+              "title": "Windows Terminal",
+              "app_name": "WindowsTerminal",
+              "bounds": { "x": 300, "y": 150, "width": 900, "height": 500 },
+              "z_order": 1,
+              "state": "normal",
+              "is_popup": false,
+              "is_focused": false
+            }
+          ],
+          "apps": []
+        }
+        """
+        let legacyData = Data(legacyJSON.utf8)
+        let decodedLegacy = try JSONDecoder().decode(CoherenceState.self, from: legacyData)
+        #expect(decodedLegacy.screenWidth == 2560)
+        #expect(decodedLegacy.screenHeight == 1440)
+        #expect(decodedLegacy.atlasWidth == nil)
+        #expect(decodedLegacy.atlasHeight == nil)
+        #expect(decodedLegacy.windows.count == 1)
+        #expect(decodedLegacy.windows[0].atlasRect == nil)
+
+        // Transition from Atlas snapshot -> non-Atlas snapshot clears atlasWidth/atlasHeight cleanly
+        let legacyDict = try #require(try JSONSerialization.jsonObject(with: legacyData) as? [String: Any])
+        let fromDictLegacy = try #require(
+            CoherenceState.fromSnapshotDict(legacyDict, fallbackWidth: 1920, fallbackHeight: 1080, existing: fromDictAtlas)
+        )
+        #expect(fromDictLegacy.atlasWidth == nil)
+        #expect(fromDictLegacy.atlasHeight == nil)
+        #expect(fromDictLegacy.windows[0].atlasRect == nil)
+    }
 }

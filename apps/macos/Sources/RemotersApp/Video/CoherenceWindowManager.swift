@@ -3,11 +3,13 @@ import AVFoundation
 import CoreMedia
 import CoreVideo
 import CRemotersDesktop
+import Observation
 import QuartzCore
+import SwiftUI
 
-/// Pure crop placement, HiDPI projection scale, and input coordinate math for projecting
-/// remote Coherence windows from a shared `screenWidth x screenHeight` remote frame into local
-/// macOS `NSWindow` surfaces.
+/// Pure crop placement, HiDPI projection scale, window frame/resize math, and input coordinate
+/// mapping for projecting remote Coherence windows from either an Atlas frame or a shared
+/// `screenWidth x screenHeight` remote desktop frame into local macOS `NSWindow` surfaces.
 public struct CoherenceCropPlacement: Equatable, Sendable {
     public let offsetX: CGFloat
     public let offsetY: CGFloat
@@ -42,8 +44,42 @@ public struct CoherenceCropPlacement: Equatable, Sendable {
         )
     }
 
+    /// Computes video display crop placement using `descriptor.atlasRect` inside `(atlasWidth, atlasHeight)`
+    /// when Atlas mode is active, falling back to `descriptor.bounds` inside `(screenWidth, screenHeight)`.
+    public static func computeVideoCrop(
+        descriptor: CoherenceWindowDescriptor,
+        screenWidth: Int,
+        screenHeight: Int,
+        atlasWidth: Int?,
+        atlasHeight: Int?,
+        canvasWidth: CGFloat,
+        canvasHeight: CGFloat
+    ) -> CoherenceCropPlacement? {
+        if let atlasRect = descriptor.atlasRect,
+           let aw = atlasWidth, aw > 0,
+           let ah = atlasHeight, ah > 0 {
+            return compute(
+                windowRect: atlasRect,
+                screenWidth: aw,
+                screenHeight: ah,
+                canvasWidth: canvasWidth,
+                canvasHeight: canvasHeight
+            )
+        }
+        return compute(
+            windowRect: descriptor.bounds,
+            screenWidth: screenWidth,
+            screenHeight: screenHeight,
+            canvasWidth: canvasWidth,
+            canvasHeight: canvasHeight
+        )
+    }
+
     /// Maps an AppKit view-local point (`bounds` bottom-left origin) into full-desktop normalized
     /// host coordinates `0...65535` (top-left origin).
+    ///
+    /// **CRITICAL**: Always pass `descriptor.bounds` and `(screenWidth, screenHeight)` — NEVER
+    /// `atlasRect` — because host pointer/scroll/drop injection operates in host desktop coordinates.
     public static func mapLocalPointToHostNormalized(
         localPoint: CGPoint,
         canvasSize: CGSize,
@@ -91,6 +127,37 @@ public struct CoherenceCropPlacement: Equatable, Sendable {
         let fitX = (visibleFrame.width * 0.85) / CGFloat(screenWidth)
         let fitY = (visibleFrame.height * 0.85) / CGFloat(screenHeight)
         return min(1.0, max(0.25, min(naturalScale, min(fitX, fitY))))
+    }
+
+    /// Computes the local macOS `NSWindow` frame for a projected top-level window given host
+    /// `bounds`, projection `scale`, `visibleFrame`, and `chromeHeight` (0 for native single-titlebar).
+    public static func computeTopLevelWindowFrame(
+        bounds: CoherenceWindowRect,
+        scale: CGFloat,
+        visibleFrame: CGRect,
+        chromeHeight: CGFloat = 0
+    ) -> CGRect {
+        let w = max(120, min(visibleFrame.width * 0.9, CGFloat(bounds.width) * scale))
+        let h = max(80, min(visibleFrame.height * 0.9, CGFloat(bounds.height) * scale)) + chromeHeight
+        let topOffset = max(0, CGFloat(bounds.y)) * scale
+        let leftOffset = max(0, CGFloat(bounds.x)) * scale
+        let x = min(max(visibleFrame.minX, visibleFrame.minX + leftOffset), max(visibleFrame.minX, visibleFrame.maxX - w))
+        let y = max(visibleFrame.minY, visibleFrame.maxY - topOffset - h)
+        return CGRect(x: x, y: y, width: w, height: h)
+    }
+
+    /// Computes the host `move_resize_window` bounds corresponding to a resized local `NSWindow`.
+    public static func computeResizedHostBounds(
+        localFrameSize: CGSize,
+        scale: CGFloat,
+        originX: Int,
+        originY: Int,
+        chromeHeight: CGFloat = 0
+    ) -> CoherenceWindowRect {
+        let safeScale = max(0.25, scale)
+        let hostW = max(120, Int((localFrameSize.width / safeScale).rounded()))
+        let hostH = max(80, Int(((localFrameSize.height - chromeHeight) / safeScale).rounded()))
+        return CoherenceWindowRect(x: originX, y: originY, width: hostW, height: hostH)
     }
 
     /// Defensive client-side filter matching host pruning: excludes minimized, empty,
@@ -144,6 +211,28 @@ public final class CoherenceProjectedWindow: NSWindow {
     public override var canBecomeMain: Bool { !isPopupWindow }
 }
 
+/// Sleek floating non-activating `NSPanel` for the Coherence Dock capsule and Apps popover.
+public final class CoherenceDockPanel: NSPanel {
+    public init(contentRect: NSRect) {
+        super.init(
+            contentRect: contentRect,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        level = .floating
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = true
+        isMovableByWindowBackground = true
+        hidesOnDeactivate = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+    }
+
+    public override var canBecomeKey: Bool { true }
+    public override var canBecomeMain: Bool { false }
+}
+
 /// Thread-safe helper encapsulating `AVSampleBufferVideoRenderer` + format description cache
 /// so crop layers can enqueue zero-copy `CVPixelBuffer`s directly from `OffMainVideoPresenter`'s
 /// `.userInteractive` serial GCD queue with zero MainActor hops.
@@ -181,17 +270,21 @@ private final class CropVideoRendererBox: @unchecked Sendable {
 
 /// Interactive hardware-cropped `AVSampleBufferDisplayLayer` host for a single projected Coherence window.
 /// Shares the exact same `CVPixelBuffer` as the primary session without duplicate decoding,
-/// and forwards pointer, scroll, keyboard, IME text, and file drops directly to the remote window.
+/// crops using Atlas coordinates when available, and forwards pointer, scroll, keyboard, IME text,
+/// and file drops directly to the remote window in host desktop coordinates.
 private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInputClient {
     private let clipLayer = CALayer()
     private let displayLayer = AVSampleBufferDisplayLayer()
     private let keyForwarder = RemoteKeyboardForwarder()
     private var trackingAreaRef: NSTrackingArea?
+    private var remoteLeftButtonDown = false
     let rendererBox: CropVideoRendererBox
 
     var descriptor: CoherenceWindowDescriptor
     var screenWidth: Int
     var screenHeight: Int
+    var atlasWidth: Int?
+    var atlasHeight: Int?
 
     weak var bridge: EngineBridge?
     var sessionId: UInt64 = 0
@@ -201,10 +294,18 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     var onRequestRemoteFocus: (() -> Void)?
     var onExitCoherence: (() -> Void)?
 
-    init(descriptor: CoherenceWindowDescriptor, screenWidth: Int, screenHeight: Int) {
+    init(
+        descriptor: CoherenceWindowDescriptor,
+        screenWidth: Int,
+        screenHeight: Int,
+        atlasWidth: Int?,
+        atlasHeight: Int?
+    ) {
         self.descriptor = descriptor
         self.screenWidth = screenWidth
         self.screenHeight = screenHeight
+        self.atlasWidth = atlasWidth
+        self.atlasHeight = atlasHeight
         self.rendererBox = CropVideoRendererBox(renderer: displayLayer.sampleBufferRenderer)
         super.init(frame: .zero)
         registerForDraggedTypes([.fileURL])
@@ -249,6 +350,7 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     }
 
     override func resignFirstResponder() -> Bool {
+        remoteLeftButtonDown = false
         NSEvent.isMouseCoalescingEnabled = true
         keyForwarder.resetState(bridge: bridge, sessionId: sessionId)
         return super.resignFirstResponder()
@@ -266,10 +368,12 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
 
     func updateCropFrame() {
         let scale = window?.backingScaleFactor ?? 2.0
-        guard let crop = CoherenceCropPlacement.compute(
-            windowRect: descriptor.bounds,
+        guard let crop = CoherenceCropPlacement.computeVideoCrop(
+            descriptor: descriptor,
             screenWidth: screenWidth,
             screenHeight: screenHeight,
+            atlasWidth: atlasWidth,
+            atlasHeight: atlasHeight,
             canvasWidth: bounds.width,
             canvasHeight: bounds.height
         ) else { return }
@@ -287,6 +391,8 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
         CATransaction.commit()
     }
 
+    /// Always maps pointer coordinates using host desktop `descriptor.bounds` inside
+    /// `(screenWidth, screenHeight)` — NEVER `atlasRect`.
     private func normalizedPoint(for event: NSEvent, clamp: Bool) -> (UInt16, UInt16)? {
         let local = convert(event.locationInWindow, from: nil)
         return CoherenceCropPlacement.mapLocalPointToHostNormalized(
@@ -311,12 +417,19 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard remoteLeftButtonDown, canControl, let (x, y) = normalizedPoint(for: event, clamp: true) else { return }
+        bridge?.sendPointerMove(sessionId: sessionId, x: x, y: y)
+    }
+
+    override func rightMouseDragged(with event: NSEvent) {
         guard canControl, let (x, y) = normalizedPoint(for: event, clamp: true) else { return }
         bridge?.sendPointerMove(sessionId: sessionId, x: x, y: y)
     }
 
-    override func rightMouseDragged(with event: NSEvent) { mouseDragged(with: event) }
-    override func otherMouseDragged(with event: NSEvent) { mouseDragged(with: event) }
+    override func otherMouseDragged(with event: NSEvent) {
+        guard canControl, let (x, y) = normalizedPoint(for: event, clamp: true) else { return }
+        bridge?.sendPointerMove(sessionId: sessionId, x: x, y: y)
+    }
 
     private func activateSurfaceForInput() {
         window?.makeKeyAndOrderFront(nil)
@@ -326,12 +439,23 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
 
     override func mouseDown(with event: NSEvent) {
         activateSurfaceForInput()
+        // Option + Left-Drag anywhere on a projected top-level window moves the native NSWindow
+        // smoothly without stealing normal clicks on the remote app's native titlebar or controls.
+        if !descriptor.isPopup,
+           event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.option) {
+            remoteLeftButtonDown = false
+            window?.performDrag(with: event)
+            return
+        }
         guard canControl, let (x, y) = normalizedPoint(for: event, clamp: false) else { return }
+        remoteLeftButtonDown = true
         NSEvent.isMouseCoalescingEnabled = false
         bridge?.sendPointerButton(sessionId: sessionId, x: x, y: y, button: UInt8(REMOTERS_MOUSE_LEFT), down: true)
     }
 
     override func mouseUp(with event: NSEvent) {
+        guard remoteLeftButtonDown else { return }
+        remoteLeftButtonDown = false
         guard canControl, let (x, y) = normalizedPoint(for: event, clamp: true) else { return }
         bridge?.sendPointerButton(sessionId: sessionId, x: x, y: y, button: UInt8(REMOTERS_MOUSE_LEFT), down: false)
     }
@@ -482,114 +606,378 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     }
 }
 
-/// Custom draggable Coherence titlebar strip using native `NSWindow.performDrag(with:)`
-/// so dragging a projected remote window moves smoothly in native WindowServer coordinates.
-private final class CoherenceChromeBarView: NSView {
-    private let focusDot = NSView()
-    private let titleLabel = NSTextField(labelWithString: "")
-    private let minButton = NSButton(title: "−", target: nil, action: nil)
-    private let maxButton = NSButton(title: "□", target: nil, action: nil)
-    private let closeButton = NSButton(title: "✕", target: nil, action: nil)
-    private let bottomDivider = NSView()
+/// Ultra-subtle hover-only micro drag pill anchored at the top-center edge of projected top-level
+/// windows (`44 × 12pt` hit target, `36 × 4.5pt` translucent pill). Completely invisible when not
+/// hovered and never adds a second titlebar or obstructs Windows titlebar tabs/min/max/close buttons.
+private final class CoherenceHoverDragPillView: NSView {
+    private let pillView = NSView()
+    private var trackingAreaRef: NSTrackingArea?
+    private var cursorPushed = false
     var onFocus: (() -> Void)?
-    var onMinimize: (() -> Void)?
-    var onToggleMaximize: (() -> Void)?
-    var onClose: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
-        layer?.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.94).cgColor
+        layer?.backgroundColor = NSColor.clear.cgColor
 
-        focusDot.wantsLayer = true
-        focusDot.layer?.cornerRadius = 3.5
-        focusDot.translatesAutoresizingMaskIntoConstraints = false
+        pillView.wantsLayer = true
+        pillView.layer?.cornerRadius = 2.25
+        pillView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.58).cgColor
+        pillView.layer?.borderWidth = 0.75
+        pillView.layer?.borderColor = NSColor.white.withAlphaComponent(0.48).cgColor
+        pillView.alphaValue = 0.0
+        pillView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(pillView)
 
-        titleLabel.font = .systemFont(ofSize: 11.5, weight: .semibold)
-        titleLabel.lineBreakMode = .byTruncatingTail
-        titleLabel.translatesAutoresizingMaskIntoConstraints = false
-
-        bottomDivider.wantsLayer = true
-        bottomDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
-        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
-
-        for (btn, sel) in [
-            (minButton, #selector(handleMinimize)),
-            (maxButton, #selector(handleMaximize)),
-            (closeButton, #selector(handleClose)),
-        ] {
-            btn.isBordered = false
-            btn.font = .systemFont(ofSize: 11, weight: .medium)
-            btn.target = self
-            btn.action = sel
-            btn.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(btn)
-        }
-
-        addSubview(focusDot)
-        addSubview(titleLabel)
-        addSubview(bottomDivider)
         NSLayoutConstraint.activate([
-            focusDot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
-            focusDot.centerYAnchor.constraint(equalTo: centerYAnchor),
-            focusDot.widthAnchor.constraint(equalToConstant: 7),
-            focusDot.heightAnchor.constraint(equalToConstant: 7),
-
-            titleLabel.leadingAnchor.constraint(equalTo: focusDot.trailingAnchor, constant: 6),
-            titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
-            titleLabel.trailingAnchor.constraint(lessThanOrEqualTo: minButton.leadingAnchor, constant: -8),
-
-            closeButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            closeButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            closeButton.widthAnchor.constraint(equalToConstant: 20),
-
-            maxButton.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -2),
-            maxButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            maxButton.widthAnchor.constraint(equalToConstant: 20),
-
-            minButton.trailingAnchor.constraint(equalTo: maxButton.leadingAnchor, constant: -2),
-            minButton.centerYAnchor.constraint(equalTo: centerYAnchor),
-            minButton.widthAnchor.constraint(equalToConstant: 20),
-
-            bottomDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
-            bottomDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
-            bottomDivider.bottomAnchor.constraint(equalTo: bottomAnchor),
-            bottomDivider.heightAnchor.constraint(equalToConstant: 1),
+            pillView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            pillView.topAnchor.constraint(equalTo: topAnchor, constant: 3),
+            pillView.widthAnchor.constraint(equalToConstant: 36),
+            pillView.heightAnchor.constraint(equalToConstant: 4.5),
         ])
+
+        toolTip = "Drag window (or ⌥+Drag anywhere)"
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
-    func update(title: String, focused: Bool, maximized: Bool, canControl: Bool) {
-        titleLabel.stringValue = title
-        focusDot.layer?.backgroundColor = (focused ? NSColor.systemGreen : NSColor.tertiaryLabelColor).cgColor
-        maxButton.title = maximized ? "❐" : "□"
-        minButton.isHidden = !canControl
-        maxButton.isHidden = !canControl
-        closeButton.isHidden = !canControl
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.14
+            pillView.animator().alphaValue = 0.95
+        }
+        if !cursorPushed {
+            NSCursor.openHand.push()
+            cursorPushed = true
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.18
+            pillView.animator().alphaValue = 0.0
+        }
+        popCursorIfNeeded()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            popCursorIfNeeded()
+        }
+        super.viewWillMove(toWindow: newWindow)
     }
 
     override func mouseDown(with event: NSEvent) {
         onFocus?()
-        if event.clickCount == 2 {
-            onToggleMaximize?()
-            return
-        }
         window?.performDrag(with: event)
     }
 
-    @objc private func handleMinimize() { onMinimize?() }
-    @objc private func handleMaximize() { onToggleMaximize?() }
-    @objc private func handleClose() { onClose?() }
+    private func popCursorIfNeeded() {
+        guard cursorPushed else { return }
+        cursorPushed = false
+        NSCursor.pop()
+    }
 }
 
-/// Manages native borderless `NSWindow` instances projecting live remote Coherence windows.
-/// Zero windows and zero GPU resources are retained when Coherence Mode is off.
+// MARK: - Floating Coherence Dock & Apps Popover
+
+@MainActor
+@Observable
+private final class CoherenceDockModel {
+    var windows: [CoherenceWindowDescriptor] = []
+    var apps: [CoherenceAppEntry] = []
+    var appsOpen: Bool = false
+    var strings: L10nStrings = .en
+    var themePreference: ThemePreference = .system
+    var canControl: Bool = true
+}
+
+private struct CoherenceDockHoverModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let isCapsule: Bool
+    let hoverFill: Color
+    let enabled: Bool
+
+    @State private var isHovered = false
+    @State private var cursorPushed = false
+
+    func body(content: Content) -> some View {
+        content
+            .overlay {
+                if isHovered && enabled {
+                    if isCapsule {
+                        Capsule().fill(hoverFill).allowsHitTesting(false)
+                    } else {
+                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                            .fill(hoverFill)
+                            .allowsHitTesting(false)
+                    }
+                }
+            }
+            .animation(.easeOut(duration: 0.12), value: isHovered)
+            .onHover { hovering in
+                isHovered = hovering
+                if hovering && enabled {
+                    if !cursorPushed {
+                        NSCursor.pointingHand.push()
+                        cursorPushed = true
+                    }
+                } else if cursorPushed {
+                    cursorPushed = false
+                    NSCursor.pop()
+                }
+            }
+            .onDisappear {
+                if cursorPushed {
+                    cursorPushed = false
+                    NSCursor.pop()
+                }
+            }
+    }
+}
+
+private struct CoherenceDockBarView: View {
+    @Bindable var model: CoherenceDockModel
+    @Environment(\.colorScheme) private var colorScheme
+
+    let onToggleApps: () -> Void
+    let onSelectWindow: (CoherenceWindowDescriptor) -> Void
+    let onExitCoherence: () -> Void
+
+    private var palette: AppPalette {
+        AppPalette.resolved(for: colorScheme)
+    }
+
+    var body: some View {
+        let p = palette
+        let s = model.strings
+        let hoverTint = p.isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.06)
+
+        HStack(spacing: 7) {
+            // Apps button
+            Button(action: onToggleApps) {
+                HStack(spacing: 5) {
+                    Image(systemName: "square.grid.2x2")
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(s.coherenceApps)
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(model.appsOpen ? Color.white : p.ctaText)
+                .padding(.horizontal, 11)
+                .frame(height: 28)
+                .background(model.appsOpen ? p.accent : p.ctaBg, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .modifier(CoherenceDockHoverModifier(cornerRadius: 14, isCapsule: true, hoverFill: Color.white.opacity(0.12), enabled: true))
+
+            Rectangle()
+                .fill(p.hudDivider)
+                .frame(width: 1, height: 16)
+
+            // Running & minimized remote window pills
+            if model.windows.isEmpty {
+                Text(s.coherenceNoWindows)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(p.muted)
+                    .padding(.horizontal, 8)
+                    .lineLimit(1)
+            } else {
+                HStack(spacing: 5) {
+                    ForEach(model.windows.prefix(6)) { win in
+                        let isMinimized = win.state == .minimized
+                        let isFocused = win.isFocused && !isMinimized
+                        let label = win.appName.isEmpty ? (win.title.isEmpty ? "Window" : win.title) : win.appName
+                        Button {
+                            onSelectWindow(win)
+                        } label: {
+                            HStack(spacing: 5) {
+                                if isMinimized {
+                                    Circle()
+                                        .strokeBorder(p.subtle, lineWidth: 1.2)
+                                        .frame(width: 6, height: 6)
+                                } else {
+                                    Circle()
+                                        .fill(isFocused ? p.online : p.subtle)
+                                        .frame(width: 6, height: 6)
+                                }
+                                Text(label)
+                                    .font(.system(size: 11.5, weight: isFocused ? .semibold : .regular))
+                                    .foregroundStyle(isMinimized ? p.muted : p.ink)
+                                    .lineLimit(1)
+                                    .frame(maxWidth: 128, alignment: .leading)
+                                    .fixedSize(horizontal: true, vertical: false)
+                            }
+                            .padding(.horizontal, 9)
+                            .frame(height: 26)
+                            .background {
+                                if isMinimized {
+                                    Capsule().fill(Color.clear)
+                                } else {
+                                    Capsule().fill(isFocused ? p.hudBadgeActiveBg : p.hudBadgeBg)
+                                }
+                            }
+                            .overlay {
+                                if isMinimized {
+                                    Capsule().stroke(p.subtle.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+                                } else if isFocused {
+                                    Capsule().stroke(p.accent.opacity(0.5), lineWidth: 1)
+                                }
+                            }
+                            .opacity(isMinimized ? 0.78 : 1.0)
+                            .contentShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+                        .help(win.title.isEmpty ? label : win.title)
+                        .modifier(CoherenceDockHoverModifier(cornerRadius: 13, isCapsule: true, hoverFill: hoverTint, enabled: true))
+                    }
+                }
+            }
+
+            Rectangle()
+                .fill(p.hudDivider)
+                .frame(width: 1, height: 16)
+
+            // Full Desktop button
+            Button(action: onExitCoherence) {
+                HStack(spacing: 5) {
+                    Image(systemName: "macwindow")
+                        .font(.system(size: 11, weight: .medium))
+                    Text(s.coherenceFullDesktop)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(p.ink)
+                .padding(.horizontal, 10)
+                .frame(height: 26)
+                .background(p.hudBadgeBg, in: Capsule())
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .modifier(CoherenceDockHoverModifier(cornerRadius: 13, isCapsule: true, hoverFill: hoverTint, enabled: true))
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .fixedSize()
+        .preferredColorScheme(model.themePreference.preferredColorScheme)
+    }
+}
+
+private struct CoherenceAppsPopoverView: View {
+    @Bindable var model: CoherenceDockModel
+    @Environment(\.colorScheme) private var colorScheme
+
+    let onLaunchApp: (CoherenceAppEntry) -> Void
+    let onClose: () -> Void
+
+    private var palette: AppPalette {
+        AppPalette.resolved(for: colorScheme)
+    }
+
+    var body: some View {
+        let p = palette
+        let s = model.strings
+        let hoverTint = p.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(s.coherenceRemoteApps)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(p.ink)
+                Spacer()
+                Text("\(model.apps.count)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(p.subtle)
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundStyle(p.subtle)
+                        .frame(width: 18, height: 18)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.plain)
+                .modifier(CoherenceDockHoverModifier(cornerRadius: 9, isCapsule: true, hoverFill: hoverTint, enabled: true))
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 4)
+
+            Divider().overlay(p.hudDivider)
+
+            if model.apps.isEmpty {
+                Text(s.coherenceNoWindowsHint)
+                    .font(.system(size: 11))
+                    .foregroundStyle(p.muted)
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                ScrollView {
+                    LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: 6) {
+                        ForEach(model.apps) { app in
+                            Button {
+                                onLaunchApp(app)
+                            } label: {
+                                HStack(spacing: 7) {
+                                    Image(systemName: "app.dashed")
+                                        .font(.system(size: 13))
+                                        .foregroundStyle(p.accent)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(app.name)
+                                            .font(.system(size: 11.5, weight: .medium))
+                                            .foregroundStyle(p.ink)
+                                            .lineLimit(1)
+                                        Text(app.execHint)
+                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .foregroundStyle(p.subtle)
+                                            .lineLimit(1)
+                                    }
+                                    Spacer(minLength: 2)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(p.hudCardBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                            .modifier(CoherenceDockHoverModifier(cornerRadius: 7, isCapsule: false, hoverFill: hoverTint, enabled: true))
+                        }
+                    }
+                }
+                .frame(maxHeight: 240)
+            }
+        }
+        .padding(8)
+        .frame(width: 380)
+        .preferredColorScheme(model.themePreference.preferredColorScheme)
+    }
+}
+
+/// Manages native borderless `NSWindow` instances projecting live remote Coherence windows,
+/// auto-hides the main Remote.rs window during live Coherence Mode, and presents the floating
+/// glass `CoherenceDockPanel` + remote Apps launcher. Zero windows and zero GPU resources are
+/// retained when Coherence Mode is off.
 @MainActor
 public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
     private struct ProjectedEntry {
         let window: CoherenceProjectedWindow
-        let chromeBar: CoherenceChromeBarView?
+        let dragPill: CoherenceHoverDragPillView?
         let cropView: CoherenceCropSurfaceView
         var descriptor: CoherenceWindowDescriptor
         var projectionScale: CGFloat
@@ -598,11 +986,14 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         var isHiddenMinimized: Bool
     }
 
-    public static let chromeHeight: CGFloat = 28
+    /// Projected windows have NO redundant macOS titlebar chrome — Windows apps render their own
+    /// native titlebar and window controls cleanly inside the borderless rounded surface.
+    public static let chromeHeight: CGFloat = 0
     private static let resizeThrottleInterval: TimeInterval = 0.033
     private static let hostBoundsSuppressWindow: TimeInterval = 0.4
 
     private weak var bridge: EngineBridge?
+    private weak var observedStore: AppStore?
     private var sessionId: UInt64 = 0
     private var hostOs: HostOS = .macos
     private var canControl: Bool = true
@@ -611,13 +1002,32 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
 
     private var screenWidth: Int = 2560
     private var screenHeight: Int = 1440
+    private var atlasWidth: Int?
+    private var atlasHeight: Int?
     private var entries: [UInt64: ProjectedEntry] = [:]
     private var isSyncingFromHost = false
     private var lastFocusedWindowId: UInt64?
+    private var isLiveCoherenceActive = false
+    private var isObservingStore = false
+
+    // Main window auto-hide & guaranteed restoration
+    private weak var hiddenMainWindow: NSWindow?
+    private var fullscreenExitObserver: NSObjectProtocol?
+
+    // Floating Coherence Dock & Apps Popover
+    private let dockModel = CoherenceDockModel()
+    private var dockPanel: CoherenceDockPanel?
+    private var dockHostingView: NSHostingView<CoherenceDockBarView>?
+    private var dockVisualEffect: NSVisualEffectView?
+    private var dockWasManuallyMoved = false
+    private var appsPopoverPanel: CoherenceDockPanel?
+    private var appsHostingView: NSHostingView<CoherenceAppsPopoverView>?
 
     private let cropLock = NSLock()
     private nonisolated(unsafe) var activeRenderers: [CropVideoRendererBox] = []
     private nonisolated(unsafe) var cachedFrame: (buffer: CVPixelBuffer, isHdr: Bool)?
+
+    public var hasHiddenMainWindow: Bool { hiddenMainWindow != nil }
 
     private static func borderColor(forFocused focused: Bool) -> CGColor {
         focused
@@ -631,6 +1041,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         hostOs: HostOS = .macos,
         canControl: Bool = true,
         swapCmdCtrl: Bool = false,
+        store: AppStore? = nil,
         onExitCoherence: (() -> Void)? = nil
     ) {
         self.bridge = bridge
@@ -638,6 +1049,12 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         self.hostOs = hostOs
         self.canControl = canControl
         self.swapCmdCtrl = swapCmdCtrl
+        if let store {
+            self.observedStore = store
+            self.dockModel.strings = store.strings
+            self.dockModel.themePreference = store.themePreference
+        }
+        self.dockModel.canControl = canControl
         self.onExitCoherence = onExitCoherence
 
         for (wid, entry) in entries {
@@ -646,13 +1063,9 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
             entry.cropView.hostOs = hostOs
             entry.cropView.canControl = canControl
             entry.cropView.swapCmdCtrl = swapCmdCtrl
-            entry.cropView.onExitCoherence = onExitCoherence
-            entry.chromeBar?.update(
-                title: entry.descriptor.title.isEmpty ? entry.descriptor.appName : entry.descriptor.title,
-                focused: entry.descriptor.isFocused,
-                maximized: entry.descriptor.state == .maximized,
-                canControl: canControl
-            )
+            entry.cropView.onExitCoherence = { [weak self] in
+                self?.triggerExitCoherence()
+            }
             entries[wid] = entry
         }
     }
@@ -662,11 +1075,17 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
             teardownAll()
             return
         }
+        isLiveCoherenceActive = true
         isSyncingFromHost = true
         defer { isSyncingFromHost = false }
 
         screenWidth = max(1, state.screenWidth)
         screenHeight = max(1, state.screenHeight)
+        atlasWidth = state.atlasWidth
+        atlasHeight = state.atlasHeight
+
+        hideMainWindowIfNeeded()
+        ensureStoreObservationActive()
 
         let visibleTopLevel = state.windows.filter {
             !$0.isPopup && $0.state != .minimized && $0.bounds.width > 0 && $0.bounds.height > 0
@@ -731,16 +1150,12 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
                 existing.cropView.descriptor = desc
                 existing.cropView.screenWidth = screenWidth
                 existing.cropView.screenHeight = screenHeight
+                existing.cropView.atlasWidth = atlasWidth
+                existing.cropView.atlasHeight = atlasHeight
                 existing.cropView.canControl = canControl
                 existing.cropView.hostOs = hostOs
                 existing.cropView.swapCmdCtrl = swapCmdCtrl
                 existing.window.contentView?.layer?.borderColor = Self.borderColor(forFocused: desc.isFocused)
-                existing.chromeBar?.update(
-                    title: desc.title.isEmpty ? desc.appName : desc.title,
-                    focused: desc.isFocused,
-                    maximized: desc.state == .maximized,
-                    canControl: canControl
-                )
 
                 if wasHidden {
                     existing.window.orderFront(nil)
@@ -758,9 +1173,8 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
                             existing.window.setFrame(rect, display: true)
                         }
                     } else if prevBounds.width != desc.bounds.width || prevBounds.height != desc.bounds.height {
-                        let chromeH: CGFloat = Self.chromeHeight
                         let newW = max(120, CGFloat(desc.bounds.width) * existing.projectionScale)
-                        let newH = max(80, CGFloat(desc.bounds.height) * existing.projectionScale) + chromeH
+                        let newH = max(80, CGFloat(desc.bounds.height) * existing.projectionScale) + Self.chromeHeight
                         let oldFrame = existing.window.frame
                         let nextFrame = NSRect(
                             x: oldFrame.minX,
@@ -793,7 +1207,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
                 }
             }
             if let focusedEntry = entries[nextFocusedId], !focusedEntry.isHiddenMinimized {
-                if NSApp.isActive {
+                if NSApp?.isActive == true {
                     focusedEntry.window.makeKeyAndOrderFront(nil)
                     focusedEntry.window.makeFirstResponder(focusedEntry.cropView)
                 } else {
@@ -802,6 +1216,8 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
             }
         }
         lastFocusedWindowId = nextFocusedId
+
+        updateFloatingDock(with: state)
 
         refreshActiveCropViewSnapshot()
         if !newlyVisibleBoxes.isEmpty {
@@ -820,19 +1236,351 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         entry.window.makeFirstResponder(entry.cropView)
     }
 
+    private func triggerExitCoherence() {
+        let exitCb = onExitCoherence
+        exitCb?()
+        teardownAll()
+    }
+
+    // MARK: - Main Window Hide / Restore
+
+    private func hideMainWindowIfNeeded() {
+        guard hiddenMainWindow == nil else { return }
+        guard let app = NSApp,
+              let mainWin = app.windows.first(where: { $0 is RemotersMainWindow }) else {
+            return
+        }
+        hiddenMainWindow = mainWin
+        if mainWin.styleMask.contains(.fullScreen) {
+            if let existingObs = fullscreenExitObserver {
+                NotificationCenter.default.removeObserver(existingObs)
+                fullscreenExitObserver = nil
+            }
+            fullscreenExitObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didExitFullScreenNotification,
+                object: mainWin,
+                queue: .main
+            ) { [weak self, weak mainWin] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if let obs = self.fullscreenExitObserver {
+                        NotificationCenter.default.removeObserver(obs)
+                        self.fullscreenExitObserver = nil
+                    }
+                    if self.isLiveCoherenceActive, let mainWin, self.hiddenMainWindow === mainWin {
+                        mainWin.orderOut(nil)
+                    }
+                }
+            }
+            mainWin.toggleFullScreen(nil)
+        } else {
+            mainWin.orderOut(nil)
+        }
+    }
+
+    private func restoreMainWindowIfHidden() {
+        if let obs = fullscreenExitObserver {
+            NotificationCenter.default.removeObserver(obs)
+            fullscreenExitObserver = nil
+        }
+        guard let mainWin = hiddenMainWindow else { return }
+        hiddenMainWindow = nil
+        mainWin.makeKeyAndOrderFront(nil)
+        NSApp?.activate(ignoringOtherApps: true)
+    }
+
+    // MARK: - Direct Store Observation (Immune to Off-Screen SwiftUI Throttling)
+
+    private func ensureStoreObservationActive() {
+        guard !isObservingStore, observedStore != nil, sessionId != 0 else { return }
+        isObservingStore = true
+        armStoreObservation()
+    }
+
+    private func armStoreObservation() {
+        guard isObservingStore, isLiveCoherenceActive, let store = observedStore, sessionId != 0 else {
+            isObservingStore = false
+            return
+        }
+        let sid = sessionId
+        withObservationTracking {
+            _ = store.activeTab
+            _ = store.locale
+            _ = store.themePreference
+            _ = store.swapCmdCtrlForNonMac
+            if let tab = store.sessions.first(where: { $0.id == sid }) {
+                _ = tab.coherence
+                _ = tab.status
+                _ = tab.canControl
+                _ = tab.controlling
+            }
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.handleObservedStoreChange()
+            }
+        }
+    }
+
+    private func handleObservedStoreChange() {
+        guard isObservingStore, isLiveCoherenceActive, let store = observedStore else {
+            isObservingStore = false
+            return
+        }
+        let sid = sessionId
+        guard case .session(let activeSid) = store.activeTab,
+              activeSid == sid,
+              let tab = store.sessions.first(where: { $0.id == sid }),
+              tab.status == .live,
+              let coherence = tab.coherence,
+              !coherence.isFixtureStage else {
+            if let idx = store.sessions.firstIndex(where: { $0.id == sid }),
+               store.sessions[idx].status != .live,
+               store.sessions[idx].coherence != nil {
+                store.sessions[idx].coherence = nil
+            }
+            teardownAll()
+            return
+        }
+
+        canControl = tab.canControl && tab.controlling
+        swapCmdCtrl = store.swapCmdCtrlForNonMac
+        dockModel.strings = store.strings
+        dockModel.themePreference = store.themePreference
+        dockModel.canControl = canControl
+        syncSnapshot(coherence)
+        armStoreObservation()
+    }
+
+    // MARK: - Floating Coherence Dock & Apps Popover
+
+    private func updateFloatingDock(with state: CoherenceState) {
+        guard NSApp != nil else { return }
+
+        // Keep top-level pills sorted stably by windowId so taskbar items don't jump on focus.
+        let topLevel = state.windows
+            .filter { !$0.isPopup }
+            .sorted { $0.windowId < $1.windowId }
+        dockModel.windows = topLevel
+        dockModel.apps = state.apps
+        dockModel.canControl = canControl
+        if let store = observedStore {
+            dockModel.strings = store.strings
+            dockModel.themePreference = store.themePreference
+        }
+
+        if dockPanel == nil {
+            createDockPanel()
+        }
+        guard let dockPanel, let hosting = dockHostingView, let vfx = dockVisualEffect else { return }
+        dockPanel.appearance = dockModel.themePreference.nsAppearance
+        hosting.layoutSubtreeIfNeeded()
+        let fit = hosting.fittingSize
+        let width = max(240, min((NSScreen.main?.visibleFrame.width ?? 1440) - 32, ceil(fit.width)))
+        let height = max(42, ceil(fit.height))
+
+        let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let targetFrame: NSRect
+        if dockWasManuallyMoved {
+            let oldCenterX = dockPanel.frame.midX
+            let clampedX = min(
+                max(visibleFrame.minX + 12, oldCenterX - width * 0.5),
+                max(visibleFrame.minX + 12, visibleFrame.maxX - width - 12)
+            )
+            let clampedY = min(
+                max(visibleFrame.minY + 10, dockPanel.frame.minY),
+                max(visibleFrame.minY + 10, visibleFrame.maxY - height - 10)
+            )
+            targetFrame = NSRect(x: clampedX, y: clampedY, width: width, height: height)
+        } else {
+            let x = visibleFrame.midX - width * 0.5
+            let y = visibleFrame.minY + 14
+            targetFrame = NSRect(x: x, y: y, width: width, height: height)
+        }
+
+        dockPanel.setFrame(targetFrame, display: true)
+        vfx.frame = NSRect(origin: .zero, size: targetFrame.size)
+        vfx.layer?.cornerRadius = height * 0.5
+        hosting.frame = NSRect(origin: .zero, size: targetFrame.size)
+        if !dockPanel.isVisible {
+            dockPanel.orderFrontRegardless()
+        }
+
+        if dockModel.appsOpen {
+            repositionAppsPopoverPanel()
+        }
+    }
+
+    private func createDockPanel() {
+        let initialRect = NSRect(x: 0, y: 0, width: 320, height: 42)
+        let panel = CoherenceDockPanel(contentRect: initialRect)
+        panel.delegate = self
+
+        let vfx = NSVisualEffectView(frame: NSRect(origin: .zero, size: initialRect.size))
+        vfx.material = .hudWindow
+        vfx.blendingMode = .behindWindow
+        vfx.state = .active
+        vfx.wantsLayer = true
+        vfx.layer?.cornerRadius = initialRect.height * 0.5
+        vfx.layer?.masksToBounds = true
+        vfx.layer?.borderWidth = 1.0
+        vfx.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.5).cgColor
+        vfx.autoresizingMask = [.width, .height]
+
+        let root = CoherenceDockBarView(
+            model: dockModel,
+            onToggleApps: { [weak self] in
+                self?.toggleAppsPopover()
+            },
+            onSelectWindow: { [weak self] win in
+                self?.handleDockSelectWindow(win)
+            },
+            onExitCoherence: { [weak self] in
+                self?.triggerExitCoherence()
+            }
+        )
+        let hosting = NSHostingView(rootView: root)
+        hosting.frame = vfx.bounds
+        hosting.autoresizingMask = [.width, .height]
+        vfx.addSubview(hosting)
+
+        panel.contentView = vfx
+        dockPanel = panel
+        dockVisualEffect = vfx
+        dockHostingView = hosting
+        dockWasManuallyMoved = false
+    }
+
+    private func toggleAppsPopover() {
+        if dockModel.appsOpen {
+            closeAppsPopover()
+        } else {
+            openAppsPopover()
+        }
+    }
+
+    private func openAppsPopover() {
+        dockModel.appsOpen = true
+        if dockModel.apps.isEmpty {
+            bridge?.listCoherenceApps(sessionId: sessionId)
+        }
+        if appsPopoverPanel == nil {
+            let initialRect = NSRect(x: 0, y: 0, width: 380, height: 180)
+            let panel = CoherenceDockPanel(contentRect: initialRect)
+            panel.isMovableByWindowBackground = false
+
+            let vfx = NSVisualEffectView(frame: NSRect(origin: .zero, size: initialRect.size))
+            vfx.material = .popover
+            vfx.blendingMode = .behindWindow
+            vfx.state = .active
+            vfx.wantsLayer = true
+            vfx.layer?.cornerRadius = 12
+            vfx.layer?.masksToBounds = true
+            vfx.layer?.borderWidth = 1.0
+            vfx.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+            vfx.autoresizingMask = [.width, .height]
+
+            let root = CoherenceAppsPopoverView(
+                model: dockModel,
+                onLaunchApp: { [weak self] app in
+                    guard let self else { return }
+                    self.bridge?.sendCoherenceCommand(
+                        sessionId: self.sessionId,
+                        command: ["type": "launch_app", "app_id": app.id]
+                    )
+                    self.closeAppsPopover()
+                },
+                onClose: { [weak self] in
+                    self?.closeAppsPopover()
+                }
+            )
+            let hosting = NSHostingView(rootView: root)
+            hosting.frame = vfx.bounds
+            hosting.autoresizingMask = [.width, .height]
+            vfx.addSubview(hosting)
+
+            panel.contentView = vfx
+            appsPopoverPanel = panel
+            appsHostingView = hosting
+        }
+        repositionAppsPopoverPanel()
+        appsPopoverPanel?.orderFrontRegardless()
+    }
+
+    private func repositionAppsPopoverPanel() {
+        guard let panel = appsPopoverPanel,
+              let hosting = appsHostingView,
+              let dockFrame = dockPanel?.frame else {
+            return
+        }
+        panel.appearance = dockModel.themePreference.nsAppearance
+        hosting.layoutSubtreeIfNeeded()
+        let fit = hosting.fittingSize
+        let width: CGFloat = 380
+        let height = max(90, min(300, ceil(fit.height)))
+        let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let x = min(
+            max(visibleFrame.minX + 12, dockFrame.midX - width * 0.5),
+            max(visibleFrame.minX + 12, visibleFrame.maxX - width - 12)
+        )
+        let preferredY = dockFrame.maxY + 10
+        let y: CGFloat
+        if preferredY + height <= visibleFrame.maxY - 8 {
+            y = preferredY
+        } else {
+            y = max(visibleFrame.minY + 12, dockFrame.minY - height - 10)
+        }
+        panel.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+    }
+
+    private func closeAppsPopover() {
+        dockModel.appsOpen = false
+        appsPopoverPanel?.orderOut(nil)
+    }
+
+    private func teardownDock() {
+        closeAppsPopover()
+        appsPopoverPanel?.delegate = nil
+        appsPopoverPanel = nil
+        appsHostingView = nil
+
+        dockPanel?.delegate = nil
+        dockPanel?.orderOut(nil)
+        dockPanel = nil
+        dockHostingView = nil
+        dockVisualEffect = nil
+        dockWasManuallyMoved = false
+        dockModel.windows = []
+        dockModel.apps = []
+    }
+
+    private func handleDockSelectWindow(_ win: CoherenceWindowDescriptor) {
+        closeAppsPopover()
+        if win.state == .minimized {
+            bridge?.sendCoherenceCommand(
+                sessionId: sessionId,
+                command: ["type": "set_window_state", "window_id": win.windowId, "state": "normal"]
+            )
+        }
+        bridge?.sendCoherenceCommand(
+            sessionId: sessionId,
+            command: ["type": "focus_window", "window_id": win.windowId]
+        )
+        bringWindowToFront(win.windowId)
+    }
+
+    // MARK: - Window Frame & Projection Helpers
+
     private func projectedFrame(
         for desc: CoherenceWindowDescriptor,
         scale: CGFloat,
         visibleFrame: CGRect
     ) -> NSRect {
-        let chromeH: CGFloat = desc.isPopup ? 0 : Self.chromeHeight
-        let w = max(desc.isPopup ? 40 : 120, min(visibleFrame.width * 0.9, CGFloat(desc.bounds.width) * scale))
-        let h = max(desc.isPopup ? 30 : 80, min(visibleFrame.height * 0.9, CGFloat(desc.bounds.height) * scale)) + chromeH
-
         // Popups stay anchored relative to their moved local owner window.
         if desc.isPopup,
            let ownerEntry = ownerEntry(for: desc),
            !ownerEntry.isHiddenMinimized {
+            let w = max(40, min(visibleFrame.width * 0.9, CGFloat(desc.bounds.width) * scale))
+            let h = max(30, min(visibleFrame.height * 0.9, CGFloat(desc.bounds.height) * scale))
             let ownerContent = ownerEntry.window.contentRect(forFrameRect: ownerEntry.window.frame)
             let ownerTopLeftX = ownerContent.minX
             let ownerTopLeftY = ownerContent.maxY - Self.chromeHeight
@@ -844,12 +1592,22 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
             return NSRect(x: clampedX, y: clampedY, width: w, height: h)
         }
 
-        // Map top-level host position cleanly inside the local visible frame.
-        let topOffset = max(0, CGFloat(desc.bounds.y)) * scale
-        let leftOffset = max(0, CGFloat(desc.bounds.x)) * scale
-        let x = min(max(visibleFrame.minX, visibleFrame.minX + leftOffset), max(visibleFrame.minX, visibleFrame.maxX - w))
-        let y = max(visibleFrame.minY, visibleFrame.maxY - topOffset - h)
-        return NSRect(x: x, y: y, width: w, height: h)
+        if desc.isPopup {
+            let w = max(40, min(visibleFrame.width * 0.9, CGFloat(desc.bounds.width) * scale))
+            let h = max(30, min(visibleFrame.height * 0.9, CGFloat(desc.bounds.height) * scale))
+            let topOffset = max(0, CGFloat(desc.bounds.y)) * scale
+            let leftOffset = max(0, CGFloat(desc.bounds.x)) * scale
+            let x = min(max(visibleFrame.minX, visibleFrame.minX + leftOffset), max(visibleFrame.minX, visibleFrame.maxX - w))
+            let y = max(visibleFrame.minY, visibleFrame.maxY - topOffset - h)
+            return NSRect(x: x, y: y, width: w, height: h)
+        }
+
+        return CoherenceCropPlacement.computeTopLevelWindowFrame(
+            bounds: desc.bounds,
+            scale: scale,
+            visibleFrame: visibleFrame,
+            chromeHeight: Self.chromeHeight
+        )
     }
 
     private func ownerEntry(for popup: CoherenceWindowDescriptor) -> ProjectedEntry? {
@@ -893,16 +1651,24 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
     }
 
     public func teardownAll() {
+        isLiveCoherenceActive = false
+        isObservingStore = false
+        teardownDock()
+
         for entry in entries.values {
             entry.window.delegate = nil
             entry.window.orderOut(nil)
         }
         entries.removeAll()
         lastFocusedWindowId = nil
+        atlasWidth = nil
+        atlasHeight = nil
         cropLock.lock()
         activeRenderers = []
         cachedFrame = nil
         cropLock.unlock()
+
+        restoreMainWindowIfHidden()
     }
 
     private func requestRemoteFocus(_ windowId: UInt64) {
@@ -941,7 +1707,9 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         let cropView = CoherenceCropSurfaceView(
             descriptor: desc,
             screenWidth: screenWidth,
-            screenHeight: screenHeight
+            screenHeight: screenHeight,
+            atlasWidth: atlasWidth,
+            atlasHeight: atlasHeight
         )
         cropView.bridge = bridge
         cropView.sessionId = sessionId
@@ -951,74 +1719,44 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         cropView.onRequestRemoteFocus = { [weak self] in
             self?.requestRemoteFocus(desc.windowId)
         }
-        cropView.onExitCoherence = onExitCoherence
+        cropView.onExitCoherence = { [weak self] in
+            self?.triggerExitCoherence()
+        }
         cropView.translatesAutoresizingMaskIntoConstraints = false
         container.addSubview(cropView)
 
-        var chromeBar: CoherenceChromeBarView?
+        NSLayoutConstraint.activate([
+            cropView.topAnchor.constraint(equalTo: container.topAnchor),
+            cropView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            cropView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            cropView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
+
+        var dragPill: CoherenceHoverDragPillView?
         if !desc.isPopup {
-            let bar = CoherenceChromeBarView(frame: .zero)
-            bar.translatesAutoresizingMaskIntoConstraints = false
-            bar.update(
-                title: desc.title.isEmpty ? desc.appName : desc.title,
-                focused: desc.isFocused,
-                maximized: desc.state == .maximized,
-                canControl: canControl
-            )
+            let pill = CoherenceHoverDragPillView(frame: .zero)
+            pill.translatesAutoresizingMaskIntoConstraints = false
             let wid = desc.windowId
-            bar.onFocus = { [weak self] in
+            pill.onFocus = { [weak self] in
                 guard let self else { return }
                 self.requestRemoteFocus(wid)
                 win.makeKeyAndOrderFront(nil)
                 win.makeFirstResponder(cropView)
             }
-            bar.onMinimize = { [weak self] in
-                guard let self, self.canControl else { return }
-                self.bridge?.sendCoherenceCommand(
-                    sessionId: self.sessionId,
-                    command: ["type": "set_window_state", "window_id": wid, "state": "minimized"]
-                )
-            }
-            bar.onToggleMaximize = { [weak self] in
-                guard let self, self.canControl, let entry = self.entries[wid] else { return }
-                let nextState = entry.descriptor.state == .maximized ? "normal" : "maximized"
-                self.bridge?.sendCoherenceCommand(
-                    sessionId: self.sessionId,
-                    command: ["type": "set_window_state", "window_id": wid, "state": nextState]
-                )
-            }
-            bar.onClose = { [weak self] in
-                guard let self, self.canControl else { return }
-                self.bridge?.sendCoherenceCommand(
-                    sessionId: self.sessionId,
-                    command: ["type": "close_window", "window_id": wid]
-                )
-            }
-            container.addSubview(bar)
+            container.addSubview(pill)
             NSLayoutConstraint.activate([
-                bar.topAnchor.constraint(equalTo: container.topAnchor),
-                bar.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                bar.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                bar.heightAnchor.constraint(equalToConstant: Self.chromeHeight),
-                cropView.topAnchor.constraint(equalTo: bar.bottomAnchor),
-                cropView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                cropView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                cropView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+                pill.topAnchor.constraint(equalTo: container.topAnchor),
+                pill.centerXAnchor.constraint(equalTo: container.centerXAnchor),
+                pill.widthAnchor.constraint(equalToConstant: 48),
+                pill.heightAnchor.constraint(equalToConstant: 12),
             ])
-            chromeBar = bar
-        } else {
-            NSLayoutConstraint.activate([
-                cropView.topAnchor.constraint(equalTo: container.topAnchor),
-                cropView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-                cropView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-                cropView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
-            ])
+            dragPill = pill
         }
 
         win.contentView = container
         container.layoutSubtreeIfNeeded()
         cropView.updateCropFrame()
-        if desc.isFocused && NSApp.isActive {
+        if desc.isFocused && NSApp?.isActive == true {
             win.makeKeyAndOrderFront(nil)
             win.makeFirstResponder(cropView)
         } else {
@@ -1026,7 +1764,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         }
         return ProjectedEntry(
             window: win,
-            chromeBar: chromeBar,
+            dragPill: dragPill,
             cropView: cropView,
             descriptor: desc,
             projectionScale: scale,
@@ -1036,6 +1774,8 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         )
     }
 
+    // MARK: - NSWindowDelegate
+
     public func windowDidBecomeKey(_ notification: Notification) {
         guard !isSyncingFromHost,
               let win = notification.object as? NSWindow,
@@ -1044,6 +1784,18 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         }
         requestRemoteFocus(match.key)
         win.makeFirstResponder(match.value.cropView)
+    }
+
+    public func windowDidMove(_ notification: Notification) {
+        guard !isSyncingFromHost,
+              let win = notification.object as? NSWindow,
+              win === dockPanel else {
+            return
+        }
+        dockWasManuallyMoved = true
+        if dockModel.appsOpen {
+            repositionAppsPopoverPanel()
+        }
     }
 
     public func windowDidResize(_ notification: Notification) {
@@ -1061,19 +1813,23 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         entries[wid] = entry
 
         guard canControl else { return }
-        let scale = max(0.25, entry.projectionScale)
-        let hostH = max(80, Int(((win.frame.height - Self.chromeHeight) / scale).rounded()))
-        let hostW = max(120, Int((win.frame.width / scale).rounded()))
+        let resized = CoherenceCropPlacement.computeResizedHostBounds(
+            localFrameSize: win.frame.size,
+            scale: entry.projectionScale,
+            originX: entry.descriptor.bounds.x,
+            originY: entry.descriptor.bounds.y,
+            chromeHeight: Self.chromeHeight
+        )
         bridge?.sendCoherenceCommand(
             sessionId: sessionId,
             command: [
                 "type": "move_resize_window",
                 "window_id": wid,
                 "bounds": [
-                    "x": entry.descriptor.bounds.x,
-                    "y": entry.descriptor.bounds.y,
-                    "width": hostW,
-                    "height": hostH,
+                    "x": resized.x,
+                    "y": resized.y,
+                    "width": resized.width,
+                    "height": resized.height,
                 ],
             ]
         )
