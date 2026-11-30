@@ -418,7 +418,7 @@ public enum FixtureFactory {
             let termPalette: GhosttyTerminalPalette = store.themePreference == .light ? .light : .dark
             let claudeAnsi = """
             \u{1B}[1;38;2;96;165;250m╭─ Claude Code · v0.5.0 Console ───────────────╮\u{1B}[0m\r\n\
-            \u{1B}[2m│\u{1B}[0m \u{1B}[36m~/code/remoters\u{1B}[0m  \u{1B}[33mmain\u{1B}[0m  \u{1B}[32mherdr-core 0.4.2\u{1B}[0m     \u{1B}[2m│\u{1B}[0m\r\n\
+            \u{1B}[2m│\u{1B}[0m \u{1B}[36m~/code/remoters\u{1B}[0m  \u{1B}[33mmain\u{1B}[0m  \u{1B}[32mherdr-core 0.4.2\u{1B}[0m      \u{1B}[2m│\u{1B}[0m\r\n\
             \u{1B}[1;38;2;96;165;250m╰──────────────────────────────────────────────╯\u{1B}[0m\r\n\r\n\
             \u{1B}[1m●\u{1B}[0m \u{1B}[1mEdited\u{1B}[0m \u{1B}[36mBridge/EngineBridge.swift\u{1B}[0m\r\n\
             \u{1B}[32m  + var onAgentOutput: (UInt64, Data) -> Void\u{1B}[0m\r\n\

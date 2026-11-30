@@ -60,7 +60,10 @@ public final class GhosttyTerminalNSView: NSView, @preconcurrency NSTextInputCli
         didSet {
             guard session !== oldValue else { return }
             oldValue.onDidUpdate = nil
-            oldValue.onPtyReply = nil
+            if ownsSessionPtyReply {
+                oldValue.onPtyReply = nil
+                ownsSessionPtyReply = false
+            }
             bindSessionCallbacks()
             snapshot = session.renderSnapshot(forceFull: true)
             needsDisplay = true
@@ -119,6 +122,7 @@ public final class GhosttyTerminalNSView: NSView, @preconcurrency NSTextInputCli
 
     private var displayLink: CADisplayLink?
     private var pendingRenderUpdate: Bool = false
+    private var ownsSessionPtyReply: Bool = false
 
     // MARK: - Focus & Cursor Blink State
 
@@ -185,8 +189,16 @@ public final class GhosttyTerminalNSView: NSView, @preconcurrency NSTextInputCli
         session.onDidUpdate = { [weak self] in
             self?.scheduleFrameSync()
         }
-        session.onPtyReply = { [weak self] replyData in
-            self?.onSendBytes?(replyData, false)
+        // Only install the `onSendBytes` fallback when the session does not already have an
+        // externally wired `onPtyReply` handler (e.g. `AppStore` routing VT replies over
+        // `FRAME_AUTOMATIC_INPUT` with `automaticInput: true`).
+        if session.onPtyReply == nil {
+            ownsSessionPtyReply = true
+            session.onPtyReply = { [weak self] replyData in
+                self?.onSendBytes?(replyData, false)
+            }
+        } else {
+            ownsSessionPtyReply = false
         }
     }
 

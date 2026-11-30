@@ -706,4 +706,88 @@ struct AgentsConsoleTests {
         let desktopPane = try #require(store.agentSplitLayout.paneId(forRemoteDesktopDeviceId: "dev-render-03"))
         #expect(store.agentSplitLayout.content(for: desktopPane) == .remoteDesktop(deviceId: "dev-render-03", sessionId: 1))
     }
+
+    @Test("GhosttyTerminalNSView preserves external session.onPtyReply for automaticInput routing")
+    @MainActor
+    func ghosttyViewPreservesExternalOnPtyReply() {
+        let sessionA = GhosttyTerminalSession(cols: 80, rows: 24)
+        var ptyReplies: [Data] = []
+        sessionA.onPtyReply = { data in
+            ptyReplies.append(data)
+        }
+
+        let view = GhosttyTerminalNSView(session: sessionA)
+        var humanBytes: [Data] = []
+        view.onSendBytes = { data, _ in
+            humanBytes.append(data)
+        }
+
+        // Trigger Device Status Report (CSI 6 n) — must fire external `onPtyReply`, NOT `onSendBytes`.
+        sessionA.feedText("\u{1B}[6n")
+        #expect(ptyReplies.count == 1)
+        #expect(humanBytes.isEmpty)
+
+        // Swapping to another session must NOT clear sessionA's externally owned `onPtyReply`.
+        let sessionB = GhosttyTerminalSession(cols: 80, rows: 24)
+        view.session = sessionB
+        #expect(sessionA.onPtyReply != nil)
+
+        // Standalone sessionB (no external onPtyReply) still falls back to `view.onSendBytes`.
+        sessionB.feedText("\u{1B}[6n")
+        #expect(humanBytes.count == 1)
+    }
+
+    @Test("AppStore live agent attach attempts once per idle state and skips finished terminals")
+    @MainActor
+    func agentAttachDoesNotLoopOnRepeatedSwiftUIRenders() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remoters-agent-attach-guard-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let bridge = EngineBridge(configDir: tmpDir.path)
+        let store = AppStore(bridge: bridge)
+        store.bootstrapLiveEngine()
+        defer {
+            store.stopLiveTimers()
+            bridge.shutdown()
+        }
+
+        let livePaneId = PaneID()
+        let finishedPaneId = PaneID()
+        let disconnectedMachine = AgentMachineDTO(
+            machineId: "dev-unreachable-99",
+            displayName: "Unreachable Rig",
+            isLocal: false,
+            connectionState: "connecting",
+            terminals: [
+                AgentTerminalDTO(address: "t-live-1", cwd: "/tmp", state: "live", title: "Live"),
+                AgentTerminalDTO(address: "t-done-1", cwd: "/tmp", state: "finished", title: "Done"),
+            ],
+            templates: []
+        )
+        store.handleAgentEvent(.machinesUpdated([disconnectedMachine]))
+
+        // Repeated calls simulating SwiftUI body re-renders must only attempt live attach ONCE.
+        _ = store.ensureAgentTerminalSession(paneId: livePaneId, machineId: "dev-unreachable-99", terminalAddress: "t-live-1", palette: .dark)
+        _ = store.ensureAgentTerminalSession(paneId: livePaneId, machineId: "dev-unreachable-99", terminalAddress: "t-live-1", palette: .dark)
+        _ = store.ensureAgentTerminalSession(paneId: livePaneId, machineId: "dev-unreachable-99", terminalAddress: "t-live-1", palette: .dark)
+        #expect(store.agentAttachAttemptCount(for: livePaneId) == 1)
+
+        // Finished terminals must NEVER trigger live attach.
+        _ = store.ensureAgentTerminalSession(paneId: finishedPaneId, machineId: "dev-unreachable-99", terminalAddress: "t-done-1", palette: .dark)
+        _ = store.ensureAgentTerminalSession(paneId: finishedPaneId, machineId: "dev-unreachable-99", terminalAddress: "t-done-1", palette: .dark)
+        #expect(store.agentAttachAttemptCount(for: finishedPaneId) == 0)
+
+        // Machine transitioning into "connected" retries the failed live pane once, never the finished pane.
+        var connectedMachine = disconnectedMachine
+        connectedMachine.connectionState = "connected"
+        store.handleAgentEvent(.machinesUpdated([connectedMachine]))
+        #expect(store.agentAttachAttemptCount(for: livePaneId) == 2)
+        #expect(store.agentAttachAttemptCount(for: finishedPaneId) == 0)
+
+        // Subsequent SwiftUI re-renders still do NOT re-attempt.
+        _ = store.ensureAgentTerminalSession(paneId: livePaneId, machineId: "dev-unreachable-99", terminalAddress: "t-live-1", palette: .dark)
+        #expect(store.agentAttachAttemptCount(for: livePaneId) == 2)
+    }
 }

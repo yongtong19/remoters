@@ -1595,8 +1595,20 @@ public final class AppStore {
     public func handleAgentEvent(_ event: EngineAgentEvent) {
         switch event {
         case .machinesUpdated(let machines):
+            let previouslyConnected = Set(
+                agentMachines
+                    .filter { $0.connectionState.lowercased() == "connected" }
+                    .map(\.machineId)
+            )
             agentMachines = Self.sortedAgentMachines(machines)
+            for machine in agentMachines where machine.connectionState.lowercased() == "connected" {
+                if !previouslyConnected.contains(machine.machineId) {
+                    retryPendingAgentAttachments(forMachineId: machine.machineId)
+                }
+            }
         case .terminalsUpdated(let machine):
+            let wasConnected = agentMachines.first(where: { $0.machineId == machine.machineId })?
+                .connectionState.lowercased() == "connected"
             var updated = agentMachines
             if let idx = updated.firstIndex(where: { $0.machineId == machine.machineId }) {
                 updated[idx] = machine
@@ -1604,6 +1616,9 @@ public final class AppStore {
                 updated.append(machine)
             }
             agentMachines = Self.sortedAgentMachines(updated)
+            if !wasConnected && machine.connectionState.lowercased() == "connected" {
+                retryPendingAgentAttachments(forMachineId: machine.machineId)
+            }
         case .notification(let notification):
             agentNotificationManager.isChinese = (locale == .zhCN)
             agentNotificationManager.post(notification)
@@ -1614,6 +1629,7 @@ public final class AppStore {
                    let existing = agentAttachmentsByPane[paneId],
                    existing.attachId == state.attachId {
                     existing.attachId = nil
+                    existing.attachState = .detached
                     if let err = state.error, !err.isEmpty {
                         existing.session.feedText("\r\n\u{1B}[31m[agent detached: \(err)]\u{1B}[0m\r\n")
                     }
@@ -1650,7 +1666,12 @@ public final class AppStore {
             if existing.session.palette != palette {
                 existing.session.applyPalette(palette)
             }
-            if isLiveBootstrapped && existing.attachId == nil {
+            // Attempt live attach at most once per idle state so SwiftUI re-renders
+            // never re-trigger synchronous FFI attach calls on failed/detached/finished panes.
+            if isLiveBootstrapped,
+               existing.attachId == nil,
+               existing.attachState == .idle,
+               !isAgentTerminalFinished(machineId: machineId, terminalAddress: terminalAddress) {
                 attachLiveAgentPane(existing)
             }
             return existing.session
@@ -1676,14 +1697,42 @@ public final class AppStore {
             machineId: machineId,
             terminalAddress: terminalAddress,
             attachId: nil,
+            attachState: .idle,
             session: session
         )
         agentAttachmentsByPane[paneId] = attachment
 
         if isLiveBootstrapped {
-            attachLiveAgentPane(attachment)
+            if isAgentTerminalFinished(machineId: machineId, terminalAddress: terminalAddress) {
+                attachment.attachState = .detached
+            } else {
+                attachLiveAgentPane(attachment)
+            }
         }
         return session
+    }
+
+    internal func agentAttachAttemptCount(for paneId: PaneID) -> Int {
+        agentAttachmentsByPane[paneId]?.attachAttemptCount ?? 0
+    }
+
+    private func isAgentTerminalFinished(machineId: String, terminalAddress: String) -> Bool {
+        guard let machine = agentMachines.first(where: { $0.machineId == machineId }),
+              let terminal = machine.terminals.first(where: { $0.address == terminalAddress }) else {
+            return false
+        }
+        return terminal.isFinished
+    }
+
+    private func retryPendingAgentAttachments(forMachineId machineId: String) {
+        guard isLiveBootstrapped else { return }
+        for attachment in agentAttachmentsByPane.values
+            where attachment.machineId == machineId
+                && attachment.attachId == nil
+                && attachment.attachState == .failed
+                && !isAgentTerminalFinished(machineId: machineId, terminalAddress: attachment.terminalAddress) {
+            attachLiveAgentPane(attachment)
+        }
     }
 
     public func seedFixtureAgentTerminalSession(
@@ -1706,6 +1755,7 @@ public final class AppStore {
             machineId: machineId,
             terminalAddress: terminalAddress,
             attachId: nil,
+            attachState: .idle,
             session: session
         )
         agentAttachmentsByPane[paneId] = attachment
@@ -1714,6 +1764,11 @@ public final class AppStore {
 
     private func attachLiveAgentPane(_ attachment: AgentPaneAttachment) {
         guard isLiveBootstrapped else { return }
+        guard !isAgentTerminalFinished(machineId: attachment.machineId, terminalAddress: attachment.terminalAddress) else {
+            attachment.attachState = .detached
+            return
+        }
+        attachment.attachAttemptCount += 1
         let size = agentLastKnownSizes[attachment.paneId]
             ?? (cols: UInt16(max(20, attachment.session.cols)), rows: UInt16(max(8, attachment.session.rows)))
         switch bridge.agentAttachTerminal(
@@ -1724,11 +1779,13 @@ public final class AppStore {
         ) {
         case .success(let attachId):
             attachment.attachId = attachId
+            attachment.attachState = .attached
             agentPaneByAttachId[attachId] = attachment.paneId
             if agentSplitLayout.focusedPaneId == attachment.paneId {
                 _ = bridge.agentSetFocus(attachId: attachId, focused: true)
             }
         case .failure(let err):
+            attachment.attachState = .failed
             attachment.session.feedText("\r\n\u{1B}[33m[connecting to \(attachment.machineId)/\(attachment.terminalAddress): \(err.localizedDescription)]\u{1B}[0m\r\n")
         }
     }
@@ -2028,6 +2085,12 @@ public final class AppStore {
 
     public func refreshAgentMachine(machineId: String) {
         guard isLiveBootstrapped else { return }
+        for attachment in agentAttachmentsByPane.values
+            where attachment.machineId == machineId
+                && attachment.attachId == nil
+                && !isAgentTerminalFinished(machineId: machineId, terminalAddress: attachment.terminalAddress) {
+            attachment.attachState = .idle
+        }
         if machineId == "local" {
             let localName = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
             _ = bridge.agentConnectMachine(
@@ -2062,10 +2125,16 @@ public final class AppStore {
 
     public func focusAgentTerminal(machineId: String, terminalAddress: String) {
         activeTab = .agents
-        agentSplitLayout.focusOrOpen(
+        let paneId = agentSplitLayout.focusOrOpen(
             content: .agentTerminal(machineId: machineId, terminalAddress: terminalAddress)
         )
         reconcileAgentSplitAttachments()
+        if let attachment = agentAttachmentsByPane[paneId],
+           attachment.attachId == nil,
+           attachment.attachState == .failed,
+           !isAgentTerminalFinished(machineId: machineId, terminalAddress: terminalAddress) {
+            attachment.attachState = .idle
+        }
     }
 
     public func openAgentsForDevice(_ device: DeviceRecord) {
@@ -2098,12 +2167,21 @@ public final class AppStore {
     }
 }
 
+private enum AgentPaneAttachState: Equatable {
+    case idle
+    case attached
+    case failed
+    case detached
+}
+
 @MainActor
 private final class AgentPaneAttachment {
     let paneId: PaneID
     let machineId: String
     let terminalAddress: String
     var attachId: UInt64?
+    var attachState: AgentPaneAttachState
+    var attachAttemptCount: Int = 0
     let session: GhosttyTerminalSession
 
     init(
@@ -2111,12 +2189,14 @@ private final class AgentPaneAttachment {
         machineId: String,
         terminalAddress: String,
         attachId: UInt64?,
+        attachState: AgentPaneAttachState = .idle,
         session: GhosttyTerminalSession
     ) {
         self.paneId = paneId
         self.machineId = machineId
         self.terminalAddress = terminalAddress
         self.attachId = attachId
+        self.attachState = attachState
         self.session = session
     }
 }
