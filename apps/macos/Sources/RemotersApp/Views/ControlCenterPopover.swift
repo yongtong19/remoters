@@ -24,7 +24,7 @@ public struct ControlCenterPopover: View {
                             .foregroundStyle(p.ink)
                             .lineLimit(1)
                         Spacer()
-                        if store.sessions.count > 1 || tab.fullscreen {
+                        if store.sessions.count > 1 || store.isFullScreen {
                             Button {
                                 toggleInset(.sessions)
                             } label: {
@@ -39,7 +39,7 @@ public struct ControlCenterPopover: View {
                                 .frame(height: 20)
                                 .background(p.hudBadgeBg, in: RoundedRectangle(cornerRadius: 5))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.hoverSurface(shape: .roundedRect(5)))
                         }
                     }
 
@@ -56,8 +56,10 @@ public struct ControlCenterPopover: View {
                                     .font(.system(size: 9))
                                     .foregroundStyle(p.subtle)
                             }
+                            .padding(.horizontal, 2)
+                            .padding(.vertical, 1)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverGhost(shape: .roundedRect(5)))
 
                         Spacer()
 
@@ -85,7 +87,7 @@ public struct ControlCenterPopover: View {
                                         .fill(tab.statsHudPinned ? p.hudBadgeActiveBg : p.hudBadgeBg)
                                 )
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverSurface(shape: .roundedRect(5)))
                         .help(tab.statsHudPinned ? s.hideStatsOverlay : s.pinStatsOverlay)
                     }
                 }
@@ -93,6 +95,10 @@ public struct ControlCenterPopover: View {
                 .padding(.vertical, 8)
                 .background(p.hudCardBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                 .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.hudDivider, lineWidth: 1))
+
+                if tab.activeInset == .sessions {
+                    sessionsInset(tab, p: p)
+                }
 
                 if tab.activeInset == .stats {
                     statsInset(tab.telemetry, p: p)
@@ -128,14 +134,13 @@ public struct ControlCenterPopover: View {
                         store.toggleActivePrivacy()
                     }
                     quickTile(
-                        icon: tab.fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                        icon: store.isFullScreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
                         label: s.menuTileFullscreen,
-                        active: tab.fullscreen,
+                        active: store.isFullScreen,
                         accentTint: nil,
                         p: p
                     ) {
-                        store.updateActiveSession { $0.fullscreen.toggle() }
-                        NSApp.keyWindow?.toggleFullScreen(nil)
+                        store.toggleFullScreen()
                     }
                 }
                 .padding(.top, 2)
@@ -273,6 +278,7 @@ public struct ControlCenterPopover: View {
                     label: s.disconnect,
                     tint: p.danger,
                     trailing: EmptyView(),
+                    isDanger: true,
                     p: p
                 ) {
                     store.closeSession(tab.id)
@@ -336,18 +342,20 @@ public struct ControlCenterPopover: View {
                 }
             }
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.hoverSurface(shape: .roundedRect(8)))
     }
 
+    @ViewBuilder
     private func menuRow<Trailing: View>(
         icon: String,
         label: String,
         tint: Color,
         trailing: Trailing,
+        isDanger: Bool = false,
         p: AppPalette,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
+        let button = Button(action: action) {
             HStack(spacing: 8) {
                 Image(systemName: icon)
                     .font(.system(size: 12.5))
@@ -364,7 +372,69 @@ public struct ControlCenterPopover: View {
             .frame(height: 28)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        if isDanger {
+            button.buttonStyle(.hoverDanger(shape: .roundedRect(6), showBorder: false))
+        } else {
+            button.buttonStyle(.hoverGhost(shape: .roundedRect(6)))
+        }
+    }
+
+    private func sessionsInset(_ currentTab: SessionTabState, p: AppPalette) -> some View {
+        insetBox(p: p) {
+            Button {
+                store.updateActiveSession { $0.controlMenuOpen = false }
+                store.activeTab = .home
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "house")
+                        .font(.system(size: 11))
+                        .foregroundStyle(p.muted)
+                        .frame(width: 14)
+                    Text(s.homeTab)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(p.ink)
+                    Spacer()
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.hoverGhost(shape: .roundedRect(5)))
+
+            ForEach(store.sessions) { item in
+                let isCurrent = item.id == currentTab.id
+                let dotColor: Color = switch item.status {
+                case .live: p.online
+                case .connecting, .reconnecting: p.amber
+                case .closed: p.danger
+                }
+                Button {
+                    store.updateActiveSession { $0.controlMenuOpen = false }
+                    store.activeTab = .session(item.id)
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle().fill(dotColor).frame(width: 6, height: 6)
+                            .frame(width: 14)
+                        Text(item.title)
+                            .font(.system(size: 11.5, weight: isCurrent ? .semibold : .regular))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                        Spacer()
+                        if isCurrent {
+                            Image(systemName: "checkmark")
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(p.ink)
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.hoverGhost(shape: .roundedRect(5)))
+            }
+        }
     }
 
     private func insetBox<Content: View>(p: AppPalette, @ViewBuilder content: () -> Content) -> some View {
@@ -427,11 +497,12 @@ public struct ControlCenterPopover: View {
                             Image(systemName: "checkmark").font(.system(size: 10.5)).foregroundStyle(p.ink)
                         }
                     }
-                    .padding(.vertical, 3)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 4)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverGhost(shape: .roundedRect(5)))
             }
         }
     }
@@ -463,7 +534,7 @@ public struct ControlCenterPopover: View {
                             )
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .roundedRect(5)))
                 }
             }
 
@@ -515,7 +586,7 @@ public struct ControlCenterPopover: View {
                             .frame(height: 22)
                             .background(RoundedRectangle(cornerRadius: 5).fill(sel ? p.hudBadgeActiveBg : p.hudBadgeBg))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .roundedRect(5)))
                 }
             }
 
@@ -543,7 +614,7 @@ public struct ControlCenterPopover: View {
                             .background(RoundedRectangle(cornerRadius: 5).fill(sel ? p.hudBadgeActiveBg : p.hudBadgeBg))
                             .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .roundedRect(5)))
                 }
             }
 

@@ -23,6 +23,18 @@ public final class AppStore {
     public var activeTab: ActiveTab = .home
     public var homeSection: HomeSection = .connect
     public var sessions: [SessionTabState] = []
+    public var isFullScreen: Bool = false
+
+    /// Hides the custom top tab bar in true macOS fullscreen during an active full-desktop
+    /// remote session so the video canvas fills 100% edge-to-edge of the display.
+    /// Keeps the tab bar visible on the Home tab and during Coherence mode so navigation works.
+    public var shouldHideTitleBar: Bool {
+        guard isFullScreen, let session = activeSession else { return false }
+        return session.coherence == nil
+    }
+
+    @ObservationIgnored public var onToggleFullScreen: (() -> Void)?
+    @ObservationIgnored public var onHostSharingChanged: ((Bool) -> Void)?
 
     // Account, Devices & Nearby LAN
     public var user: AccountUser? = nil
@@ -393,6 +405,26 @@ public final class AppStore {
         setTheme(currentIsDark ? .light : .dark)
     }
 
+    public func setFullScreen(_ fullScreen: Bool) {
+        if isFullScreen != fullScreen {
+            isFullScreen = fullScreen
+        }
+        for idx in sessions.indices where sessions[idx].fullscreen != fullScreen {
+            sessions[idx].fullscreen = fullScreen
+        }
+    }
+
+    public func toggleFullScreen() {
+        updateActiveSession { $0.controlMenuOpen = false }
+        if let onToggleFullScreen {
+            onToggleFullScreen()
+        } else if let window = NSApp?.keyWindow ?? NSApp?.mainWindow {
+            window.toggleFullScreen(nil)
+        } else {
+            setFullScreen(!isFullScreen)
+        }
+    }
+
     public func copyToClipboard(_ text: String, feedback: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -530,7 +562,7 @@ public final class AppStore {
             audioMuted: false,
             micEnabled: false,
             remotePrivacyScreen: false,
-            fullscreen: false,
+            fullscreen: isFullScreen,
             controlBarHidden: false,
             controlMenuOpen: false,
             activeInset: .none,
@@ -726,6 +758,7 @@ public final class AppStore {
     public func toggleShare() {
         if !isLiveBootstrapped {
             share.isSharing.toggle()
+            onHostSharingChanged?(share.isSharing)
             return
         }
         if share.isSharing {
@@ -1032,7 +1065,11 @@ public final class AppStore {
 
     private func syncHostFromEngine() {
         guard let json = bridge.getHostStateJSON(), let dict = parseJSONDict(json) else { return }
+        let prevSharing = share.isSharing
         share.isSharing = (dict["sharing"] as? Bool) ?? false
+        if share.isSharing != prevSharing {
+            onHostSharingChanged?(share.isSharing)
+        }
         share.serviceManaged = (dict["managed_by_service"] as? Bool) ?? false
         let running = (dict["service_running"] as? Bool) ?? false
         let installed = (dict["service_installed"] as? Bool) ?? false

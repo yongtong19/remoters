@@ -82,7 +82,7 @@ public struct KvmSidecarView: View {
                                             .stroke(selected ? p.accent : p.border, lineWidth: selected ? 1.5 : 1)
                                     )
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.hoverSurface(shape: .roundedRect(8)))
                             }
                         }
                     }
@@ -134,7 +134,7 @@ public struct KvmSidecarView: View {
                             .frame(height: 32)
                             .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverPrimary(shape: .roundedRect(7)))
 
                     Spacer()
                     Text(store.kvmSidecar.sidecarResolution.summary(s))
@@ -317,5 +317,6 @@ public struct KvmSidecarView: View {
             .frame(width: 158, height: 64)
         }
         .frame(width: 158, height: 64)
+        .hoverHighlight(shape: .roundedRect(9), active: assigned != nil)
     }
 }

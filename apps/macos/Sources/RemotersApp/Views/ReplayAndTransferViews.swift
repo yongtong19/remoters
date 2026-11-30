@@ -44,7 +44,7 @@ public struct RewindScrubberOverlay: View {
                             .background(p.hudBadgeBg, in: Circle())
                             .overlay(Circle().stroke(p.hudDivider, lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .circle))
                     .help(rewind.playing ? s.replayPause : s.replayPlay)
                     stepBtn("+5s", p: p) { onStep(5) }
                 }
@@ -61,7 +61,7 @@ public struct RewindScrubberOverlay: View {
                             .background(p.hudBadgeBg, in: Capsule())
                             .overlay(Capsule().stroke(p.hudDivider, lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .capsule))
 
                     Button(action: onReturnLive) {
                         HStack(spacing: 5) {
@@ -74,7 +74,7 @@ public struct RewindScrubberOverlay: View {
                         .frame(height: 26)
                         .background(p.ctaBg, in: Capsule())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverPrimary(shape: .capsule))
                 }
             }
 
@@ -145,7 +145,7 @@ public struct RewindScrubberOverlay: View {
                 .frame(height: 24)
                 .background(p.hudBadgeBg, in: Capsule())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.hoverSurface(shape: .capsule))
     }
 }
 
@@ -180,14 +180,15 @@ public struct SavedReplayToastView: View {
                     .frame(height: 24)
                     .background(p.hudBadgeBg, in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.hoverSurface(shape: .capsule))
 
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(p.subtle)
+                    .frame(width: 20, height: 20)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.hoverGhost(shape: .circle))
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
@@ -231,7 +232,7 @@ public struct TransferProgressToastView: View {
                         .foregroundStyle(p.muted)
                         .frame(width: 20, height: 20)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverGhost(shape: .circle))
                 .help(strings.cancelTransfer)
             }
 
@@ -283,13 +284,14 @@ public struct LargeClipboardPromptPill: View {
                     .frame(height: 24)
                     .background(p.ctaBg, in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.hoverPrimary(shape: .capsule))
             Button(action: onDismiss) {
                 Image(systemName: "xmark")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(p.muted)
+                    .frame(width: 20, height: 20)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.hoverGhost(shape: .circle))
         }
         .padding(.leading, 14)
         .padding(.trailing, 10)

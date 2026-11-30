@@ -100,7 +100,7 @@ public struct DeviceDetailView: View {
                                         .background(.black.opacity(0.55), in: Circle())
                                         .overlay(Circle().stroke(.white.opacity(0.18), lineWidth: 1))
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.hoverSurface(shape: .circle))
                                 .help(s.refreshPreview)
                                 .padding(10)
                             }
@@ -138,7 +138,7 @@ public struct DeviceDetailView: View {
                                 .background(p.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverSurface(shape: .roundedRect(7)))
                     }
 
                     if canConnect {
@@ -160,7 +160,7 @@ public struct DeviceDetailView: View {
                                 .frame(height: 30)
                                 .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverPrimary(shape: .roundedRect(7)))
                     }
                 }
                 .padding(.horizontal, 14)
@@ -193,7 +193,7 @@ public struct DeviceDetailView: View {
                                 .frame(height: 30)
                                 .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverPrimary(shape: .roundedRect(7)))
                     }
                     if let fb = store.wolFeedback, fb.deviceId == device.deviceId {
                         HStack(spacing: 6) {
@@ -229,7 +229,7 @@ public struct DeviceDetailView: View {
                             .background(p.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .roundedRect(7)))
                 }
                 Spacer()
                 if !device.isShared {
@@ -251,7 +251,7 @@ public struct DeviceDetailView: View {
                                     .fill(confirming ? p.dangerBg : Color.clear)
                             )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverDanger(shape: .roundedRect(6), showBorder: confirming))
                 }
             }
 
@@ -359,7 +359,7 @@ public struct ConnectView: View {
                         .frame(height: 32)
                         .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverPrimary(shape: .roundedRect(7)))
 
                 Button {
                     store.homeSection = .kvmSidecar
@@ -372,7 +372,7 @@ public struct ConnectView: View {
                         .background(p.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverSurface(shape: .roundedRect(7)))
             }
 
             Divider().overlay(p.border)
@@ -409,10 +409,12 @@ public struct AdvancedStreamOptionsSection: View {
                             .foregroundStyle(p.subtle)
                     }
                 }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.hoverGhost(shape: .roundedRect(6)))
 
             if store.advancedOptionsOpen {
                 labeledField(s.displayResolution, p: p) {
@@ -541,7 +543,7 @@ public struct ShareView: View {
                                 .frame(height: 28)
                                 .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
                     }
 
                     Divider().overlay(p.border)
@@ -560,8 +562,10 @@ public struct ShareView: View {
                             Text(store.share.revealCode ? s.hide : s.show)
                                 .font(.system(size: 12, weight: .medium))
                                 .foregroundStyle(p.muted)
+                                .padding(.horizontal, 8)
+                                .frame(height: 28)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverGhost(shape: .roundedRect(6)))
 
                         Button {
                             store.copyToClipboard(store.share.invitationCode, feedback: s.pairingCodeCopied)
@@ -573,7 +577,7 @@ public struct ShareView: View {
                                 .frame(height: 28)
                                 .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
                     }
 
                     HStack {
@@ -588,7 +592,7 @@ public struct ShareView: View {
                                 .background(p.dangerBg, in: RoundedRectangle(cornerRadius: 7))
                                 .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.dangerBorder, lineWidth: 1))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverDanger(shape: .roundedRect(7)))
                         Spacer()
                     }
                 }
@@ -666,7 +670,7 @@ public struct ShareView: View {
                         .frame(height: 32)
                         .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverPrimary(shape: .roundedRect(7)))
             }
 
             // Unattended Background Service Card
@@ -695,7 +699,7 @@ public struct ShareView: View {
                             .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(p.border, lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
 
                     if store.share.serviceStatus != .notInstalled {
                         Button {} label: {
@@ -705,7 +709,7 @@ public struct ShareView: View {
                                 .padding(.horizontal, 10)
                                 .frame(height: 28)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverDanger(shape: .roundedRect(6), showBorder: false))
                     }
                 }
             }
@@ -800,7 +804,7 @@ public struct AuthView: View {
                 .frame(height: 32)
                 .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.hoverPrimary(shape: .roundedRect(7)))
             .disabled(store.authBusy)
         }
         .frame(maxWidth: 420, alignment: .leading)
@@ -968,5 +972,5 @@ func segmentedPill(_ label: String, selected: Bool, p: AppPalette, action: @esca
                     .stroke(selected ? p.border : Color.clear, lineWidth: 1)
             )
     }
-    .buttonStyle(.plain)
+    .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
 }

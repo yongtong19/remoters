@@ -36,8 +36,9 @@ public struct SidebarView: View {
                                     Image(systemName: "arrow.clockwise")
                                         .font(.system(size: 11))
                                         .foregroundStyle(p.subtle)
+                                        .frame(width: 22, height: 22)
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.hoverGhost(shape: .roundedRect(5)))
                                 .help(s.refreshMyDevices)
                             }
                         }
@@ -131,7 +132,7 @@ public struct SidebarView: View {
                                     )
                                     .contentShape(Rectangle())
                                 }
-                                .buttonStyle(.plain)
+                                .buttonStyle(.hoverGhost(shape: .roundedRect(7)))
                             }
                         }
                     }
@@ -214,8 +215,9 @@ public struct SidebarView: View {
                         Image(systemName: "rectangle.portrait.and.arrow.right")
                             .font(.system(size: 12))
                             .foregroundStyle(p.muted)
+                            .frame(width: 26, height: 26)
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverGhost(shape: .roundedRect(6)))
                     .help(s.signOut)
                 } else {
                     Button {
@@ -228,10 +230,12 @@ public struct SidebarView: View {
                             Spacer()
                         }
                         .foregroundStyle(p.ink)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverGhost(shape: .roundedRect(7)))
                 }
             }
             .padding(.horizontal, 12)
@@ -292,7 +296,7 @@ public struct SidebarView: View {
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.hoverGhost(shape: .roundedRect(7)))
     }
 
     private func deviceSubtitle(_ device: DeviceRecord) -> String? {
@@ -336,6 +340,6 @@ public struct SidebarView: View {
             )
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(.hoverGhost(shape: .roundedRect(7)))
     }
 }

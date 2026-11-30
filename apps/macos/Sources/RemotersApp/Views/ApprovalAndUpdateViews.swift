@@ -117,28 +117,45 @@ public struct ApprovalModalView: View {
                             .background(p.dangerBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.dangerBorder, lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverDanger(shape: .roundedRect(8)))
 
                     Spacer()
 
-                    Button {
-                        onRespond(true, true)
-                    } label: {
-                        Label(s.approvalAllowViewOnly, systemImage: "eye")
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(request.requestedViewOnly ? p.ctaText : p.ink)
-                            .padding(.horizontal, 13)
-                            .frame(height: 34)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(request.requestedViewOnly ? p.ctaBg : p.surface)
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(request.requestedViewOnly ? Color.clear : p.border, lineWidth: 1)
-                            )
+                    if request.requestedViewOnly {
+                        Button {
+                            onRespond(true, true)
+                        } label: {
+                            Label(s.approvalAllowViewOnly, systemImage: "eye")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(p.ctaText)
+                                .padding(.horizontal, 13)
+                                .frame(height: 34)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(p.ctaBg)
+                                )
+                        }
+                        .buttonStyle(.hoverPrimary(shape: .roundedRect(8)))
+                    } else {
+                        Button {
+                            onRespond(true, true)
+                        } label: {
+                            Label(s.approvalAllowViewOnly, systemImage: "eye")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(p.ink)
+                                .padding(.horizontal, 13)
+                                .frame(height: 34)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .fill(p.surface)
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8)
+                                        .stroke(p.border, lineWidth: 1)
+                                )
+                        }
+                        .buttonStyle(.hoverSurface(shape: .roundedRect(8)))
                     }
-                    .buttonStyle(.plain)
 
                     if !request.requestedViewOnly {
                         Button {
@@ -151,7 +168,7 @@ public struct ApprovalModalView: View {
                                 .frame(height: 34)
                                 .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverPrimary(shape: .roundedRect(8)))
                     }
                 }
             }
@@ -213,7 +230,7 @@ public struct UpdatePopoverView: View {
                             .frame(height: 28)
                             .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverPrimary(shape: .roundedRect(7)))
                     Spacer()
                 }
 
@@ -244,7 +261,7 @@ public struct UpdatePopoverView: View {
                         .frame(height: 28)
                         .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverPrimary(shape: .roundedRect(7)))
 
             default:
                 Text(s.checkForUpdates)

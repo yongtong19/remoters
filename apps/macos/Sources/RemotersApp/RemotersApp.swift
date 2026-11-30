@@ -84,6 +84,7 @@ final class RemotersMainWindow: NSWindow {
 final class RemotersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var mainWindow: RemotersMainWindow?
     private var statusItem: NSStatusItem?
+    private var lastTraySharing: Bool = false
     private let store: AppStore
     private let launchOptions: CliLaunchOptions
 
@@ -152,9 +153,17 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         window.titlebarAppearsTransparent = true
         window.titlebarSeparatorStyle = .none
         window.isMovableByWindowBackground = false
+        window.collectionBehavior.insert(.fullScreenPrimary)
         window.minSize = NSSize(width: 860, height: 560)
         window.appearance = store.themePreference.nsAppearance
         window.center()
+
+        store.onToggleFullScreen = { [weak window] in
+            window?.toggleFullScreen(nil)
+        }
+        store.onHostSharingChanged = { [weak self] sharing in
+            self?.updateStatusBarIcon(sharing: sharing)
+        }
 
         let hosting = NSHostingController(rootView: MainWindowView(store: store))
         hosting.sizingOptions = []
@@ -169,7 +178,22 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func windowDidResize(_ notification: Notification) { mainWindow?.positionTrafficLights() }
     func windowDidEndLiveResize(_ notification: Notification) { mainWindow?.positionTrafficLights() }
-    func windowDidExitFullScreen(_ notification: Notification) { mainWindow?.positionTrafficLights() }
+    func windowWillEnterFullScreen(_ notification: Notification) {
+        store.setFullScreen(true)
+    }
+    func windowDidEnterFullScreen(_ notification: Notification) {
+        store.setFullScreen(true)
+    }
+    func windowWillExitFullScreen(_ notification: Notification) {
+        store.setFullScreen(false)
+    }
+    func windowDidExitFullScreen(_ notification: Notification) {
+        store.setFullScreen(false)
+        mainWindow?.positionTrafficLights()
+        DispatchQueue.main.async { [weak self] in
+            self?.mainWindow?.positionTrafficLights()
+        }
+    }
     func windowDidBecomeKey(_ notification: Notification) { mainWindow?.positionTrafficLights() }
     func windowDidResignKey(_ notification: Notification) { mainWindow?.positionTrafficLights() }
 
@@ -208,6 +232,19 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         editItem.submenu = editMenu
 
+        // View menu (Cmd+Ctrl+F native macOS fullscreen toggle)
+        let viewItem = NSMenuItem()
+        mainMenu.addItem(viewItem)
+        let viewMenu = NSMenu(title: "View")
+        let fullScreenItem = NSMenuItem(
+            title: "Enter Full Screen",
+            action: #selector(NSWindow.toggleFullScreen(_:)),
+            keyEquivalent: "f"
+        )
+        fullScreenItem.keyEquivalentModifierMask = [.command, .control]
+        viewMenu.addItem(fullScreenItem)
+        viewItem.submenu = viewMenu
+
         // Window menu (Cmd+M / Cmd+W)
         let windowItem = NSMenuItem()
         mainMenu.addItem(windowItem)
@@ -223,7 +260,12 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private func setupStatusBarItem() {
         guard launchOptions.screenshotOut == nil else { return }
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        item.button?.image = NSImage(systemSymbolName: "rectangle.on.rectangle", accessibilityDescription: "Remote.rs")
+        lastTraySharing = store.share.isSharing
+        if let button = item.button {
+            button.image = RemotersBrandIcon.makeTrayTemplateImage(sharing: lastTraySharing)
+            button.imagePosition = .imageOnly
+            button.toolTip = "Remote.rs"
+        }
         let menu = NSMenu()
         let openItem = NSMenuItem(title: "Open Remote.rs", action: #selector(handleOpenWindow), keyEquivalent: "")
         openItem.target = self
@@ -234,6 +276,12 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         menu.addItem(quitItem)
         item.menu = menu
         self.statusItem = item
+    }
+
+    private func updateStatusBarIcon(sharing: Bool) {
+        guard sharing != lastTraySharing, let button = statusItem?.button else { return }
+        lastTraySharing = sharing
+        button.image = RemotersBrandIcon.makeTrayTemplateImage(sharing: sharing)
     }
 
     @objc private func handleOpenWindow() {

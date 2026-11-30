@@ -17,10 +17,13 @@ public struct MainWindowView: View {
 
     public var body: some View {
         let p = palette
+        let hideTitleBar = store.shouldHideTitleBar
         ZStack {
             VStack(spacing: 0) {
-                titleBar(p: p)
-                Divider().overlay(p.border)
+                if !hideTitleBar {
+                    titleBar(p: p)
+                    Divider().overlay(p.border)
+                }
 
                 Group {
                     switch store.activeTab {
@@ -48,7 +51,7 @@ public struct MainWindowView: View {
                     HStack {
                         Spacer()
                         UpdatePopoverView(store: store, palette: p)
-                            .padding(.top, 42)
+                            .padding(.top, hideTitleBar ? 12 : 42)
                             .padding(.trailing, 14)
                     }
                     Spacer()
@@ -89,8 +92,9 @@ public struct MainWindowView: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundStyle(p.subtle)
+                                .frame(width: 20, height: 20)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverGhost(shape: .circle))
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -107,12 +111,17 @@ public struct MainWindowView: View {
 
     private func titleBar(p: AppPalette) -> some View {
         let hasSidebar = store.activeTab == .home
+        let leadingSpacer: CGFloat = store.isFullScreen ? 14 : 74
+        let brandSlotWidth: CGFloat = hasSidebar ? 248 : (store.isFullScreen ? 136 : 196)
         return HStack(spacing: 0) {
-            // Left brand slot aligned with sidebar (leaving 74pt for macOS traffic lights)
+            // Left brand slot aligned with sidebar (leaving 74pt for macOS traffic lights when windowed)
             HStack(spacing: 7) {
-                Spacer().frame(width: 74)
-                Image(systemName: "rectangle.on.rectangle")
-                    .font(.system(size: 13, weight: .semibold))
+                Spacer().frame(width: leadingSpacer)
+                Image(nsImage: RemotersBrandIcon.makeTrayTemplateImage(sharing: false))
+                    .renderingMode(.template)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: 16, height: 16)
                     .foregroundStyle(p.ink)
                 Text(s.appName)
                     .font(.system(size: 13, weight: .semibold))
@@ -122,7 +131,7 @@ public struct MainWindowView: View {
                 TitleBarDragArea()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(width: hasSidebar ? 248 : 196, height: 36)
+            .frame(width: brandSlotWidth, height: 36)
             .background(hasSidebar ? p.sidebar : p.canvas)
             .overlay(alignment: .trailing) {
                 if hasSidebar {
@@ -167,7 +176,7 @@ public struct MainWindowView: View {
                         .frame(width: 24, height: 24)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverGhost(shape: .roundedRect(6)))
                 .help(s.newSession)
 
                 TitleBarDragArea()
@@ -192,7 +201,7 @@ public struct MainWindowView: View {
                                 .stroke(p.border, lineWidth: 1)
                         )
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
                 }
 
                 // Theme toggle button
@@ -203,10 +212,9 @@ public struct MainWindowView: View {
                         .font(.system(size: 12.5, weight: .medium))
                         .foregroundStyle(p.muted)
                         .frame(width: 26, height: 24)
-                        .background(p.surface.opacity(0.001))
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverGhost(shape: .roundedRect(6)))
                 .help(p.isDark ? s.switchToLight : s.switchToDark)
 
                 // Locale menu
@@ -237,6 +245,7 @@ public struct MainWindowView: View {
                 }
                 .menuStyle(.borderlessButton)
                 .fixedSize()
+                .hoverHighlight(shape: .roundedRect(6))
             }
             .padding(.horizontal, 10)
             .frame(maxWidth: .infinity, maxHeight: 36)
@@ -266,14 +275,14 @@ public struct MainWindowView: View {
                     Image(systemName: "xmark")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(p.subtle)
-                        .frame(width: 15, height: 15)
+                        .frame(width: 16, height: 16)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverGhost(shape: .roundedRect(4)))
                 .help(s.closeTab)
             }
         }
         .padding(.leading, 10)
-        .padding(.trailing, onClose == nil ? 10 : 6)
+        .padding(.trailing, onClose == nil ? 10 : 5)
         .frame(height: 24)
         .background(
             RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -283,6 +292,7 @@ public struct MainWindowView: View {
             RoundedRectangle(cornerRadius: 6, style: .continuous)
                 .stroke(active ? p.border : Color.clear, lineWidth: 1)
         )
+        .hoverHighlight(shape: .roundedRect(6), active: active)
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
     }
