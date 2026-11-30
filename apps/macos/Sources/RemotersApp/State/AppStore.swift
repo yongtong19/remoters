@@ -33,6 +33,10 @@ public final class AppStore {
         return session.coherence == nil
     }
 
+    public var hasActiveLiveCoherence: Bool {
+        sessions.contains { $0.coherence != nil && $0.coherence?.isFixtureStage == false }
+    }
+
     @ObservationIgnored public var onToggleFullScreen: (() -> Void)?
     @ObservationIgnored public var onHostSharingChanged: ((Bool) -> Void)?
 

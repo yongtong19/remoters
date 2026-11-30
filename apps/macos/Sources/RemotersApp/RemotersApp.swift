@@ -124,9 +124,32 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
+    static func shouldTerminateAfterLastWindowClosed(
+        isFixtureMode: Bool,
+        isSharing: Bool,
+        hasActiveLiveCoherence: Bool
+    ) -> Bool {
+        if isFixtureMode {
+            return true
+        }
+        return !isSharing && !hasActiveLiveCoherence
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        // Keep running in menu bar when hosting/background service is active; exit cleanly in fixture mode.
-        launchOptions.uiFixture != nil || !store.share.isSharing
+        // Keep running in menu bar when hosting/background service is active or when
+        // live Coherence Mode intentionally hides the main window; exit cleanly in fixture mode.
+        Self.shouldTerminateAfterLastWindowClosed(
+            isFixtureMode: launchOptions.uiFixture != nil,
+            isSharing: store.share.isSharing,
+            hasActiveLiveCoherence: store.hasActiveLiveCoherence
+        )
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag && !store.hasActiveLiveCoherence {
+            mainWindow?.makeKeyAndOrderFront(nil)
+        }
+        return true
     }
 
     func applicationWillTerminate(_ notification: Notification) {

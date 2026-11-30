@@ -1033,7 +1033,6 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         atlasWidth = state.atlasWidth
         atlasHeight = state.atlasHeight
 
-        hideMainWindowIfNeeded()
         ensureStoreObservationActive()
 
         let visibleTopLevel = state.windows.filter {
@@ -1167,6 +1166,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         lastFocusedWindowId = nextFocusedId
 
         updateFloatingDock(with: state)
+        hideMainWindowIfNeeded()
 
         refreshActiveCropViewSnapshot()
         if !newlyVisibleBoxes.isEmpty {

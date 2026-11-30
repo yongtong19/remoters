@@ -821,4 +821,46 @@ struct RemotersAppTests {
         coord.setHovering(false, token: t2) // idempotent double-pop guard
         #expect(coord.activeHoverCount == 0)
     }
+
+    @Test("App stays alive when main window hides for live Coherence Mode")
+    @MainActor
+    func appStaysAliveDuringLiveCoherenceHide() {
+        #expect(
+            RemotersAppDelegate.shouldTerminateAfterLastWindowClosed(
+                isFixtureMode: false,
+                isSharing: false,
+                hasActiveLiveCoherence: true
+            ) == false
+        )
+        #expect(
+            RemotersAppDelegate.shouldTerminateAfterLastWindowClosed(
+                isFixtureMode: false,
+                isSharing: true,
+                hasActiveLiveCoherence: false
+            ) == false
+        )
+        #expect(
+            RemotersAppDelegate.shouldTerminateAfterLastWindowClosed(
+                isFixtureMode: false,
+                isSharing: false,
+                hasActiveLiveCoherence: false
+            ) == true
+        )
+        #expect(
+            RemotersAppDelegate.shouldTerminateAfterLastWindowClosed(
+                isFixtureMode: true,
+                isSharing: false,
+                hasActiveLiveCoherence: true
+            ) == true
+        )
+
+        let liveStore = AppStore()
+        FixtureFactory.apply(scene: "session-coherence", to: liveStore)
+        liveStore.sessions[0].coherence?.isFixtureStage = false
+        #expect(liveStore.hasActiveLiveCoherence == true)
+
+        let fixtureStore = AppStore()
+        FixtureFactory.apply(scene: "session-coherence", to: fixtureStore)
+        #expect(fixtureStore.hasActiveLiveCoherence == false)
+    }
 }
