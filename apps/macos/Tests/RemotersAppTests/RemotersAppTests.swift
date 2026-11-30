@@ -474,4 +474,93 @@ struct RemotersAppTests {
         #expect(popupWin.canBecomeKey == true)
         #expect(popupWin.canBecomeMain == false)
     }
+
+    @Test("Coherence window filter drops full-screen and orphan popups")
+    func testCoherenceShouldProjectWindowFiltersFullscreenAndOrphanPopups() {
+        let screenW = 2560
+        let screenH = 1440
+
+        let terminal = CoherenceWindowDescriptor(
+            windowId: 101,
+            ownerId: nil,
+            pid: 1001,
+            title: "WindowsTerminal",
+            appName: "WindowsTerminal",
+            bounds: CoherenceWindowRect(x: 320, y: 180, width: 1156, height: 618),
+            zOrder: 0,
+            state: .normal,
+            isPopup: false,
+            isFocused: true
+        )
+        let minimized = CoherenceWindowDescriptor(
+            windowId: 102,
+            ownerId: nil,
+            pid: 1002,
+            title: "Explorer",
+            appName: "explorer",
+            bounds: CoherenceWindowRect(x: 0, y: 0, width: 800, height: 600),
+            zOrder: 1,
+            state: .minimized,
+            isPopup: false,
+            isFocused: false
+        )
+        let fullscreenPopup = CoherenceWindowDescriptor(
+            windowId: 201,
+            ownerId: 101,
+            pid: 1001,
+            title: "Overlay",
+            appName: "WindowsTerminal",
+            bounds: CoherenceWindowRect(x: 0, y: 0, width: 2560, height: 1440),
+            zOrder: 2,
+            state: .normal,
+            isPopup: true,
+            isFocused: false
+        )
+        let orphanPopup = CoherenceWindowDescriptor(
+            windowId: 202,
+            ownerId: nil,
+            pid: 9999,
+            title: "TextInputHost",
+            appName: "TextInputHost",
+            bounds: CoherenceWindowRect(x: 400, y: 200, width: 600, height: 400),
+            zOrder: 3,
+            state: .normal,
+            isPopup: true,
+            isFocused: false
+        )
+        let ownedDropdown = CoherenceWindowDescriptor(
+            windowId: 203,
+            ownerId: 101,
+            pid: 1001,
+            title: "Dropdown",
+            appName: "WindowsTerminal",
+            bounds: CoherenceWindowRect(x: 420, y: 240, width: 240, height: 180),
+            zOrder: 4,
+            state: .normal,
+            isPopup: true,
+            isFocused: false
+        )
+        let compactMenu = CoherenceWindowDescriptor(
+            windowId: 204,
+            ownerId: nil,
+            pid: 8888,
+            title: "Menu",
+            appName: "explorer",
+            bounds: CoherenceWindowRect(x: 500, y: 300, width: 200, height: 260),
+            zOrder: 5,
+            state: .normal,
+            isPopup: true,
+            isFocused: false
+        )
+
+        let visibleIds: Set<UInt64> = [terminal.windowId]
+        let visiblePids: Set<UInt32> = [terminal.pid]
+
+        #expect(CoherenceCropPlacement.shouldProjectWindow(terminal, screenWidth: screenW, screenHeight: screenH, visibleTopLevelIds: visibleIds, visibleTopLevelPids: visiblePids))
+        #expect(!CoherenceCropPlacement.shouldProjectWindow(minimized, screenWidth: screenW, screenHeight: screenH, visibleTopLevelIds: visibleIds, visibleTopLevelPids: visiblePids))
+        #expect(!CoherenceCropPlacement.shouldProjectWindow(fullscreenPopup, screenWidth: screenW, screenHeight: screenH, visibleTopLevelIds: visibleIds, visibleTopLevelPids: visiblePids))
+        #expect(!CoherenceCropPlacement.shouldProjectWindow(orphanPopup, screenWidth: screenW, screenHeight: screenH, visibleTopLevelIds: visibleIds, visibleTopLevelPids: visiblePids))
+        #expect(CoherenceCropPlacement.shouldProjectWindow(ownedDropdown, screenWidth: screenW, screenHeight: screenH, visibleTopLevelIds: visibleIds, visibleTopLevelPids: visiblePids))
+        #expect(CoherenceCropPlacement.shouldProjectWindow(compactMenu, screenWidth: screenW, screenHeight: screenH, visibleTopLevelIds: visibleIds, visibleTopLevelPids: visiblePids))
+    }
 }

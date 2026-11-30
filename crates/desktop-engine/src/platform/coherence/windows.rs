@@ -26,8 +26,8 @@ use windows_core::PWSTR;
 
 use super::{
     CoherenceBackend, CoherencePlatformSnapshot, assign_popup_owners, canonical_path_within_roots,
-    monitor_relative_to_virtual_rect, normalize_window_rect_to_monitor, resolve_whitelisted_app,
-    scale_rect_div, scale_rect_mul, scale_screen_div,
+    monitor_relative_to_virtual_rect, normalize_window_rect_to_monitor, prune_degenerate_popups,
+    resolve_whitelisted_app, scale_rect_div, scale_rect_mul, scale_screen_div,
 };
 
 const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
@@ -37,8 +37,12 @@ const GWL_STYLE_RAW: i32 = -16;
 const GWL_EXSTYLE_RAW: i32 = -20;
 const WS_POPUP_RAW: u32 = 0x8000_0000;
 const WS_CHILD_RAW: u32 = 0x4000_0000;
+const WS_EX_TRANSPARENT_RAW: u32 = 0x0000_0020;
 const WS_EX_TOOLWINDOW_RAW: u32 = 0x0000_0080;
+const WS_EX_APPWINDOW_RAW: u32 = 0x0004_0000;
+const WS_EX_LAYERED_RAW: u32 = 0x0008_0000;
 const WS_EX_NOACTIVATE_RAW: u32 = 0x0800_0000;
+const LWA_ALPHA_RAW: u32 = 0x0000_0002;
 
 #[link(name = "dwmapi")]
 unsafe extern "system" {
@@ -81,6 +85,12 @@ unsafe extern "system" {
     fn PostMessageW(hwnd: *mut c_void, msg: u32, w_param: WPARAM, l_param: LPARAM) -> i32;
     fn GetSystemMetrics(n_index: i32) -> i32;
     fn MonitorFromPoint(pt: POINT, dw_flags: u32) -> *mut c_void;
+    fn GetLayeredWindowAttributes(
+        hwnd: *mut c_void,
+        pcr_key: *mut u32,
+        pb_alpha: *mut u8,
+        pdw_flags: *mut u32,
+    ) -> i32;
 }
 
 #[link(name = "kernel32")]
@@ -300,7 +310,64 @@ fn should_skip_shell_class(class_name: &str) -> bool {
             | "MultitaskingViewFrame"
             | "ForegroundStaging"
             | "ApplicationManager_DesktopShellWindow"
+            | "Windows.UI.Core.CoreWindow"
+            | "ApplicationFrameInputSinkWindow"
+            | "Shell_LightDismissOverlay"
+            | "EdgeUiInputWndClass"
+            | "NativeHWNDHost"
+            | "ImmersiveLauncher"
+            | "Windows.Internal.Shell.TabProxyWindow"
+            | "PseudoConsoleWindow"
+            | "CEF-OSC-WIDGET"
+            | "IME"
+            | "MSCTFIME UI"
+            | "CicMarshalWndClass"
+            | "SoPY_Status"
+            | "Sogou_TSF_UI"
+            | "TaskListThumbnailWnd"
+            | "NotifyIconOverflowWindow"
+            | "TopLevelWindowForOverflowXamlIsland"
+            | "Windows.UI.Composition.DesktopWindowContentBridge"
+            | "DummyDWMListenerWindow"
     )
+}
+
+fn should_skip_shell_process(
+    app_name: &str,
+    is_popup: bool,
+    is_menu_class: bool,
+    title: &str,
+) -> bool {
+    let lower = app_name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "textinputhost"
+            | "searchhost"
+            | "searchapp"
+            | "startmenuexperiencehost"
+            | "shellexperiencehost"
+            | "lockapp"
+            | "screenclippinghost"
+            | "nvidia overlay"
+            | "nvidia share"
+            | "nvdisplay.container"
+            | "widgets"
+            | "widgetservice"
+            | "ctfmon"
+            | "dwm"
+            | "csrss"
+            | "inputapp"
+            | "crossdeviceresume"
+    ) {
+        return true;
+    }
+    if lower == "applicationframehost" && title.is_empty() {
+        return true;
+    }
+    if lower == "explorer" && is_popup && !is_menu_class && title.is_empty() {
+        return true;
+    }
+    false
 }
 
 unsafe extern "system" fn enum_windows_proc(hwnd: *mut c_void, lparam: isize) -> i32 {
@@ -323,6 +390,20 @@ unsafe extern "system" fn enum_windows_proc(hwnd: *mut c_void, lparam: isize) ->
         return 1;
     }
     let ex_style = unsafe { GetWindowLongW(hwnd, GWL_EXSTYLE_RAW) } as u32;
+    if (ex_style & WS_EX_TRANSPARENT_RAW) != 0 && (ex_style & WS_EX_LAYERED_RAW) != 0 {
+        return 1;
+    }
+    if (ex_style & WS_EX_LAYERED_RAW) != 0 {
+        let mut alpha = 255u8;
+        let mut flags = 0u32;
+        if unsafe { GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) }
+            != 0
+            && (flags & LWA_ALPHA_RAW) != 0
+            && alpha == 0
+        {
+            return 1;
+        }
+    }
 
     let mut pid = 0u32;
     unsafe {
@@ -344,11 +425,17 @@ unsafe extern "system" fn enum_windows_proc(hwnd: *mut c_void, lparam: isize) ->
         || class_name.contains("Popup")
         || class_name.contains("DropDown")
         || class_name.contains("Menu");
-    let is_popup = owner_id.is_some()
-        || is_menu_class
-        || (style & WS_POPUP_RAW) != 0
-        || (ex_style & WS_EX_TOOLWINDOW_RAW) != 0
-        || (ex_style & WS_EX_NOACTIVATE_RAW) != 0;
+    let is_explicit_app_window = (ex_style & WS_EX_APPWINDOW_RAW) != 0
+        && !is_menu_class
+        && owner_id.is_none()
+        && (ex_style & WS_EX_TOOLWINDOW_RAW) == 0
+        && (ex_style & WS_EX_NOACTIVATE_RAW) == 0;
+    let is_popup = !is_explicit_app_window
+        && (owner_id.is_some()
+            || is_menu_class
+            || (style & WS_POPUP_RAW) != 0
+            || (ex_style & WS_EX_TOOLWINDOW_RAW) != 0
+            || (ex_style & WS_EX_NOACTIVATE_RAW) != 0);
 
     let title = read_window_title(hwnd);
     if !is_popup && title.is_empty() {
@@ -382,6 +469,9 @@ unsafe extern "system" fn enum_windows_proc(hwnd: *mut c_void, lparam: isize) ->
     }
 
     let app_name = process_name_for_pid(pid);
+    if should_skip_shell_process(&app_name, is_popup, is_menu_class, &title) {
+        return 1;
+    }
     let z_order = ctx.windows.len() as u32;
     let is_focused = hwnd == ctx.fg_hwnd;
     let window_id = hwnd as usize as u64;
@@ -552,6 +642,7 @@ impl CoherenceBackend for WindowsCoherenceBackend {
             win.bounds = scale_rect_div(win.bounds, dpi_scale);
         }
         assign_popup_owners(&mut ctx.windows);
+        prune_degenerate_popups(&mut ctx.windows, logical_w, logical_h);
         Ok(CoherencePlatformSnapshot {
             screen_width: logical_w,
             screen_height: logical_h,

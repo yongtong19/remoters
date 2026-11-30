@@ -2,7 +2,7 @@
 //! for Coherence Mode across Windows, macOS, and Linux.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -210,6 +210,45 @@ pub(crate) fn assign_popup_owners(windows: &mut [CoherenceWindowDescriptor]) {
     }
 }
 
+/// Drops full-screen/near-full-screen popups (such as IME/overlay hosts) and orphan popups
+/// without a visible top-level owner (except compact system context menus), then re-indexes `z_order`.
+#[allow(dead_code)]
+pub(crate) fn prune_degenerate_popups(
+    windows: &mut Vec<CoherenceWindowDescriptor>,
+    screen_width: u32,
+    screen_height: u32,
+) {
+    let visible_top_level_ids: HashSet<u64> = windows
+        .iter()
+        .filter(|w| !w.is_popup && w.state != CoherenceWindowState::Minimized)
+        .map(|w| w.window_id)
+        .collect();
+
+    windows.retain(|w| {
+        if !w.is_popup {
+            return true;
+        }
+        let is_near_fullscreen = screen_width > 0
+            && screen_height > 0
+            && (w.bounds.width as u64) * 100 >= (screen_width as u64) * 85
+            && (w.bounds.height as u64) * 100 >= (screen_height as u64) * 85;
+        if is_near_fullscreen {
+            return false;
+        }
+        let has_visible_owner = w
+            .owner_id
+            .is_some_and(|oid| visible_top_level_ids.contains(&oid));
+        let is_compact_menu = w.title == "Menu"
+            && (screen_width == 0 || w.bounds.width <= screen_width / 2)
+            && (screen_height == 0 || w.bounds.height <= screen_height * 80 / 100);
+        has_visible_owner || is_compact_menu
+    });
+
+    for (idx, w) in windows.iter_mut().enumerate() {
+        w.z_order = idx as u32;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -337,5 +376,127 @@ mod tests {
             }
         );
         assert_eq!(scale_rect_mul(logical, 1.5), physical);
+    }
+
+    #[test]
+    fn prune_degenerate_popups_drops_fullscreen_and_orphan_overlays_while_keeping_owned_menus() {
+        let make_win = |window_id: u64,
+                        owner_id: Option<u64>,
+                        title: &str,
+                        app_name: &str,
+                        width: u32,
+                        height: u32,
+                        state: CoherenceWindowState,
+                        is_popup: bool,
+                        z_order: u32| CoherenceWindowDescriptor {
+            window_id,
+            owner_id,
+            pid: if window_id == 900 { 900 } else { 100 },
+            title: title.into(),
+            app_name: app_name.into(),
+            bounds: CoherenceWindowRect {
+                x: 0,
+                y: 0,
+                width,
+                height,
+            },
+            z_order,
+            state,
+            is_popup,
+            is_focused: window_id == 1,
+        };
+
+        let mut windows = vec![
+            // Visible top-level window
+            make_win(
+                1,
+                None,
+                "WindowsTerminal",
+                "WindowsTerminal",
+                1156,
+                618,
+                CoherenceWindowState::Normal,
+                false,
+                0,
+            ),
+            // Minimized top-level window
+            make_win(
+                2,
+                None,
+                "Explorer",
+                "explorer",
+                800,
+                600,
+                CoherenceWindowState::Minimized,
+                false,
+                1,
+            ),
+            // Fullscreen popup even with a valid owner -> MUST be dropped
+            make_win(
+                10,
+                Some(1),
+                "TextInputHost",
+                "TextInputHost",
+                2560,
+                1440,
+                CoherenceWindowState::Normal,
+                true,
+                2,
+            ),
+            // Unowned TextInputHost popup -> MUST be dropped
+            make_win(
+                11,
+                None,
+                "TextInputHost",
+                "TextInputHost",
+                600,
+                400,
+                CoherenceWindowState::Normal,
+                true,
+                3,
+            ),
+            // Popup whose owner is minimized -> MUST be dropped
+            make_win(
+                12,
+                Some(2),
+                "MinimizedChildPopup",
+                "explorer",
+                240,
+                180,
+                CoherenceWindowState::Normal,
+                true,
+                4,
+            ),
+            // Owned dropdown popup -> MUST be kept
+            make_win(
+                13,
+                Some(1),
+                "Dropdown",
+                "WindowsTerminal",
+                240,
+                180,
+                CoherenceWindowState::Normal,
+                true,
+                5,
+            ),
+            // Compact system "Menu" popup -> MUST be kept
+            make_win(
+                14,
+                None,
+                "Menu",
+                "explorer",
+                200,
+                260,
+                CoherenceWindowState::Normal,
+                true,
+                6,
+            ),
+        ];
+
+        prune_degenerate_popups(&mut windows, 2560, 1440);
+        let ids: Vec<u64> = windows.iter().map(|w| w.window_id).collect();
+        assert_eq!(ids, vec![1, 2, 13, 14]);
+        let z_orders: Vec<u32> = windows.iter().map(|w| w.z_order).collect();
+        assert_eq!(z_orders, vec![0, 1, 2, 3]);
     }
 }

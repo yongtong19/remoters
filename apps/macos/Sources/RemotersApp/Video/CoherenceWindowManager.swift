@@ -92,6 +92,39 @@ public struct CoherenceCropPlacement: Equatable, Sendable {
         let fitY = (visibleFrame.height * 0.85) / CGFloat(screenHeight)
         return min(1.0, max(0.25, min(naturalScale, min(fitX, fitY))))
     }
+
+    /// Defensive client-side filter matching host pruning: excludes minimized, empty,
+    /// full-screen/near-full-screen (`>= 85%`) overlay popups, and orphan unowned popups
+    /// (except compact system context menus).
+    public static func shouldProjectWindow(
+        _ descriptor: CoherenceWindowDescriptor,
+        screenWidth: Int,
+        screenHeight: Int,
+        visibleTopLevelIds: Set<UInt64>,
+        visibleTopLevelPids: Set<UInt32>
+    ) -> Bool {
+        guard descriptor.state != .minimized,
+              descriptor.bounds.width > 0,
+              descriptor.bounds.height > 0 else {
+            return false
+        }
+        guard descriptor.isPopup else {
+            return true
+        }
+        if screenWidth > 0, screenHeight > 0,
+           descriptor.bounds.width * 100 >= screenWidth * 85,
+           descriptor.bounds.height * 100 >= screenHeight * 85 {
+            return false
+        }
+        let hasVisibleOwner =
+            (descriptor.ownerId.map { visibleTopLevelIds.contains($0) } ?? false)
+            || (descriptor.pid != 0 && visibleTopLevelPids.contains(descriptor.pid))
+        let isCompactMenu =
+            descriptor.title == "Menu"
+            && (screenWidth == 0 || descriptor.bounds.width <= screenWidth / 2)
+            && (screenHeight == 0 || descriptor.bounds.height <= (screenHeight * 80) / 100)
+        return hasVisibleOwner || isCompactMenu
+    }
 }
 
 /// Borderless native `NSWindow` capable of becoming key/main for projected remote windows.
@@ -221,6 +254,11 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
         return super.resignFirstResponder()
     }
 
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateCropFrame()
+    }
+
     override func layout() {
         super.layout()
         updateCropFrame()
@@ -238,7 +276,6 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        clipLayer.frame = bounds
         clipLayer.contentsScale = scale
         displayLayer.frame = CGRect(
             x: crop.offsetX,
@@ -453,6 +490,7 @@ private final class CoherenceChromeBarView: NSView {
     private let minButton = NSButton(title: "−", target: nil, action: nil)
     private let maxButton = NSButton(title: "□", target: nil, action: nil)
     private let closeButton = NSButton(title: "✕", target: nil, action: nil)
+    private let bottomDivider = NSView()
     var onFocus: (() -> Void)?
     var onMinimize: (() -> Void)?
     var onToggleMaximize: (() -> Void)?
@@ -471,6 +509,10 @@ private final class CoherenceChromeBarView: NSView {
         titleLabel.lineBreakMode = .byTruncatingTail
         titleLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        bottomDivider.wantsLayer = true
+        bottomDivider.layer?.backgroundColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+        bottomDivider.translatesAutoresizingMaskIntoConstraints = false
+
         for (btn, sel) in [
             (minButton, #selector(handleMinimize)),
             (maxButton, #selector(handleMaximize)),
@@ -486,6 +528,7 @@ private final class CoherenceChromeBarView: NSView {
 
         addSubview(focusDot)
         addSubview(titleLabel)
+        addSubview(bottomDivider)
         NSLayoutConstraint.activate([
             focusDot.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
             focusDot.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -507,6 +550,11 @@ private final class CoherenceChromeBarView: NSView {
             minButton.trailingAnchor.constraint(equalTo: maxButton.leadingAnchor, constant: -2),
             minButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             minButton.widthAnchor.constraint(equalToConstant: 20),
+
+            bottomDivider.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bottomDivider.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bottomDivider.bottomAnchor.constraint(equalTo: bottomAnchor),
+            bottomDivider.heightAnchor.constraint(equalToConstant: 1),
         ])
     }
 
@@ -523,6 +571,10 @@ private final class CoherenceChromeBarView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onFocus?()
+        if event.clickCount == 2 {
+            onToggleMaximize?()
+            return
+        }
         window?.performDrag(with: event)
     }
 
@@ -561,10 +613,17 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
     private var screenHeight: Int = 1440
     private var entries: [UInt64: ProjectedEntry] = [:]
     private var isSyncingFromHost = false
+    private var lastFocusedWindowId: UInt64?
 
     private let cropLock = NSLock()
     private nonisolated(unsafe) var activeRenderers: [CropVideoRendererBox] = []
     private nonisolated(unsafe) var cachedFrame: (buffer: CVPixelBuffer, isHdr: Bool)?
+
+    private static func borderColor(forFocused focused: Bool) -> CGColor {
+        focused
+            ? NSColor.controlAccentColor.withAlphaComponent(0.65).cgColor
+            : NSColor.separatorColor.withAlphaComponent(0.55).cgColor
+    }
 
     public func configure(
         bridge: EngineBridge,
@@ -609,9 +668,35 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         screenWidth = max(1, state.screenWidth)
         screenHeight = max(1, state.screenHeight)
 
-        let activeIds = Set(state.windows.map(\.windowId))
-        for staleId in entries.keys where !activeIds.contains(staleId) {
-            if let stale = entries.removeValue(forKey: staleId) {
+        let visibleTopLevel = state.windows.filter {
+            !$0.isPopup && $0.state != .minimized && $0.bounds.width > 0 && $0.bounds.height > 0
+        }
+        let visibleTopLevelIds = Set(visibleTopLevel.map(\.windowId))
+        let visibleTopLevelPids = Set(visibleTopLevel.map(\.pid).filter { $0 != 0 })
+
+        let projectable = state.windows.prefix(32).filter {
+            CoherenceCropPlacement.shouldProjectWindow(
+                $0,
+                screenWidth: screenWidth,
+                screenHeight: screenHeight,
+                visibleTopLevelIds: visibleTopLevelIds,
+                visibleTopLevelPids: visibleTopLevelPids
+            )
+        }
+        let projectableIds = Set(projectable.map(\.windowId))
+        let minimizedById = Dictionary(
+            uniqueKeysWithValues: state.windows
+                .filter { !$0.isPopup && $0.state == .minimized }
+                .map { ($0.windowId, $0) }
+        )
+
+        for staleId in Array(entries.keys) where !projectableIds.contains(staleId) {
+            if let minDesc = minimizedById[staleId], var existing = entries[staleId] {
+                existing.descriptor = minDesc
+                existing.isHiddenMinimized = true
+                existing.window.orderOut(nil)
+                entries[staleId] = existing
+            } else if let stale = entries.removeValue(forKey: staleId) {
                 stale.window.delegate = nil
                 stale.window.orderOut(nil)
             }
@@ -627,26 +712,17 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
             backingScale: backingScale
         )
 
-        // Sync non-popup top-level windows first so popup windows can resolve moved owner frames.
-        let ordered = state.windows.prefix(32).sorted { lhs, rhs in
+        // Sync top-level windows first (back-to-front so frontmost orders last),
+        // then popups (back-to-front) so popup windows resolve updated owner frames.
+        let ordered = projectable.sorted { lhs, rhs in
             if lhs.isPopup != rhs.isPopup {
                 return !lhs.isPopup && rhs.isPopup
             }
-            return lhs.zOrder < rhs.zOrder
+            return lhs.zOrder > rhs.zOrder
         }
 
         var newlyVisibleBoxes: [CropVideoRendererBox] = []
         for desc in ordered {
-            if desc.state == .minimized {
-                if var existing = entries[desc.windowId] {
-                    existing.descriptor = desc
-                    existing.isHiddenMinimized = true
-                    existing.window.orderOut(nil)
-                    entries[desc.windowId] = existing
-                }
-                continue
-            }
-
             if var existing = entries[desc.windowId] {
                 let prevBounds = existing.descriptor.bounds
                 let wasHidden = existing.isHiddenMinimized
@@ -658,6 +734,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
                 existing.cropView.canControl = canControl
                 existing.cropView.hostOs = hostOs
                 existing.cropView.swapCmdCtrl = swapCmdCtrl
+                existing.window.contentView?.layer?.borderColor = Self.borderColor(forFocused: desc.isFocused)
                 existing.chromeBar?.update(
                     title: desc.title.isEmpty ? desc.appName : desc.title,
                     focused: desc.isFocused,
@@ -707,6 +784,24 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
                 newlyVisibleBoxes.append(entry.cropView.rendererBox)
             }
         }
+
+        let nextFocusedId = projectable.first(where: { !$0.isPopup && $0.isFocused })?.windowId
+        if let nextFocusedId, nextFocusedId != lastFocusedWindowId {
+            for desc in ordered where !desc.isPopup && desc.windowId != nextFocusedId {
+                if let entry = entries[desc.windowId], !entry.isHiddenMinimized {
+                    entry.window.orderFront(nil)
+                }
+            }
+            if let focusedEntry = entries[nextFocusedId], !focusedEntry.isHiddenMinimized {
+                if NSApp.isActive {
+                    focusedEntry.window.makeKeyAndOrderFront(nil)
+                    focusedEntry.window.makeFirstResponder(focusedEntry.cropView)
+                } else {
+                    focusedEntry.window.orderFront(nil)
+                }
+            }
+        }
+        lastFocusedWindowId = nextFocusedId
 
         refreshActiveCropViewSnapshot()
         if !newlyVisibleBoxes.isEmpty {
@@ -803,6 +898,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
             entry.window.orderOut(nil)
         }
         entries.removeAll()
+        lastFocusedWindowId = nil
         cropLock.lock()
         activeRenderers = []
         cachedFrame = nil
@@ -839,6 +935,8 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         container.wantsLayer = true
         container.layer?.cornerRadius = desc.isPopup ? 8 : 10
         container.layer?.masksToBounds = true
+        container.layer?.borderWidth = 1.0
+        container.layer?.borderColor = Self.borderColor(forFocused: desc.isFocused)
 
         let cropView = CoherenceCropSurfaceView(
             descriptor: desc,
@@ -918,7 +1016,9 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         }
 
         win.contentView = container
-        if desc.isFocused {
+        container.layoutSubtreeIfNeeded()
+        cropView.updateCropFrame()
+        if desc.isFocused && NSApp.isActive {
             win.makeKeyAndOrderFront(nil)
             win.makeFirstResponder(cropView)
         } else {
