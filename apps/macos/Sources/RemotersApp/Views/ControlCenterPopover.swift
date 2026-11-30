@@ -2,16 +2,17 @@ import SwiftUI
 
 public struct ControlCenterPopover: View {
     @Bindable public var store: AppStore
-    public let sessionIndex: Int
+    public let sessionId: UInt64
     public let palette: AppPalette
 
     private var s: L10nStrings { store.strings }
 
+    @ViewBuilder
     public var body: some View {
-        let tab = store.sessions[sessionIndex]
-        let p = palette
+        if let tab = store.session(for: sessionId) {
+            let p = palette
 
-        ScrollView {
+            ScrollView {
             VStack(alignment: .leading, spacing: 4) {
                 // Header card: session title + switch session + telemetry summary + gamepad + pin stats
                 VStack(alignment: .leading, spacing: 6) {
@@ -292,6 +293,7 @@ public struct ControlCenterPopover: View {
         .background(p.hudBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(p.hudBorder, lineWidth: 1))
         .shadow(color: .black.opacity(0.32), radius: 18, y: 6)
+        }
     }
 
     private func toggleInset(_ inset: MenuInset) {

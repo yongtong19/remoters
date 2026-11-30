@@ -75,6 +75,15 @@ public enum RemoteKeyMapper {
         case 29: return 0x30; case 18: return 0x31; case 19: return 0x32; case 20: return 0x33
         case 21: return 0x34; case 23: return 0x35; case 22: return 0x36; case 26: return 0x37
         case 28: return 0x38; case 25: return 0x39
+        // Numpad 0-9 & operators
+        case 82: return 0x60; case 83: return 0x61; case 84: return 0x62; case 85: return 0x63
+        case 86: return 0x64; case 87: return 0x65; case 88: return 0x66; case 89: return 0x67
+        case 91: return 0x68; case 92: return 0x69
+        case 65: return 0x6E // Decimal
+        case 67: return 0x6A // Multiply
+        case 69: return 0x6B // Add
+        case 75: return 0x6F // Divide
+        case 78: return 0x6D // Subtract
         // Function keys F1-F12
         case 122: return 0x70; case 120: return 0x71; case 99: return 0x72; case 118: return 0x73
         case 96: return 0x74; case 97: return 0x75; case 98: return 0x76; case 100: return 0x77
@@ -112,8 +121,26 @@ public final class RemoteKeyboardForwarder {
     public var lastModifiers: NSEvent.ModifierFlags = []
     public var platformChordKeys: Set<UInt16> = []
     public var markedTextStorage = NSMutableAttributedString()
+    private var imeConsumedKeyCodes: Set<UInt16> = []
+    private var activeImeKeyEvent: NSEvent?
+    private var activeImeHostOs: HostOS = .macos
+    private var activeImeSwapCmdCtrl: Bool = true
+    private var hadMarkedTextBeforeKeyDown: Bool = false
+    private var imeForwardedDirectVK: Bool = false
 
     public init() {}
+
+    public static func shouldRouteThroughInputContext(
+        selectedInputSource: String?,
+        hasMarkedText: Bool
+    ) -> Bool {
+        if hasMarkedText { return true }
+        guard let source = selectedInputSource, !source.isEmpty else { return false }
+        // Standard keyboard layouts (ABC, US, British, etc.) forward physical VKs directly
+        // so letters, digits, hold-to-repeat, games, and remote host IMEs work natively.
+        // Input methods (Pinyin, Japanese, Korean, Rime, Sogou, etc.) go through NSTextInputContext.
+        return !source.hasPrefix("com.apple.keylayout.")
+    }
 
     public func resetState(bridge: EngineBridge?, sessionId: UInt64) {
         if !platformChordKeys.isEmpty || !lastModifiers.isEmpty {
@@ -123,6 +150,7 @@ public final class RemoteKeyboardForwarder {
             bridge?.sendReleaseAll(sessionId: sessionId)
         }
         platformChordKeys.removeAll()
+        imeConsumedKeyCodes.removeAll()
         lastModifiers = []
     }
 
@@ -211,8 +239,28 @@ public final class RemoteKeyboardForwarder {
         syncModifiers(event.modifierFlags, bridge: bridge, sessionId: sessionId, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl)
 
         let shortcutMods = event.modifierFlags.intersection([.command, .control, .option])
-        if shortcutMods.isEmpty, let ctx = inputContext, ctx.handleEvent(event) {
-            return
+        if shortcutMods.isEmpty,
+           let ctx = inputContext,
+           Self.shouldRouteThroughInputContext(
+               selectedInputSource: ctx.selectedKeyboardInputSource,
+               hasMarkedText: markedTextStorage.length > 0
+           ) {
+            activeImeKeyEvent = event
+            activeImeHostOs = hostOs
+            activeImeSwapCmdCtrl = swapCmdCtrl
+            hadMarkedTextBeforeKeyDown = markedTextStorage.length > 0
+            imeForwardedDirectVK = false
+            defer {
+                activeImeKeyEvent = nil
+                hadMarkedTextBeforeKeyDown = false
+                imeForwardedDirectVK = false
+            }
+            if ctx.handleEvent(event) {
+                if !imeForwardedDirectVK {
+                    imeConsumedKeyCodes.insert(event.keyCode)
+                }
+                return
+            }
         }
 
         if let vk = RemoteKeyMapper.mapMacKeyCodeToVK(event.keyCode, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl) {
@@ -236,6 +284,9 @@ public final class RemoteKeyboardForwarder {
     ) {
         guard canSend else { return }
         syncModifiers(event.modifierFlags, bridge: bridge, sessionId: sessionId, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl)
+        if imeConsumedKeyCodes.remove(event.keyCode) != nil {
+            return
+        }
         if let vk = RemoteKeyMapper.mapMacKeyCodeToVK(event.keyCode, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl) {
             platformChordKeys.remove(vk)
             bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: false)
@@ -253,6 +304,19 @@ public final class RemoteKeyboardForwarder {
             return
         }
         guard !text.isEmpty, canSend else { return }
+        if !hadMarkedTextBeforeKeyDown,
+           let ev = activeImeKeyEvent,
+           text.count == 1,
+           text.unicodeScalars.first?.isASCII == true,
+           let vk = RemoteKeyMapper.mapMacKeyCodeToVK(
+               ev.keyCode,
+               hostOs: activeImeHostOs,
+               swapCmdCtrl: activeImeSwapCmdCtrl
+           ) {
+            bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: true)
+            imeForwardedDirectVK = true
+            return
+        }
         bridge?.sendTextInput(sessionId: sessionId, text: text)
     }
 
@@ -268,6 +332,7 @@ public final class RemoteKeyboardForwarder {
         if let currentEvent = NSApp.currentEvent,
            let vk = RemoteKeyMapper.mapMacKeyCodeToVK(currentEvent.keyCode, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl) {
             bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: true)
+            imeForwardedDirectVK = true
         }
     }
 }

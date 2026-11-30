@@ -2,18 +2,19 @@ import SwiftUI
 
 public struct CoherenceWorkspaceView: View {
     @Bindable public var store: AppStore
-    public let sessionIndex: Int
+    public let sessionId: UInt64
     public let coherence: CoherenceState
     public let palette: AppPalette
 
     private var s: L10nStrings { store.strings }
 
+    @ViewBuilder
     public var body: some View {
-        let tab = store.sessions[sessionIndex]
-        let p = palette
-        let topLevelWindows = coherence.windows.filter { !$0.isPopup }
+        if let tab = store.session(for: sessionId) {
+            let p = palette
+            let topLevelWindows = coherence.windows.filter { !$0.isPopup }
 
-        ZStack {
+            ZStack {
             VStack(spacing: 0) {
                 // Top Coherence banner
                 HStack(spacing: 10) {
@@ -67,6 +68,7 @@ public struct CoherenceWorkspaceView: View {
                 floatingCoherenceBar(windows: topLevelWindows, tab: tab, p: p)
             }
             .padding(.bottom, 16)
+        }
         }
     }
 

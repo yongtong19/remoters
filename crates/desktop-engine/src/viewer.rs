@@ -42,6 +42,31 @@ use crate::{
     },
 };
 
+fn plan_text_input_keys(utf8_text: &str) -> Option<Vec<Input>> {
+    if crate::mcp::input::should_use_clipboard_paste(utf8_text) {
+        return None;
+    }
+    let mut keys = Vec::with_capacity(utf8_text.len() * 2);
+    for ch in utf8_text.chars() {
+        let (code, shift) = crate::mcp::input::ascii_char_to_vk(ch)?;
+        if shift {
+            keys.push(Input::Key {
+                code: crate::mcp::input::VK_SHIFT,
+                down: true,
+            });
+        }
+        keys.push(Input::Key { code, down: true });
+        keys.push(Input::Key { code, down: false });
+        if shift {
+            keys.push(Input::Key {
+                code: crate::mcp::input::VK_SHIFT,
+                down: false,
+            });
+        }
+    }
+    Some(keys)
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RelayFallbackParams {
@@ -874,14 +899,30 @@ impl ViewerSessionSlot {
             "Text input exceeds maximum allowed size."
         );
         if !utf8_text.is_empty() {
+            self.static_state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .note_local_input(Instant::now());
             self.clear_static_overlay();
+            let host_os = self.meta.lock().unwrap_or_else(|p| p.into_inner()).host_os;
             if let Some(conn) = self
                 .connection
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .as_ref()
             {
-                conn.send_clipboard(ClipboardData::Text(utf8_text.to_owned()));
+                if let Some(keys) = plan_text_input_keys(utf8_text) {
+                    for key in keys {
+                        let _ = conn.input(key);
+                    }
+                } else {
+                    let paste_mod = if host_os == HostOs::Macos {
+                        crate::mcp::input::VK_COMMAND
+                    } else {
+                        crate::mcp::input::VK_CONTROL
+                    };
+                    conn.send_clipboard_and_paste(utf8_text.to_owned(), paste_mod, &self.runtime);
+                }
             }
         }
         Ok(())
@@ -1978,5 +2019,66 @@ mod tests {
 
         events.silence_wake();
         rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn text_input_plans_vk_sequence_for_ascii_and_paste_for_unicode() {
+        let keys = plan_text_input_keys("aB1!").expect("ascii should map to direct VK sequence");
+        assert_eq!(
+            keys,
+            vec![
+                Input::Key {
+                    code: 0x41,
+                    down: true
+                },
+                Input::Key {
+                    code: 0x41,
+                    down: false
+                },
+                Input::Key {
+                    code: crate::mcp::input::VK_SHIFT,
+                    down: true,
+                },
+                Input::Key {
+                    code: 0x42,
+                    down: true
+                },
+                Input::Key {
+                    code: 0x42,
+                    down: false
+                },
+                Input::Key {
+                    code: crate::mcp::input::VK_SHIFT,
+                    down: false,
+                },
+                Input::Key {
+                    code: 0x31,
+                    down: true
+                },
+                Input::Key {
+                    code: 0x31,
+                    down: false
+                },
+                Input::Key {
+                    code: crate::mcp::input::VK_SHIFT,
+                    down: true,
+                },
+                Input::Key {
+                    code: 0x31,
+                    down: true
+                },
+                Input::Key {
+                    code: 0x31,
+                    down: false
+                },
+                Input::Key {
+                    code: crate::mcp::input::VK_SHIFT,
+                    down: false,
+                },
+            ]
+        );
+
+        assert!(plan_text_input_keys("你好").is_none());
+        assert!(plan_text_input_keys("，").is_none());
     }
 }

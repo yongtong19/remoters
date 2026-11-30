@@ -30,8 +30,8 @@ public struct MainWindowView: View {
                     case .home:
                         homeWorkspace(p: p)
                     case .session(let sid):
-                        if let idx = store.sessions.firstIndex(where: { $0.id == sid }) {
-                            SessionView(store: store, sessionIndex: idx, palette: p)
+                        if store.session(for: sid) != nil {
+                            SessionView(store: store, sessionId: sid, palette: p)
                                 .id(sid)
                         } else {
                             homeWorkspace(p: p)

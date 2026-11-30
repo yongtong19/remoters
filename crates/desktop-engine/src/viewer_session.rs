@@ -86,6 +86,27 @@ impl FramePacingMode {
     }
 }
 
+const PASTE_V_VK: u16 = 0x56;
+
+fn enqueue_paste_shortcut(sink: &CommandSender, paste_mod_vk: u16) {
+    let _ = sink.send(Command::Input(Input::Key {
+        code: paste_mod_vk,
+        down: true,
+    }));
+    let _ = sink.send(Command::Input(Input::Key {
+        code: PASTE_V_VK,
+        down: true,
+    }));
+    let _ = sink.send(Command::Input(Input::Key {
+        code: PASTE_V_VK,
+        down: false,
+    }));
+    let _ = sink.send(Command::Input(Input::Key {
+        code: paste_mod_vk,
+        down: false,
+    }));
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum MicStatusError {
     ViewOnly,
@@ -1326,6 +1347,22 @@ impl Connection {
 
     pub fn send_clipboard(&self, data: ClipboardData) {
         let _ = self.sink.send(Command::Clipboard(data));
+    }
+
+    pub(crate) fn send_clipboard_and_paste(
+        &self,
+        text: String,
+        paste_mod_vk: u16,
+        runtime: &tokio::runtime::Handle,
+    ) {
+        let _ = self
+            .sink
+            .send(Command::Clipboard(ClipboardData::Text(text)));
+        let sink = self.sink.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            enqueue_paste_shortcut(&sink, paste_mod_vk);
+        });
     }
 
     pub fn send_clipboard_files(&self, files: Vec<(String, PathBuf)>) -> u64 {
@@ -3628,5 +3665,52 @@ mod tests {
             .await
             .expect("concurrent cancel flag should wake waiter");
         });
+    }
+
+    #[test]
+    fn clipboard_and_paste_enqueues_text_followed_by_paste_shortcut() {
+        let (tx, rx) = command_channel();
+        assert!(tx.send(Command::Clipboard(
+            remoters_core::session::ClipboardData::Text("你好".to_owned())
+        )));
+        super::enqueue_paste_shortcut(&tx, 0xA2);
+
+        let mut drained = Vec::new();
+        while let Some(cmd) = rx.try_recv() {
+            drained.push(cmd);
+        }
+        assert_eq!(drained.len(), 5);
+        assert!(matches!(
+            &drained[0],
+            Command::Clipboard(remoters_core::session::ClipboardData::Text(t)) if t == "你好"
+        ));
+        assert!(matches!(
+            &drained[1],
+            Command::Input(Input::Key {
+                code: 0xA2,
+                down: true
+            })
+        ));
+        assert!(matches!(
+            &drained[2],
+            Command::Input(Input::Key {
+                code: 0x56,
+                down: true
+            })
+        ));
+        assert!(matches!(
+            &drained[3],
+            Command::Input(Input::Key {
+                code: 0x56,
+                down: false
+            })
+        ));
+        assert!(matches!(
+            &drained[4],
+            Command::Input(Input::Key {
+                code: 0xA2,
+                down: false
+            })
+        ));
     }
 }

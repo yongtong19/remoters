@@ -2,17 +2,18 @@ import SwiftUI
 
 public struct SessionView: View {
     @Bindable public var store: AppStore
-    public let sessionIndex: Int
+    public let sessionId: UInt64
     public let palette: AppPalette
 
     private var s: L10nStrings { store.strings }
 
+    @ViewBuilder
     public var body: some View {
-        let tab = store.sessions[sessionIndex]
-        let p = palette
-        let coherenceManager = store.coherenceManager(for: tab.id)
+        if let tab = store.session(for: sessionId) {
+            let p = palette
+            let coherenceManager = store.coherenceManager(for: tab.id)
 
-        ZStack {
+            ZStack {
             // Keep NativeVideoLayerRepresentable mounted for the entire live session (even while
             // Coherence Mode is active!) so OffMainVideoPresenter never detaches and continues
             // zero-copy CVPixelBuffer fan-out to borderless Coherence NSWindows on the video queue.
@@ -38,7 +39,7 @@ public struct SessionView: View {
             if let coherence = tab.coherence {
                 CoherenceWorkspaceView(
                     store: store,
-                    sessionIndex: sessionIndex,
+                    sessionId: tab.id,
                     coherence: coherence,
                     palette: p
                 )
@@ -116,7 +117,7 @@ public struct SessionView: View {
                             if tab.controlMenuOpen && !tab.controlBarHidden {
                                 ControlCenterPopover(
                                     store: store,
-                                    sessionIndex: sessionIndex,
+                                    sessionId: tab.id,
                                     palette: p
                                 )
                             }
@@ -234,6 +235,7 @@ public struct SessionView: View {
             if !hiddenForActiveLiveCoherence {
                 coherenceManager.teardownAll()
             }
+        }
         }
     }
 

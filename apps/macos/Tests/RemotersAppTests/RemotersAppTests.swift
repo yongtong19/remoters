@@ -3,6 +3,7 @@ import CoreMedia
 import CoreVideo
 import CRemotersDesktop
 import Foundation
+import SwiftUI
 import Testing
 @testable import RemotersApp
 
@@ -979,5 +980,86 @@ struct RemotersAppTests {
             "rewind_active": false,
         ], at: 0)
         #expect(store.sessions[0].rewind == nil)
+    }
+
+    @Test("Direct VK routing for ABC/US keylayouts, IME routing for CJK/marked text, and numpad mapping")
+    @MainActor
+    func keyboardRoutingAndNumpadMapping() {
+        // Standard keyboard layouts bypass NSTextInputContext so letters/digits reach Windows/games directly.
+        #expect(!RemoteKeyboardForwarder.shouldRouteThroughInputContext(
+            selectedInputSource: "com.apple.keylayout.ABC",
+            hasMarkedText: false
+        ))
+        #expect(!RemoteKeyboardForwarder.shouldRouteThroughInputContext(
+            selectedInputSource: "com.apple.keylayout.US",
+            hasMarkedText: false
+        ))
+        #expect(!RemoteKeyboardForwarder.shouldRouteThroughInputContext(
+            selectedInputSource: nil,
+            hasMarkedText: false
+        ))
+
+        // CJK / third-party IMEs and active composition route through NSTextInputContext.
+        #expect(RemoteKeyboardForwarder.shouldRouteThroughInputContext(
+            selectedInputSource: "com.apple.inputmethod.SCIM.ITABC",
+            hasMarkedText: false
+        ))
+        #expect(RemoteKeyboardForwarder.shouldRouteThroughInputContext(
+            selectedInputSource: "com.apple.keylayout.ABC",
+            hasMarkedText: true
+        ))
+
+        // Letters, top-row digits, and numpad digits/operators map cleanly to Windows VK codes.
+        #expect(RemoteKeyMapper.mapMacKeyCodeToVK(0, hostOs: .windows, swapCmdCtrl: false) == 0x41)   // A
+        #expect(RemoteKeyMapper.mapMacKeyCodeToVK(6, hostOs: .windows, swapCmdCtrl: false) == 0x5A)   // Z
+        #expect(RemoteKeyMapper.mapMacKeyCodeToVK(29, hostOs: .windows, swapCmdCtrl: false) == 0x30)  // 0
+        #expect(RemoteKeyMapper.mapMacKeyCodeToVK(25, hostOs: .windows, swapCmdCtrl: false) == 0x39)  // 9
+        #expect(RemoteKeyMapper.mapMacKeyCodeToVK(82, hostOs: .windows, swapCmdCtrl: false) == 0x60)  // Numpad 0
+        #expect(RemoteKeyMapper.mapMacKeyCodeToVK(92, hostOs: .windows, swapCmdCtrl: false) == 0x69)  // Numpad 9
+        #expect(RemoteKeyMapper.mapMacKeyCodeToVK(69, hostOs: .windows, swapCmdCtrl: false) == 0x6B)  // Numpad +
+        #expect(RemoteKeyMapper.mapMacKeyCodeToVK(78, hostOs: .windows, swapCmdCtrl: false) == 0x6D)  // Numpad -
+    }
+
+    @Test("Closing active session safely tears down SessionView without array out-of-range trap")
+    @MainActor
+    func closeSessionDoesNotTrapSwiftUIViews() {
+        let store = AppStore()
+        FixtureFactory.apply(scene: "session", to: store)
+        #expect(store.sessions.count == 1)
+        let sid = store.sessions[0].id
+        let palette = AppPalette.resolved(for: .dark)
+
+        let mainHost = NSHostingView(rootView: MainWindowView(store: store))
+        mainHost.frame = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        mainHost.layoutSubtreeIfNeeded()
+
+        let sessionHost = NSHostingView(rootView: SessionView(store: store, sessionId: sid, palette: palette))
+        sessionHost.frame = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        sessionHost.layoutSubtreeIfNeeded()
+
+        let popoverHost = NSHostingView(rootView: ControlCenterPopover(store: store, sessionId: sid, palette: palette))
+        popoverHost.frame = NSRect(x: 0, y: 0, width: 320, height: 540)
+        popoverHost.layoutSubtreeIfNeeded()
+
+        let coherenceHost = NSHostingView(
+            rootView: CoherenceWorkspaceView(
+                store: store,
+                sessionId: sid,
+                coherence: FixtureFactory.makeCoherenceState(isFixtureStage: true),
+                palette: palette
+            )
+        )
+        coherenceHost.frame = NSRect(x: 0, y: 0, width: 1200, height: 800)
+        coherenceHost.layoutSubtreeIfNeeded()
+
+        // Disconnecting removes the session; all mounted views must handle the missing session cleanly.
+        store.closeSession(sid)
+        #expect(store.sessions.isEmpty)
+        #expect(store.activeTab == .home)
+
+        mainHost.layoutSubtreeIfNeeded()
+        sessionHost.layoutSubtreeIfNeeded()
+        popoverHost.layoutSubtreeIfNeeded()
+        coherenceHost.layoutSubtreeIfNeeded()
     }
 }

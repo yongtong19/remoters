@@ -115,6 +115,10 @@ public final class AppStore {
         return sessions[idx]
     }
 
+    public func session(for sessionId: UInt64) -> SessionTabState? {
+        sessions.first { $0.id == sessionId }
+    }
+
     public init(bridge: EngineBridge = EngineBridge()) {
         self.bridge = bridge
         let weakSelf = WeakStoreRef(self)
@@ -602,11 +606,14 @@ public final class AppStore {
     public func closeSession(_ sessionId: UInt64) {
         coherenceManagers[sessionId]?.teardownAll()
         coherenceManagers.removeValue(forKey: sessionId)
+        lastRewindLocalSeekAt.removeValue(forKey: sessionId)
+        lastRewindSeekSentAt.removeValue(forKey: sessionId)
         bridge.closeSession(sessionId)
-        sessions.removeAll { $0.id == sessionId }
+        let remaining = sessions.filter { $0.id != sessionId }
         if case .session(let activeId) = activeTab, activeId == sessionId {
-            activeTab = sessions.last.map { .session($0.id) } ?? .home
+            activeTab = remaining.last.map { .session($0.id) } ?? .home
         }
+        sessions = remaining
     }
 
     public func updateActiveSession(_ mutate: (inout SessionTabState) -> Void) {
