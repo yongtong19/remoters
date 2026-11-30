@@ -8,6 +8,17 @@ set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
+if [ -z "${DEVELOPER_DIR:-}" ]; then
+  for candidate in \
+    /Applications/Xcode.app/Contents/Developer \
+    /Volumes/DataSSD/Developers/Xcode.app/Contents/Developer; do
+    if [ -d "${candidate}" ]; then
+      export DEVELOPER_DIR="${candidate}"
+      break
+    fi
+  done
+fi
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 MACOS_PKG_DIR="${REPO_ROOT}/apps/macos"
@@ -55,6 +66,12 @@ if [ -n "${FFI_LIB_DIR}" ] && [ -f "${FFI_LIB_DIR}/libremoters_desktop_ffi.dylib
   cp -f "${FFI_LIB_DIR}/libremoters_desktop_ffi.dylib" "${STAGING_BUNDLE}/Contents/Frameworks/libremoters_desktop_ffi.dylib"
   chmod 755 "${STAGING_BUNDLE}/Contents/Frameworks/libremoters_desktop_ffi.dylib"
   install_name_tool -id "@rpath/libremoters_desktop_ffi.dylib" "${STAGING_BUNDLE}/Contents/Frameworks/libremoters_desktop_ffi.dylib" 2>/dev/null || true
+  while IFS= read -r dylib_dep; do
+    if [ -n "${dylib_dep}" ] && [ "${dylib_dep}" != "@rpath/libremoters_desktop_ffi.dylib" ]; then
+      install_name_tool -change "${dylib_dep}" "@rpath/libremoters_desktop_ffi.dylib" "${STAGING_BUNDLE}/Contents/MacOS/remoters"
+    fi
+  done < <(otool -L "${STAGING_BUNDLE}/Contents/MacOS/remoters" | awk '/libremoters_desktop_ffi\.dylib/ { print $1 }')
+  install_name_tool -add_rpath "@executable_path/../Frameworks" "${STAGING_BUNDLE}/Contents/MacOS/remoters" 2>/dev/null || true
 fi
 
 ICON_PLIST=""
