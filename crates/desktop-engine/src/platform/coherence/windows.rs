@@ -43,6 +43,8 @@ const WS_EX_APPWINDOW_RAW: u32 = 0x0004_0000;
 const WS_EX_LAYERED_RAW: u32 = 0x0008_0000;
 const WS_EX_NOACTIVATE_RAW: u32 = 0x0800_0000;
 const LWA_ALPHA_RAW: u32 = 0x0000_0002;
+const ASFW_ANY_RAW: u32 = u32::MAX;
+const SWP_SHOWWINDOW_RAW: u32 = 0x0040;
 
 #[link(name = "dwmapi")]
 unsafe extern "system" {
@@ -80,6 +82,9 @@ unsafe extern "system" {
         u_flags: u32,
     ) -> i32;
     fn ShowWindow(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+    fn ShowWindowAsync(hwnd: *mut c_void, n_cmd_show: i32) -> i32;
+    fn AttachThreadInput(id_attach: u32, id_attach_to: u32, f_attach: i32) -> i32;
+    fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
     fn SetForegroundWindow(hwnd: *mut c_void) -> i32;
     fn BringWindowToTop(hwnd: *mut c_void) -> i32;
     fn PostMessageW(hwnd: *mut c_void, msg: u32, w_param: WPARAM, l_param: LPARAM) -> i32;
@@ -95,6 +100,7 @@ unsafe extern "system" {
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
     fn GetModuleHandleW(lp_module_name: *const u16) -> *mut c_void;
     fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
@@ -657,10 +663,42 @@ impl CoherenceBackend for WindowsCoherenceBackend {
         let hwnd = hwnd_from_id(window_id)?;
         unsafe {
             if IsIconic(hwnd) != 0 {
-                let _ = ShowWindow(hwnd, SW_RESTORE.0);
+                let _ = ShowWindowAsync(hwnd, SW_RESTORE.0);
             }
+            let _ = AllowSetForegroundWindow(ASFW_ANY_RAW);
+            let fg_hwnd = GetForegroundWindow().0;
+            let cur_tid = GetCurrentThreadId();
+            let fg_tid = if !fg_hwnd.is_null() {
+                GetWindowThreadProcessId(HWND(fg_hwnd), None)
+            } else {
+                0
+            };
+            let target_tid = GetWindowThreadProcessId(HWND(hwnd), None);
+            let attached_fg =
+                fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+            let attached_target = target_tid != 0
+                && target_tid != cur_tid
+                && target_tid != fg_tid
+                && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE.0 | SWP_NOSIZE.0 | SWP_SHOWWINDOW_RAW,
+            );
             let _ = BringWindowToTop(hwnd);
             let _ = SetForegroundWindow(hwnd);
+
+            if attached_target {
+                let _ = AttachThreadInput(cur_tid, target_tid, 0);
+            }
+            if attached_fg {
+                let _ = AttachThreadInput(cur_tid, fg_tid, 0);
+            }
         }
         Ok(())
     }
@@ -717,7 +755,7 @@ impl CoherenceBackend for WindowsCoherenceBackend {
             CoherenceWindowState::Maximized => SW_MAXIMIZE.0,
         };
         unsafe {
-            let _ = ShowWindow(hwnd, cmd);
+            let _ = ShowWindowAsync(hwnd, cmd);
         }
         Ok(())
     }

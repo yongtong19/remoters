@@ -103,12 +103,40 @@ public struct CoherenceCropPlacement: Equatable, Sendable {
         let hostY = CGFloat(windowRect.y) + min(1.0, max(0.0, ry)) * CGFloat(windowRect.height)
         let nx = hostX / CGFloat(screenWidth)
         let ny = hostY / CGFloat(screenHeight)
-        if !clamp && (nx < 0.0 || nx > 1.0 || ny < 0.0 || ny > 1.0) {
-            return nil
-        }
         let ux = UInt16((min(1.0, max(0.0, nx)) * 65535.0).rounded())
         let uy = UInt16((min(1.0, max(0.0, ny)) * 65535.0).rounded())
         return (ux, uy)
+    }
+
+    /// Returns `true` when `localPoint` (AppKit bottom-left view coordinates) falls inside the
+    /// remote app's top titlebar drag area, excluding top-right `− □ ✕` caption buttons.
+    public static func isInNativeTitlebarDragZone(
+        localPoint: CGPoint,
+        canvasSize: CGSize,
+        titlebarHeight: CGFloat = 34,
+        rightButtonsInset: CGFloat = 140
+    ) -> Bool {
+        guard canvasSize.width > 0, canvasSize.height > 0 else { return false }
+        let minY = max(0, canvasSize.height - titlebarHeight)
+        let maxX = max(0, canvasSize.width - rightButtonsInset)
+        return localPoint.y >= minY
+            && localPoint.y <= canvasSize.height
+            && localPoint.x >= 0
+            && localPoint.x < maxX
+    }
+
+    /// Computes a local macOS frame for a maximized remote window that fills `visibleFrame`
+    /// while leaving clearance above the floating bottom Coherence Dock.
+    public static func computeMaximizedLocalFrame(
+        visibleFrame: CGRect,
+        dockClearance: CGFloat = 68
+    ) -> NSRect {
+        NSRect(
+            x: visibleFrame.minX + 6,
+            y: visibleFrame.minY + dockClearance,
+            width: max(200, visibleFrame.width - 12),
+            height: max(160, visibleFrame.height - dockClearance - 6)
+        )
     }
 
     /// Computes a crisp HiDPI projection scale mapping host physical pixels into local macOS
@@ -313,6 +341,10 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     private let keyForwarder = RemoteKeyboardForwarder()
     private var trackingAreaRef: NSTrackingArea?
     private var remoteLeftButtonDown = false
+    private var pendingTitlebarDrag: (downEvent: NSEvent, startPoint: CGPoint, hostPoint: (UInt16, UInt16))?
+    private var deferredClickGeneration: UInt64 = 0
+    private var waitingForFocusClick: Bool = false
+    private var queuedUpDuringFocusWait: (UInt16, UInt16)?
     let rendererBox: CropVideoRendererBox
 
     var descriptor: CoherenceWindowDescriptor
@@ -360,6 +392,7 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
 
     override var acceptsFirstResponder: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -386,6 +419,10 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
 
     override func resignFirstResponder() -> Bool {
         remoteLeftButtonDown = false
+        pendingTitlebarDrag = nil
+        waitingForFocusClick = false
+        queuedUpDuringFocusWait = nil
+        deferredClickGeneration &+= 1
         NSEvent.isMouseCoalescingEnabled = true
         keyForwarder.resetState(bridge: bridge, sessionId: sessionId)
         return super.resignFirstResponder()
@@ -452,6 +489,18 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let pending = pendingTitlebarDrag {
+            let local = convert(event.locationInWindow, from: nil)
+            if hypot(local.x - pending.startPoint.x, local.y - pending.startPoint.y) >= 4.0 {
+                pendingTitlebarDrag = nil
+                remoteLeftButtonDown = false
+                window?.performDrag(with: pending.downEvent)
+            }
+            return
+        }
+        if waitingForFocusClick {
+            return
+        }
         guard remoteLeftButtonDown, canControl, let (x, y) = normalizedPoint(for: event, clamp: true) else { return }
         bridge?.sendPointerMove(sessionId: sessionId, x: x, y: y)
     }
@@ -473,22 +522,100 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     }
 
     override func mouseDown(with event: NSEvent) {
+        let wasFocusedOnHost = descriptor.isFocused
         activateSurfaceForInput()
         // Option + Left-Drag anywhere on a projected top-level window moves the native NSWindow
         // smoothly without stealing normal clicks on the remote app's native titlebar or controls.
         if !descriptor.isPopup,
            event.modifierFlags.intersection(.deviceIndependentFlagsMask).contains(.option) {
+            pendingTitlebarDrag = nil
             remoteLeftButtonDown = false
             window?.performDrag(with: event)
             return
         }
-        guard canControl, let (x, y) = normalizedPoint(for: event, clamp: false) else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        guard canControl, let pt = normalizedPoint(for: event, clamp: false) else { return }
+
+        if !descriptor.isPopup,
+           !event.modifierFlags.contains(.shift),
+           CoherenceCropPlacement.isInNativeTitlebarDragZone(localPoint: local, canvasSize: bounds.size) {
+            pendingTitlebarDrag = (downEvent: event, startPoint: local, hostPoint: pt)
+            return
+        }
+
         remoteLeftButtonDown = true
         NSEvent.isMouseCoalescingEnabled = false
-        bridge?.sendPointerButton(sessionId: sessionId, x: x, y: y, button: UInt8(REMOTERS_MOUSE_LEFT), down: true)
+        if !wasFocusedOnHost && !descriptor.isPopup {
+            waitingForFocusClick = true
+            queuedUpDuringFocusWait = nil
+            deferredClickGeneration &+= 1
+            let gen = deferredClickGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.030) { [weak self] in
+                guard let self, self.deferredClickGeneration == gen, self.waitingForFocusClick else { return }
+                self.waitingForFocusClick = false
+                self.bridge?.sendPointerButton(
+                    sessionId: self.sessionId,
+                    x: pt.0,
+                    y: pt.1,
+                    button: UInt8(REMOTERS_MOUSE_LEFT),
+                    down: true
+                )
+                if let upPt = self.queuedUpDuringFocusWait {
+                    self.queuedUpDuringFocusWait = nil
+                    self.remoteLeftButtonDown = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.012) { [weak self] in
+                        guard let self else { return }
+                        self.bridge?.sendPointerButton(
+                            sessionId: self.sessionId,
+                            x: upPt.0,
+                            y: upPt.1,
+                            button: UInt8(REMOTERS_MOUSE_LEFT),
+                            down: false
+                        )
+                    }
+                }
+            }
+        } else {
+            bridge?.sendPointerButton(
+                sessionId: sessionId,
+                x: pt.0,
+                y: pt.1,
+                button: UInt8(REMOTERS_MOUSE_LEFT),
+                down: true
+            )
+        }
     }
 
     override func mouseUp(with event: NSEvent) {
+        if let pending = pendingTitlebarDrag {
+            pendingTitlebarDrag = nil
+            let delay: TimeInterval = descriptor.isFocused ? 0.0 : 0.030
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self else { return }
+                self.bridge?.sendPointerButton(
+                    sessionId: self.sessionId,
+                    x: pending.hostPoint.0,
+                    y: pending.hostPoint.1,
+                    button: UInt8(REMOTERS_MOUSE_LEFT),
+                    down: true
+                )
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.015) { [weak self] in
+                    guard let self else { return }
+                    self.bridge?.sendPointerButton(
+                        sessionId: self.sessionId,
+                        x: pending.hostPoint.0,
+                        y: pending.hostPoint.1,
+                        button: UInt8(REMOTERS_MOUSE_LEFT),
+                        down: false
+                    )
+                }
+            }
+            return
+        }
+        if waitingForFocusClick {
+            queuedUpDuringFocusWait = normalizedPoint(for: event, clamp: true)
+            return
+        }
         guard remoteLeftButtonDown else { return }
         remoteLeftButtonDown = false
         guard canControl, let (x, y) = normalizedPoint(for: event, clamp: true) else { return }
@@ -959,6 +1086,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         var lastResizeSyncAt: Date
         var suppressHostBoundsUntil: Date
         var isHiddenMinimized: Bool
+        var preMaximizeFrame: NSRect?
     }
 
     /// Projected windows have NO redundant macOS titlebar chrome — Windows apps render their own
@@ -1097,9 +1225,6 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
 
         let now = Date()
         let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let desktopBounds = NSScreen.screens
-            .map(\.visibleFrame)
-            .reduce(visibleFrame) { $0.union($1) }
         let backingScale = NSScreen.main?.backingScaleFactor ?? 2.0
         let defaultScale = CoherenceCropPlacement.computeProjectionScale(
             screenWidth: screenWidth,
@@ -1121,6 +1246,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         for desc in ordered {
             if var existing = entries[desc.windowId] {
                 let prevBounds = existing.descriptor.bounds
+                let prevState = existing.descriptor.state
                 let wasHidden = existing.isHiddenMinimized
                 existing.descriptor = desc
                 existing.isHiddenMinimized = false
@@ -1150,15 +1276,33 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
                         if rect != existing.window.frame {
                             existing.window.setFrame(rect, display: true)
                         }
-                    } else if prevBounds != desc.bounds {
-                        let nextFrame = CoherenceCropPlacement.applyHostDeltaToLocalFrame(
-                            currentFrame: existing.window.frame,
-                            prevBounds: prevBounds,
-                            nextBounds: desc.bounds,
-                            scale: existing.projectionScale,
-                            desktopBounds: desktopBounds,
-                            chromeHeight: Self.chromeHeight
-                        )
+                    } else if prevState != desc.state {
+                        if desc.state == .maximized {
+                            existing.preMaximizeFrame = existing.window.frame
+                            let maxFrame = CoherenceCropPlacement.computeMaximizedLocalFrame(visibleFrame: visibleFrame)
+                            if maxFrame != existing.window.frame {
+                                existing.window.setFrame(maxFrame, display: true)
+                            }
+                        } else if prevState == .maximized {
+                            let targetFrame: NSRect
+                            if let saved = existing.preMaximizeFrame {
+                                targetFrame = saved
+                            } else {
+                                let cur = existing.window.frame
+                                let w = max(120, CGFloat(desc.bounds.width) * existing.projectionScale)
+                                let h = max(80, CGFloat(desc.bounds.height) * existing.projectionScale) + Self.chromeHeight
+                                targetFrame = NSRect(x: cur.minX, y: cur.maxY - h, width: w, height: h)
+                            }
+                            existing.preMaximizeFrame = nil
+                            if targetFrame != existing.window.frame {
+                                existing.window.setFrame(targetFrame, display: true)
+                            }
+                        }
+                    } else if prevBounds.width != desc.bounds.width || prevBounds.height != desc.bounds.height {
+                        let oldFrame = existing.window.frame
+                        let newW = max(120, CGFloat(desc.bounds.width) * existing.projectionScale)
+                        let newH = max(80, CGFloat(desc.bounds.height) * existing.projectionScale) + Self.chromeHeight
+                        let nextFrame = NSRect(x: oldFrame.minX, y: oldFrame.maxY - newH, width: newW, height: newH)
                         if nextFrame != existing.window.frame {
                             existing.window.setFrame(nextFrame, display: true)
                         }
@@ -1755,7 +1899,8 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
             projectionScale: scale,
             lastResizeSyncAt: .distantPast,
             suppressHostBoundsUntil: .distantPast,
-            isHiddenMinimized: false
+            isHiddenMinimized: false,
+            preMaximizeFrame: nil
         )
     }
 

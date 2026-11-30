@@ -427,7 +427,8 @@ struct RemotersAppTests {
             #expect(abs(Int(center.1) - 32768) <= 2)
         }
 
-        // Out-of-bounds rejected when clamp == false, clamped when clamp == true
+        // View-local out-of-bounds rejected when clamp == false, clamped when clamp == true;
+        // edge-overflowing host bounds (e.g. maximized window on Windows) always clamp instead of dropping clicks.
         #expect(
             CoherenceCropPlacement.mapLocalPointToHostNormalized(
                 localPoint: CGPoint(x: -10, y: 150),
@@ -448,6 +449,18 @@ struct RemotersAppTests {
                 clamp: true
             ) != nil
         )
+        let overflowRect = CoherenceWindowRect(x: 1500, y: -4, width: 520, height: 1010)
+        let edgeCloseClick = CoherenceCropPlacement.mapLocalPointToHostNormalized(
+            localPoint: CGPoint(x: 499, y: 299),
+            canvasSize: canvas,
+            windowRect: overflowRect,
+            screenWidth: 2000,
+            screenHeight: 1000,
+            clamp: false
+        )
+        #expect(edgeCloseClick != nil)
+        #expect(edgeCloseClick?.0 == 65535)
+        #expect(edgeCloseClick?.1 == 0)
 
         // Retina 2x projection scale preserves 0.5 (1:1 Retina points) when desktop fits 0.85 * visibleFrame
         let scale = CoherenceCropPlacement.computeProjectionScale(
@@ -910,5 +923,26 @@ struct RemotersAppTests {
         )
         #expect(clamped.minX <= desktop.maxX - 80)
         #expect(clamped.maxY <= desktop.maxY)
+    }
+
+    @Test("Native titlebar drag zone excludes right caption buttons and maximize frame clears dock")
+    func coherenceTitlebarDragZoneAndMaximizeFrame() {
+        let size = CGSize(width: 900, height: 600)
+        // Top-left & top-center inside titlebar -> drag zone
+        #expect(CoherenceCropPlacement.isInNativeTitlebarDragZone(localPoint: CGPoint(x: 60, y: 585), canvasSize: size))
+        #expect(CoherenceCropPlacement.isInNativeTitlebarDragZone(localPoint: CGPoint(x: 450, y: 575), canvasSize: size))
+        // Top-right (− □ ✕) caption button area -> NOT drag zone
+        #expect(!CoherenceCropPlacement.isInNativeTitlebarDragZone(localPoint: CGPoint(x: 880, y: 585), canvasSize: size))
+        #expect(!CoherenceCropPlacement.isInNativeTitlebarDragZone(localPoint: CGPoint(x: 780, y: 585), canvasSize: size))
+        // Client body below titlebar -> NOT drag zone
+        #expect(!CoherenceCropPlacement.isInNativeTitlebarDragZone(localPoint: CGPoint(x: 300, y: 400), canvasSize: size))
+
+        // Maximize clears bottom floating Coherence Dock
+        let visible = CGRect(x: 0, y: 40, width: 1728, height: 1040)
+        let maxFrame = CoherenceCropPlacement.computeMaximizedLocalFrame(visibleFrame: visible)
+        #expect(maxFrame.minX == 6)
+        #expect(maxFrame.minY >= visible.minY + 68)
+        #expect(maxFrame.maxX == visible.maxX - 6)
+        #expect(maxFrame.maxY == visible.maxY - 6)
     }
 }
