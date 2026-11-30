@@ -565,6 +565,37 @@ extern "C" void remoters_virtual_display_destroy(void *display) {
     delete static_cast<VirtualDisplay *>(display);
 }
 
+extern "C" bool remoters_sync_input_desktop() {
+    constexpr DWORD kFullDesktopAccess = DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
+                                         DESKTOP_CREATEMENU | DESKTOP_CREATEWINDOW |
+                                         DESKTOP_HOOKCONTROL | DESKTOP_SWITCHDESKTOP;
+    HDESK input_desk = OpenInputDesktop(0, FALSE, kFullDesktopAccess);
+    if (!input_desk) {
+        input_desk = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS);
+    }
+    if (!input_desk) {
+        return false;
+    }
+
+    HDESK current_desk = GetThreadDesktop(GetCurrentThreadId());
+    wchar_t input_name[256]{};
+    wchar_t current_name[256]{};
+    DWORD input_bytes = 0;
+    DWORD current_bytes = 0;
+    const BOOL got_input = GetUserObjectInformationW(
+        input_desk, UOI_NAME, input_name, sizeof(input_name), &input_bytes);
+    const BOOL got_current = current_desk && GetUserObjectInformationW(
+        current_desk, UOI_NAME, current_name, sizeof(current_name), &current_bytes);
+    if (got_input && got_current && _wcsicmp(input_name, current_name) == 0) {
+        CloseDesktop(input_desk);
+        return false;
+    }
+
+    const BOOL switched = SetThreadDesktop(input_desk);
+    CloseDesktop(input_desk);
+    return switched != FALSE;
+}
+
 extern "C" bool remoters_move_pointer(int32_t x, int32_t y) {
     ScopedPerMonitorDpiV2 dpi_guard;
     const int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -582,7 +613,13 @@ extern "C" bool remoters_move_pointer(int32_t x, int32_t y) {
     input.mi.dx = normalize(x, left, width);
     input.mi.dy = normalize(y, top, height);
     input.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    return SendInput(1, &input, sizeof(input)) == 1;
+    if (SendInput(1, &input, sizeof(input)) == 1) {
+        return true;
+    }
+    if (remoters_sync_input_desktop()) {
+        return SendInput(1, &input, sizeof(input)) == 1;
+    }
+    return false;
 }
 
 extern "C" void remoters_nudge_monitor(int32_t x, int32_t y) {

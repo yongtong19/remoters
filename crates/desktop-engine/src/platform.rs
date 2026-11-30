@@ -19,6 +19,24 @@ pub mod ui_tree;
 #[cfg(target_os = "windows")]
 unsafe extern "C" {
     fn remoters_move_pointer(x: i32, y: i32) -> bool;
+    fn remoters_sync_input_desktop() -> bool;
+}
+
+#[cfg(target_os = "windows")]
+fn retry_with_input_desktop_sync<T, F>(mut op: F) -> Result<T>
+where
+    F: FnMut() -> Result<T>,
+{
+    match op() {
+        Ok(value) => Ok(value),
+        Err(first_err) => {
+            if unsafe { remoters_sync_input_desktop() } {
+                op()
+            } else {
+                Err(first_err)
+            }
+        }
+    }
 }
 
 use remoters_core::{Button, Input, Point};
@@ -439,9 +457,19 @@ impl NativeDesktop {
                     let (vertical, horizontal) = self.scroll_remainder;
                     self.scroll_remainder = (vertical % 120, horizontal % 120);
                     if vertical.abs() >= 120 {
+                        #[cfg(target_os = "windows")]
+                        retry_with_input_desktop_sync(|| {
+                            Ok(input.scroll(vertical / 120, Axis::Vertical)?)
+                        })?;
+                        #[cfg(not(target_os = "windows"))]
                         input.scroll(vertical / 120, Axis::Vertical)?;
                     }
                     if horizontal.abs() >= 120 {
+                        #[cfg(target_os = "windows")]
+                        retry_with_input_desktop_sync(|| {
+                            Ok(input.scroll(horizontal / 120, Axis::Horizontal)?)
+                        })?;
+                        #[cfg(not(target_os = "windows"))]
                         input.scroll(horizontal / 120, Axis::Horizontal)?;
                     }
                 }
@@ -474,6 +502,9 @@ impl NativeDesktop {
             } else {
                 Direction::Release
             };
+            #[cfg(target_os = "windows")]
+            retry_with_input_desktop_sync(|| Ok(input.button(native_button(button), direction)?))?;
+            #[cfg(not(target_os = "windows"))]
             input.button(native_button(button), direction)?;
         }
         Ok(())
@@ -562,8 +593,10 @@ pub struct VideoFrame {
 
 #[cfg(target_os = "windows")]
 fn native_key(input: &mut Enigo, code: u16, direction: Direction) -> Result<bool> {
-    input.key(enigo::Key::Other(code.into()), direction)?;
-    Ok(true)
+    retry_with_input_desktop_sync(|| {
+        input.key(enigo::Key::Other(code.into()), direction)?;
+        Ok(true)
+    })
 }
 
 #[cfg(target_os = "linux")]

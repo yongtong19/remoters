@@ -251,6 +251,17 @@ pub struct WorkerSessionTarget {
     pub use_local_system_token: bool,
 }
 
+/// Win32 `TOKEN_ELEVATION_TYPE`:
+/// `TokenElevationTypeDefault = 1`, `TokenElevationTypeFull = 2`,
+/// `TokenElevationTypeLimited = 3`.
+/// Only a split-token Limited user token should be upgraded to its linked Full token.
+pub const WIN32_TOKEN_ELEVATION_TYPE_LIMITED: u32 = 3;
+
+/// Returns `true` when `elevation_type_raw` matches `TokenElevationTypeLimited`.
+pub fn should_prefer_linked_elevated_token(elevation_type_raw: u32) -> bool {
+    elevation_type_raw == WIN32_TOKEN_ELEVATION_TYPE_LIMITED
+}
+
 /// Normalized `SERVICE_CONTROL_SESSIONCHANGE` events received from SCM.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionChangeKind {
@@ -496,8 +507,9 @@ mod win32_runtime {
             DACL_SECURITY_INFORMATION, DuplicateTokenEx, GetSecurityDescriptorDacl,
             GetTokenInformation, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
             SecurityImpersonation, SetTokenInformation, TOKEN_ACCESS_MASK, TOKEN_ADJUST_SESSIONID,
-            TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
-            TokenPrimary, TokenSessionId,
+            TOKEN_ASSIGN_PRIMARY, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE,
+            TOKEN_LINKED_TOKEN, TOKEN_QUERY, TokenElevation, TokenElevationType, TokenLinkedToken,
+            TokenPrimary, TokenSessionId, TokenUIAccess,
         },
         System::{
             Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock},
@@ -863,6 +875,56 @@ mod win32_runtime {
         false
     }
 
+    fn enable_token_ui_access(token: HANDLE) -> Result<()> {
+        let ui_access: u32 = 1;
+        unsafe {
+            SetTokenInformation(
+                token,
+                TokenUIAccess,
+                (&ui_access as *const u32).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            )
+            .context("SetTokenInformation(TokenUIAccess=1) failed")
+        }
+    }
+
+    fn maybe_resolve_linked_elevated_token(user_token: HANDLE) -> Option<OwnedHandle> {
+        let mut elevation_type = TOKEN_ELEVATION_TYPE::default();
+        let mut returned = 0u32;
+        if unsafe {
+            GetTokenInformation(
+                user_token,
+                TokenElevationType,
+                Some((&mut elevation_type as *mut TOKEN_ELEVATION_TYPE).cast::<c_void>()),
+                size_of::<TOKEN_ELEVATION_TYPE>() as u32,
+                &mut returned,
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        if !super::should_prefer_linked_elevated_token(elevation_type.0 as u32) {
+            return None;
+        }
+        let mut linked = TOKEN_LINKED_TOKEN::default();
+        let mut linked_returned = 0u32;
+        if unsafe {
+            GetTokenInformation(
+                user_token,
+                TokenLinkedToken,
+                Some((&mut linked as *mut TOKEN_LINKED_TOKEN).cast::<c_void>()),
+                size_of::<TOKEN_LINKED_TOKEN>() as u32,
+                &mut linked_returned,
+            )
+        }
+        .is_err()
+        {
+            return None;
+        }
+        OwnedHandle::new(linked.LinkedToken)
+    }
+
     fn acquire_local_system_session_token(session_id: u32) -> Result<OwnedHandle> {
         let mut raw_self = HANDLE::default();
         unsafe {
@@ -900,6 +962,11 @@ mod win32_runtime {
             )
             .with_context(|| format!("SetTokenInformation(TokenSessionId={session_id}) failed"))?;
         }
+        if let Err(err) = enable_token_ui_access(primary.raw()) {
+            eprintln!(
+                "RemotersService warning: could not enable TokenUIAccess on LocalSystem token for session {session_id}: {err:#}"
+            );
+        }
         Ok(primary)
     }
 
@@ -916,20 +983,53 @@ mod win32_runtime {
             Ok(()) => {
                 let user_token = OwnedHandle::new(raw_user)
                     .ok_or_else(|| anyhow!("WTSQueryUserToken returned invalid handle"))?;
+                let linked_elevated = maybe_resolve_linked_elevated_token(user_token.raw());
+
                 let mut raw_primary = HANDLE::default();
-                unsafe {
-                    DuplicateTokenEx(
-                        user_token.raw(),
-                        MAXIMUM_ALLOWED_TOKEN,
-                        None,
-                        SecurityImpersonation,
-                        TokenPrimary,
-                        &mut raw_primary,
-                    )
-                    .context("DuplicateTokenEx(UserToken) failed")?;
+                let mut used_linked = false;
+                if let Some(linked) = linked_elevated.as_ref()
+                    && unsafe {
+                        DuplicateTokenEx(
+                            linked.raw(),
+                            MAXIMUM_ALLOWED_TOKEN,
+                            None,
+                            SecurityImpersonation,
+                            TokenPrimary,
+                            &mut raw_primary,
+                        )
+                    }
+                    .is_ok()
+                {
+                    used_linked = true;
+                } else {
+                    unsafe {
+                        DuplicateTokenEx(
+                            user_token.raw(),
+                            MAXIMUM_ALLOWED_TOKEN,
+                            None,
+                            SecurityImpersonation,
+                            TokenPrimary,
+                            &mut raw_primary,
+                        )
+                        .context("DuplicateTokenEx(UserToken) failed")?;
+                    }
                 }
                 let primary = OwnedHandle::new(raw_primary)
                     .ok_or_else(|| anyhow!("Duplicated user token handle invalid"))?;
+                let ui_access_ok = match enable_token_ui_access(primary.raw()) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        eprintln!(
+                            "RemotersService warning: could not enable TokenUIAccess on user token for session {}: {err:#}",
+                            target.session_id
+                        );
+                        false
+                    }
+                };
+                eprintln!(
+                    "RemotersService prepared interactive worker token for session {} (linked_elevated={used_linked}, ui_access={ui_access_ok})",
+                    target.session_id
+                );
                 Ok((primary, target.desktop))
             }
             Err(err) if error_matches_win32(&err, ERROR_NO_TOKEN.0) => {
@@ -1677,7 +1777,8 @@ mod tests {
         WorkerSupervisorState, build_sc_failure_args, build_service_binary_path,
         build_uac_install_parameters, build_windows_command_line, build_worker_command_line,
         compute_restart_backoff_ms, normalize_windows_service_config, parse_sc_query_state,
-        service_status_from_win32_state, windows_quote_arg, xml_escape,
+        service_status_from_win32_state, should_prefer_linked_elevated_token, windows_quote_arg,
+        xml_escape,
     };
     use crate::host_service::{DEFAULT_WINDOWS_IPC_PIPE, ServiceConfig, ServicePlatformStatus};
 
@@ -1921,6 +2022,14 @@ mod tests {
         assert_eq!(sup.reconcile(false, 40_200), SupervisorAction::Exit);
     }
 
+    #[test]
+    fn linked_elevated_token_only_replaces_limited_split_tokens() {
+        assert!(!should_prefer_linked_elevated_token(0));
+        assert!(!should_prefer_linked_elevated_token(1)); // TokenElevationTypeDefault
+        assert!(!should_prefer_linked_elevated_token(2)); // TokenElevationTypeFull
+        assert!(should_prefer_linked_elevated_token(3)); // TokenElevationTypeLimited
+    }
+
     #[cfg(target_os = "windows")]
     #[test]
     fn win32_sddl_parses_and_status_query_succeeds_non_destructively() {
@@ -1932,9 +2041,14 @@ mod tests {
             Authorization::{
                 ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
             },
-            GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR,
+            GetSecurityDescriptorDacl, PSECURITY_DESCRIPTOR, TokenElevationTypeLimited,
         };
         use windows_core::{BOOL, PCWSTR};
+
+        assert_eq!(
+            super::WIN32_TOKEN_ELEVATION_TYPE_LIMITED,
+            TokenElevationTypeLimited.0 as u32
+        );
 
         for sddl in [CONFIG_DIR_SDDL, SERVICE_CONFIG_FILE_SDDL] {
             let wide: Vec<u16> = OsStr::new(sddl)
