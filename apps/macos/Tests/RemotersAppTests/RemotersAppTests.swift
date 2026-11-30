@@ -863,4 +863,52 @@ struct RemotersAppTests {
         FixtureFactory.apply(scene: "session-coherence", to: fixtureStore)
         #expect(fixtureStore.hasActiveLiveCoherence == false)
     }
+
+    @Test("Coherence host drag delta translates local NSWindow cleanly across screens")
+    func coherenceHostDragDeltaTranslatesLocalFrame() {
+        let desktop = CGRect(x: 0, y: 0, width: 1728, height: 1080)
+        let current = NSRect(x: 200, y: 400, width: 600, height: 400) // top edge y = 800
+        let prev = CoherenceWindowRect(x: 100, y: 120, width: 1200, height: 800)
+
+        // 1. Pure host titlebar move: (+160, +80) at 0.5 scale -> (+80, -40) in AppKit Y-up
+        let moved = CoherenceCropPlacement.applyHostDeltaToLocalFrame(
+            currentFrame: current,
+            prevBounds: prev,
+            nextBounds: CoherenceWindowRect(x: 260, y: 200, width: 1200, height: 800),
+            scale: 0.5,
+            desktopBounds: desktop
+        )
+        #expect(moved == NSRect(x: 280, y: 360, width: 600, height: 400))
+
+        // 2. Pure resize: (+200, +100) host size -> (+100, +50) local size, top edge stays at y = 800
+        let resized = CoherenceCropPlacement.applyHostDeltaToLocalFrame(
+            currentFrame: current,
+            prevBounds: prev,
+            nextBounds: CoherenceWindowRect(x: 100, y: 120, width: 1400, height: 900),
+            scale: 0.5,
+            desktopBounds: desktop
+        )
+        #expect(resized == NSRect(x: 200, y: 350, width: 700, height: 450))
+
+        // 3. Combined move + resize: (+100, -40) pos, (-200, +100) size -> (+50, +20) top-left, 500x450 size
+        let combined = CoherenceCropPlacement.applyHostDeltaToLocalFrame(
+            currentFrame: current,
+            prevBounds: prev,
+            nextBounds: CoherenceWindowRect(x: 200, y: 80, width: 1000, height: 900),
+            scale: 0.5,
+            desktopBounds: desktop
+        )
+        #expect(combined == NSRect(x: 250, y: 370, width: 500, height: 450))
+
+        // 4. Far off-screen host move still keeps grab handle reachable inside desktopBounds
+        let clamped = CoherenceCropPlacement.applyHostDeltaToLocalFrame(
+            currentFrame: current,
+            prevBounds: prev,
+            nextBounds: CoherenceWindowRect(x: 5000, y: -2000, width: 1200, height: 800),
+            scale: 0.5,
+            desktopBounds: desktop
+        )
+        #expect(clamped.minX <= desktop.maxX - 80)
+        #expect(clamped.maxY <= desktop.maxY)
+    }
 }

@@ -403,7 +403,6 @@ public struct CoherenceWorkspaceView: View {
 
             ForEach(windows.prefix(5)) { win in
                 let isMinimized = win.state == .minimized
-                let isFocused = win.isFocused && !isMinimized
                 Button {
                     if isMinimized {
                         store.bridge.sendCoherenceCommand(
@@ -413,33 +412,7 @@ public struct CoherenceWorkspaceView: View {
                     }
                     store.focusCoherenceWindow(sessionId: tab.id, windowId: win.windowId)
                 } label: {
-                    HStack(spacing: 5) {
-                        if isMinimized {
-                            Circle()
-                                .strokeBorder(p.subtle, lineWidth: 1.2)
-                                .frame(width: 6, height: 6)
-                        } else {
-                            Circle().fill(isFocused ? p.online : p.subtle).frame(width: 6, height: 6)
-                        }
-                        Text(win.appName)
-                            .font(.system(size: 11.5, weight: isFocused ? .semibold : .regular))
-                            .foregroundStyle(isMinimized ? p.muted : p.ink)
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 9)
-                    .frame(height: 26)
-                    .background(
-                        Capsule().fill(isMinimized ? Color.clear : (isFocused ? p.hudBadgeActiveBg : p.hudBadgeBg))
-                    )
-                    .overlay {
-                        if isMinimized {
-                            Capsule().stroke(p.subtle.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
-                        } else if isFocused {
-                            Capsule().stroke(p.accent.opacity(0.5), lineWidth: 1)
-                        }
-                    }
-                    .opacity(isMinimized ? 0.78 : 1.0)
-                    .contentShape(Capsule())
+                    CoherenceDockWindowPillContent(window: win, palette: p)
                 }
                 .buttonStyle(.hoverSurface(shape: .capsule))
             }
@@ -458,7 +431,10 @@ public struct CoherenceWorkspaceView: View {
                 .foregroundStyle(p.ink)
                 .padding(.horizontal, 10)
                 .frame(height: 26)
-                .background(p.hudBadgeBg, in: Capsule())
+                .background(
+                    Capsule().fill(p.isDark ? Color.white.opacity(0.12) : Color(hex: 0x18181B, alpha: 0.075))
+                )
+                .overlay(Capsule().stroke(p.hudBorder, lineWidth: 1))
             }
             .buttonStyle(.hoverSurface(shape: .capsule))
         }
@@ -467,5 +443,69 @@ public struct CoherenceWorkspaceView: View {
         .background(p.hudBg, in: Capsule())
         .overlay(Capsule().stroke(p.hudBorder, lineWidth: 1))
         .shadow(color: .black.opacity(0.30), radius: 16, y: 6)
+    }
+}
+
+/// Shared high-contrast pill body used in both the live floating `CoherenceDockBarView`
+/// and the fixture preview bar in `CoherenceWorkspaceView`.
+struct CoherenceDockWindowPillContent: View {
+    let window: CoherenceWindowDescriptor
+    let palette: AppPalette
+
+    var body: some View {
+        let p = palette
+        let isMinimized = window.state == .minimized
+        let isFocused = window.isFocused && !isMinimized
+        let label = window.appName.isEmpty
+            ? (window.title.isEmpty ? "Window" : window.title)
+            : window.appName
+
+        HStack(spacing: 5) {
+            if isMinimized {
+                Circle()
+                    .strokeBorder(p.muted, lineWidth: 1.3)
+                    .frame(width: 6, height: 6)
+            } else {
+                let dotColor = isFocused
+                    ? p.online
+                    : (p.isDark ? Color(hex: 0x94A3B8) : Color(hex: 0x64748B))
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 6, height: 6)
+            }
+            Text(label)
+                .font(.system(size: 11.5, weight: isFocused ? .semibold : (isMinimized ? .regular : .medium)))
+                .foregroundStyle(
+                    isMinimized
+                        ? (p.isDark ? Color(hex: 0xD4D4D8) : Color(hex: 0x3F3F46))
+                        : p.ink
+                )
+                .lineLimit(1)
+                .frame(maxWidth: 128, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(.horizontal, 9)
+        .frame(height: 26)
+        .background {
+            if isMinimized {
+                Capsule().fill(p.isDark ? Color.white.opacity(0.06) : Color(hex: 0x18181B, alpha: 0.04))
+            } else if isFocused {
+                Capsule().fill(p.isDark ? Color(hex: 0x2563EB, alpha: 0.34) : Color(hex: 0xDBEAFE))
+            } else {
+                Capsule().fill(p.isDark ? Color.white.opacity(0.11) : Color(hex: 0x18181B, alpha: 0.065))
+            }
+        }
+        .overlay {
+            if isMinimized {
+                let dashColor = p.isDark ? Color.white.opacity(0.38) : Color(hex: 0x18181B, alpha: 0.30)
+                Capsule().stroke(dashColor, style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
+            } else if isFocused {
+                Capsule().stroke(p.accent.opacity(p.isDark ? 0.85 : 0.70), lineWidth: 1.2)
+            } else {
+                let idleBorder = p.isDark ? Color.white.opacity(0.14) : Color(hex: 0x18181B, alpha: 0.11)
+                Capsule().stroke(idleBorder, lineWidth: 0.75)
+            }
+        }
+        .contentShape(Capsule())
     }
 }

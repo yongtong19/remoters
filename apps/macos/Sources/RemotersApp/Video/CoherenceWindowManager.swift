@@ -160,6 +160,41 @@ public struct CoherenceCropPlacement: Equatable, Sendable {
         return CoherenceWindowRect(x: originX, y: originY, width: hostW, height: hostH)
     }
 
+    /// Applies host-side `bounds` deltas (from native Windows titlebar drags or edge resizes)
+    /// to the current local macOS `NSWindow` frame so native dragging moves smoothly on macOS too.
+    public static func applyHostDeltaToLocalFrame(
+        currentFrame: NSRect,
+        prevBounds: CoherenceWindowRect,
+        nextBounds: CoherenceWindowRect,
+        scale: CGFloat,
+        desktopBounds: CGRect,
+        chromeHeight: CGFloat = 0
+    ) -> NSRect {
+        let safeScale = max(0.25, scale)
+        let dx = CGFloat(nextBounds.x - prevBounds.x) * safeScale
+        let dy = -CGFloat(nextBounds.y - prevBounds.y) * safeScale
+        let newW = (prevBounds.width != nextBounds.width)
+            ? max(120, CGFloat(nextBounds.width) * safeScale)
+            : currentFrame.width
+        let newH = (prevBounds.height != nextBounds.height)
+            ? max(80, CGFloat(nextBounds.height) * safeScale) + chromeHeight
+            : currentFrame.height
+        let rawX = currentFrame.minX + dx
+        let rawY = (currentFrame.maxY + dy) - newH
+        guard desktopBounds.width > 0, desktopBounds.height > 0 else {
+            return NSRect(x: rawX, y: rawY, width: newW, height: newH)
+        }
+        let minVisibleX = min(newW, 80)
+        let minVisibleTop = min(newH, 48)
+        let minX = desktopBounds.minX - newW + minVisibleX
+        let maxX = max(minX, desktopBounds.maxX - minVisibleX)
+        let minY = desktopBounds.minY - newH + minVisibleTop
+        let maxY = max(minY, desktopBounds.maxY - newH)
+        let clampedX = min(max(minX, rawX), maxX)
+        let clampedY = min(max(minY, rawY), maxY)
+        return NSRect(x: clampedX, y: clampedY, width: newW, height: newH)
+    }
+
     /// Defensive client-side filter matching host pruning: excludes minimized, empty,
     /// full-screen/near-full-screen (`>= 85%`) overlay popups, and orphan unowned popups
     /// (except compact system context menus).
@@ -606,14 +641,17 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     }
 }
 
-/// Ultra-subtle hover-only micro drag pill anchored at the top-center edge of projected top-level
-/// windows (`44 × 12pt` hit target, `36 × 4.5pt` translucent pill). Completely invisible when not
-/// hovered and never adds a second titlebar or obstructs Windows titlebar tabs/min/max/close buttons.
+/// Discoverable dual-tone drag grip pill anchored at the top-center edge of projected top-level
+/// windows (`140 × 14pt` hit target, `48 × 5pt` capsule). Subtle when idle (`0.58` focused / `0.28`
+/// unfocused) and `1.0` on hover, double-click toggles maximize, and never covers native tabs or `- □ ✕`.
 private final class CoherenceHoverDragPillView: NSView {
     private let pillView = NSView()
     private var trackingAreaRef: NSTrackingArea?
     private var cursorPushed = false
+    private var isWindowFocused = false
+    private var isHovered = false
     var onFocus: (() -> Void)?
+    var onToggleMaximize: (() -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -621,25 +659,37 @@ private final class CoherenceHoverDragPillView: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
 
         pillView.wantsLayer = true
-        pillView.layer?.cornerRadius = 2.25
-        pillView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.58).cgColor
-        pillView.layer?.borderWidth = 0.75
-        pillView.layer?.borderColor = NSColor.white.withAlphaComponent(0.48).cgColor
-        pillView.alphaValue = 0.0
+        pillView.layer?.cornerRadius = 2.5
+        pillView.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.68).cgColor
+        pillView.layer?.borderWidth = 1.0
+        pillView.layer?.borderColor = NSColor.white.withAlphaComponent(0.70).cgColor
+        pillView.alphaValue = restingAlpha
         pillView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(pillView)
 
         NSLayoutConstraint.activate([
             pillView.centerXAnchor.constraint(equalTo: centerXAnchor),
             pillView.topAnchor.constraint(equalTo: topAnchor, constant: 3),
-            pillView.widthAnchor.constraint(equalToConstant: 36),
-            pillView.heightAnchor.constraint(equalToConstant: 4.5),
+            pillView.widthAnchor.constraint(equalToConstant: 48),
+            pillView.heightAnchor.constraint(equalToConstant: 5),
         ])
 
-        toolTip = "Drag window (or ⌥+Drag anywhere)"
+        toolTip = "Drag window (or ⌥+Drag anywhere) · Double-click to maximize"
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not supported") }
+
+    private var restingAlpha: CGFloat {
+        isWindowFocused ? 0.58 : 0.28
+    }
+
+    func setFocused(_ focused: Bool) {
+        guard isWindowFocused != focused else { return }
+        isWindowFocused = focused
+        if !isHovered {
+            pillView.animator().alphaValue = restingAlpha
+        }
+    }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -658,9 +708,10 @@ private final class CoherenceHoverDragPillView: NSView {
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
+        isHovered = true
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.14
-            pillView.animator().alphaValue = 0.95
+            pillView.animator().alphaValue = 1.0
         }
         if !cursorPushed {
             NSCursor.openHand.push()
@@ -670,9 +721,10 @@ private final class CoherenceHoverDragPillView: NSView {
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        isHovered = false
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.18
-            pillView.animator().alphaValue = 0.0
+            pillView.animator().alphaValue = restingAlpha
         }
         popCursorIfNeeded()
     }
@@ -686,6 +738,10 @@ private final class CoherenceHoverDragPillView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         onFocus?()
+        if event.clickCount == 2 {
+            onToggleMaximize?()
+            return
+        }
         window?.performDrag(with: event)
     }
 
@@ -757,50 +813,13 @@ private struct CoherenceDockBarView: View {
             } else {
                 HStack(spacing: 5) {
                     ForEach(model.windows.prefix(6)) { win in
-                        let isMinimized = win.state == .minimized
-                        let isFocused = win.isFocused && !isMinimized
-                        let label = win.appName.isEmpty ? (win.title.isEmpty ? "Window" : win.title) : win.appName
                         Button {
                             onSelectWindow(win)
                         } label: {
-                            HStack(spacing: 5) {
-                                if isMinimized {
-                                    Circle()
-                                        .strokeBorder(p.subtle, lineWidth: 1.2)
-                                        .frame(width: 6, height: 6)
-                                } else {
-                                    Circle()
-                                        .fill(isFocused ? p.online : p.subtle)
-                                        .frame(width: 6, height: 6)
-                                }
-                                Text(label)
-                                    .font(.system(size: 11.5, weight: isFocused ? .semibold : .regular))
-                                    .foregroundStyle(isMinimized ? p.muted : p.ink)
-                                    .lineLimit(1)
-                                    .frame(maxWidth: 128, alignment: .leading)
-                                    .fixedSize(horizontal: true, vertical: false)
-                            }
-                            .padding(.horizontal, 9)
-                            .frame(height: 26)
-                            .background {
-                                if isMinimized {
-                                    Capsule().fill(Color.clear)
-                                } else {
-                                    Capsule().fill(isFocused ? p.hudBadgeActiveBg : p.hudBadgeBg)
-                                }
-                            }
-                            .overlay {
-                                if isMinimized {
-                                    Capsule().stroke(p.subtle.opacity(0.55), style: StrokeStyle(lineWidth: 1, dash: [3, 2]))
-                                } else if isFocused {
-                                    Capsule().stroke(p.accent.opacity(0.5), lineWidth: 1)
-                                }
-                            }
-                            .opacity(isMinimized ? 0.78 : 1.0)
-                            .contentShape(Capsule())
+                            CoherenceDockWindowPillContent(window: win, palette: p)
                         }
                         .buttonStyle(.hoverSurface(shape: .capsule))
-                        .help(win.title.isEmpty ? label : win.title)
+                        .help(win.title.isEmpty ? win.appName : win.title)
                     }
                 }
             }
@@ -821,13 +840,18 @@ private struct CoherenceDockBarView: View {
                 .foregroundStyle(p.ink)
                 .padding(.horizontal, 10)
                 .frame(height: 26)
-                .background(p.hudBadgeBg, in: Capsule())
+                .background(
+                    Capsule().fill(p.isDark ? Color.white.opacity(0.12) : Color(hex: 0x18181B, alpha: 0.075))
+                )
+                .overlay(Capsule().stroke(p.hudBorder, lineWidth: 1))
                 .contentShape(Capsule())
             }
             .buttonStyle(.hoverSurface(shape: .capsule))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
+        .background(p.hudBg, in: Capsule())
+        .overlay(Capsule().stroke(p.hudBorder, lineWidth: 1))
         .fixedSize()
         .preferredColorScheme(model.themePreference.preferredColorScheme)
     }
@@ -914,6 +938,8 @@ private struct CoherenceAppsPopoverView: View {
         }
         .padding(8)
         .frame(width: 380)
+        .background(p.hudBg, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(p.hudBorder, lineWidth: 1))
         .preferredColorScheme(model.themePreference.preferredColorScheme)
     }
 }
@@ -1071,6 +1097,9 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
 
         let now = Date()
         let visibleFrame = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let desktopBounds = NSScreen.screens
+            .map(\.visibleFrame)
+            .reduce(visibleFrame) { $0.union($1) }
         let backingScale = NSScreen.main?.backingScaleFactor ?? 2.0
         let defaultScale = CoherenceCropPlacement.computeProjectionScale(
             screenWidth: screenWidth,
@@ -1104,6 +1133,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
                 existing.cropView.hostOs = hostOs
                 existing.cropView.swapCmdCtrl = swapCmdCtrl
                 existing.window.contentView?.layer?.borderColor = Self.borderColor(forFocused: desc.isFocused)
+                existing.dragPill?.setFocused(desc.isFocused)
 
                 if wasHidden {
                     existing.window.orderFront(nil)
@@ -1120,17 +1150,18 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
                         if rect != existing.window.frame {
                             existing.window.setFrame(rect, display: true)
                         }
-                    } else if prevBounds.width != desc.bounds.width || prevBounds.height != desc.bounds.height {
-                        let newW = max(120, CGFloat(desc.bounds.width) * existing.projectionScale)
-                        let newH = max(80, CGFloat(desc.bounds.height) * existing.projectionScale) + Self.chromeHeight
-                        let oldFrame = existing.window.frame
-                        let nextFrame = NSRect(
-                            x: oldFrame.minX,
-                            y: oldFrame.maxY - newH,
-                            width: newW,
-                            height: newH
+                    } else if prevBounds != desc.bounds {
+                        let nextFrame = CoherenceCropPlacement.applyHostDeltaToLocalFrame(
+                            currentFrame: existing.window.frame,
+                            prevBounds: prevBounds,
+                            nextBounds: desc.bounds,
+                            scale: existing.projectionScale,
+                            desktopBounds: desktopBounds,
+                            chromeHeight: Self.chromeHeight
                         )
-                        existing.window.setFrame(nextFrame, display: true)
+                        if nextFrame != existing.window.frame {
+                            existing.window.setFrame(nextFrame, display: true)
+                        }
                     }
                 }
 
@@ -1365,14 +1396,12 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         panel.delegate = self
 
         let vfx = NSVisualEffectView(frame: NSRect(origin: .zero, size: initialRect.size))
-        vfx.material = .hudWindow
+        vfx.material = .popover
         vfx.blendingMode = .behindWindow
         vfx.state = .active
         vfx.wantsLayer = true
         vfx.layer?.cornerRadius = initialRect.height * 0.5
         vfx.layer?.masksToBounds = true
-        vfx.layer?.borderWidth = 1.0
-        vfx.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.5).cgColor
         vfx.autoresizingMask = [.width, .height]
 
         let root = CoherenceDockBarView(
@@ -1424,8 +1453,6 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
             vfx.wantsLayer = true
             vfx.layer?.cornerRadius = 12
             vfx.layer?.masksToBounds = true
-            vfx.layer?.borderWidth = 1.0
-            vfx.layer?.borderColor = NSColor.separatorColor.withAlphaComponent(0.55).cgColor
             vfx.autoresizingMask = [.width, .height]
 
             let root = CoherenceAppsPopoverView(
@@ -1685,6 +1712,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         if !desc.isPopup {
             let pill = CoherenceHoverDragPillView(frame: .zero)
             pill.translatesAutoresizingMaskIntoConstraints = false
+            pill.setFocused(desc.isFocused)
             let wid = desc.windowId
             pill.onFocus = { [weak self] in
                 guard let self else { return }
@@ -1692,12 +1720,20 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
                 win.makeKeyAndOrderFront(nil)
                 win.makeFirstResponder(cropView)
             }
+            pill.onToggleMaximize = { [weak self] in
+                guard let self, self.canControl, let entry = self.entries[wid] else { return }
+                let nextState = entry.descriptor.state == .maximized ? "normal" : "maximized"
+                self.bridge?.sendCoherenceCommand(
+                    sessionId: self.sessionId,
+                    command: ["type": "set_window_state", "window_id": wid, "state": nextState]
+                )
+            }
             container.addSubview(pill)
             NSLayoutConstraint.activate([
                 pill.topAnchor.constraint(equalTo: container.topAnchor),
                 pill.centerXAnchor.constraint(equalTo: container.centerXAnchor),
-                pill.widthAnchor.constraint(equalToConstant: 48),
-                pill.heightAnchor.constraint(equalToConstant: 12),
+                pill.widthAnchor.constraint(equalToConstant: 140),
+                pill.heightAnchor.constraint(equalToConstant: 14),
             ])
             dragPill = pill
         }
@@ -1737,13 +1773,21 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
 
     public func windowDidMove(_ notification: Notification) {
         guard !isSyncingFromHost,
-              let win = notification.object as? NSWindow,
-              win === dockPanel else {
+              let win = notification.object as? NSWindow else {
             return
         }
-        dockWasManuallyMoved = true
-        if dockModel.appsOpen {
-            repositionAppsPopoverPanel()
+        if win === dockPanel {
+            dockWasManuallyMoved = true
+            if dockModel.appsOpen {
+                repositionAppsPopoverPanel()
+            }
+            return
+        }
+        if let wid = entries.first(where: { $0.value.window === win })?.key,
+           var entry = entries[wid],
+           !entry.descriptor.isPopup {
+            entry.suppressHostBoundsUntil = Date().addingTimeInterval(Self.hostBoundsSuppressWindow)
+            entries[wid] = entry
         }
     }
 
