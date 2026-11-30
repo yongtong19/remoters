@@ -1,4 +1,5 @@
 /target/
 /dist/
 web/dist/
+apps/macos/Vendor/ghostty-vt.xcframework/
 .DS_Store
