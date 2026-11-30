@@ -643,6 +643,10 @@ impl ViewerSession {
         write_control(&self.control, &[BITRATE_REQUEST, hi, lo]).await
     }
 
+    pub async fn request_keyframe(&self) -> Result<()> {
+        write_control(&self.control, &[KEYFRAME_REQUEST]).await
+    }
+
     pub async fn disconnect(self) {
         self.connection.close(CLOSE_NORMAL, b"viewer disconnected");
         let _ = timeout(

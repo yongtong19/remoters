@@ -204,15 +204,15 @@ public struct ControlCenterPopover: View {
                 menuRow(
                     icon: "clock.arrow.circlepath",
                     label: s.instantReplay,
-                    tint: tab.rewind != nil ? p.amber : p.ink,
+                    tint: tab.rewind != nil ? p.accent : p.ink,
                     trailing: HStack(spacing: 4) {
                         if tab.rewind != nil {
                             Text(s.replayActive)
                                 .font(.system(size: 10.5, weight: .medium))
-                                .foregroundStyle(p.amber)
+                                .foregroundStyle(p.accent)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(p.amberBg, in: RoundedRectangle(cornerRadius: 4))
+                                .background(p.accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
                         } else if tab.replayPreset.isEnabled {
                             Text("\(tab.replayPreset.rawValue)s")
                                 .font(.system(size: 11, design: .monospaced))
@@ -551,10 +551,10 @@ public struct ControlCenterPopover: View {
             menuRow(
                 icon: "clock.arrow.circlepath",
                 label: s.replayInstantRewind,
-                tint: tab.rewind != nil ? p.amber : p.ink,
+                tint: tab.rewind != nil ? p.accent : p.ink,
                 trailing: Text(tab.rewind != nil ? s.replayActive : "⌘⇧R")
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(tab.rewind != nil ? p.amber : p.subtle),
+                    .foregroundStyle(tab.rewind != nil ? p.accent : p.subtle),
                 p: p
             ) {
                 store.toggleActiveRewind()

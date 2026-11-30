@@ -18,7 +18,7 @@ use remoters_core::{
 };
 use serde::Serialize;
 
-#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct ReplayStatusDto {
     pub enabled: bool,
     pub preset_secs: u32,
@@ -30,6 +30,8 @@ pub struct ReplayStatusDto {
     pub rewind_playing: bool,
     pub rewind_position_us: u64,
     pub rewind_duration_us: u64,
+    #[serde(default)]
+    pub keyframe_fractions: Vec<f32>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -166,6 +168,7 @@ impl ReplayController {
             rewind_playing,
             rewind_position_us,
             rewind_duration_us,
+            keyframe_fractions: Vec::new(),
         }
     }
 
@@ -258,6 +261,33 @@ impl ReplayController {
             state.playing = playing;
         }
         Ok(self.status())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replay_status_dto_serializes_rewind_duration_and_keyframes() {
+        let dto = ReplayStatusDto {
+            enabled: true,
+            preset_secs: 30,
+            buffered_ms: 12_500,
+            gop_count: 6,
+            frame_count: 750,
+            total_bytes: 2_400_000,
+            rewind_active: true,
+            rewind_playing: true,
+            rewind_position_us: 7_500_000,
+            rewind_duration_us: 12_500_000,
+            keyframe_fractions: vec![0.0, 0.2, 0.4, 0.6, 0.8],
+        };
+        let v = serde_json::to_value(&dto).expect("serialize ReplayStatusDto");
+        assert_eq!(v["rewind_duration_us"], 12_500_000);
+        assert_eq!(v["rewind_position_us"], 7_500_000);
+        assert_eq!(v["buffered_ms"], 12_500);
+        assert_eq!(v["keyframe_fractions"].as_array().unwrap().len(), 5);
     }
 }
 

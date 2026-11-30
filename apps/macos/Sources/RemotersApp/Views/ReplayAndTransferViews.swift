@@ -7,9 +7,12 @@ public struct RewindScrubberOverlay: View {
     public let strings: L10nStrings
     public let onStep: (Double) -> Void
     public let onTogglePlay: () -> Void
-    public let onSeekFraction: (Double) -> Void
+    public let onSeekFraction: (Double, Bool) -> Void
     public let onSaveClip: () -> Void
     public let onReturnLive: () -> Void
+
+    @State private var isScrubbing: Bool = false
+    @State private var keyMonitor: Any?
 
     public var body: some View {
         let p = palette
@@ -17,20 +20,24 @@ public struct RewindScrubberOverlay: View {
         let behindText = rewind.behindLiveSecs < 0.05
             ? "\(s.replayBadge) 0.0s"
             : String(format: "%@ -%.1fs", s.replayBadge, rewind.behindLiveSecs)
+        let badgeBg = p.isDark ? Color.white.opacity(0.09) : Color(hex: 0x18181B, alpha: 0.065)
+        let trackBg = p.isDark ? Color.white.opacity(0.18) : Color(hex: 0x18181B, alpha: 0.14)
+        let tickColor = p.ink.opacity(0.24)
+        let thumbSize: CGFloat = isScrubbing ? 14 : 12
 
         VStack(spacing: 10) {
-            // Row 1: Amber REPLAY badge | -5s / Play-Pause / +5s | Save clip + Live
+            // Row 1: Crisp neutral Replay badge | -5s / Play-Pause / +5s | Save clip + Live
             HStack(spacing: 10) {
                 HStack(spacing: 6) {
-                    Circle().fill(Color(hex: 0xF59E0B)).frame(width: 6, height: 6)
+                    Circle().fill(p.accent).frame(width: 6, height: 6)
                     Text(behindText)
                         .font(.system(size: 11, weight: .semibold, design: .monospaced).monospacedDigit())
-                        .foregroundStyle(p.amber)
+                        .foregroundStyle(p.ink)
                 }
                 .padding(.horizontal, 9)
                 .frame(height: 24)
-                .background(p.amberBg, in: Capsule())
-                .overlay(Capsule().stroke(p.amberBorder, lineWidth: 1))
+                .background(badgeBg, in: Capsule())
+                .overlay(Capsule().stroke(p.hudBorder, lineWidth: 1))
 
                 Spacer()
 
@@ -88,36 +95,43 @@ public struct RewindScrubberOverlay: View {
                     let w = max(1, geo.size.width)
                     ZStack(alignment: .leading) {
                         Capsule()
-                            .fill(p.hudTrackBg)
-                            .frame(height: 5)
+                            .fill(trackBg)
+                            .frame(height: 4)
 
                         // Keyframe tick markers
                         ForEach(Array(rewind.keyframeFractions.enumerated()), id: \.offset) { _, frac in
                             Rectangle()
-                                .fill(p.ink.opacity(0.35))
-                                .frame(width: 1.5, height: 9)
-                                .offset(x: max(0, min(w - 2, w * frac)))
+                                .fill(tickColor)
+                                .frame(width: 1, height: 8)
+                                .offset(x: max(0, min(w - 1, w * frac)))
                         }
 
                         // Active elapsed fill
                         Capsule()
-                            .fill(Color(hex: 0xF59E0B))
-                            .frame(width: max(4, w * rewind.progressFraction), height: 5)
+                            .fill(p.accent)
+                            .frame(width: max(4, w * rewind.progressFraction), height: 4)
 
-                        // Scrubber thumb
+                        // Crisp Apple-style circular scrubber thumb
                         Circle()
-                            .fill(Color(hex: 0xF59E0B))
-                            .frame(width: 12, height: 12)
-                            .overlay(Circle().stroke(p.isDark ? Color(hex: 0x141414) : Color.white, lineWidth: 2))
-                            .offset(x: max(0, min(w - 12, w * rewind.progressFraction - 6)))
+                            .fill(Color.white)
+                            .frame(width: thumbSize, height: thumbSize)
+                            .overlay(Circle().stroke(p.accent, lineWidth: 1.5))
+                            .shadow(color: .black.opacity(0.28), radius: 3, y: 1)
+                            .offset(x: max(0, min(w - thumbSize, w * rewind.progressFraction - thumbSize * 0.5)))
                     }
                     .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { value in
+                                isScrubbing = true
                                 let frac = max(0, min(1, value.location.x / w))
-                                onSeekFraction(frac)
+                                onSeekFraction(frac, false)
+                            }
+                            .onEnded { value in
+                                isScrubbing = false
+                                let frac = max(0, min(1, value.location.x / w))
+                                onSeekFraction(frac, true)
                             }
                     )
                 }
@@ -134,6 +148,42 @@ public struct RewindScrubberOverlay: View {
         .background(p.hudBg, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).stroke(p.hudBorder, lineWidth: 1))
         .shadow(color: .black.opacity(0.34), radius: 18, y: 6)
+        .onAppear { installKeyMonitor() }
+        .onDisappear { removeKeyMonitor() }
+    }
+
+    private func installKeyMonitor() {
+        guard keyMonitor == nil else { return }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { event in
+            if event.window?.firstResponder is NSTextView {
+                return event
+            }
+            let mods = event.modifierFlags.intersection([.command, .control, .option])
+            guard mods.isEmpty else { return event }
+            switch event.keyCode {
+            case 49: // Space
+                onTogglePlay()
+                return nil
+            case 123: // Left arrow
+                onStep(-5)
+                return nil
+            case 124: // Right arrow
+                onStep(5)
+                return nil
+            case 53: // Escape
+                onReturnLive()
+                return nil
+            default:
+                return event
+            }
+        }
+    }
+
+    private func removeKeyMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
     }
 
     private func stepBtn(_ label: String, p: AppPalette, action: @escaping () -> Void) -> some View {

@@ -53,18 +53,27 @@ public struct SessionView: View {
                         )
                     }
 
-                    // Transparent native AppKit input + IME + drag-and-drop overlay
+                    // Transparent native AppKit input + IME + drag-and-drop overlay (paused during Replay so
+                    // clicks and Space/Arrow keys control playback instead of touching the remote desktop)
                     if tab.status == .live && !tab.syntheticBackdrop {
-                        RemoteInputRepresentable(
-                            bridge: store.bridge,
-                            sessionId: tab.id,
-                            hostOs: tab.hostOs,
-                            frameSize: CGSize(width: tab.telemetry.width, height: tab.telemetry.height),
-                            canControl: tab.canControl,
-                            controlling: tab.controlling,
-                            swapCmdCtrl: store.swapCmdCtrlForNonMac,
-                            onLocalHotkey: { handleHotkey($0) }
-                        )
+                        if tab.rewind == nil {
+                            RemoteInputRepresentable(
+                                bridge: store.bridge,
+                                sessionId: tab.id,
+                                hostOs: tab.hostOs,
+                                frameSize: CGSize(width: tab.telemetry.width, height: tab.telemetry.height),
+                                canControl: tab.canControl,
+                                controlling: tab.controlling,
+                                swapCmdCtrl: store.swapCmdCtrlForNonMac,
+                                onLocalHotkey: { handleHotkey($0) }
+                            )
+                        } else {
+                            Color.clear
+                                .contentShape(Rectangle())
+                                .onTapGesture {
+                                    store.toggleRewindPlaying()
+                                }
+                        }
                     }
                 }
             }
@@ -174,7 +183,7 @@ public struct SessionView: View {
                         strings: s,
                         onStep: { delta in store.stepRewind(seconds: delta) },
                         onTogglePlay: { store.toggleRewindPlaying() },
-                        onSeekFraction: { frac in store.seekRewind(fraction: frac) },
+                        onSeekFraction: { frac, commit in store.seekRewind(fraction: frac, commit: commit) },
                         onSaveClip: { store.saveActiveReplayClip() },
                         onReturnLive: { store.toggleActiveRewind() }
                     )

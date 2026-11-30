@@ -212,6 +212,8 @@ pub struct ViewerSessionSlot {
     connection: Mutex<Option<Connection>>,
     rewind_ctrl: Mutex<Option<RewindController>>,
     rewind_wake_task: Mutex<Option<RewindWakeForwarder>>,
+    started_at: Instant,
+    last_rewind_status_emit_ms: AtomicU64,
     static_state: Mutex<EngineStaticOverlayState>,
     frame_seq_counter: AtomicU64,
     rewind_seq_counter: AtomicU64,
@@ -275,6 +277,8 @@ impl ViewerSessionSlot {
             connection: Mutex::new(None),
             rewind_ctrl: Mutex::new(None),
             rewind_wake_task: Mutex::new(None),
+            started_at: Instant::now(),
+            last_rewind_status_emit_ms: AtomicU64::new(0),
             static_state: Mutex::new(EngineStaticOverlayState::new()),
             frame_seq_counter: AtomicU64::new(0),
             rewind_seq_counter: AtomicU64::new(0),
@@ -757,10 +761,20 @@ impl ViewerSessionSlot {
 
     pub fn acquire_rewind_frame(&self, last_seen_seq: u64) -> Option<VideoFrameSnapshot> {
         // Also pull any freshly decoded frame from live RewindController if active.
+        let mut should_emit_status = false;
         let maybe_frame = {
             let mut rguard = self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(ctrl) = rguard.as_mut() {
+                let prev_playing = ctrl.playing;
                 if ctrl.poll_output() {
+                    let playing_changed = ctrl.playing != prev_playing;
+                    let now_ms = self.started_at.elapsed().as_millis() as u64;
+                    let prev_ms = self.last_rewind_status_emit_ms.load(Ordering::Relaxed);
+                    if playing_changed || now_ms.saturating_sub(prev_ms) >= 100 {
+                        self.last_rewind_status_emit_ms
+                            .store(now_ms, Ordering::Relaxed);
+                        should_emit_status = true;
+                    }
                     let pos_us = ctrl.position_us;
                     ctrl.current_frame.as_ref().and_then(|f| {
                         let seq = self.rewind_seq_counter.fetch_add(1, Ordering::AcqRel) + 1;
@@ -782,6 +796,14 @@ impl ViewerSessionSlot {
         };
         if let Some(snap) = maybe_frame {
             let _ = self.rewind_mailbox.publish(snap);
+        }
+        if should_emit_status {
+            let status = self.replay_status();
+            self.events.emit_json(
+                EngineEventKind::ReplayStatusUpdated,
+                self.session_id,
+                &status,
+            );
         }
         self.rewind_mailbox.acquire_if_newer(last_seen_seq)
     }
@@ -1124,9 +1146,13 @@ impl ViewerSessionSlot {
             .as_ref()
         {
             conn.replay_dvr().set_preset(preset);
+            if preset.is_enabled() {
+                conn.request_keyframe();
+            }
         }
         let status = self.replay.set_preset_secs(preset_secs);
         if !preset.is_enabled() {
+            self.stop_rewind_wake_forwarder();
             *self.rewind_ctrl.lock().unwrap_or_else(|p| p.into_inner()) = None;
             self.rewind_mailbox.clear();
         }
@@ -1167,6 +1193,7 @@ impl ViewerSessionSlot {
             dto.rewind_playing = ctrl.playing;
             dto.rewind_position_us = ctrl.position_us;
             dto.rewind_duration_us = ctrl.duration_us;
+            dto.keyframe_fractions = ctrl.keyframe_fractions.clone();
         }
         dto
     }

@@ -664,8 +664,17 @@ public final class EngineBridge: @unchecked Sendable {
         _ = withEngine { remoters_session_save_replay_clip($0, sessionId, nil) }
     }
 
-    public func enterRewind(sessionId: UInt64) {
-        _ = withEngine { remoters_session_rewind_enter($0, sessionId) }
+    @discardableResult
+    public func enterRewind(sessionId: UInt64) -> Bool {
+        withEngine { remoters_session_rewind_enter($0, sessionId) == REMOTERS_OK } ?? false
+    }
+
+    public func getReplayStatus(sessionId: UInt64) -> [String: Any]? {
+        guard let json = fetchJSON({ remoters_session_get_replay_status_json($0, sessionId, $1) }),
+              let data = json.data(using: .utf8) else {
+            return nil
+        }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
     }
 
     public func exitRewind(sessionId: UInt64) {

@@ -90,6 +90,8 @@ public final class AppStore {
     private var eventDrainScheduled = false
     private var nextLocalSessionId: UInt64 = 100
     @ObservationIgnored private var coherenceManagers: [UInt64: CoherenceWindowManager] = [:]
+    @ObservationIgnored private var lastRewindLocalSeekAt: [UInt64: Date] = [:]
+    @ObservationIgnored private var lastRewindSeekSentAt: [UInt64: Date] = [:]
 
     public func coherenceManager(for sessionId: UInt64) -> CoherenceWindowManager {
         if let existing = coherenceManagers[sessionId] {
@@ -680,40 +682,80 @@ public final class AppStore {
     }
 
     public func toggleActiveRewind() {
-        updateActiveSession { s in
-            if s.rewind != nil {
-                s.rewind = nil
-                bridge.exitRewind(sessionId: s.id)
-            } else if s.replayPreset.isEnabled {
-                s.rewind = RewindState(
-                    durationSecs: Double(s.replayPreset.rawValue),
-                    behindLiveSecs: s.syntheticBackdrop ? 14.2 : 0.0,
+        guard let idx = activeSessionIndex else { return }
+        let sid = sessions[idx].id
+        if sessions[idx].rewind != nil {
+            sessions[idx].rewind = nil
+            lastRewindLocalSeekAt.removeValue(forKey: sid)
+            lastRewindSeekSentAt.removeValue(forKey: sid)
+            bridge.exitRewind(sessionId: sid)
+            return
+        }
+        if sessions[idx].syntheticBackdrop {
+            sessions[idx].rewind = RewindState(
+                durationSecs: Double(max(30, sessions[idx].replayPreset.rawValue)),
+                behindLiveSecs: 14.2,
+                playing: false,
+                keyframeFractions: [0.05, 0.22, 0.41, 0.58, 0.76, 0.92]
+            )
+            return
+        }
+        if !sessions[idx].replayPreset.isEnabled {
+            sessions[idx].replayPreset = .secs30
+            bridge.setReplayPreset(sessionId: sid, seconds: 30)
+        }
+        tryEnterLiveRewind(sessionId: sid, remainingRetries: 2)
+    }
+
+    private func tryEnterLiveRewind(sessionId sid: UInt64, remainingRetries: Int) {
+        guard let idx = sessions.firstIndex(where: { $0.id == sid }),
+              sessions[idx].rewind == nil else { return }
+        if bridge.enterRewind(sessionId: sid) {
+            if let status = bridge.getReplayStatus(sessionId: sid) {
+                applyReplayStatus(status, at: idx)
+            } else {
+                sessions[idx].rewind = RewindState(
+                    durationSecs: max(0.1, Double(sessions[idx].replayPreset.rawValue)),
+                    behindLiveSecs: 0.0,
                     playing: false,
-                    keyframeFractions: s.syntheticBackdrop ? [0.05, 0.22, 0.41, 0.58, 0.76, 0.92] : []
+                    keyframeFractions: []
                 )
-                bridge.enterRewind(sessionId: s.id)
             }
+            return
+        }
+        guard remainingRetries > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in
+            self?.tryEnterLiveRewind(sessionId: sid, remainingRetries: remainingRetries - 1)
         }
     }
 
     public func stepRewind(seconds delta: Double) {
+        let now = Date()
         updateActiveSession { s in
             guard var rw = s.rewind else { return }
             rw.behindLiveSecs = max(0, min(rw.durationSecs, rw.behindLiveSecs - delta))
             s.rewind = rw
+            lastRewindLocalSeekAt[s.id] = now
+            lastRewindSeekSentAt[s.id] = now
             let posUs = UInt64(max(0.0, rw.durationSecs - rw.behindLiveSecs) * 1_000_000.0)
             bridge.rewindSeek(sessionId: s.id, positionUs: posUs)
         }
     }
 
-    public func seekRewind(fraction: Double) {
+    public func seekRewind(fraction: Double, commit: Bool = false) {
         let clamped = max(0.0, min(1.0, fraction))
+        let now = Date()
         updateActiveSession { s in
             guard var rw = s.rewind else { return }
             rw.behindLiveSecs = max(0, rw.durationSecs * (1.0 - clamped))
             s.rewind = rw
-            let posUs = UInt64(max(0.0, rw.durationSecs - rw.behindLiveSecs) * 1_000_000.0)
-            bridge.rewindSeek(sessionId: s.id, positionUs: posUs)
+            lastRewindLocalSeekAt[s.id] = now
+            let lastSent = lastRewindSeekSentAt[s.id] ?? .distantPast
+            if commit || now.timeIntervalSince(lastSent) >= 0.033 {
+                lastRewindSeekSentAt[s.id] = now
+                let posUs = UInt64(max(0.0, rw.durationSecs - rw.behindLiveSecs) * 1_000_000.0)
+                bridge.rewindSeek(sessionId: s.id, positionUs: posUs)
+            }
         }
     }
 
@@ -1280,21 +1322,37 @@ public final class AppStore {
         )
     }
 
-    private func applyReplayStatus(_ dict: [String: Any], at idx: Int) {
+    public func applyReplayStatus(_ dict: [String: Any], at idx: Int) {
         let presetSecs = (dict["preset_secs"] as? NSNumber)?.intValue ?? 0
         sessions[idx].replayPreset = ReplayDurationPreset(rawValue: presetSecs) ?? .off
         let rewindActive = (dict["rewind_active"] as? Bool) ?? false
         if rewindActive {
-            let durationUs = (dict["buffered_duration_us"] as? NSNumber)?.doubleValue ?? Double(presetSecs) * 1_000_000.0
+            let sid = sessions[idx].id
+            let bufferedMs = (dict["buffered_ms"] as? NSNumber)?.doubleValue ?? 0.0
+            let rewindDurUs = (dict["rewind_duration_us"] as? NSNumber)?.doubleValue ?? 0.0
+            let durationUs = rewindDurUs > 0
+                ? rewindDurUs
+                : (bufferedMs > 0 ? bufferedMs * 1000.0 : Double(max(1, presetSecs)) * 1_000_000.0)
             let posUs = (dict["rewind_position_us"] as? NSNumber)?.doubleValue ?? durationUs
             let durationSecs = max(0.1, durationUs / 1_000_000.0)
-            let behindSecs = max(0.0, (durationUs - posUs) / 1_000_000.0)
             let playing = (dict["rewind_playing"] as? Bool) ?? false
+            let keyframeFractions = (dict["keyframe_fractions"] as? [NSNumber])?
+                .map { max(0.0, min(1.0, $0.doubleValue)) }
+                ?? sessions[idx].rewind?.keyframeFractions
+                ?? []
+
+            let keepLocalPosition = lastRewindLocalSeekAt[sid].map { Date().timeIntervalSince($0) < 0.25 } ?? false
+            let behindSecs: Double
+            if keepLocalPosition, let existing = sessions[idx].rewind {
+                behindSecs = max(0.0, min(durationSecs, existing.behindLiveSecs))
+            } else {
+                behindSecs = max(0.0, min(durationSecs, (durationUs - posUs) / 1_000_000.0))
+            }
             sessions[idx].rewind = RewindState(
                 durationSecs: durationSecs,
                 behindLiveSecs: behindSecs,
                 playing: playing,
-                keyframeFractions: []
+                keyframeFractions: keyframeFractions
             )
         } else {
             sessions[idx].rewind = nil

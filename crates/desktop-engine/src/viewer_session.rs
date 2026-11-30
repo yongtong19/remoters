@@ -151,6 +151,7 @@ pub enum Event {
 enum Command {
     Input(Input),
     SetBitrate(Option<u16>),
+    RequestKeyframe,
     SetHostCursorEmbedded(bool),
     SwitchDisplay(String),
     SendKvm(remoters_core::KvmControlMessage),
@@ -1399,6 +1400,10 @@ impl Connection {
         let _ = self.sink.send(Command::SetHostCursorEmbedded(embedded));
     }
 
+    pub fn request_keyframe(&self) {
+        let _ = self.sink.send(Command::RequestKeyframe);
+    }
+
     pub fn switch_display(&self, display_id: String) {
         let _ = self.sink.send(Command::SwitchDisplay(display_id));
     }
@@ -1715,6 +1720,8 @@ async fn run(
 
     let mut stats_tick = tokio::time::interval(Duration::from_millis(250));
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut replay_kf_tick = tokio::time::interval(Duration::from_secs(2));
+    replay_kf_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_cursor: Option<CursorUpdate> = None;
     let mut mic_capture: Option<crate::audio::MicCapture> = None;
     let mut mic_generation: u64 = 0;
@@ -1769,6 +1776,9 @@ async fn run(
                         if let Err(error) = session.set_bitrate_mbps(mbps).await {
                             break Err(error);
                         }
+                    }
+                    Some(Command::RequestKeyframe) => {
+                        let _ = session.request_keyframe().await;
                     }
                     Some(Command::SetHostCursorEmbedded(embedded)) => {
                         let aux = aux_tx.clone();
@@ -1977,6 +1987,9 @@ async fn run(
                 if !has_space {
                     break Ok(());
                 }
+            }
+            _ = replay_kf_tick.tick(), if replay_dvr.preset().is_enabled() => {
+                let _ = session.request_keyframe().await;
             }
             _ = stats_tick.tick() => {
                 let transport = session.transport_stats();

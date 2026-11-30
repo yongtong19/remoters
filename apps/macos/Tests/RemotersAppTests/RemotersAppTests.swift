@@ -945,4 +945,39 @@ struct RemotersAppTests {
         #expect(maxFrame.maxX == visible.maxX - 6)
         #expect(maxFrame.maxY == visible.maxY - 6)
     }
+
+    @Test("Replay status parser decodes rewind_duration_us, buffered_ms fallback, and keyframe ticks")
+    @MainActor
+    func replayStatusParserDecodesDurationPositionAndKeyframes() {
+        let store = AppStore()
+        FixtureFactory.apply(scene: "session-replay", to: store)
+        #expect(store.sessions.count == 1)
+
+        store.applyReplayStatus([
+            "preset_secs": 30,
+            "buffered_ms": 12_500,
+            "rewind_active": true,
+            "rewind_playing": true,
+            "rewind_position_us": 7_500_000,
+            "rewind_duration_us": 12_500_000,
+            "keyframe_fractions": [0.0, 0.25, 0.5, 0.75],
+        ], at: 0)
+
+        let rw = store.sessions[0].rewind
+        #expect(rw != nil)
+        if let rw {
+            #expect(abs(rw.durationSecs - 12.5) < 0.01)
+            #expect(abs(rw.behindLiveSecs - 5.0) < 0.01)
+            #expect(abs(rw.progressFraction - 0.6) < 0.01)
+            #expect(rw.playing == true)
+            #expect(rw.keyframeFractions == [0.0, 0.25, 0.5, 0.75])
+        }
+
+        // Exit clears rewind cleanly
+        store.applyReplayStatus([
+            "preset_secs": 30,
+            "rewind_active": false,
+        ], at: 0)
+        #expect(store.sessions[0].rewind == nil)
+    }
 }
