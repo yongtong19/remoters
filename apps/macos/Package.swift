@@ -3,6 +3,20 @@ import Foundation
 import PackageDescription
 
 let packageDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+let ghosttyVtLocalPath = packageDir.appendingPathComponent("Vendor/ghostty-vt.xcframework").path
+let ghosttyVtTarget: Target = {
+    if FileManager.default.fileExists(atPath: ghosttyVtLocalPath) {
+        return .binaryTarget(
+            name: "GhosttyVt",
+            path: "Vendor/ghostty-vt.xcframework"
+        )
+    }
+    return .binaryTarget(
+        name: "GhosttyVt",
+        url: "https://release.files.ghostty.org/libghostty-vt/1.0.2/ghostty-vt-1.0.2.xcframework.zip",
+        checksum: "15477209ce86ad1c944f217e925c84acf796ecc51aba7a935aaa1a7769890bd6"
+    )
+}()
 let ffiLibDir = ProcessInfo.processInfo.environment["REMOTERS_FFI_LIB_DIR"]
 let ffiLinkSettings: [LinkerSetting] = {
     guard let dir = ffiLibDir, !dir.isEmpty else {
@@ -42,6 +56,7 @@ let package = Package(
         .executable(name: "RemotersApp", targets: ["RemotersApp"]),
     ],
     targets: [
+        ghosttyVtTarget,
         .target(
             name: "CRemotersDesktop",
             path: "Sources/CRemotersDesktop",
@@ -50,7 +65,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "RemotersApp",
-            dependencies: ["CRemotersDesktop"],
+            dependencies: ["CRemotersDesktop", "GhosttyVt"],
             path: "Sources/RemotersApp",
             linkerSettings: [
                 .linkedFramework("AppKit"),
@@ -58,6 +73,7 @@ let package = Package(
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("CoreGraphics"),
                 .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreText"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("IOSurface"),
                 .linkedFramework("QuartzCore"),
@@ -66,7 +82,7 @@ let package = Package(
         ),
         .testTarget(
             name: "RemotersAppTests",
-            dependencies: ["RemotersApp", "CRemotersDesktop"],
+            dependencies: ["RemotersApp", "CRemotersDesktop", "GhosttyVt"],
             path: "Tests/RemotersAppTests",
             swiftSettings: testSwiftSettings
         ),
