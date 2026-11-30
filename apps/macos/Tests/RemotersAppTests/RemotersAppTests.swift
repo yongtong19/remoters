@@ -334,56 +334,58 @@ struct RemotersAppTests {
         #expect(resetSnap.displayMaxHz == 120)
     }
 
-    @Test("AdaptiveVsyncPacer absorbs Wi-Fi burst jitter smoothly on CADisplayLink ticks")
+    @Test("AdaptiveVsyncPacer avoids idle stalls, smooths Wi-Fi bursts off-main-thread, and trims excess")
     func adaptiveVsyncPacerBehavior() {
-        // 1. Clean LAN arrivals (~8.33 ms): targetDepth stays 1 and every vsync presents cleanly.
+        // 1. Clean LAN arrivals (~8.33 ms): targetDepth stays 1 and every tick presents cleanly.
         var lanPacer = AdaptiveVsyncPacer(mode: .balanced)
         lanPacer.updateDisplayHz(120)
         var t = 10.0
         for _ in 0..<20 {
             t += 0.00833
-            _ = lanPacer.observeArrival(atSeconds: t, queueDepthAfterPush: 1, hasDisplayLink: true)
+            _ = lanPacer.observeArrival(atSeconds: t, queueDepthAfterPush: 1, hasPacerTimer: true)
         }
         #expect(lanPacer.targetDepth == 1)
-        let lanTick = lanPacer.onVsyncTick(atSeconds: t + 0.002, queueDepth: 1)
+        let lanTick = lanPacer.onPacerTick(atSeconds: t + 0.002, queueDepth: 1)
         #expect(lanTick.shouldPresent == true)
         #expect(lanTick.dropOldestBeforePresent == 0)
 
-        // 2. Noisy Wi-Fi bursts (alternating 14.5 ms gap + 0.2 ms burst): targetDepth rises to 2,
-        // primes cleanly, and emits 1 frame per consecutive 8.33 ms vsync without drops.
+        // 2. First frame after an idle gap (click/keystroke/start-of-drag) presents immediately (0 ms lag).
+        var idlePacer = AdaptiveVsyncPacer(mode: .balanced)
+        idlePacer.updateDisplayHz(120)
+        let firstClick = idlePacer.observeArrival(atSeconds: 100.0, queueDepthAfterPush: 1, hasPacerTimer: true)
+        #expect(firstClick.presentImmediately == true)
+        #expect(firstClick.dropOldestCount == 0)
+
+        // 3. Noisy Wi-Fi bursts (alternating 14.5 ms gap + 0.2 ms burst): targetDepth rises to 2
+        // and emits 1 frame per consecutive pacer tick without stalling when depth == 1.
         var wifiPacer = AdaptiveVsyncPacer(mode: .balanced)
         wifiPacer.updateDisplayHz(120)
         var wt = 20.0
         for i in 0..<24 {
             wt += (i % 2 == 0) ? 0.0145 : 0.0002
-            _ = wifiPacer.observeArrival(atSeconds: wt, queueDepthAfterPush: 1, hasDisplayLink: true)
+            _ = wifiPacer.observeArrival(atSeconds: wt, queueDepthAfterPush: 1, hasPacerTimer: true)
         }
         #expect(wifiPacer.targetDepth == 2)
-
-        // Initial prime waits while queueDepth == 1 and wait < 16.7ms
-        let primeWait = wifiPacer.onVsyncTick(atSeconds: wt + 0.004, queueDepth: 1)
-        #expect(primeWait.shouldPresent == false)
-        // Once cushioned to depth 2, emits steadily at depth >= target without dropping
-        let releaseTick = wifiPacer.onVsyncTick(atSeconds: wt + 0.00833, queueDepth: 2)
+        let singleDepthTick = wifiPacer.onPacerTick(atSeconds: wt + 0.004, queueDepth: 1)
+        #expect(singleDepthTick.shouldPresent == true)
+        let releaseTick = wifiPacer.onPacerTick(atSeconds: wt + 0.00833, queueDepth: 2)
         #expect(releaseTick.shouldPresent == true)
         #expect(releaseTick.dropOldestBeforePresent == 0)
 
-        // 3. LowestLatency mode: steady arrival presents immediately; 0.1ms burst defers to vsync.
+        // 4. LowestLatency mode always presents immediately on arrival.
         var llPacer = AdaptiveVsyncPacer(mode: .lowestLatency)
         llPacer.updateDisplayHz(120)
-        let first = llPacer.observeArrival(atSeconds: 30.0, queueDepthAfterPush: 1, hasDisplayLink: true)
+        let first = llPacer.observeArrival(atSeconds: 30.0, queueDepthAfterPush: 1, hasPacerTimer: true)
         #expect(first.presentImmediately == true)
         #expect(first.dropOldestCount == 0)
-        let burst = llPacer.observeArrival(atSeconds: 30.0002, queueDepthAfterPush: 1, hasDisplayLink: true)
-        #expect(burst.presentImmediately == false)
-        let nextVsync = llPacer.onVsyncTick(atSeconds: 30.00833, queueDepth: 1)
-        #expect(nextVsync.shouldPresent == true)
-        #expect(nextVsync.dropOldestBeforePresent == 0)
+        let second = llPacer.observeArrival(atSeconds: 30.0002, queueDepthAfterPush: 2, hasPacerTimer: true)
+        #expect(second.presentImmediately == true)
+        #expect(second.dropOldestCount == 1)
 
-        // 4. Balanced drift trim hysteresis: sustained depth == target + 1 trims gently after 12 ticks.
+        // 5. Balanced drift trim hysteresis: sustained depth == target + 1 trims gently after 12 ticks.
         var trimCount = 0
         for step in 1...15 {
-            let tick = lanPacer.onVsyncTick(atSeconds: t + 0.01 + Double(step) * 0.00833, queueDepth: 2)
+            let tick = lanPacer.onPacerTick(atSeconds: t + 0.01 + Double(step) * 0.00833, queueDepth: 2)
             #expect(tick.shouldPresent == true)
             trimCount += tick.dropOldestBeforePresent
         }

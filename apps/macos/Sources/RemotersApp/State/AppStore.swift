@@ -16,7 +16,7 @@ public final class AppStore {
     public var defaultHdrEnabled: Bool = false
     public var defaultMaxFps: Int? = 120
     public var defaultBitrateMbps: Int? = nil
-    public var defaultFramePacing: FramePacingMode = .balanced
+    public var defaultFramePacing: FramePacingMode = .lowestLatency
     public var defaultResolution: ViewerResolutionOption = .matchLocal
 
     // Navigation & Tabs
@@ -158,12 +158,15 @@ public final class AppStore {
         // Drain any pending engine events safely.
         scheduleEventDrain()
 
-        // Update live telemetry once per second when viewing a session tab.
+        // Update live telemetry at 1 Hz only while the HUD or control menu is visible,
+        // otherwise sample lightly every 4 s to avoid unnecessary SwiftUI tree diffs.
         if let idx = activeSessionIndex {
-            let sid = sessions[idx].id
-            if !sessions[idx].syntheticBackdrop,
-               sessions[idx].status == .live,
-               let json = bridge.getSessionTelemetryJSON(sessionId: sid),
+            let session = sessions[idx]
+            let needsFastTelemetry = session.statsHudPinned || session.controlMenuOpen
+            if !session.syntheticBackdrop,
+               session.status == .live,
+               (needsFastTelemetry || pollTickCount % 4 == 0),
+               let json = bridge.getSessionTelemetryJSON(sessionId: session.id),
                let obj = parseJSONDict(json) {
                 applyTelemetryDict(obj, at: idx)
             }
@@ -1184,7 +1187,8 @@ public final class AppStore {
     }
 
     public func updateSessionCadence(sessionId: UInt64, stats: PresentCadenceStats) {
-        guard let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+        guard let idx = sessions.firstIndex(where: { $0.id == sessionId }),
+              sessions[idx].statsHudPinned else { return }
         sessions[idx].telemetry.cadence = stats
     }
 
