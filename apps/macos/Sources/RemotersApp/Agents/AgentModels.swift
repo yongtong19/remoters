@@ -713,6 +713,78 @@ public struct NewAgentTerminalRequest: Codable, Equatable, Hashable, Sendable {
         self.initialPrompt = initialPrompt
     }
 
+    /// Splits a shell-like command line into argv tokens, honoring single quotes, double quotes,
+    /// and backslash escapes so arguments containing spaces or quotes are preserved cleanly.
+    public static func splitShellArguments(_ command: String) -> [String] {
+        var args: [String] = []
+        var current = ""
+        var inToken = false
+        var inSingleQuote = false
+        var inDoubleQuote = false
+        var escaping = false
+
+        for ch in command {
+            if escaping {
+                current.append(ch)
+                inToken = true
+                escaping = false
+                continue
+            }
+
+            if inSingleQuote {
+                if ch == "'" {
+                    inSingleQuote = false
+                } else {
+                    current.append(ch)
+                }
+                inToken = true
+                continue
+            }
+
+            if inDoubleQuote {
+                if ch == "\"" {
+                    inDoubleQuote = false
+                } else if ch == "\\" {
+                    escaping = true
+                } else {
+                    current.append(ch)
+                }
+                inToken = true
+                continue
+            }
+
+            switch ch {
+            case "\\":
+                escaping = true
+                inToken = true
+            case "'":
+                inSingleQuote = true
+                inToken = true
+            case "\"":
+                inDoubleQuote = true
+                inToken = true
+            case _ where ch.isWhitespace:
+                if inToken {
+                    args.append(current)
+                    current.removeAll(keepingCapacity: true)
+                    inToken = false
+                }
+            default:
+                current.append(ch)
+                inToken = true
+            }
+        }
+
+        if escaping {
+            current.append("\\")
+            inToken = true
+        }
+        if inToken {
+            args.append(current)
+        }
+        return args
+    }
+
     /// Serializes into the JSON object expected by `herdr` `terminal.run` RPC (`params_json`).
     public func toRunParamsJSON() -> String {
         var obj: [String: Any] = [:]
@@ -720,7 +792,7 @@ public struct NewAgentTerminalRequest: Codable, Equatable, Hashable, Sendable {
             obj["template"] = template
         }
         if let command = command?.trimmingCharacters(in: .whitespacesAndNewlines), !command.isEmpty {
-            let parts = command.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+            let parts = Self.splitShellArguments(command)
             if !parts.isEmpty {
                 obj["argv"] = parts
             }

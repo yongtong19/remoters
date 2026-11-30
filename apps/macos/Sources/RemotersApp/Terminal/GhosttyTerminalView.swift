@@ -1214,6 +1214,15 @@ public struct GhosttyTerminalRepresentable: NSViewRepresentable {
         self.onDropFiles = onDropFiles
     }
 
+    public final class Coordinator {
+        var wasFocused: Bool = false
+        var pendingFocusRequest: Bool = false
+    }
+
+    public func makeCoordinator() -> Coordinator {
+        Coordinator()
+    }
+
     public func makeNSView(context: Context) -> GhosttyTerminalNSView {
         let view = GhosttyTerminalNSView(
             session: session,
@@ -1244,8 +1253,22 @@ public struct GhosttyTerminalRepresentable: NSViewRepresentable {
         nsView.onFocusChange = onFocusChange
         nsView.onDropFiles = onDropFiles
 
-        if isFocused, let window = nsView.window, window.firstResponder !== nsView {
-            window.makeFirstResponder(nsView)
+        // Gate first-responder acquisition strictly on `isFocused` false -> true transitions
+        // (preserving a one-shot pending request if `nsView.window` wasn't attached on that tick)
+        // so unrelated SwiftUI updates never steal focus from text fields, sheets, or menus.
+        let becameFocused = isFocused && !context.coordinator.wasFocused
+        context.coordinator.wasFocused = isFocused
+        if !isFocused {
+            context.coordinator.pendingFocusRequest = false
+        } else if becameFocused {
+            context.coordinator.pendingFocusRequest = true
+        }
+
+        if context.coordinator.pendingFocusRequest, let window = nsView.window {
+            context.coordinator.pendingFocusRequest = false
+            if window.firstResponder !== nsView {
+                window.makeFirstResponder(nsView)
+            }
         }
     }
 }

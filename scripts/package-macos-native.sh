@@ -34,6 +34,11 @@ if [ -z "${FFI_LIB_DIR}" ] && [ -f "${REPO_ROOT}/crates/desktop-ffi/Cargo.toml" 
   FFI_LIB_DIR="${REPO_ROOT}/target/release"
 fi
 
+if [ ! -d "${MACOS_PKG_DIR}/Vendor/ghostty-vt.xcframework" ] && [ -x "${SCRIPT_DIR}/fetch-libghostty-vt.sh" ]; then
+  echo "==> Fetching libghostty-vt XCFramework"
+  bash "${SCRIPT_DIR}/fetch-libghostty-vt.sh"
+fi
+
 echo "==> Building native macOS SwiftPM shell (RemotersApp)"
 if [ -n "${FFI_LIB_DIR}" ]; then
   REMOTERS_FFI_LIB_DIR="${FFI_LIB_DIR}" swift build --package-path "${MACOS_PKG_DIR}" -c release

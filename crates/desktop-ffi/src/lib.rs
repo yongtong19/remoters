@@ -1884,12 +1884,59 @@ pub unsafe extern "C" fn remoters_agent_connect_machine(
         let addr = unsafe { read_optional_str(address, "address")? }
             .unwrap_or("")
             .to_owned();
-        let code = unsafe { read_optional_str(pairing_code, "pairing_code")? }
+        let mut code = unsafe { read_optional_str(pairing_code, "pairing_code")? }
             .unwrap_or("")
             .to_owned();
-        let relay =
+        let mut relay =
             unsafe { read_optional_str(relay_fallback_json_nullable, "relay_fallback_json")? }
                 .map(ToOwned::to_owned);
+        if id != "local"
+            && let Some((hint_relay, hint_code)) = eng.account().connection_hints_for_device(&id)
+        {
+            if code.trim().is_empty()
+                && let Some(hc) = hint_code
+            {
+                code = hc;
+            }
+            let needs_relay_enrichment = match relay.as_deref().map(str::trim) {
+                None | Some("") => true,
+                Some(raw) => serde_json::from_str::<
+                    remoters_desktop_engine::viewer::RelayFallbackParams,
+                >(raw)
+                .map(|p| p.token.trim().is_empty())
+                .unwrap_or(false),
+            };
+            if needs_relay_enrichment {
+                let mut merged = hint_relay;
+                if let Some(raw) = relay.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    && let Ok(parsed) = serde_json::from_str::<
+                        remoters_desktop_engine::viewer::RelayFallbackParams,
+                    >(raw)
+                {
+                    if !parsed.server_url.trim().is_empty() {
+                        merged.server_url = parsed.server_url;
+                    }
+                    if !parsed.token.trim().is_empty() {
+                        merged.token = parsed.token;
+                    }
+                    if !parsed.device_id.trim().is_empty() {
+                        merged.device_id = parsed.device_id;
+                    }
+                    if parsed.iroh_endpoint_id.is_some() {
+                        merged.iroh_endpoint_id = parsed.iroh_endpoint_id;
+                    }
+                    if parsed.iroh_relay_url.is_some() {
+                        merged.iroh_relay_url = parsed.iroh_relay_url;
+                    }
+                    if !parsed.iroh_direct_addrs.is_empty() {
+                        merged.iroh_direct_addrs = parsed.iroh_direct_addrs;
+                    }
+                }
+                if let Ok(serialized) = serde_json::to_string(&merged) {
+                    relay = Some(serialized);
+                }
+            }
+        }
         eng.agents()
             .connect_machine(id, display, addr, code, relay)
             .map_err(map_anyhow)

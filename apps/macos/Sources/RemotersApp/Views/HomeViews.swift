@@ -262,6 +262,20 @@ public struct DeviceDetailView: View {
 
             // Secondary actions
             HStack(spacing: 10) {
+                if device.online || device.isThisDevice {
+                    Button {
+                        store.openAgentsForDevice(device)
+                    } label: {
+                        Label(s.openAgentConsole, systemImage: "terminal")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.muted)
+                            .padding(.horizontal, 11)
+                            .frame(height: 30)
+                            .background(p.surface, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                            .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
+                    }
+                    .buttonStyle(.hoverSurface(shape: .roundedRect(7)))
+                }
                 if canConnect {
                     Button {
                         store.homeSection = .kvmSidecar

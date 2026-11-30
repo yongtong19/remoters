@@ -29,6 +29,8 @@ public struct MainWindowView: View {
                     switch store.activeTab {
                     case .home:
                         homeWorkspace(p: p)
+                    case .agents:
+                        agentsWorkspace(p: p)
                     case .session(let sid):
                         if store.session(for: sid) != nil {
                             SessionView(store: store, sessionId: sid, palette: p)
@@ -144,9 +146,20 @@ public struct MainWindowView: View {
                 tabPill(
                     title: s.homeTab,
                     dotColor: nil,
+                    badgeCount: 0,
                     active: store.activeTab == .home,
                     p: p,
                     onSelect: { store.activeTab = .home },
+                    onClose: nil
+                )
+
+                tabPill(
+                    title: s.agentsTab,
+                    dotColor: nil,
+                    badgeCount: store.totalBlockedAgentsCount,
+                    active: store.activeTab == .agents,
+                    p: p,
+                    onSelect: { store.activeTab = .agents },
                     onClose: nil
                 )
 
@@ -159,6 +172,7 @@ public struct MainWindowView: View {
                     tabPill(
                         title: tab.title,
                         dotColor: dotColor,
+                        badgeCount: 0,
                         active: store.activeTab == .session(tab.id),
                         p: p,
                         onSelect: { store.activeTab = .session(tab.id) },
@@ -257,6 +271,7 @@ public struct MainWindowView: View {
     private func tabPill(
         title: String,
         dotColor: Color?,
+        badgeCount: Int,
         active: Bool,
         p: AppPalette,
         onSelect: @escaping () -> Void,
@@ -270,6 +285,14 @@ public struct MainWindowView: View {
                 .font(.system(size: 12, weight: active ? .semibold : .medium))
                 .foregroundStyle(active ? p.ink : p.muted)
                 .lineLimit(1)
+            if badgeCount > 0 {
+                Text("\(badgeCount)")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 5)
+                    .frame(minWidth: 16, minHeight: 15)
+                    .background(p.amber, in: Capsule())
+            }
             if let onClose {
                 Button(action: onClose) {
                     Image(systemName: "xmark")
@@ -295,6 +318,87 @@ public struct MainWindowView: View {
         .hoverHighlight(shape: .roundedRect(6), active: active)
         .contentShape(Rectangle())
         .onTapGesture(perform: onSelect)
+    }
+
+    private func agentsWorkspace(p: AppPalette) -> some View {
+        let termPalette: GhosttyTerminalPalette = p.isDark ? .dark : .light
+        return AgentsConsoleView(
+            machines: store.agentMachines,
+            layout: Binding(
+                get: { store.agentSplitLayout },
+                set: { store.updateAgentSplitLayout($0) }
+            ),
+            palette: p,
+            isChinese: s.isChinese,
+            recentFilePut: store.agentFilePutBanner,
+            onDismissFilePut: { store.dismissAgentFilePut() },
+            onCreateTerminal: { req in store.createAgentTerminal(req) },
+            onOpenDesktop: { machine, splitInAgents in
+                store.openDesktopFromAgents(machine: machine, splitInAgents: splitInAgents)
+            },
+            onInterruptTerminal: { machineId, address in
+                store.interruptAgentTerminal(machineId: machineId, terminalAddress: address)
+            },
+            onKillTerminal: { machineId, address in
+                store.killAgentTerminal(machineId: machineId, terminalAddress: address)
+            },
+            onRemoveTerminal: { machineId, address in
+                store.removeAgentTerminal(machineId: machineId, terminalAddress: address)
+            },
+            onRefreshMachine: { machineId in
+                store.refreshAgentMachine(machineId: machineId)
+            },
+            terminalContent: { paneId, machineId, terminalAddress, isFocused in
+                let session = store.ensureAgentTerminalSession(
+                    paneId: paneId,
+                    machineId: machineId,
+                    terminalAddress: terminalAddress,
+                    palette: termPalette
+                )
+                GhosttyTerminalRepresentable(
+                    session: session,
+                    palette: termPalette,
+                    isFocused: isFocused,
+                    onSendBytes: { data, isPaste in
+                        store.sendAgentTerminalBytes(paneId: paneId, data: data, isPaste: isPaste)
+                    },
+                    onResize: { cols, rows in
+                        store.resizeAgentTerminal(paneId: paneId, cols: cols, rows: rows)
+                    },
+                    onFocusChange: { focused in
+                        store.setAgentTerminalFocus(paneId: paneId, focused: focused)
+                    },
+                    onDropFiles: { urls in
+                        store.dropFilesOnAgentTerminal(
+                            paneId: paneId,
+                            machineId: machineId,
+                            terminalAddress: terminalAddress,
+                            urls: urls
+                        )
+                    }
+                )
+            },
+            desktopContent: { _, deviceId, sessionId, isFocused in
+                if let resolvedSid = store.resolvedDesktopSessionId(deviceId: deviceId, sessionId: sessionId) {
+                    SessionView(store: store, sessionId: resolvedSid, palette: p)
+                        .id(resolvedSid)
+                } else {
+                    let machine = store.agentMachines.first { $0.machineId == deviceId }
+                    AgentDesktopPlaceholderView(
+                        machineName: machine?.displayName ?? deviceId,
+                        isFocused: isFocused,
+                        palette: p,
+                        isChinese: s.isChinese
+                    )
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if let machine {
+                            store.openDesktopFromAgents(machine: machine, splitInAgents: true)
+                        }
+                    }
+                }
+            }
+        )
     }
 
     private func homeWorkspace(p: AppPalette) -> some View {

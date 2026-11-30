@@ -1,4 +1,5 @@
 import AppKit
+import CRemotersDesktop
 import Foundation
 import SwiftUI
 import Testing
@@ -565,5 +566,144 @@ struct AgentsConsoleTests {
         let url = URL(fileURLWithPath: path)
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try? png.write(to: url)
+    }
+
+    @Test("NewAgentTerminalRequest preserves quoted and escaped arguments in toRunParamsJSON")
+    func newAgentTerminalRequestQuotedArgs() throws {
+        let req = NewAgentTerminalRequest(
+            machineId: "local",
+            command: #"claude --prompt "fix bug in 'foo bar'" --tag a\ b 'single "quoted"'"#,
+            cwd: "/Users/alex/code/remoters"
+        )
+        let json = req.toRunParamsJSON()
+        let obj = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let argv = try #require(obj["argv"] as? [String])
+        #expect(argv == [
+            "claude",
+            "--prompt",
+            "fix bug in 'foo bar'",
+            "--tag",
+            "a b",
+            #"single "quoted""#,
+        ])
+    }
+
+    @Test("EngineEventPacket decodes all agent events 600..604 and AppStore routes notifications and split desktop")
+    @MainActor
+    func agentEventDecodingAndAppStoreIntegration() throws {
+        let machines = AgentFixtures.sampleMachines()
+        let enc = JSONEncoder()
+
+        let machinesPacket = EngineEventPacket(
+            seq: 1,
+            kind: UInt32(REMOTERS_EVENT_AGENT_MACHINES_UPDATED),
+            sessionId: 0,
+            payloadJSON: String(data: try enc.encode(machines), encoding: .utf8)
+        )
+        if case .machinesUpdated(let decoded) = machinesPacket.decodeAgentEvent() {
+            #expect(decoded.count == machines.count)
+        } else {
+            Issue.record("Expected .machinesUpdated")
+        }
+
+        let termUpdatedPacket = EngineEventPacket(
+            seq: 2,
+            kind: UInt32(REMOTERS_EVENT_AGENT_TERMINALS_UPDATED),
+            sessionId: 0,
+            payloadJSON: String(data: try enc.encode(machines[0]), encoding: .utf8)
+        )
+        if case .terminalsUpdated(let m) = termUpdatedPacket.decodeAgentEvent() {
+            #expect(m.machineId == "local")
+        } else {
+            Issue.record("Expected .terminalsUpdated")
+        }
+
+        let note = AgentNotificationDTO(
+            machineId: "dev-render-03",
+            displayName: "Render Rig",
+            terminalAddress: "t-linux-cargo",
+            terminalTitle: "Claude · AgentHub QUIC Mux",
+            state: "blocked",
+            kind: "permission",
+            msg: "Allow cargo test?"
+        )
+        let notePacket = EngineEventPacket(
+            seq: 3,
+            kind: UInt32(REMOTERS_EVENT_AGENT_NOTIFICATION),
+            sessionId: 0,
+            payloadJSON: String(data: try enc.encode(note), encoding: .utf8)
+        )
+        if case .notification(let decodedNote) = notePacket.decodeAgentEvent() {
+            #expect(decodedNote == note)
+        } else {
+            Issue.record("Expected .notification")
+        }
+
+        let attachDTO = AgentAttachStateDTO(
+            attachId: 42,
+            machineId: "local",
+            terminalAddress: "t-local-claude",
+            state: "attached",
+            cols: 120,
+            rows: 36,
+            error: nil
+        )
+        let attachPacket = EngineEventPacket(
+            seq: 4,
+            kind: UInt32(REMOTERS_EVENT_AGENT_ATTACH_STATE),
+            sessionId: 0,
+            payloadJSON: String(data: try enc.encode(attachDTO), encoding: .utf8)
+        )
+        if case .attachState(let decodedAttach) = attachPacket.decodeAgentEvent() {
+            #expect(decodedAttach.attachId == 42)
+        } else {
+            Issue.record("Expected .attachState")
+        }
+
+        let putDTO = AgentFixtures.sampleFilePutResult()
+        let putPacket = EngineEventPacket(
+            seq: 5,
+            kind: UInt32(REMOTERS_EVENT_AGENT_FILE_PUT_RESULT),
+            sessionId: 0,
+            payloadJSON: String(data: try enc.encode(putDTO), encoding: .utf8)
+        )
+        if case .filePutResult(let decodedPut) = putPacket.decodeAgentEvent() {
+            #expect(decodedPut == putDTO)
+        } else {
+            Issue.record("Expected .filePutResult")
+        }
+
+        // AppStore fixture + notification click routing + split desktop reuse
+        let store = AppStore()
+        store.agentNotificationManager.suppressSystemDelivery = true
+        store.applyFixture(scene: "agents")
+        #expect(store.activeTab == .agents)
+        #expect(store.agentMachines.count == 3)
+        #expect(store.totalBlockedAgentsCount == 2)
+        #expect(store.agentSplitLayout.allLeaves().count == 3)
+        #expect(store.agentFilePutBanner != nil)
+
+        // Switching to Home then clicking a notification routes back to .agents and focuses the terminal.
+        store.activeTab = .home
+        store.handleAgentEvent(.notification(note))
+        #expect(store.agentNotificationManager.deliveredHistory.count == 1)
+        let handled = store.agentNotificationManager.handleNotificationResponse(
+            userInfo: store.agentNotificationManager.deliveredHistory[0].userInfo
+        )
+        #expect(handled == true)
+        #expect(store.activeTab == .agents)
+        let focused = store.agentSplitLayout.focusedPaneId.flatMap { store.agentSplitLayout.content(for: $0) }
+        #expect(focused == .agentTerminal(machineId: "dev-render-03", terminalAddress: "t-linux-cargo"))
+
+        // Opening desktop for Render Rig with splitInAgents: false switches to its session tab.
+        let renderMachine = try #require(store.agentMachines.first { $0.machineId == "dev-render-03" })
+        store.openDesktopFromAgents(machine: renderMachine, splitInAgents: false)
+        #expect(store.activeTab == .session(1))
+
+        // Opening desktop with splitInAgents: true returns to .agents with sessionId bound.
+        store.openDesktopFromAgents(machine: renderMachine, splitInAgents: true)
+        #expect(store.activeTab == .agents)
+        let desktopPane = try #require(store.agentSplitLayout.paneId(forRemoteDesktopDeviceId: "dev-render-03"))
+        #expect(store.agentSplitLayout.content(for: desktopPane) == .remoteDesktop(deviceId: "dev-render-03", sessionId: 1))
     }
 }

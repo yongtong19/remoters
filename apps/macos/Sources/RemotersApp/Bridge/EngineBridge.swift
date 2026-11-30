@@ -8,6 +8,39 @@ public struct EngineEventPacket: Sendable {
     public let kind: UInt32
     public let sessionId: UInt64
     public let payloadJSON: String?
+
+    /// Decodes `herdr-core` Coding Agent Console events (`600..604`) into typed DTOs.
+    public func decodeAgentEvent() -> EngineAgentEvent? {
+        guard let payloadJSON, let data = payloadJSON.data(using: .utf8) else { return nil }
+        let decoder = JSONDecoder()
+        switch kind {
+        case UInt32(REMOTERS_EVENT_AGENT_MACHINES_UPDATED):
+            guard let machines = try? decoder.decode([AgentMachineDTO].self, from: data) else { return nil }
+            return .machinesUpdated(machines)
+        case UInt32(REMOTERS_EVENT_AGENT_TERMINALS_UPDATED):
+            guard let machine = try? decoder.decode(AgentMachineDTO.self, from: data) else { return nil }
+            return .terminalsUpdated(machine)
+        case UInt32(REMOTERS_EVENT_AGENT_NOTIFICATION):
+            guard let notification = try? decoder.decode(AgentNotificationDTO.self, from: data) else { return nil }
+            return .notification(notification)
+        case UInt32(REMOTERS_EVENT_AGENT_ATTACH_STATE):
+            guard let attachState = try? decoder.decode(AgentAttachStateDTO.self, from: data) else { return nil }
+            return .attachState(attachState)
+        case UInt32(REMOTERS_EVENT_AGENT_FILE_PUT_RESULT):
+            guard let filePut = try? decoder.decode(AgentFilePutResultDTO.self, from: data) else { return nil }
+            return .filePutResult(filePut)
+        default:
+            return nil
+        }
+    }
+}
+
+public enum EngineAgentEvent: Equatable, Sendable {
+    case machinesUpdated([AgentMachineDTO])
+    case terminalsUpdated(AgentMachineDTO)
+    case notification(AgentNotificationDTO)
+    case attachState(AgentAttachStateDTO)
+    case filePutResult(AgentFilePutResultDTO)
 }
 
 public struct EngineCallError: LocalizedError, Sendable {
@@ -133,6 +166,42 @@ public final class EngineBridge: @unchecked Sendable {
     private var isShutDown = false
     private var wakeHandlers: [UUID: @Sendable () -> Void] = [:]
     private var videoWakeHandlers: [UUID: @Sendable (UInt64, UInt32) -> Void] = [:]
+    private var _onAgentOutput: (@Sendable (UInt64, Data) -> Void)?
+
+    /// High-throughput raw PTY output callback wired directly to `remoters_engine_set_agent_output_callback`
+    /// with zero JSON or base64 encoding. Automatically unregistered and silenced on `shutdown()`.
+    public var onAgentOutput: (@Sendable (UInt64, Data) -> Void)? {
+        get {
+            handlersLock.lock()
+            defer { handlersLock.unlock() }
+            return _onAgentOutput
+        }
+        set {
+            handlersLock.lock()
+            _onAgentOutput = newValue
+            handlersLock.unlock()
+
+            let ctx = Unmanaged.passUnretained(self).toOpaque()
+            if newValue != nil {
+                _ = withEngine { ptr in
+                    remoters_engine_set_agent_output_callback(
+                        ptr,
+                        { attachId, dataPtr, len, rawCtx in
+                            guard let rawCtx, let dataPtr, len > 0 else { return }
+                            let bridge = Unmanaged<EngineBridge>.fromOpaque(rawCtx).takeUnretainedValue()
+                            let copied = Data(bytes: dataPtr, count: len)
+                            bridge.fireAgentOutput(attachId: attachId, data: copied)
+                        },
+                        ctx
+                    )
+                }
+            } else {
+                _ = withEngine { ptr in
+                    remoters_engine_set_agent_output_callback(ptr, nil, nil)
+                }
+            }
+        }
+    }
 
     public var abiVersion: UInt32 { remoters_abi_version() }
     public var engineVersion: String {
@@ -193,6 +262,7 @@ public final class EngineBridge: @unchecked Sendable {
         pthread_rwlock_rdlock(&engineRWLock)
         let ptrForShutdown = isShutDown ? nil : engine
         if let ptr = ptrForShutdown {
+            _ = remoters_engine_set_agent_output_callback(ptr, nil, nil)
             _ = remoters_engine_shutdown(ptr)
         }
         pthread_rwlock_unlock(&engineRWLock)
@@ -200,6 +270,7 @@ public final class EngineBridge: @unchecked Sendable {
         handlersLock.lock()
         wakeHandlers.removeAll()
         videoWakeHandlers.removeAll()
+        _onAgentOutput = nil
         handlersLock.unlock()
 
         pthread_rwlock_wrlock(&engineRWLock)
@@ -262,6 +333,13 @@ public final class EngineBridge: @unchecked Sendable {
         for handler in handlers {
             handler(sessionId, frameSource)
         }
+    }
+
+    private func fireAgentOutput(attachId: UInt64, data: Data) {
+        handlersLock.lock()
+        let handler = _onAgentOutput
+        handlersLock.unlock()
+        handler?(attachId, data)
     }
 
     /// Holds shared `pthread_rwlock_rdlock` across the entire `body(ptr)` execution so
@@ -713,6 +791,238 @@ public final class EngineBridge: @unchecked Sendable {
 
     public func setKvmEnabled(_ enabled: Bool) {
         _ = withEngine { remoters_kvm_set_enabled($0, enabled) }
+    }
+
+    // MARK: - Multi-Machine Coding Agent Console (`herdr-core`)
+
+    public func agentListMachinesJSON() -> String? {
+        fetchJSON { remoters_agent_list_machines_json($0, $1) }
+    }
+
+    @discardableResult
+    public func agentConnectMachine(
+        machineId: String,
+        displayName: String,
+        address: String,
+        pairingCode: String,
+        relayFallbackJSON: String? = nil
+    ) -> Result<Void, EngineCallError> {
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            machineId.withCString { idC in
+                displayName.withCString { nameC in
+                    address.withCString { addrC in
+                        pairingCode.withCString { codeC in
+                            let relayC = relayFallbackJSON.flatMap { $0.isEmpty ? nil : strdup($0) }
+                            defer { free(relayC) }
+                            let status = remoters_agent_connect_machine(
+                                ptr,
+                                idC,
+                                nameC,
+                                addrC,
+                                codeC,
+                                relayC
+                            )
+                            if status == REMOTERS_OK {
+                                return .success(())
+                            }
+                            return .failure(Self.lastError(fallbackStatus: status))
+                        }
+                    }
+                }
+            }
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    @discardableResult
+    public func agentDisconnectMachine(machineId: String) -> Result<Void, EngineCallError> {
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            let status = machineId.withCString { remoters_agent_disconnect_machine(ptr, $0) }
+            if status == REMOTERS_OK {
+                return .success(())
+            }
+            return .failure(Self.lastError(fallbackStatus: status))
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    public func agentRunTerminal(
+        machineId: String,
+        paramsJSON: String
+    ) -> Result<String, EngineCallError> {
+        let result: Result<String, EngineCallError>? = withEngine { ptr in
+            machineId.withCString { idC in
+                paramsJSON.withCString { paramsC in
+                    var raw: UnsafeMutablePointer<CChar>?
+                    let status = remoters_agent_run_terminal(ptr, idC, paramsC, &raw)
+                    if status == REMOTERS_OK, let json = Self.takeOwnedString(raw) {
+                        return .success(json)
+                    }
+                    remoters_string_free(raw)
+                    return .failure(Self.lastError(fallbackStatus: status))
+                }
+            }
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    public func agentAttachTerminal(
+        machineId: String,
+        terminalAddress: String,
+        cols: UInt16,
+        rows: UInt16
+    ) -> Result<UInt64, EngineCallError> {
+        let result: Result<UInt64, EngineCallError>? = withEngine { ptr in
+            machineId.withCString { idC in
+                terminalAddress.withCString { addrC in
+                    var attachId: UInt64 = 0
+                    let status = remoters_agent_attach_terminal(ptr, idC, addrC, cols, rows, &attachId)
+                    if status == REMOTERS_OK {
+                        return .success(attachId)
+                    }
+                    return .failure(Self.lastError(fallbackStatus: status))
+                }
+            }
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    @discardableResult
+    public func agentDetachTerminal(attachId: UInt64) -> Result<Void, EngineCallError> {
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            let status = remoters_agent_detach_terminal(ptr, attachId)
+            if status == REMOTERS_OK {
+                return .success(())
+            }
+            return .failure(Self.lastError(fallbackStatus: status))
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    @discardableResult
+    public func agentSendBytes(
+        attachId: UInt64,
+        data: Data,
+        automaticInput: Bool = false
+    ) -> Result<Void, EngineCallError> {
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            let status: RemotersStatus = data.withUnsafeBytes { rawBuf in
+                let ptrBytes = rawBuf.bindMemory(to: UInt8.self).baseAddress
+                return remoters_agent_send_bytes(ptr, attachId, ptrBytes, rawBuf.count, automaticInput)
+            }
+            if status == REMOTERS_OK {
+                return .success(())
+            }
+            return .failure(Self.lastError(fallbackStatus: status))
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    @discardableResult
+    public func agentResizeTerminal(
+        attachId: UInt64,
+        cols: UInt16,
+        rows: UInt16
+    ) -> Result<Void, EngineCallError> {
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            let status = remoters_agent_resize_terminal(ptr, attachId, cols, rows)
+            if status == REMOTERS_OK {
+                return .success(())
+            }
+            return .failure(Self.lastError(fallbackStatus: status))
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    @discardableResult
+    public func agentSetFocus(attachId: UInt64, focused: Bool) -> Result<Void, EngineCallError> {
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            let status = remoters_agent_set_focus(ptr, attachId, focused)
+            if status == REMOTERS_OK {
+                return .success(())
+            }
+            return .failure(Self.lastError(fallbackStatus: status))
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    @discardableResult
+    public func agentInterruptTerminal(
+        machineId: String,
+        terminalAddress: String
+    ) -> Result<Void, EngineCallError> {
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            machineId.withCString { idC in
+                terminalAddress.withCString { addrC in
+                    let status = remoters_agent_interrupt_terminal(ptr, idC, addrC)
+                    if status == REMOTERS_OK {
+                        return .success(())
+                    }
+                    return .failure(Self.lastError(fallbackStatus: status))
+                }
+            }
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    @discardableResult
+    public func agentKillTerminal(
+        machineId: String,
+        terminalAddress: String
+    ) -> Result<Void, EngineCallError> {
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            machineId.withCString { idC in
+                terminalAddress.withCString { addrC in
+                    let status = remoters_agent_kill_terminal(ptr, idC, addrC)
+                    if status == REMOTERS_OK {
+                        return .success(())
+                    }
+                    return .failure(Self.lastError(fallbackStatus: status))
+                }
+            }
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    @discardableResult
+    public func agentRemoveTerminal(
+        machineId: String,
+        terminalAddress: String
+    ) -> Result<Void, EngineCallError> {
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            machineId.withCString { idC in
+                terminalAddress.withCString { addrC in
+                    let status = remoters_agent_remove_terminal(ptr, idC, addrC)
+                    if status == REMOTERS_OK {
+                        return .success(())
+                    }
+                    return .failure(Self.lastError(fallbackStatus: status))
+                }
+            }
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    public func agentPutFile(
+        machineId: String,
+        terminalAddress: String,
+        localFilePath: String
+    ) -> Result<UInt64, EngineCallError> {
+        let result: Result<UInt64, EngineCallError>? = withEngine { ptr in
+            machineId.withCString { idC in
+                terminalAddress.withCString { addrC in
+                    localFilePath.withCString { pathC in
+                        var reqId: UInt64 = 0
+                        let status = remoters_agent_put_file(ptr, idC, addrC, pathC, &reqId)
+                        if status == REMOTERS_OK {
+                            return .success(reqId)
+                        }
+                        return .failure(Self.lastError(fallbackStatus: status))
+                    }
+                }
+            }
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
     }
 
     // MARK: - Early CLI Mode Passthrough (Daemon / Agent / Virtual Display Worker)

@@ -38,6 +38,8 @@ public struct L10nStrings: Sendable {
     public let appName: String
     public let lanVpnChip: String
     public let homeTab: String
+    public let agentsTab: String
+    public let openAgentConsole: String
     public let newSession: String
     public let closeTab: String
     public let language: String
@@ -335,6 +337,8 @@ public struct L10nStrings: Sendable {
         appName: "Remote.rs",
         lanVpnChip: "LAN · VPN",
         homeTab: "Home",
+        agentsTab: "Agents",
+        openAgentConsole: "Agent Console",
         newSession: "New connection",
         closeTab: "Close tab",
         language: "Language",
@@ -576,6 +580,8 @@ public struct L10nStrings: Sendable {
         appName: "Remote.rs",
         lanVpnChip: "局域网 · VPN",
         homeTab: "主页",
+        agentsTab: "智能体",
+        openAgentConsole: "终端控制台",
         newSession: "新建连接",
         closeTab: "关闭标签页",
         language: "语言",

@@ -10,6 +10,7 @@ public enum HostOS: String, Codable, Sendable, Equatable {
 
 public enum ActiveTab: Equatable, Hashable, Sendable {
     case home
+    case agents
     case session(UInt64)
 }
 
@@ -53,6 +54,9 @@ public struct DeviceRecord: Identifiable, Codable, Equatable, Sendable {
     public var encoderHint: String?
     public var isThisDevice: Bool
     public var relayAvailable: Bool
+    public var irohEndpointId: String?
+    public var irohRelayUrl: String?
+    public var irohDirectAddrs: [String]
 
     public init(
         deviceId: String,
@@ -69,7 +73,10 @@ public struct DeviceRecord: Identifiable, Codable, Equatable, Sendable {
         macAddress: String?,
         encoderHint: String?,
         isThisDevice: Bool,
-        relayAvailable: Bool = false
+        relayAvailable: Bool = false,
+        irohEndpointId: String? = nil,
+        irohRelayUrl: String? = nil,
+        irohDirectAddrs: [String] = []
     ) {
         self.deviceId = deviceId
         self.name = name
@@ -86,6 +93,9 @@ public struct DeviceRecord: Identifiable, Codable, Equatable, Sendable {
         self.encoderHint = encoderHint
         self.isThisDevice = isThisDevice
         self.relayAvailable = relayAvailable
+        self.irohEndpointId = irohEndpointId
+        self.irohRelayUrl = irohRelayUrl
+        self.irohDirectAddrs = irohDirectAddrs
     }
 
     public var isShared: Bool {
@@ -712,6 +722,7 @@ public struct SessionTabState: Identifiable, Equatable, Sendable {
     public var reconnecting: ReconnectingState?
     public var syntheticBackdrop: Bool
     public var errorMessage: String?
+    public var deviceId: String? = nil
     public var cadenceResetToken: UInt64 = 0
     public var statsHudOffsetX: Double = 0
     public var statsHudOffsetY: Double = 0
@@ -750,7 +761,8 @@ public struct SessionTabState: Identifiable, Equatable, Sendable {
         coherence: CoherenceState?,
         reconnecting: ReconnectingState?,
         syntheticBackdrop: Bool,
-        errorMessage: String? = nil
+        errorMessage: String? = nil,
+        deviceId: String? = nil
     ) {
         self.id = id
         self.title = title
@@ -785,6 +797,7 @@ public struct SessionTabState: Identifiable, Equatable, Sendable {
         self.reconnecting = reconnecting
         self.syntheticBackdrop = syntheticBackdrop
         self.errorMessage = errorMessage
+        self.deviceId = deviceId
     }
 }
 

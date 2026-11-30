@@ -157,11 +157,11 @@ public enum FixtureFactory {
             sizeBytes: 24_900_000
         )
 
-        func makeSession(id: UInt64, title: String, hostOs: HostOS) -> SessionTabState {
+        func makeSession(id: UInt64, title: String, hostOs: HostOS, hostAddress: String = "198.51.100.14:47821", deviceId: String? = nil) -> SessionTabState {
             SessionTabState(
                 id: id,
                 title: title,
-                hostAddress: "198.51.100.14:47821",
+                hostAddress: hostAddress,
                 hostOs: hostOs,
                 status: .live,
                 canControl: true,
@@ -241,13 +241,19 @@ public enum FixtureFactory {
                 savedClipToast: nil,
                 coherence: nil,
                 reconnecting: nil,
-                syntheticBackdrop: true
+                syntheticBackdrop: true,
+                errorMessage: nil,
+                deviceId: deviceId
             )
         }
 
         store.sessions = []
         store.pendingApprovals = []
         store.updatePopoverOpen = false
+        store.detachAllAgentAttachments()
+        store.agentMachines = AgentFixtures.sampleMachines()
+        store.agentSplitLayout = SplitPaneLayout()
+        store.agentFilePutBanner = nil
 
         switch scene {
         case "home", "device":
@@ -368,6 +374,96 @@ public enum FixtureFactory {
             tab.coherence = makeCoherenceState(isFixtureStage: true)
             store.sessions = [tab]
             store.activeTab = .session(1)
+
+        case "agents":
+            let renderSession = makeSession(
+                id: 1,
+                title: "Render Rig",
+                hostOs: .linux,
+                hostAddress: "198.51.100.28:47821",
+                deviceId: "dev-render-03"
+            )
+            store.sessions = [renderSession]
+
+            let localPaneId = PaneID()
+            let remotePaneId = PaneID()
+            let desktopPaneId = PaneID()
+
+            let rightSplit = SplitNode.split(
+                id: UUID(),
+                axis: .vertical,
+                ratio: 0.54,
+                first: .leaf(
+                    id: remotePaneId,
+                    content: .agentTerminal(machineId: "dev-render-03", terminalAddress: "t-linux-cargo")
+                ),
+                second: .leaf(
+                    id: desktopPaneId,
+                    content: .remoteDesktop(deviceId: "dev-render-03", sessionId: 1)
+                )
+            )
+            let rootSplit = SplitNode.split(
+                id: UUID(),
+                axis: .horizontal,
+                ratio: 0.55,
+                first: .leaf(
+                    id: localPaneId,
+                    content: .agentTerminal(machineId: "local", terminalAddress: "t-local-claude")
+                ),
+                second: rightSplit
+            )
+            store.agentSplitLayout = SplitPaneLayout(root: rootSplit, focusedPaneId: localPaneId)
+            store.agentFilePutBanner = AgentFixtures.sampleFilePutResult()
+
+            let termPalette: GhosttyTerminalPalette = store.themePreference == .light ? .light : .dark
+            let claudeAnsi = """
+            \u{1B}[1;38;2;96;165;250m╭─ Claude Code · v0.5.0 Console ───────────────╮\u{1B}[0m\r\n\
+            \u{1B}[2m│\u{1B}[0m \u{1B}[36m~/code/remoters\u{1B}[0m  \u{1B}[33mmain\u{1B}[0m  \u{1B}[32mherdr-core 0.4.2\u{1B}[0m     \u{1B}[2m│\u{1B}[0m\r\n\
+            \u{1B}[1;38;2;96;165;250m╰──────────────────────────────────────────────╯\u{1B}[0m\r\n\r\n\
+            \u{1B}[1m●\u{1B}[0m \u{1B}[1mEdited\u{1B}[0m \u{1B}[36mBridge/EngineBridge.swift\u{1B}[0m\r\n\
+            \u{1B}[32m  + var onAgentOutput: (UInt64, Data) -> Void\u{1B}[0m\r\n\
+            \u{1B}[32m  + func agentAttachTerminal(...) -> UInt64\u{1B}[0m\r\n\
+            \u{1B}[32m  + func decodeAgentEvent() -> EngineAgentEvent?\u{1B}[0m\r\n\r\n\
+            \u{1B}[1m●\u{1B}[0m \u{1B}[1mEdited\u{1B}[0m \u{1B}[36mState/AppStore.swift\u{1B}[0m\r\n\
+            \u{1B}[32m  + 14 additive v1 C-ABI wrappers + raw PTY\u{1B}[0m\r\n\
+            \u{1B}[32m  + Auto-connect local hc & remote AUX_AGENT\u{1B}[0m\r\n\r\n\
+            \u{1B}[1;33m⚠ Permission Requested\u{1B}[0m\r\n\
+            \u{1B}[38;2;245;158;11m  Bash:\u{1B}[0m swift test --filter AgentsConsoleTests\r\n\
+            \u{1B}[2m  1. Yes, allow   2. Always   3. Deny\u{1B}[0m\r\n\r\n\
+            \u{1B}[1;32m❯\u{1B}[0m \u{1B}[7m \u{1B}[0m
+            """
+            store.seedFixtureAgentTerminalSession(
+                paneId: localPaneId,
+                machineId: "local",
+                terminalAddress: "t-local-claude",
+                initialAnsi: claudeAnsi,
+                palette: termPalette,
+                cols: 56,
+                rows: 28
+            )
+
+            let cargoAnsi = """
+            \u{1B}[1;35malex@render-rig\u{1B}[0m:\u{1B}[36m~/work/remoters\u{1B}[0m$ cargo test\r\n\
+            \u{1B}[1;32m   Compiling\u{1B}[0m remoters-desktop-engine v0.5.0\r\n\
+            \u{1B}[1;32m    Finished\u{1B}[0m `test` target(s) in 4.18s\r\n\
+            \u{1B}[1;32m     Running\u{1B}[0m unittests herdr::*\r\n\r\n\
+            test herdr::protocol::frame_codec ... \u{1B}[1;32mok\u{1B}[0m\r\n\
+            test herdr::protocol::status_notif ... \u{1B}[1;32mok\u{1B}[0m\r\n\
+            test herdr::client::live_hc_framed ... \u{1B}[1;32mok\u{1B}[0m\r\n\r\n\
+            test result: \u{1B}[1;32mok\u{1B}[0m. 3 passed; 0 failed (0.42s)\r\n\
+            \u{1B}[2m[AUX_AGENT RTT 2.4ms · 198.51.100.28]\u{1B}[0m\r\n
+            """
+            store.seedFixtureAgentTerminalSession(
+                paneId: remotePaneId,
+                machineId: "dev-render-03",
+                terminalAddress: "t-linux-cargo",
+                initialAnsi: cargoAnsi,
+                palette: termPalette,
+                cols: 48,
+                rows: 16
+            )
+
+            store.activeTab = .agents
 
         case "session-reconnecting":
             var tab = makeSession(id: 1, title: "Studio Mac", hostOs: .macos)

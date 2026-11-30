@@ -19,10 +19,12 @@ public struct CliLaunchOptions: Equatable, Sendable {
                 idx += 1
                 return args[idx]
             }
-            if arg == "--ui-fixture" {
+            if arg == "--ui-fixture" || arg == "--fixture" {
                 opts.uiFixture = nextVal()
             } else if arg.hasPrefix("--ui-fixture=") {
                 opts.uiFixture = String(arg.dropFirst("--ui-fixture=".count))
+            } else if arg.hasPrefix("--fixture=") {
+                opts.uiFixture = String(arg.dropFirst("--fixture=".count))
             } else if arg == "--theme" {
                 if let v = nextVal() { opts.theme = ThemePreference(rawValue: v.lowercased()) }
             } else if arg.hasPrefix("--theme=") {

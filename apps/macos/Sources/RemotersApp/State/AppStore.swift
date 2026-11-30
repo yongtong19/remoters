@@ -81,6 +81,22 @@ public final class AppStore {
     @ObservationIgnored private var previewUpdatedAt: [String: Date] = [:]
     @ObservationIgnored private var previewLastAttempt: [String: Date] = [:]
 
+    // Multi-Machine Coding Agent Console (`herdr-core` + `libghostty-vt`)
+    public var agentMachines: [AgentMachineDTO] = []
+    public var agentSplitLayout: SplitPaneLayout = SplitPaneLayout()
+    public var agentFilePutBanner: AgentFilePutResultDTO? = nil
+    public let agentNotificationManager: AgentNotificationManager = AgentNotificationManager()
+
+    public var totalBlockedAgentsCount: Int {
+        agentMachines.reduce(0) { $0 + $1.blockedCount }
+    }
+
+    @ObservationIgnored private var agentAttachmentsByPane: [PaneID: AgentPaneAttachment] = [:]
+    @ObservationIgnored private var agentPaneByAttachId: [UInt64: PaneID] = [:]
+    @ObservationIgnored private var agentConnectedRemoteFingerprints: [String: String] = [:]
+    @ObservationIgnored private var agentLastKnownSizes: [PaneID: (cols: UInt16, rows: UInt16)] = [:]
+    @ObservationIgnored private var agentLocalConnected: Bool = false
+
     public var isLiveMode: Bool { isLiveBootstrapped }
 
     @ObservationIgnored nonisolated(unsafe) private var wakeHandlerId: UUID?
@@ -132,6 +148,9 @@ public final class AppStore {
             }
             CFRunLoopWakeUp(CFRunLoopGetMain())
         }
+        self.agentNotificationManager.onFocusTerminal = { [weak self] machineId, terminalAddress in
+            self?.focusAgentTerminal(machineId: machineId, terminalAddress: terminalAddress)
+        }
     }
 
     deinit {
@@ -149,6 +168,7 @@ public final class AppStore {
         syncAccountFromEngine()
         syncHostFromEngine()
         syncDiscoveryFromEngine()
+        bootstrapAgentConsoleLive()
 
         bridge.pollServiceStatus()
         bridge.refreshDiscovery()
@@ -173,6 +193,8 @@ public final class AppStore {
     public func stopLiveTimers() {
         pollTimer?.invalidate()
         pollTimer = nil
+        detachAllAgentAttachments()
+        bridge.onAgentOutput = nil
     }
 
     private func onPollTick() {
@@ -218,6 +240,12 @@ public final class AppStore {
         // are handled directly by OffMainVideoPresenter on GCD so SwiftUI never diffs on frames.
         if event.kind == UInt32(REMOTERS_EVENT_SESSION_VIDEO_FRAME_READY)
             || event.kind == UInt32(REMOTERS_EVENT_REPLAY_REWIND_FRAME_READY) {
+            return
+        }
+
+        // Multi-Machine Coding Agent Console events (`600..604`).
+        if let agentEvent = event.decodeAgentEvent() {
+            handleAgentEvent(agentEvent)
             return
         }
 
@@ -414,6 +442,7 @@ public final class AppStore {
 
     public func setLocale(_ next: AppLocale) {
         locale = next
+        agentNotificationManager.isChinese = (next == .zhCN)
         bridge.setLocale(next)
     }
 
@@ -510,13 +539,15 @@ public final class AppStore {
         homeSection = .connect
     }
 
+    @discardableResult
     public func openNewSession(
         title: String,
         address: String,
         pairingCode: String? = nil,
         deviceId: String? = nil,
-        hostOs: HostOS = .macos
-    ) {
+        hostOs: HostOS = .macos,
+        switchTab: Bool = true
+    ) -> UInt64? {
         let trimmedAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveCode = (pairingCode ?? connectCode).trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -563,7 +594,7 @@ public final class AppStore {
                 sid = openedId
             case .failure(let err):
                 statusBanner = (err.localizedDescription, true)
-                return
+                return nil
             }
         } else {
             sid = bridge.openSession(params: params) ?? {
@@ -609,10 +640,14 @@ public final class AppStore {
             coherence: nil,
             reconnecting: nil,
             syntheticBackdrop: !isLiveBootstrapped,
-            errorMessage: nil
+            errorMessage: nil,
+            deviceId: deviceId
         )
         sessions.append(tab)
-        activeTab = .session(sid)
+        if switchTab {
+            activeTab = .session(sid)
+        }
+        return sid
     }
 
     public func closeSession(_ sessionId: UInt64) {
@@ -626,6 +661,12 @@ public final class AppStore {
             activeTab = remaining.last.map { .session($0.id) } ?? .home
         }
         sessions = remaining
+        // Detach any split pane in Agents Console referencing this closed sessionId.
+        for leaf in agentSplitLayout.allLeaves() {
+            if case .remoteDesktop(let devId, let sid) = leaf.content, sid == sessionId {
+                agentSplitLayout.replaceContent(paneId: leaf.id, content: .remoteDesktop(deviceId: devId, sessionId: nil))
+            }
+        }
     }
 
     public func updateActiveSession(_ mutate: (inout SessionTabState) -> Void) {
@@ -1049,6 +1090,7 @@ public final class AppStore {
         }
         if let loc = dict["locale"] as? String {
             locale = AppLocale.parse(loc)
+            agentNotificationManager.isChinese = (locale == .zhCN)
         }
         if let themeStr = dict["theme"] as? String {
             switch themeStr.lowercased() {
@@ -1200,6 +1242,9 @@ public final class AppStore {
             let metrics = raw["metrics"] as? [String: Any]
             let encoder = metrics?["encoder"] as? String
             let relayAvail = (raw["relay_available"] as? Bool) ?? false
+            let irohEndpointId = raw["iroh_endpoint_id"] as? String
+            let irohRelayUrl = raw["iroh_relay_url"] as? String
+            let irohDirectAddrs = (raw["iroh_direct_addrs"] as? [String]) ?? []
             return DeviceRecord(
                 deviceId: devId,
                 name: name,
@@ -1215,8 +1260,14 @@ public final class AppStore {
                 macAddress: mac,
                 encoderHint: encoder,
                 isThisDevice: !localDeviceId.isEmpty && devId == localDeviceId,
-                relayAvailable: relayAvail
+                relayAvailable: relayAvail,
+                irohEndpointId: irohEndpointId,
+                irohRelayUrl: irohRelayUrl,
+                irohDirectAddrs: irohDirectAddrs
             )
+        }
+        if isLiveBootstrapped {
+            syncAgentRemoteMachines()
         }
     }
 
@@ -1231,6 +1282,9 @@ public final class AppStore {
                 displayLabel: (raw["display_label"] as? String) ?? "",
                 viewOnly: (raw["view_only"] as? Bool) ?? false
             )
+        }
+        if isLiveBootstrapped {
+            syncAgentRemoteMachines()
         }
     }
 
@@ -1400,6 +1454,670 @@ public final class AppStore {
     private func parseJSONArray(_ json: String) -> [[String: Any]]? {
         guard let data = json.data(using: .utf8) else { return nil }
         return (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
+    }
+
+    // MARK: - Multi-Machine Coding Agent Console (`herdr-core` + `libghostty-vt`)
+
+    private func bootstrapAgentConsoleLive() {
+        agentNotificationManager.isChinese = (locale == .zhCN)
+        agentNotificationManager.configureSystemDelegateIfAvailable()
+        agentNotificationManager.requestAuthorizationIfNeeded()
+
+        let weakSelf = WeakStoreRef(self)
+        bridge.onAgentOutput = { attachId, data in
+            Task { @MainActor in
+                weakSelf.value?.handleAgentOutput(attachId: attachId, data: data)
+            }
+        }
+
+        let localName = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayName = (localName?.isEmpty == false ? localName! : "This Mac")
+        _ = bridge.agentConnectMachine(
+            machineId: "local",
+            displayName: displayName,
+            address: "",
+            pairingCode: "",
+            relayFallbackJSON: nil
+        )
+        agentLocalConnected = true
+
+        syncAgentMachinesFromEngine()
+        syncAgentRemoteMachines()
+    }
+
+    public func syncAgentMachinesFromEngine() {
+        guard let json = bridge.agentListMachinesJSON(),
+              let data = json.data(using: .utf8),
+              let decoded = try? JSONDecoder().decode([AgentMachineDTO].self, from: data) else {
+            return
+        }
+        agentMachines = Self.sortedAgentMachines(decoded)
+    }
+
+    public func syncAgentRemoteMachines() {
+        guard isLiveBootstrapped else { return }
+        if !agentLocalConnected {
+            let localName = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            _ = bridge.agentConnectMachine(
+                machineId: "local",
+                displayName: (localName?.isEmpty == false ? localName! : "This Mac"),
+                address: "",
+                pairingCode: "",
+                relayFallbackJSON: nil
+            )
+            agentLocalConnected = true
+        }
+
+        var activeEligibleIds = Set<String>()
+        for device in devices {
+            let code = device.pairingCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            guard device.online,
+                  !device.isThisDevice,
+                  device.deviceId != localDeviceId,
+                  !code.isEmpty else {
+                continue
+            }
+
+            let resolvedAddr = resolvedHostAddress(for: device)
+            let hasRelay = device.relayAvailable
+                || !(device.irohEndpointId?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+            guard !resolvedAddr.isEmpty || hasRelay else { continue }
+
+            activeEligibleIds.insert(device.deviceId)
+
+            let relayJSON = buildAgentRelayFallbackJSON(for: device)
+            let fingerprint = "\(resolvedAddr)|\(code)|\(relayJSON ?? "")"
+            let existingMachine = agentMachines.first { $0.machineId == device.deviceId }
+            let needsReconnect = agentConnectedRemoteFingerprints[device.deviceId] != fingerprint
+                || existingMachine?.connectionState == "disconnected"
+
+            if needsReconnect {
+                agentConnectedRemoteFingerprints[device.deviceId] = fingerprint
+                _ = bridge.agentConnectMachine(
+                    machineId: device.deviceId,
+                    displayName: device.name,
+                    address: resolvedAddr,
+                    pairingCode: code,
+                    relayFallbackJSON: relayJSON
+                )
+            }
+        }
+
+        // Disconnect any previously auto-connected remote machines that went offline or were removed.
+        let staleIds = agentConnectedRemoteFingerprints.keys.filter { !activeEligibleIds.contains($0) }
+        for staleId in staleIds {
+            agentConnectedRemoteFingerprints.removeValue(forKey: staleId)
+            _ = bridge.agentDisconnectMachine(machineId: staleId)
+        }
+    }
+
+    private func resolvedHostAddress(for device: DeviceRecord) -> String {
+        if let direct = device.hostAddress?.trimmingCharacters(in: .whitespacesAndNewlines), !direct.isEmpty {
+            return direct
+        }
+        if let nearby = nearbyHosts.first(where: {
+            $0.hostName.caseInsensitiveCompare(device.name) == .orderedSame && !$0.address.isEmpty
+        }) {
+            return nearby.address
+        }
+        return ""
+    }
+
+    private func buildAgentRelayFallbackJSON(for device: DeviceRecord) -> String? {
+        let serverUrl = (user?.serverUrl ?? authServerUrl).trimmingCharacters(in: .whitespacesAndNewlines)
+        let endpointId = device.irohEndpointId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let relayUrl = device.irohRelayUrl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let directAddrs = device.irohDirectAddrs.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
+        guard !serverUrl.isEmpty || (endpointId?.isEmpty == false) || device.relayAvailable else {
+            return nil
+        }
+
+        var payload: [String: Any] = [
+            "server_url": serverUrl,
+            "token": "",
+            "device_id": device.deviceId,
+            "iroh_direct_addrs": directAddrs,
+        ]
+        if let endpointId, !endpointId.isEmpty {
+            payload["iroh_endpoint_id"] = endpointId
+        }
+        if let relayUrl, !relayUrl.isEmpty {
+            payload["iroh_relay_url"] = relayUrl
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let json = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return json
+    }
+
+    public func handleAgentEvent(_ event: EngineAgentEvent) {
+        switch event {
+        case .machinesUpdated(let machines):
+            agentMachines = Self.sortedAgentMachines(machines)
+        case .terminalsUpdated(let machine):
+            var updated = agentMachines
+            if let idx = updated.firstIndex(where: { $0.machineId == machine.machineId }) {
+                updated[idx] = machine
+            } else {
+                updated.append(machine)
+            }
+            agentMachines = Self.sortedAgentMachines(updated)
+        case .notification(let notification):
+            agentNotificationManager.isChinese = (locale == .zhCN)
+            agentNotificationManager.post(notification)
+        case .attachState(let state):
+            let normalized = state.state.lowercased()
+            if normalized == "closed" || normalized == "detached" || normalized == "error" {
+                if let paneId = agentPaneByAttachId.removeValue(forKey: state.attachId),
+                   let existing = agentAttachmentsByPane[paneId],
+                   existing.attachId == state.attachId {
+                    existing.attachId = nil
+                    if let err = state.error, !err.isEmpty {
+                        existing.session.feedText("\r\n\u{1B}[31m[agent detached: \(err)]\u{1B}[0m\r\n")
+                    }
+                }
+            }
+        case .filePutResult(let result):
+            agentFilePutBanner = result
+        }
+    }
+
+    public func handleAgentOutput(attachId: UInt64, data: Data) {
+        guard !data.isEmpty,
+              let paneId = agentPaneByAttachId[attachId],
+              let attachment = agentAttachmentsByPane[paneId] else {
+            return
+        }
+        attachment.session.feedBytes(data)
+    }
+
+    public func updateAgentSplitLayout(_ next: SplitPaneLayout) {
+        agentSplitLayout = next
+        reconcileAgentSplitAttachments()
+    }
+
+    public func ensureAgentTerminalSession(
+        paneId: PaneID,
+        machineId: String,
+        terminalAddress: String,
+        palette: GhosttyTerminalPalette
+    ) -> GhosttyTerminalSession {
+        if let existing = agentAttachmentsByPane[paneId],
+           existing.machineId == machineId,
+           existing.terminalAddress == terminalAddress {
+            if existing.session.palette != palette {
+                existing.session.applyPalette(palette)
+            }
+            if isLiveBootstrapped && existing.attachId == nil {
+                attachLiveAgentPane(existing)
+            }
+            return existing.session
+        }
+
+        // Pane switched to a different terminal: detach any previous attach_id first.
+        if agentAttachmentsByPane[paneId] != nil {
+            detachAgentPane(paneId)
+        }
+
+        let knownSize = agentLastKnownSizes[paneId] ?? (cols: 120, rows: 36)
+        let session = GhosttyTerminalSession(
+            cols: Int(knownSize.cols),
+            rows: Int(knownSize.rows),
+            palette: palette
+        )
+        session.onPtyReply = { [weak self] bytes in
+            self?.sendAgentPtyReply(paneId: paneId, bytes: bytes)
+        }
+
+        let attachment = AgentPaneAttachment(
+            paneId: paneId,
+            machineId: machineId,
+            terminalAddress: terminalAddress,
+            attachId: nil,
+            session: session
+        )
+        agentAttachmentsByPane[paneId] = attachment
+
+        if isLiveBootstrapped {
+            attachLiveAgentPane(attachment)
+        }
+        return session
+    }
+
+    public func seedFixtureAgentTerminalSession(
+        paneId: PaneID,
+        machineId: String,
+        terminalAddress: String,
+        initialAnsi: String,
+        palette: GhosttyTerminalPalette = .dark,
+        cols: Int = 100,
+        rows: Int = 34
+    ) {
+        detachAgentPane(paneId)
+        let session = GhosttyTerminalSession(cols: cols, rows: rows, palette: palette)
+        session.onPtyReply = { [weak self] bytes in
+            self?.sendAgentPtyReply(paneId: paneId, bytes: bytes)
+        }
+        session.feedText(initialAnsi)
+        let attachment = AgentPaneAttachment(
+            paneId: paneId,
+            machineId: machineId,
+            terminalAddress: terminalAddress,
+            attachId: nil,
+            session: session
+        )
+        agentAttachmentsByPane[paneId] = attachment
+        agentLastKnownSizes[paneId] = (cols: UInt16(cols), rows: UInt16(rows))
+    }
+
+    private func attachLiveAgentPane(_ attachment: AgentPaneAttachment) {
+        guard isLiveBootstrapped else { return }
+        let size = agentLastKnownSizes[attachment.paneId]
+            ?? (cols: UInt16(max(20, attachment.session.cols)), rows: UInt16(max(8, attachment.session.rows)))
+        switch bridge.agentAttachTerminal(
+            machineId: attachment.machineId,
+            terminalAddress: attachment.terminalAddress,
+            cols: size.cols,
+            rows: size.rows
+        ) {
+        case .success(let attachId):
+            attachment.attachId = attachId
+            agentPaneByAttachId[attachId] = attachment.paneId
+            if agentSplitLayout.focusedPaneId == attachment.paneId {
+                _ = bridge.agentSetFocus(attachId: attachId, focused: true)
+            }
+        case .failure(let err):
+            attachment.session.feedText("\r\n\u{1B}[33m[connecting to \(attachment.machineId)/\(attachment.terminalAddress): \(err.localizedDescription)]\u{1B}[0m\r\n")
+        }
+    }
+
+    public func reconcileAgentSplitAttachments() {
+        var activeTerminals: [PaneID: (String, String)] = [:]
+        for leaf in agentSplitLayout.allLeaves() {
+            if case .agentTerminal(let machineId, let address) = leaf.content {
+                activeTerminals[leaf.id] = (machineId, address)
+            }
+        }
+        let trackedIds = Array(agentAttachmentsByPane.keys)
+        for paneId in trackedIds {
+            guard let expected = activeTerminals[paneId],
+                  let current = agentAttachmentsByPane[paneId],
+                  current.machineId == expected.0,
+                  current.terminalAddress == expected.1 else {
+                detachAgentPane(paneId)
+                continue
+            }
+        }
+    }
+
+    private func detachAgentPane(_ paneId: PaneID) {
+        guard let removed = agentAttachmentsByPane.removeValue(forKey: paneId) else { return }
+        agentLastKnownSizes.removeValue(forKey: paneId)
+        if let attachId = removed.attachId {
+            agentPaneByAttachId.removeValue(forKey: attachId)
+            if isLiveBootstrapped {
+                _ = bridge.agentDetachTerminal(attachId: attachId)
+            }
+        }
+    }
+
+    public func detachAllAgentAttachments() {
+        for paneId in Array(agentAttachmentsByPane.keys) {
+            detachAgentPane(paneId)
+        }
+        agentPaneByAttachId.removeAll()
+    }
+
+    public func sendAgentTerminalBytes(paneId: PaneID, data: Data, isPaste: Bool) {
+        _ = isPaste
+        guard !data.isEmpty,
+              let attachment = agentAttachmentsByPane[paneId] else {
+            return
+        }
+        if isLiveBootstrapped, let attachId = attachment.attachId {
+            _ = bridge.agentSendBytes(attachId: attachId, data: data, automaticInput: false)
+        }
+    }
+
+    public func sendAgentPtyReply(paneId: PaneID, bytes: Data) {
+        guard !bytes.isEmpty,
+              let attachment = agentAttachmentsByPane[paneId],
+              isLiveBootstrapped,
+              let attachId = attachment.attachId else {
+            return
+        }
+        _ = bridge.agentSendBytes(attachId: attachId, data: bytes, automaticInput: true)
+    }
+
+    public func resizeAgentTerminal(paneId: PaneID, cols: UInt16, rows: UInt16) {
+        let clampedCols = max(UInt16(2), cols)
+        let clampedRows = max(UInt16(2), rows)
+        agentLastKnownSizes[paneId] = (cols: clampedCols, rows: clampedRows)
+        guard isLiveBootstrapped,
+              let attachment = agentAttachmentsByPane[paneId],
+              let attachId = attachment.attachId else {
+            return
+        }
+        _ = bridge.agentResizeTerminal(attachId: attachId, cols: clampedCols, rows: clampedRows)
+    }
+
+    public func setAgentTerminalFocus(paneId: PaneID, focused: Bool) {
+        if focused && agentSplitLayout.focusedPaneId != paneId {
+            agentSplitLayout.focusedPaneId = paneId
+        }
+        guard isLiveBootstrapped,
+              let attachment = agentAttachmentsByPane[paneId],
+              let attachId = attachment.attachId else {
+            return
+        }
+        _ = bridge.agentSetFocus(attachId: attachId, focused: focused)
+    }
+
+    public func dropFilesOnAgentTerminal(
+        paneId: PaneID,
+        machineId: String,
+        terminalAddress: String,
+        urls: [URL]
+    ) {
+        _ = paneId
+        let fileURLs = urls.filter(\.isFileURL)
+        guard !fileURLs.isEmpty else { return }
+
+        if !isLiveBootstrapped {
+            if let first = fileURLs.first {
+                let size = (try? FileManager.default.attributesOfItem(atPath: first.path)[.size] as? NSNumber)?.uint64Value ?? 4096
+                agentFilePutBanner = AgentFilePutResultDTO(
+                    requestId: UInt64.random(in: 100...9999),
+                    machineId: machineId,
+                    terminalAddress: terminalAddress,
+                    path: "/tmp/herdr-uploads/\(first.lastPathComponent)",
+                    bytes: size,
+                    error: nil
+                )
+            }
+            return
+        }
+
+        for url in fileURLs {
+            if case .failure(let err) = bridge.agentPutFile(
+                machineId: machineId,
+                terminalAddress: terminalAddress,
+                localFilePath: url.path
+            ) {
+                agentFilePutBanner = AgentFilePutResultDTO(
+                    requestId: 0,
+                    machineId: machineId,
+                    terminalAddress: terminalAddress,
+                    path: nil,
+                    bytes: nil,
+                    error: err.localizedDescription
+                )
+            }
+        }
+    }
+
+    public func createAgentTerminal(_ request: NewAgentTerminalRequest) {
+        if !isLiveBootstrapped {
+            let addr = "t-\(request.machineId.prefix(6))-\(Int.random(in: 100...999))"
+            let title = request.name?.isEmpty == false ? request.name! : (request.template ?? request.command ?? "Shell")
+            let term = AgentTerminalDTO(
+                address: addr,
+                name: request.name,
+                argv: request.command.map(NewAgentTerminalRequest.splitShellArguments) ?? [],
+                cwd: request.cwd ?? "~",
+                state: "live",
+                status: AgentStatusDTO(state: "idle", msg: "Ready"),
+                title: title,
+                cols: 120,
+                rows: 36,
+                createdMs: UInt64(Date().timeIntervalSince1970 * 1000),
+                template: request.template
+            )
+            if let idx = agentMachines.firstIndex(where: { $0.machineId == request.machineId }) {
+                agentMachines[idx].terminals.insert(term, at: 0)
+            }
+            let content = PaneContent.agentTerminal(machineId: request.machineId, terminalAddress: addr)
+            let paneId = openNewAgentPane(content: content)
+            seedFixtureAgentTerminalSession(
+                paneId: paneId,
+                machineId: request.machineId,
+                terminalAddress: addr,
+                initialAnsi: "\u{1B}[1;36m\(title)\u{1B}[0m · \(request.cwd ?? "~")\r\n\u{1B}[32m❯\u{1B}[0m "
+            )
+            return
+        }
+
+        let paramsJSON = request.toRunParamsJSON()
+        switch bridge.agentRunTerminal(machineId: request.machineId, paramsJSON: paramsJSON) {
+        case .success(let termJSON):
+            if let data = termJSON.data(using: .utf8),
+               let terminal = try? JSONDecoder().decode(AgentTerminalDTO.self, from: data) {
+                if let idx = agentMachines.firstIndex(where: { $0.machineId == request.machineId }) {
+                    if !agentMachines[idx].terminals.contains(where: { $0.address == terminal.address }) {
+                        agentMachines[idx].terminals.insert(terminal, at: 0)
+                    }
+                }
+                let content = PaneContent.agentTerminal(machineId: request.machineId, terminalAddress: terminal.address)
+                _ = openNewAgentPane(content: content)
+                reconcileAgentSplitAttachments()
+            } else {
+                syncAgentMachinesFromEngine()
+            }
+        case .failure(let err):
+            statusBanner = (err.localizedDescription, true)
+        }
+    }
+
+    @discardableResult
+    private func openNewAgentPane(content: PaneContent) -> PaneID {
+        if agentSplitLayout.isEmpty {
+            return agentSplitLayout.focusOrOpen(content: content)
+        }
+        if let focused = agentSplitLayout.focusedPaneId,
+           agentSplitLayout.content(for: focused)?.isEmpty == true {
+            return agentSplitLayout.focusOrOpen(content: content)
+        }
+        if agentSplitLayout.allLeaves().count < 4 {
+            return agentSplitLayout.splitFocused(axis: .horizontal, newContent: content)
+        }
+        return agentSplitLayout.focusOrOpen(content: content)
+    }
+
+    public func resolvedDesktopSessionId(deviceId: String, sessionId: UInt64?) -> UInt64? {
+        if let sessionId, sessions.contains(where: { $0.id == sessionId }) {
+            return sessionId
+        }
+        if let byDevice = sessions.first(where: { $0.deviceId == deviceId }) {
+            return byDevice.id
+        }
+        if let dev = devices.first(where: { $0.deviceId == deviceId }),
+           let addr = dev.hostAddress, !addr.isEmpty,
+           let byAddr = sessions.first(where: { $0.hostAddress == addr }) {
+            return byAddr.id
+        }
+        return nil
+    }
+
+    public func openDesktopFromAgents(machine: AgentMachineDTO, splitInAgents: Bool) {
+        guard !machine.isLocal else { return }
+
+        let existingSid = resolvedDesktopSessionId(deviceId: machine.machineId, sessionId: nil)
+        let sid: UInt64?
+        if let existingSid {
+            sid = existingSid
+        } else if let dev = devices.first(where: { $0.deviceId == machine.machineId }) {
+            let hostOs: HostOS = dev.platform.lowercased().contains("win") ? .windows
+                : (dev.platform.lowercased().contains("lin") ? .linux : .macos)
+            sid = openNewSession(
+                title: dev.name,
+                address: resolvedHostAddress(for: dev),
+                pairingCode: dev.pairingCode ?? "",
+                deviceId: dev.deviceId,
+                hostOs: hostOs,
+                switchTab: !splitInAgents
+            )
+        } else {
+            statusBanner = ("No remote desktop record found for \(machine.displayName).", true)
+            return
+        }
+
+        guard let sid else { return }
+
+        if splitInAgents {
+            let content = PaneContent.remoteDesktop(deviceId: machine.machineId, sessionId: sid)
+            if let existingPane = agentSplitLayout.paneId(forRemoteDesktopDeviceId: machine.machineId) {
+                agentSplitLayout.replaceContent(paneId: existingPane, content: content)
+                agentSplitLayout.focusedPaneId = existingPane
+            } else if agentSplitLayout.isEmpty {
+                agentSplitLayout.focusOrOpen(content: content)
+            } else {
+                agentSplitLayout.splitFocused(axis: .horizontal, newContent: content)
+            }
+            reconcileAgentSplitAttachments()
+            activeTab = .agents
+        } else {
+            if let existingPane = agentSplitLayout.paneId(forRemoteDesktopDeviceId: machine.machineId) {
+                agentSplitLayout.replaceContent(
+                    paneId: existingPane,
+                    content: .remoteDesktop(deviceId: machine.machineId, sessionId: sid)
+                )
+            }
+            activeTab = .session(sid)
+        }
+    }
+
+    public func interruptAgentTerminal(machineId: String, terminalAddress: String) {
+        guard isLiveBootstrapped else { return }
+        if case .failure(let err) = bridge.agentInterruptTerminal(machineId: machineId, terminalAddress: terminalAddress) {
+            statusBanner = (err.localizedDescription, true)
+        }
+    }
+
+    public func killAgentTerminal(machineId: String, terminalAddress: String) {
+        if !isLiveBootstrapped {
+            if let mIdx = agentMachines.firstIndex(where: { $0.machineId == machineId }),
+               let tIdx = agentMachines[mIdx].terminals.firstIndex(where: { $0.address == terminalAddress }) {
+                agentMachines[mIdx].terminals[tIdx].state = "finished"
+                agentMachines[mIdx].terminals[tIdx].status = nil
+                agentMachines[mIdx].terminals[tIdx].exitCode = 137
+            }
+            return
+        }
+        if case .failure(let err) = bridge.agentKillTerminal(machineId: machineId, terminalAddress: terminalAddress) {
+            statusBanner = (err.localizedDescription, true)
+        }
+    }
+
+    public func removeAgentTerminal(machineId: String, terminalAddress: String) {
+        if let paneId = agentSplitLayout.paneId(forTerminalMachineId: machineId, address: terminalAddress) {
+            agentSplitLayout.closePane(id: paneId)
+            reconcileAgentSplitAttachments()
+        }
+        if !isLiveBootstrapped {
+            if let mIdx = agentMachines.firstIndex(where: { $0.machineId == machineId }) {
+                agentMachines[mIdx].terminals.removeAll { $0.address == terminalAddress }
+            }
+            return
+        }
+        if case .failure(let err) = bridge.agentRemoveTerminal(machineId: machineId, terminalAddress: terminalAddress) {
+            statusBanner = (err.localizedDescription, true)
+        }
+    }
+
+    public func refreshAgentMachine(machineId: String) {
+        guard isLiveBootstrapped else { return }
+        if machineId == "local" {
+            let localName = Host.current().localizedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+            _ = bridge.agentConnectMachine(
+                machineId: "local",
+                displayName: (localName?.isEmpty == false ? localName! : "This Mac"),
+                address: "",
+                pairingCode: "",
+                relayFallbackJSON: nil
+            )
+            syncAgentMachinesFromEngine()
+            return
+        }
+        if let dev = devices.first(where: { $0.deviceId == machineId }) {
+            agentConnectedRemoteFingerprints.removeValue(forKey: machineId)
+            let code = dev.pairingCode?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let addr = resolvedHostAddress(for: dev)
+            let relayJSON = buildAgentRelayFallbackJSON(for: dev)
+            _ = bridge.agentConnectMachine(
+                machineId: dev.deviceId,
+                displayName: dev.name,
+                address: addr,
+                pairingCode: code,
+                relayFallbackJSON: relayJSON
+            )
+        }
+        syncAgentMachinesFromEngine()
+    }
+
+    public func dismissAgentFilePut() {
+        agentFilePutBanner = nil
+    }
+
+    public func focusAgentTerminal(machineId: String, terminalAddress: String) {
+        activeTab = .agents
+        agentSplitLayout.focusOrOpen(
+            content: .agentTerminal(machineId: machineId, terminalAddress: terminalAddress)
+        )
+        reconcileAgentSplitAttachments()
+    }
+
+    public func openAgentsForDevice(_ device: DeviceRecord) {
+        activeTab = .agents
+        let targetMachineId = device.isThisDevice ? "local" : device.deviceId
+        if isLiveBootstrapped {
+            if targetMachineId == "local" {
+                refreshAgentMachine(machineId: "local")
+            } else if device.online,
+                      !(device.pairingCode?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true) {
+                syncAgentRemoteMachines()
+            }
+        }
+        if let machine = agentMachines.first(where: { $0.machineId == targetMachineId }),
+           let preferred = machine.sortedTerminals.first(where: \.isLive) ?? machine.sortedTerminals.first {
+            agentSplitLayout.focusOrOpen(
+                content: .agentTerminal(machineId: machine.machineId, terminalAddress: preferred.address)
+            )
+            reconcileAgentSplitAttachments()
+        }
+    }
+
+    private static func sortedAgentMachines(_ machines: [AgentMachineDTO]) -> [AgentMachineDTO] {
+        machines.sorted { lhs, rhs in
+            if lhs.isLocal != rhs.isLocal {
+                return lhs.isLocal
+            }
+            return lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName) == .orderedAscending
+        }
+    }
+}
+
+@MainActor
+private final class AgentPaneAttachment {
+    let paneId: PaneID
+    let machineId: String
+    let terminalAddress: String
+    var attachId: UInt64?
+    let session: GhosttyTerminalSession
+
+    init(
+        paneId: PaneID,
+        machineId: String,
+        terminalAddress: String,
+        attachId: UInt64?,
+        session: GhosttyTerminalSession
+    ) {
+        self.paneId = paneId
+        self.machineId = machineId
+        self.terminalAddress = terminalAddress
+        self.attachId = attachId
+        self.session = session
     }
 }
 

@@ -86,6 +86,10 @@ struct RemotersAppTests {
         #expect(zh.appName == "Remote.rs")
         #expect(en.coherenceMode != zh.coherenceMode)
         #expect(en.instantReplay != zh.instantReplay)
+        #expect(en.agentsTab == "Agents")
+        #expect(zh.agentsTab == "智能体")
+        #expect(en.openAgentConsole == "Agent Console")
+        #expect(zh.openAgentConsole == "终端控制台")
         #expect(en.fmtSaveReplay(60) == "Save last 60s clip")
         #expect(zh.fmtSaveReplay(60) == "保存最近 60 秒片段")
     }
@@ -103,6 +107,12 @@ struct RemotersAppTests {
         #expect(opts.theme == .dark)
         #expect(opts.locale == .zhCN)
         #expect(opts.screenshotOut == "/tmp/out.png")
+
+        let shortOpts = CliLaunchOptions.parse([
+            "RemotersApp",
+            "--fixture", "agents",
+        ])
+        #expect(shortOpts.uiFixture == "agents")
     }
 
     @Test("EngineBridge C-ABI version, concurrent teardown safety, and clean lifecycle")
@@ -258,7 +268,7 @@ struct RemotersAppTests {
     @MainActor
     func fixtureScenesHygiene() {
         let store = AppStore()
-        for scene in ["home", "connect", "share", "kvm-sidecar", "session-transfer", "session-replay", "session-coherence", "approval-modal", "wol-offline"] {
+        for scene in ["home", "agents", "connect", "share", "kvm-sidecar", "session-transfer", "session-replay", "session-coherence", "approval-modal", "wol-offline"] {
             store.applyFixture(scene: scene)
             for dev in store.devices {
                 if let addr = dev.hostAddress {
