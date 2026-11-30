@@ -621,6 +621,11 @@ public final class AppStore {
         mutate(&sessions[idx])
     }
 
+    public func updateSession(_ sessionId: UInt64, _ mutate: (inout SessionTabState) -> Void) {
+        guard let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+        mutate(&sessions[idx])
+    }
+
     public func toggleActiveAudioMute() {
         updateActiveSession { s in
             s.audioMuted.toggle()

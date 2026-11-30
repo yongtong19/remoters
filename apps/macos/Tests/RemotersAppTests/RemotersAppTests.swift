@@ -1062,4 +1062,46 @@ struct RemotersAppTests {
         popoverHost.layoutSubtreeIfNeeded()
         coherenceHost.layoutSubtreeIfNeeded()
     }
+
+    @Test("StatsHudLayout clamps dragged offset within container bounds")
+    func statsHudLayoutClampedOffset() {
+        let container = CGSize(width: 1200, height: 800)
+        let card = CGSize(width: 274, height: 300)
+
+        // Negative proposed offsets clamp cleanly to (0, 0).
+        let clampedNeg = StatsHudLayout.clampedOffset(
+            proposed: CGSize(width: -40, height: -25),
+            containerSize: container,
+            cardSize: card
+        )
+        #expect(clampedNeg == .zero)
+
+        // Excessively large offsets clamp to (container - card - 2 * margin).
+        let clampedMax = StatsHudLayout.clampedOffset(
+            proposed: CGSize(width: 2000, height: 1500),
+            containerSize: container,
+            cardSize: card
+        )
+        #expect(clampedMax == CGSize(width: 1200 - 274 - 24, height: 800 - 300 - 24))
+
+        // Mid-range offset stays unchanged.
+        let valid = CGSize(width: 320, height: 180)
+        #expect(StatsHudLayout.clampedOffset(proposed: valid, containerSize: container, cardSize: card) == valid)
+
+        // Smaller container never yields negative coordinates.
+        let tiny = StatsHudLayout.clampedOffset(
+            proposed: CGSize(width: 50, height: 50),
+            containerSize: CGSize(width: 200, height: 200),
+            cardSize: card
+        )
+        #expect(tiny == .zero)
+
+        // Zero container size gracefully preserves non-negative proposed offsets.
+        let unmeasured = StatsHudLayout.clampedOffset(
+            proposed: CGSize(width: 120, height: -10),
+            containerSize: .zero,
+            cardSize: card
+        )
+        #expect(unmeasured == CGSize(width: 120, height: 0))
+    }
 }

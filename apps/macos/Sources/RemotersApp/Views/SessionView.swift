@@ -1,9 +1,36 @@
 import SwiftUI
 
+public enum StatsHudLayout {
+    public static let margin: CGFloat = 12
+    public static let defaultWidth: CGFloat = 274
+
+    public static func clampedOffset(
+        proposed: CGSize,
+        containerSize: CGSize,
+        cardSize: CGSize,
+        margin: CGFloat = Self.margin
+    ) -> CGSize {
+        guard containerSize.width > 0, containerSize.height > 0 else {
+            return CGSize(width: max(0, proposed.width), height: max(0, proposed.height))
+        }
+        let maxX = max(0, containerSize.width - cardSize.width - margin * 2)
+        let maxY = max(0, containerSize.height - cardSize.height - margin * 2)
+        return CGSize(
+            width: min(max(0, proposed.width), maxX),
+            height: min(max(0, proposed.height), maxY)
+        )
+    }
+}
+
 public struct SessionView: View {
     @Bindable public var store: AppStore
     public let sessionId: UInt64
     public let palette: AppPalette
+
+    @State private var sessionCanvasSize: CGSize = .zero
+    @State private var statsHudSize: CGSize = CGSize(width: StatsHudLayout.defaultWidth, height: 290)
+    @State private var statsHudDragDelta: CGSize = .zero
+    @State private var isDraggingStatsHud: Bool = false
 
     private var s: L10nStrings { store.strings }
 
@@ -88,19 +115,67 @@ public struct SessionView: View {
                 reconnectingOverlay(tab: tab, reconn: reconn, p: p)
             }
 
-            // Pinned Stats HUD (top-left)
+            // Pinned Stats HUD (top-left default, freely draggable within viewport)
             if tab.statsHudPinned && tab.coherence == nil && tab.reconnecting == nil {
+                let liveOffset = StatsHudLayout.clampedOffset(
+                    proposed: CGSize(
+                        width: tab.statsHudOffsetX + statsHudDragDelta.width,
+                        height: tab.statsHudOffsetY + statsHudDragDelta.height
+                    ),
+                    containerSize: sessionCanvasSize,
+                    cardSize: statsHudSize
+                )
                 VStack {
                     HStack {
                         StatsHudCard(
                             telemetry: tab.telemetry,
                             palette: p,
                             strings: s,
+                            isDragging: isDraggingStatsHud,
                             onResetProbe: { store.resetSessionCadence(sessionId: tab.id) },
-                            onCopyDiagnosis: { store.copySessionDiagnostics(sessionId: tab.id) }
+                            onCopyDiagnosis: { store.copySessionDiagnostics(sessionId: tab.id) },
+                            onResetPosition: {
+                                statsHudDragDelta = .zero
+                                isDraggingStatsHud = false
+                                store.updateSession(tab.id) {
+                                    $0.statsHudOffsetX = 0
+                                    $0.statsHudOffsetY = 0
+                                }
+                            }
                         )
-                        .padding(.top, 12)
-                        .padding(.leading, 12)
+                        .background(
+                            GeometryReader { geo in
+                                Color.clear
+                                    .onAppear { statsHudSize = geo.size }
+                                    .onChange(of: geo.size) { _, next in statsHudSize = next }
+                            }
+                        )
+                        .padding(.top, StatsHudLayout.margin)
+                        .padding(.leading, StatsHudLayout.margin)
+                        .offset(x: liveOffset.width, y: liveOffset.height)
+                        .gesture(
+                            DragGesture(minimumDistance: 3, coordinateSpace: .named("sessionCanvas"))
+                                .onChanged { value in
+                                    isDraggingStatsHud = true
+                                    statsHudDragDelta = value.translation
+                                }
+                                .onEnded { value in
+                                    let finalOffset = StatsHudLayout.clampedOffset(
+                                        proposed: CGSize(
+                                            width: tab.statsHudOffsetX + value.translation.width,
+                                            height: tab.statsHudOffsetY + value.translation.height
+                                        ),
+                                        containerSize: sessionCanvasSize,
+                                        cardSize: statsHudSize
+                                    )
+                                    statsHudDragDelta = .zero
+                                    isDraggingStatsHud = false
+                                    store.updateSession(tab.id) {
+                                        $0.statsHudOffsetX = finalOffset.width
+                                        $0.statsHudOffsetY = finalOffset.height
+                                    }
+                                }
+                        )
                         Spacer()
                     }
                     Spacer()
@@ -192,6 +267,14 @@ public struct SessionView: View {
             }
             .padding(.bottom, 14)
         }
+        .coordinateSpace(name: "sessionCanvas")
+        .background(
+            GeometryReader { geo in
+                Color.clear
+                    .onAppear { sessionCanvasSize = geo.size }
+                    .onChange(of: geo.size) { _, next in sessionCanvasSize = next }
+            }
+        )
         .onAppear {
             configureCoherenceManager(tab: tab, coherenceManager: coherenceManager)
             coherenceManager.syncSnapshot(tab.coherence)
@@ -458,15 +541,26 @@ public struct StatsHudCard: View {
     public let telemetry: SessionTelemetry
     public let palette: AppPalette
     public let strings: L10nStrings
+    public var isDragging: Bool = false
     public var onResetProbe: (() -> Void)? = nil
     public var onCopyDiagnosis: (() -> Void)? = nil
+    public var onResetPosition: (() -> Void)? = nil
 
     @State private var copiedRecently = false
+    @State private var isHovered = false
 
     public var body: some View {
         let p = palette
         let s = strings
         let c = telemetry.cadence
+        let raised = isHovered || isDragging
+        let dividerColor = p.isDark ? Color.white.opacity(0.14) : Color(hex: 0x18181B, alpha: 0.12)
+        let badgeFill = p.isDark ? Color.white.opacity(0.11) : Color(hex: 0x18181B, alpha: 0.08)
+        let labelColor = p.isDark ? Color.white.opacity(0.76) : Color(hex: 0x27272A, alpha: 0.84)
+        let borderColor = p.isDark
+            ? Color.white.opacity(isDragging ? 0.30 : 0.16)
+            : Color(hex: 0x18181B, alpha: isDragging ? 0.24 : 0.14)
+
         let displayHzText: String = {
             guard c.displayMaxHz > 0 else { return "—" }
             if c.displayHz > 0 {
@@ -497,30 +591,37 @@ public struct StatsHudCard: View {
         }()
 
         VStack(alignment: .leading, spacing: 5) {
-            HStack {
+            HStack(spacing: 6) {
                 Circle().fill(p.online).frame(width: 6, height: 6)
                 Text(s.liveStats)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(p.ink)
+                Image(systemName: "line.3.horizontal")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(p.isDark ? Color.white.opacity(0.45) : Color(hex: 0x18181B, alpha: 0.38))
                 Spacer()
                 Text("\(telemetry.width)×\(telemetry.height)")
                     .font(.system(size: 10.5, design: .monospaced))
-                    .foregroundStyle(p.subtle)
+                    .foregroundStyle(labelColor)
             }
-            Divider().overlay(p.hudDivider)
-            row(s.codec, "\(telemetry.codec)\(telemetry.hdr ? " HDR10" : " SDR")", p)
-            row(s.frameRate, String(format: "%.1f fps", telemetry.fps), p)
-            row(s.bitrate, Formatters.bitrate(telemetry.videoBps), p)
-            row(s.network, "↓ \(Formatters.byteRate(telemetry.netRxBytesPerSec)) · ↑ \(Formatters.byteRate(telemetry.netTxBytesPerSec))", p)
-            row(s.e2eLatency, String(format: "%.1f · p95 %.1f ms", telemetry.e2eMs, telemetry.e2eP95Ms), p)
-            row(s.encodeDecode, "\(Formatters.latency(telemetry.encodeMs)) / \(Formatters.latency(telemetry.decodeMs))", p)
-            row(s.queueJitter, "\(Formatters.latency(telemetry.queueMs)) · ±\(String(format: "%.1f", telemetry.jitterMs)) ms", p)
-            row(s.rttLoss, "\(Formatters.latency(telemetry.rttMs)) · \(telemetry.lostPackets) loss", p)
-            row(s.frameDrops, "\(telemetry.droppedFrames)", p)
-            Divider().overlay(p.hudDivider)
-            row(s.displayRefresh, displayHzText, p, valueColor: displayHzColor)
-            row(s.presentCadence, presentCadenceText, p)
-            row(s.hitchesLabel, hitchText, p, valueColor: hitchColor)
+            .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                onResetPosition?()
+            }
+            Divider().overlay(dividerColor)
+            row(s.codec, "\(telemetry.codec)\(telemetry.hdr ? " HDR10" : " SDR")", p, labelColor: labelColor)
+            row(s.frameRate, String(format: "%.1f fps", telemetry.fps), p, labelColor: labelColor)
+            row(s.bitrate, Formatters.bitrate(telemetry.videoBps), p, labelColor: labelColor)
+            row(s.network, "↓ \(Formatters.byteRate(telemetry.netRxBytesPerSec)) · ↑ \(Formatters.byteRate(telemetry.netTxBytesPerSec))", p, labelColor: labelColor)
+            row(s.e2eLatency, String(format: "%.1f · p95 %.1f ms", telemetry.e2eMs, telemetry.e2eP95Ms), p, labelColor: labelColor)
+            row(s.encodeDecode, "\(Formatters.latency(telemetry.encodeMs)) / \(Formatters.latency(telemetry.decodeMs))", p, labelColor: labelColor)
+            row(s.queueJitter, "\(Formatters.latency(telemetry.queueMs)) · ±\(String(format: "%.1f", telemetry.jitterMs)) ms", p, labelColor: labelColor)
+            row(s.rttLoss, "\(Formatters.latency(telemetry.rttMs)) · \(telemetry.lostPackets) loss", p, labelColor: labelColor)
+            row(s.frameDrops, "\(telemetry.droppedFrames)", p, labelColor: labelColor)
+            Divider().overlay(dividerColor)
+            row(s.displayRefresh, displayHzText, p, labelColor: labelColor, valueColor: displayHzColor)
+            row(s.presentCadence, presentCadenceText, p, labelColor: labelColor)
+            row(s.hitchesLabel, hitchText, p, labelColor: labelColor, valueColor: hitchColor)
             if onResetProbe != nil || onCopyDiagnosis != nil {
                 HStack(spacing: 6) {
                     if let onResetProbe {
@@ -533,10 +634,10 @@ public struct StatsHudCard: View {
                                 Text(s.resetProbe)
                                     .font(.system(size: 10.5, weight: .medium))
                             }
-                            .foregroundStyle(p.muted)
+                            .foregroundStyle(labelColor)
                             .padding(.horizontal, 8)
                             .frame(height: 22)
-                            .background(p.hudBadgeBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .background(badgeFill, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .contentShape(Rectangle())
                         }
                         .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
@@ -561,7 +662,7 @@ public struct StatsHudCard: View {
                             .padding(.horizontal, 8)
                             .frame(height: 22)
                             .background(
-                                (copiedRecently ? p.hudBadgeActiveBg : p.hudBadgeBg),
+                                (copiedRecently ? p.hudBadgeActiveBg : badgeFill),
                                 in: RoundedRectangle(cornerRadius: 6, style: .continuous)
                             )
                             .contentShape(Rectangle())
@@ -573,21 +674,40 @@ public struct StatsHudCard: View {
             }
         }
         .padding(10)
-        .frame(width: 274)
-        .background(p.hudBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.hudBorder, lineWidth: 1))
-        .shadow(color: .black.opacity(0.28), radius: 14, y: 4)
+        .frame(width: StatsHudLayout.defaultWidth)
+        .background {
+            ZStack {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(.ultraThinMaterial.opacity(p.isDark ? (raised ? 0.56 : 0.42) : (raised ? 0.62 : 0.46)))
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(
+                        p.isDark
+                            ? Color(hex: 0x0C0D12, alpha: raised ? 0.52 : 0.40)
+                            : Color(hex: 0xFFFFFF, alpha: raised ? 0.58 : 0.46)
+                    )
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .stroke(borderColor, lineWidth: 1)
+        )
+        .shadow(color: Color.black.opacity(p.isDark ? 0.18 : 0.10), radius: 10, y: 3)
+        .animation(.easeOut(duration: 0.14), value: raised)
+        .onHover { hovering in
+            isHovered = hovering
+        }
     }
 
-    private func row(_ label: String, _ value: String, _ p: AppPalette, valueColor: Color? = nil) -> some View {
+    private func row(_ label: String, _ value: String, _ p: AppPalette, labelColor: Color, valueColor: Color? = nil) -> some View {
         HStack {
             Text(label)
                 .font(.system(size: 10.5))
-                .foregroundStyle(p.muted)
+                .foregroundStyle(labelColor)
             Spacer(minLength: 8)
             Text(value)
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
                 .foregroundStyle(valueColor ?? p.ink)
+                .shadow(color: p.isDark ? .black.opacity(0.35) : .clear, radius: 1, y: 0.5)
                 .lineLimit(1)
         }
     }

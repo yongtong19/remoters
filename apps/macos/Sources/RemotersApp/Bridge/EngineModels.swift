@@ -686,6 +686,8 @@ public struct SessionTabState: Identifiable, Equatable, Sendable {
     public var syntheticBackdrop: Bool
     public var errorMessage: String?
     public var cadenceResetToken: UInt64 = 0
+    public var statsHudOffsetX: Double = 0
+    public var statsHudOffsetY: Double = 0
 
     public init(
         id: UInt64,
