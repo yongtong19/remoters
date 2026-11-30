@@ -269,6 +269,11 @@ pub fn env_nvenc_rc_mode() -> (&'static str, u32) {
     parse_nvenc_rc_mode(val.as_deref())
 }
 
+/// Pixel throughput threshold (400 MP/s — e.g. 2560×1440@120Hz = 442 MP/s,
+/// 3024×1900@120Hz = 689 MP/s, 4K@60Hz = 498 MP/s) above which two-pass quarter-res
+/// NVENC frequently exceeds the 8.33 ms 120Hz frame budget and defaults to single-pass.
+pub const NVENC_SINGLE_PASS_PIXEL_RATE_THRESHOLD: u64 = 400_000_000;
+
 pub fn parse_nvenc_multipass(value: Option<&str>) -> (&'static str, u32) {
     match value.map(str::trim) {
         Some(v) if v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("disabled") => {
@@ -282,6 +287,34 @@ pub fn parse_nvenc_multipass(value: Option<&str>) -> (&'static str, u32) {
 pub fn env_nvenc_multipass() -> (&'static str, u32) {
     let val = std::env::var("REMOTERS_NVENC_MULTIPASS").ok();
     parse_nvenc_multipass(val.as_deref())
+}
+
+/// Selects NVENC multipass mode for a given stream geometry and target FPS.
+/// Respects explicit `REMOTERS_NVENC_MULTIPASS` overrides; otherwise uses single-pass
+/// (`off`) at high pixel throughput (>= 400 MP/s) so NVENC stays comfortably under the
+/// 8.33 ms 120Hz budget.
+pub fn select_nvenc_multipass(
+    env_override: Option<&str>,
+    width: u32,
+    height: u32,
+    fps: u32,
+) -> (&'static str, u32) {
+    if let Some(override_val) = env_override.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_nvenc_multipass(Some(override_val));
+    }
+    let pixel_rate = u64::from(width)
+        .saturating_mul(u64::from(height))
+        .saturating_mul(u64::from(fps.max(1)));
+    if pixel_rate >= NVENC_SINGLE_PASS_PIXEL_RATE_THRESHOLD {
+        ("off", NV_ENC_MULTI_PASS_DISABLED)
+    } else {
+        ("quarter", NV_ENC_TWO_PASS_QUARTER_RESOLUTION)
+    }
+}
+
+pub fn env_nvenc_multipass_for_stream(width: u32, height: u32, fps: u32) -> (&'static str, u32) {
+    let val = std::env::var("REMOTERS_NVENC_MULTIPASS").ok();
+    select_nvenc_multipass(val.as_deref(), width, height, fps)
 }
 
 pub fn parse_nvenc_vbv_kb(value: Option<&str>) -> Option<u32> {
@@ -1857,6 +1890,30 @@ mod tests {
         assert_eq!(
             parse_nvenc_multipass(Some("full")),
             ("full", NV_ENC_TWO_PASS_FULL_RESOLUTION)
+        );
+        assert_eq!(
+            select_nvenc_multipass(None, 1920, 1080, 60),
+            ("quarter", NV_ENC_TWO_PASS_QUARTER_RESOLUTION)
+        );
+        assert_eq!(
+            select_nvenc_multipass(None, 2560, 1440, 60),
+            ("quarter", NV_ENC_TWO_PASS_QUARTER_RESOLUTION)
+        );
+        assert_eq!(
+            select_nvenc_multipass(None, 3024, 1900, 120),
+            ("off", NV_ENC_MULTI_PASS_DISABLED)
+        );
+        assert_eq!(
+            select_nvenc_multipass(None, 3840, 2160, 120),
+            ("off", NV_ENC_MULTI_PASS_DISABLED)
+        );
+        assert_eq!(
+            select_nvenc_multipass(Some("quarter"), 3024, 1900, 120),
+            ("quarter", NV_ENC_TWO_PASS_QUARTER_RESOLUTION)
+        );
+        assert_eq!(
+            select_nvenc_multipass(Some("off"), 1920, 1080, 60),
+            ("off", NV_ENC_MULTI_PASS_DISABLED)
         );
 
         assert_eq!(parse_nvenc_vbv_kb(None), None);

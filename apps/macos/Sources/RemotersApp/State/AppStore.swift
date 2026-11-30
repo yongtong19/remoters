@@ -16,7 +16,7 @@ public final class AppStore {
     public var defaultHdrEnabled: Bool = false
     public var defaultMaxFps: Int? = 120
     public var defaultBitrateMbps: Int? = nil
-    public var defaultFramePacing: FramePacingMode = .lowestLatency
+    public var defaultFramePacing: FramePacingMode = .balanced
     public var defaultResolution: ViewerResolutionOption = .matchLocal
 
     // Navigation & Tabs
@@ -618,6 +618,14 @@ public final class AppStore {
                 s.rewind = nil
             }
             bridge.setReplayPreset(sessionId: s.id, seconds: UInt32(preset.rawValue))
+        }
+    }
+
+    public func setActiveFramePacing(_ mode: FramePacingMode) {
+        defaultFramePacing = mode
+        updateActiveSession { s in
+            s.framePacing = mode
+            bridge.setFramePacing(sessionId: s.id, mode: mode)
         }
     }
 

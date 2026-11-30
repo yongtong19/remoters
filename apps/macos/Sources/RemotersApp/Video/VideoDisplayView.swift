@@ -325,11 +325,173 @@ public struct PresenterCadenceProbe: Sendable {
     }
 }
 
+/// Adaptive Vsync-aligned pacer driven by real `CADisplayLink` ticks on macOS.
+///
+/// - `.lowestLatency`: Presents steady frames immediately on arrival (0 added latency) and holds
+///   0.1 ms burst frames to the very next vsync so back-to-back arrivals never double-enqueue inside
+///   one scanout or overwrite each other.
+/// - `.balanced`: Estimates recent arrival jitter tail (`90th` percentile excess over nominal vsync
+///   cadence), maintains a 1–3 frame bounded FIFO cushion (`targetDepth`), primes smoothly, and
+///   drains exactly 1 frame per ProMotion `CADisplayLink` tick with gentle drift trimming.
+public struct AdaptiveVsyncPacer: Sendable {
+    public private(set) var mode: FramePacingMode = .balanced
+    public private(set) var cadenceMs: Double = 1000.0 / 120.0
+
+    private static let jitterCapacity = 60
+    private var excessRing: [Double] = [Double](repeating: 0, count: jitterCapacity)
+    private var excessNext: Int = 0
+    private var excessCount: Int = 0
+
+    private var priming: Bool = true
+    private var primeStartSeconds: Double?
+    private var excessVsyncTicks: Int = 0
+    private var lastArrivalSeconds: Double?
+    private var lastPresentedSeconds: Double = 0
+
+    public init(mode: FramePacingMode = .balanced) {
+        self.mode = mode
+    }
+
+    public var targetDepth: Int {
+        guard mode == .balanced else { return 1 }
+        guard excessCount > 0 else { return 1 }
+        var sorted = Array(excessRing[0..<excessCount])
+        sorted.sort()
+        let idx = min(excessCount - 1, max(0, ((excessCount * 90) + 99) / 100 - 1))
+        let tailExcessMs = sorted[idx]
+        if tailExcessMs <= 2.5 {
+            return 1
+        }
+        if tailExcessMs <= 9.5 {
+            return 2
+        }
+        return 3
+    }
+
+    public mutating func setMode(_ nextMode: FramePacingMode) {
+        guard mode != nextMode else { return }
+        mode = nextMode
+        priming = (nextMode == .balanced)
+        primeStartSeconds = nil
+        excessVsyncTicks = 0
+    }
+
+    public mutating func updateDisplayHz(_ maxHz: Int) {
+        let clamped = max(30, min(360, maxHz))
+        cadenceMs = 1000.0 / Double(clamped)
+    }
+
+    public mutating func reset() {
+        excessNext = 0
+        excessCount = 0
+        priming = (mode == .balanced)
+        primeStartSeconds = nil
+        excessVsyncTicks = 0
+        lastArrivalSeconds = nil
+        lastPresentedSeconds = 0
+    }
+
+    public mutating func observeArrival(
+        atSeconds now: Double,
+        queueDepthAfterPush: Int,
+        hasDisplayLink: Bool
+    ) -> (presentImmediately: Bool, dropOldestCount: Int) {
+        if let prev = lastArrivalSeconds {
+            let dtMs = (now - prev) * 1000.0
+            if dtMs > 0.0 && dtMs <= PresenterCadenceProbe.idleGapThresholdMs {
+                let excess = max(0.0, dtMs - cadenceMs)
+                excessRing[excessNext] = excess
+                excessNext = (excessNext + 1) % Self.jitterCapacity
+                if excessCount < Self.jitterCapacity {
+                    excessCount += 1
+                }
+            }
+        }
+        lastArrivalSeconds = now
+
+        guard hasDisplayLink else {
+            lastPresentedSeconds = now
+            return (true, max(0, queueDepthAfterPush - 1))
+        }
+
+        switch mode {
+        case .lowestLatency:
+            let dropCount = max(0, queueDepthAfterPush - 2)
+            let effectiveDepth = queueDepthAfterPush - dropCount
+            let minGapMs = cadenceMs * 0.45
+            let canImmediate = effectiveDepth == 1
+                && (lastPresentedSeconds == 0.0 || (now - lastPresentedSeconds) * 1000.0 >= minGapMs)
+            if canImmediate {
+                lastPresentedSeconds = now
+            }
+            return (canImmediate, dropCount)
+
+        case .balanced:
+            let cap = min(5, targetDepth + 2)
+            let dropCount = max(0, queueDepthAfterPush - cap)
+            return (false, dropCount)
+        }
+    }
+
+    public mutating func onVsyncTick(
+        atSeconds now: Double,
+        queueDepth: Int
+    ) -> (shouldPresent: Bool, dropOldestBeforePresent: Int) {
+        guard queueDepth > 0 else {
+            priming = true
+            primeStartSeconds = nil
+            excessVsyncTicks = 0
+            return (false, 0)
+        }
+
+        switch mode {
+        case .lowestLatency:
+            let drop = max(0, queueDepth - 1)
+            lastPresentedSeconds = now
+            return (true, drop)
+
+        case .balanced:
+            let target = targetDepth
+            if priming {
+                let start = primeStartSeconds ?? now
+                primeStartSeconds = start
+                let maxPrimeWaitMs = min(20.0, Double(target) * cadenceMs)
+                if queueDepth < target && (now - start) * 1000.0 < maxPrimeWaitMs {
+                    excessVsyncTicks = 0
+                    return (false, 0)
+                }
+                priming = false
+                primeStartSeconds = nil
+            }
+
+            let drop: Int
+            if queueDepth > target + 1 {
+                drop = queueDepth - (target + 1)
+                excessVsyncTicks = 0
+            } else if queueDepth > target {
+                excessVsyncTicks += 1
+                if excessVsyncTicks >= 12 {
+                    drop = 1
+                    excessVsyncTicks = 0
+                } else {
+                    drop = 0
+                }
+            } else {
+                drop = 0
+                excessVsyncTicks = 0
+            }
+
+            lastPresentedSeconds = now
+            return (true, drop)
+        }
+    }
+}
+
 /// Off-main-thread dedicated serial video presenter (zero-drop 120Hz/144Hz/360Hz invariant).
 ///
-/// Driven directly by `RemotersEngineConfig.video_wake_callback` on a `.userInteractive`
-/// serial GCD queue — completely decoupled from `MainActor`, SwiftUI `body` diffing,
-/// `CVDisplayLink`, and `NSEventTrackingRunLoopMode` during `NSWindow` drag/resize.
+/// Driven by `RemotersEngineConfig.video_wake_callback` + `CADisplayLink` ticks onto a
+/// `.userInteractive` serial GCD queue — completely decoupled from `MainActor`, SwiftUI
+/// `body` diffing, and `NSEventTrackingRunLoopMode` during `NSWindow` drag/resize.
 private final class OffMainVideoPresenter: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.remoters.macos.video-present", qos: .userInteractive)
     private let stateLock = NSLock()
@@ -338,6 +500,9 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
     private weak var bridge: EngineBridge?
     private var sessionId: UInt64 = 0
     private var primaryLayerHidden: Bool = false
+    private var framePacing: FramePacingMode = .balanced
+    private var hasActiveDisplayLink: Bool = false
+    private var vsyncPending: Bool = false
     private var videoWakeId: UUID?
     private var seqTracker = FrameSequenceTracker()
     private var lastOverlayGen: UInt64 = 0
@@ -345,6 +510,8 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
     private var cachedKey: FormatDescCacheKey?
     private var cachedFormatDesc: CMVideoFormatDescription?
     private var drainScheduled = false
+    private var pacer = AdaptiveVsyncPacer(mode: .balanced)
+    private var pacerQueue: [OwnedVideoFrame] = []
     private var cadenceProbe = PresenterCadenceProbe()
     private var lastCadenceEmitTime: Double = 0
 
@@ -361,14 +528,31 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
         detach()
     }
 
-    func attach(bridge: EngineBridge, sessionId: UInt64, rewindMode: Bool, primaryLayerHidden: Bool) {
+    func attach(
+        bridge: EngineBridge,
+        sessionId: UInt64,
+        rewindMode: Bool,
+        primaryLayerHidden: Bool,
+        framePacing: FramePacingMode
+    ) {
         stateLock.lock()
         let same = (self.bridge === bridge && self.sessionId == sessionId)
+        let pacingChanged = (self.framePacing != framePacing)
         self.seqTracker.setRewindMode(rewindMode)
         self.primaryLayerHidden = primaryLayerHidden
+        self.framePacing = framePacing
         stateLock.unlock()
 
         if same {
+            if pacingChanged {
+                queue.async { [weak self] in
+                    guard let self else { return }
+                    self.pacer.setMode(framePacing)
+                    if framePacing == .lowestLatency && self.pacerQueue.count > 1 {
+                        self.pacerQueue.removeFirst(self.pacerQueue.count - 1)
+                    }
+                }
+            }
             triggerDrain()
             return
         }
@@ -380,7 +564,9 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
         self.seqTracker.resetAll()
         self.seqTracker.setRewindMode(rewindMode)
         self.primaryLayerHidden = primaryLayerHidden
+        self.framePacing = framePacing
         self.lastOverlayGen = 0
+        self.vsyncPending = false
         stateLock.unlock()
 
         resetCadenceProbe()
@@ -389,6 +575,9 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
             guard let self else { return }
             self.cachedKey = nil
             self.cachedFormatDesc = nil
+            self.pacerQueue.removeAll(keepingCapacity: true)
+            self.pacer.reset()
+            self.pacer.setMode(framePacing)
             self.renderer.flush(removingDisplayedImage: true, completionHandler: nil)
         }
 
@@ -440,38 +629,54 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
         let b = bridge
         let sid = sessionId
         let isRewind = seqTracker.rewindMode
-        let lastSeq = seqTracker.currentLastSeq
         let hidePrimary = primaryLayerHidden
         let lastGen = lastOverlayGen
+        let hasDl = hasActiveDisplayLink
+        let pacing = framePacing
         stateLock.unlock()
 
         guard let b, sid != 0 else { return }
 
-        let ownedFrame = isRewind
-            ? b.acquireRewindFrame(sessionId: sid, lastSeenSeq: lastSeq)
-            : b.acquireVideoFrame(sessionId: sid, lastSeenSeq: lastSeq)
+        pacer.setMode(pacing)
 
-        if let frame = ownedFrame {
-            stateLock.lock()
-            seqTracker.recordPresented(seq: frame.frameSeq, isRewind: isRewind)
-            stateLock.unlock()
-
-            if frame.width > 0 && frame.height > 0 {
-                onFrameSizeChanged?(frame.width, frame.height)
+        if isRewind {
+            if !pacerQueue.isEmpty {
+                pacerQueue.removeAll(keepingCapacity: true)
             }
-            if let pixelBuffer = frame.pixelBuffer {
-                let t0 = CACurrentMediaTime()
-                if !hidePrimary {
-                    enqueueOnVideoQueue(pixelBuffer: pixelBuffer, isHdr: frame.isHdr)
+            stateLock.lock()
+            let lastSeq = seqTracker.currentLastSeq
+            stateLock.unlock()
+            if let frame = b.acquireRewindFrame(sessionId: sid, lastSeenSeq: lastSeq) {
+                stateLock.lock()
+                seqTracker.recordPresented(seq: frame.frameSeq, isRewind: true)
+                stateLock.unlock()
+                presentFrameOnVideoQueue(frame, hidePrimary: hidePrimary, isRewind: true)
+            }
+        } else {
+            for _ in 0..<6 {
+                stateLock.lock()
+                let lastSeq = seqTracker.currentLastSeq
+                stateLock.unlock()
+                guard let frame = b.acquireVideoFrame(sessionId: sid, lastSeenSeq: lastSeq) else {
+                    break
                 }
-                let t1 = CACurrentMediaTime()
-                onPresentedPixelBuffer?(pixelBuffer, frame.width, frame.height, frame.isHdr)
-                if !isRewind {
-                    recordPresentedFrameCadence(
-                        atSeconds: t1,
-                        frameSeq: frame.frameSeq,
-                        enqueueDurationUs: (t1 - t0) * 1_000_000.0
-                    )
+                stateLock.lock()
+                seqTracker.recordPresented(seq: frame.frameSeq, isRewind: false)
+                stateLock.unlock()
+
+                let now = CACurrentMediaTime()
+                pacerQueue.append(frame)
+                let decision = pacer.observeArrival(
+                    atSeconds: now,
+                    queueDepthAfterPush: pacerQueue.count,
+                    hasDisplayLink: hasDl
+                )
+                if decision.dropOldestCount > 0 && !pacerQueue.isEmpty {
+                    pacerQueue.removeFirst(min(decision.dropOldestCount, pacerQueue.count))
+                }
+                if decision.presentImmediately && !pacerQueue.isEmpty {
+                    let toPresent = pacerQueue.removeFirst()
+                    presentFrameOnVideoQueue(toPresent, hidePrimary: hidePrimary, isRewind: false)
                 }
             }
         }
@@ -488,6 +693,76 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
             lastOverlayGen = overlay.generation
             stateLock.unlock()
             onStaticOverlayChanged?(true, overlay.makeCGImage())
+        }
+    }
+
+    private func presentFrameOnVideoQueue(_ frame: OwnedVideoFrame, hidePrimary: Bool, isRewind: Bool) {
+        if frame.width > 0 && frame.height > 0 {
+            onFrameSizeChanged?(frame.width, frame.height)
+        }
+        if let pixelBuffer = frame.pixelBuffer {
+            let t0 = CACurrentMediaTime()
+            if !hidePrimary {
+                enqueueOnVideoQueue(pixelBuffer: pixelBuffer, isHdr: frame.isHdr)
+            }
+            let t1 = CACurrentMediaTime()
+            onPresentedPixelBuffer?(pixelBuffer, frame.width, frame.height, frame.isHdr)
+            if !isRewind {
+                recordPresentedFrameCadence(
+                    atSeconds: t1,
+                    frameSeq: frame.frameSeq,
+                    enqueueDurationUs: (t1 - t0) * 1_000_000.0
+                )
+            }
+        }
+    }
+
+    func setDisplayLinkActive(_ active: Bool, maxHz: Int) {
+        stateLock.lock()
+        hasActiveDisplayLink = active
+        if !active {
+            vsyncPending = false
+        }
+        stateLock.unlock()
+        queue.async { [weak self] in
+            self?.pacer.updateDisplayHz(maxHz)
+        }
+    }
+
+    func notifyVsyncTick(atSeconds now: Double, maxHz: Int) {
+        stateLock.lock()
+        let activeSession = (sessionId != 0 && !seqTracker.rewindMode)
+        if !activeSession || vsyncPending {
+            stateLock.unlock()
+            return
+        }
+        vsyncPending = true
+        stateLock.unlock()
+
+        queue.async { [weak self] in
+            self?.processVsyncOnVideoQueue(atSeconds: now, maxHz: maxHz)
+        }
+    }
+
+    private func processVsyncOnVideoQueue(atSeconds now: Double, maxHz: Int) {
+        stateLock.lock()
+        vsyncPending = false
+        let hidePrimary = primaryLayerHidden
+        let isRewind = seqTracker.rewindMode
+        let pacing = framePacing
+        stateLock.unlock()
+
+        guard !isRewind else { return }
+
+        pacer.setMode(pacing)
+        pacer.updateDisplayHz(maxHz)
+        let decision = pacer.onVsyncTick(atSeconds: now, queueDepth: pacerQueue.count)
+        if decision.dropOldestBeforePresent > 0 && !pacerQueue.isEmpty {
+            pacerQueue.removeFirst(min(decision.dropOldestBeforePresent, pacerQueue.count))
+        }
+        if decision.shouldPresent && !pacerQueue.isEmpty {
+            let frame = pacerQueue.removeFirst()
+            presentFrameOnVideoQueue(frame, hidePrimary: hidePrimary, isRewind: false)
         }
     }
 
@@ -663,19 +938,24 @@ public final class VideoSurfaceNSView: NSView {
         displayLink?.invalidate()
         displayLink = nil
         displayLinkProxy = nil
-        guard window != nil else { return }
-        // Read-only ProMotion observer: keep default preferredFrameRateRange so we measure
-        // macOS's unmodified dynamic refresh rate alongside frame enqueue cadence.
+        let maxHz = window?.screen?.maximumFramesPerSecond ?? 60
+        guard window != nil else {
+            presenter?.setDisplayLinkActive(false, maxHz: maxHz)
+            return
+        }
+        // Drive ProMotion CADisplayLink ticks to both the cadence probe and AdaptiveVsyncPacer.
         let proxy = DisplayLinkProxy(self)
         displayLinkProxy = proxy
         let link = self.displayLink(target: proxy, selector: #selector(DisplayLinkProxy.handleTick(_:)))
         link.add(to: .main, forMode: .common)
         displayLink = link
+        presenter?.setDisplayLinkActive(true, maxHz: maxHz)
     }
 
     fileprivate func handleDisplayLinkTick(_ link: CADisplayLink) {
         let maxHz = window?.screen?.maximumFramesPerSecond ?? 60
         presenter?.recordVsync(atSeconds: link.timestamp, maxHz: maxHz)
+        presenter?.notifyVsyncTick(atSeconds: link.timestamp, maxHz: maxHz)
     }
 
     public func syncCadenceResetToken(_ token: UInt64) {
@@ -684,7 +964,13 @@ public final class VideoSurfaceNSView: NSView {
         presenter?.resetCadenceProbe()
     }
 
-    public func attach(bridge: EngineBridge, sessionId: UInt64, rewindMode: Bool, primaryLayerHidden: Bool = false) {
+    public func attach(
+        bridge: EngineBridge,
+        sessionId: UInt64,
+        rewindMode: Bool,
+        primaryLayerHidden: Bool = false,
+        framePacing: FramePacingMode = .balanced
+    ) {
         if attachedSessionId != sessionId {
             attachedSessionId = sessionId
             frameSize = .zero
@@ -695,7 +981,8 @@ public final class VideoSurfaceNSView: NSView {
             bridge: bridge,
             sessionId: sessionId,
             rewindMode: rewindMode,
-            primaryLayerHidden: primaryLayerHidden
+            primaryLayerHidden: primaryLayerHidden,
+            framePacing: framePacing
         )
     }
 
@@ -770,6 +1057,7 @@ public struct NativeVideoLayerRepresentable: NSViewRepresentable {
     public let sessionId: UInt64
     public let rewindMode: Bool
     public let primaryLayerHidden: Bool
+    public let framePacing: FramePacingMode
     public let cadenceResetToken: UInt64
     public let onPresentedPixelBuffer: (@Sendable (CVPixelBuffer, Int, Int, Bool) -> Void)?
     public let onCadenceSnapshot: (@MainActor (PresentCadenceStats) -> Void)?
@@ -779,6 +1067,7 @@ public struct NativeVideoLayerRepresentable: NSViewRepresentable {
         sessionId: UInt64,
         rewindMode: Bool,
         primaryLayerHidden: Bool = false,
+        framePacing: FramePacingMode = .balanced,
         cadenceResetToken: UInt64 = 0,
         onPresentedPixelBuffer: (@Sendable (CVPixelBuffer, Int, Int, Bool) -> Void)? = nil,
         onCadenceSnapshot: (@MainActor (PresentCadenceStats) -> Void)? = nil
@@ -787,6 +1076,7 @@ public struct NativeVideoLayerRepresentable: NSViewRepresentable {
         self.sessionId = sessionId
         self.rewindMode = rewindMode
         self.primaryLayerHidden = primaryLayerHidden
+        self.framePacing = framePacing
         self.cadenceResetToken = cadenceResetToken
         self.onPresentedPixelBuffer = onPresentedPixelBuffer
         self.onCadenceSnapshot = onCadenceSnapshot
@@ -801,7 +1091,8 @@ public struct NativeVideoLayerRepresentable: NSViewRepresentable {
             bridge: bridge,
             sessionId: sessionId,
             rewindMode: rewindMode,
-            primaryLayerHidden: primaryLayerHidden
+            primaryLayerHidden: primaryLayerHidden,
+            framePacing: framePacing
         )
         return view
     }
@@ -814,7 +1105,8 @@ public struct NativeVideoLayerRepresentable: NSViewRepresentable {
             bridge: bridge,
             sessionId: sessionId,
             rewindMode: rewindMode,
-            primaryLayerHidden: primaryLayerHidden
+            primaryLayerHidden: primaryLayerHidden,
+            framePacing: framePacing
         )
     }
 }

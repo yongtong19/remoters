@@ -728,7 +728,11 @@ impl ViewerSessionSlot {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        if self.video_mailbox.publish(frame) {
+        let cap = match FramePacingMode::from_u8(self.frame_pacing.load(Ordering::Acquire)) {
+            FramePacingMode::Balanced => 4,
+            FramePacingMode::LowLatency => 1,
+        };
+        if self.video_mailbox.publish_with_capacity(frame, cap) {
             self.mailbox_overwrites.fetch_add(1, Ordering::Relaxed);
         }
         self.events
@@ -745,7 +749,10 @@ impl ViewerSessionSlot {
     }
 
     pub fn acquire_video_frame(&self, last_seen_seq: u64) -> Option<VideoFrameSnapshot> {
-        self.video_mailbox.acquire_if_newer(last_seen_seq)
+        match FramePacingMode::from_u8(self.frame_pacing.load(Ordering::Acquire)) {
+            FramePacingMode::Balanced => self.video_mailbox.acquire_next_after(last_seen_seq),
+            FramePacingMode::LowLatency => self.video_mailbox.acquire_if_newer(last_seen_seq),
+        }
     }
 
     pub fn acquire_rewind_frame(&self, last_seen_seq: u64) -> Option<VideoFrameSnapshot> {
@@ -1898,6 +1905,46 @@ mod tests {
         assert_eq!(v["present_interval_max_ms"], 15.1);
         assert_eq!(v["present_stutters"], 2);
         assert_eq!(v["mailbox_overwrites"], 1);
+
+        events.silence_wake();
+        rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    #[test]
+    fn video_mailbox_balanced_fifo_preserves_burst_order_without_overwrites() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let events = Arc::new(EventBus::new(
+            None,
+            std::ptr::null_mut(),
+            None,
+            std::ptr::null_mut(),
+        ));
+        let gpu = Arc::new(EngineGpuContext::new());
+        let params = ConnectParams {
+            address: "198.51.100.14:47821".to_owned(),
+            pairing_code: "A".repeat(75),
+            frame_pacing: FramePacingMode::Balanced,
+            ..ConnectParams::default()
+        };
+        let slot =
+            ViewerSessionSlot::new(89, &params, Arc::clone(&events), gpu, rt.handle().clone());
+
+        // Publish a burst of 3 frames before acquiring any: Balanced FIFO (cap=4) causes 0 overwrites.
+        slot.publish_video_frame(make_cpu_snapshot(89, 1));
+        slot.publish_video_frame(make_cpu_snapshot(89, 2));
+        slot.publish_video_frame(make_cpu_snapshot(89, 3));
+        assert_eq!(slot.mailbox_overwrites.load(Ordering::Relaxed), 0);
+
+        let f1 = slot.acquire_video_frame(0).expect("seq 1");
+        assert_eq!(f1.frame_seq, 1);
+        let f2 = slot.acquire_video_frame(1).expect("seq 2");
+        assert_eq!(f2.frame_seq, 2);
+        let f3 = slot.acquire_video_frame(2).expect("seq 3");
+        assert_eq!(f3.frame_seq, 3);
+        assert!(slot.acquire_video_frame(3).is_none());
 
         events.silence_wake();
         rt.shutdown_timeout(Duration::from_secs(1));

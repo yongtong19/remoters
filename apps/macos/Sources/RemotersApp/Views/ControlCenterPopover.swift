@@ -519,6 +519,34 @@ public struct ControlCenterPopover: View {
                 }
             }
 
+            HStack {
+                Text(s.framePacing).font(.system(size: 11)).foregroundStyle(p.muted)
+                Spacer()
+                Text(tab.framePacing == .balanced ? s.balanced : s.lowLatency)
+                    .font(.system(size: 11))
+                    .foregroundStyle(p.ink)
+            }
+            HStack(spacing: 4) {
+                ForEach(
+                    [(s.lowLatency, FramePacingMode.lowestLatency), (s.balanced, FramePacingMode.balanced)],
+                    id: \.1
+                ) { label, mode in
+                    let sel = tab.framePacing == mode
+                    Button {
+                        store.setActiveFramePacing(mode)
+                    } label: {
+                        Text(label)
+                            .font(.system(size: 10.5, weight: sel ? .semibold : .regular))
+                            .foregroundStyle(sel ? p.ink : p.muted)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 22)
+                            .background(RoundedRectangle(cornerRadius: 5).fill(sel ? p.hudBadgeActiveBg : p.hudBadgeBg))
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
             Toggle(isOn: Binding(
                 get: { tab.staticFullColorEnabled },
                 set: { next in

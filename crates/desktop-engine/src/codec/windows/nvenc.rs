@@ -949,7 +949,7 @@ impl NvencEncoder {
         let vbv_override_kb = env_nvenc_vbv_kb();
         let (preset_name, preset_guid) = env_nvenc_preset();
         let (rc_name, rc_mode) = env_nvenc_rc_mode();
-        let (multipass_name, multipass) = env_nvenc_multipass();
+        let (multipass_name, multipass) = env_nvenc_multipass_for_stream(width, height, fps);
 
         let encode_guid = codec_to_guid(codec);
         let caps_async = query_cap(

@@ -22,6 +22,7 @@ public struct SessionView: View {
                     sessionId: tab.id,
                     rewindMode: tab.rewind != nil,
                     primaryLayerHidden: tab.coherence != nil,
+                    framePacing: tab.framePacing,
                     cadenceResetToken: tab.cadenceResetToken,
                     onPresentedPixelBuffer: { buffer, _, _, isHdr in
                         coherenceManager.broadcastFrame(buffer, isHdr: isHdr)

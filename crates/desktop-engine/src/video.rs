@@ -1,4 +1,5 @@
 use std::{
+    collections::VecDeque,
     ffi::c_void,
     sync::{Arc, Mutex},
 };
@@ -220,10 +221,19 @@ pub struct VideoFrameSnapshot {
     pub payload: VideoSurfacePayload,
 }
 
-/// Lock-isolated latest-frame mailbox (never contended by account/control/network locks).
+#[derive(Default)]
+struct VideoMailboxState {
+    queue: VecDeque<VideoFrameSnapshot>,
+    last_acquired_seq: u64,
+}
+
+/// Lock-isolated bounded frame mailbox (never contended by account/control/network locks).
+///
+/// Supports both latest-frame replacement (`capacity = 1` + `acquire_if_newer`, for lowest latency)
+/// and bounded FIFO buffering (`capacity > 1` + `acquire_next_after`, for Vsync-aligned pacing).
 #[derive(Default)]
 pub struct VideoMailbox {
-    state: Mutex<(Option<VideoFrameSnapshot>, u64)>,
+    state: Mutex<VideoMailboxState>,
 }
 
 impl VideoMailbox {
@@ -231,31 +241,73 @@ impl VideoMailbox {
         Self::default()
     }
 
-    /// Publishes `frame` into the latest-frame slot.
-    /// Returns `true` when an unconsumed frame (`frame_seq > last_acquired_seq`) was overwritten.
-    pub fn publish(&self, frame: VideoFrameSnapshot) -> bool {
+    /// Publishes `frame` into the mailbox capped at `max_frames.max(1)`.
+    /// Returns `true` when an unconsumed frame (`frame_seq > last_acquired_seq`) was evicted.
+    pub fn publish_with_capacity(&self, frame: VideoFrameSnapshot, max_frames: usize) -> bool {
+        let cap = max_frames.max(1);
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let last_acquired_seq = guard.1;
-        let overwritten = guard
-            .0
-            .as_ref()
-            .is_some_and(|prev| prev.frame_seq > last_acquired_seq);
-        guard.0 = Some(frame);
+        let mut overwritten = false;
+        while guard.queue.len() >= cap {
+            if let Some(evicted) = guard.queue.pop_front()
+                && evicted.frame_seq > guard.last_acquired_seq
+            {
+                overwritten = true;
+            }
+        }
+        guard.queue.push_back(frame);
         overwritten
     }
 
+    /// Publishes `frame` into the single-slot latest-frame mailbox.
+    /// Returns `true` when an unconsumed frame (`frame_seq > last_acquired_seq`) was overwritten.
+    pub fn publish(&self, frame: VideoFrameSnapshot) -> bool {
+        self.publish_with_capacity(frame, 1)
+    }
+
     pub fn clear(&self) {
-        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = (None, 0);
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        guard.queue.clear();
+        guard.last_acquired_seq = 0;
     }
 
     /// Acquires a refcounted clone only when `latest.frame_seq != last_seen_seq`.
     pub fn acquire_if_newer(&self, last_seen_seq: u64) -> Option<VideoFrameSnapshot> {
         let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let frame = guard.0.as_ref()?.clone();
+        let frame = guard.queue.back()?.clone();
         if frame.frame_seq == last_seen_seq {
             return None;
         }
-        guard.1 = frame.frame_seq;
+        guard.queue.clear();
+        guard.queue.push_back(frame.clone());
+        guard.last_acquired_seq = frame.frame_seq;
+        Some(frame)
+    }
+
+    /// Acquires the oldest queued frame whose `frame_seq > last_seen_seq` in FIFO order so bursts
+    /// are drained smoothly across Vsync ticks without overwriting intermediate frames.
+    pub fn acquire_next_after(&self, last_seen_seq: u64) -> Option<VideoFrameSnapshot> {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        while guard.queue.len() > 1
+            && guard
+                .queue
+                .front()
+                .is_some_and(|f| f.frame_seq <= last_seen_seq)
+        {
+            guard.queue.pop_front();
+        }
+        let pos = guard
+            .queue
+            .iter()
+            .position(|f| f.frame_seq > last_seen_seq)?;
+        let frame = guard.queue[pos].clone();
+        guard.last_acquired_seq = frame.frame_seq;
+        // Remove consumed prefix when more queued frames remain so the next acquire pops the next
+        // frame; keep the sole frame resident on steady state just like `acquire_if_newer`.
+        if pos + 1 < guard.queue.len() {
+            guard.queue.drain(..=pos);
+        } else if pos > 0 {
+            guard.queue.drain(..pos);
+        }
         Some(frame)
     }
 }
