@@ -162,6 +162,8 @@ pub struct CursorStateDto {
     pub custom_height: Option<u16>,
     pub hotspot_x: Option<u16>,
     pub hotspot_y: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub custom_rgba_base64: Option<String>,
 }
 
 impl Default for CursorStateDto {
@@ -173,6 +175,7 @@ impl Default for CursorStateDto {
             custom_height: None,
             hotspot_x: None,
             hotspot_y: None,
+            custom_rgba_base64: None,
         }
     }
 }
@@ -472,6 +475,7 @@ impl ViewerSessionSlot {
                         custom_height: update.custom.as_ref().map(|i| i.height),
                         hotspot_x: update.custom.as_ref().map(|i| i.hotspot_x),
                         hotspot_y: update.custom.as_ref().map(|i| i.hotspot_y),
+                        custom_rgba_base64: update.custom.as_ref().map(|i| encode_base64(&i.rgba)),
                     };
                     self.meta.lock().unwrap_or_else(|p| p.into_inner()).cursor = dto.clone();
                     self.events.emit_json(
@@ -1718,6 +1722,29 @@ fn to_session_pacing(mode: FramePacingMode) -> SessionPacingMode {
     }
 }
 
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(b2 & 0x3f) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 pub fn cursor_shape_name(shape: CursorShape) -> &'static str {
     match shape {
         CursorShape::Arrow => "arrow",
@@ -2080,5 +2107,37 @@ mod tests {
 
         assert!(plan_text_input_keys("你好").is_none());
         assert!(plan_text_input_keys("，").is_none());
+    }
+
+    #[test]
+    fn cursor_state_dto_encodes_custom_rgba_base64_and_omits_when_none() {
+        assert_eq!(super::encode_base64(b""), "");
+        assert_eq!(super::encode_base64(b"a"), "YQ==");
+        assert_eq!(super::encode_base64(b"ab"), "YWI=");
+        assert_eq!(super::encode_base64(b"abc"), "YWJj");
+        assert_eq!(super::encode_base64(&[255, 0, 128, 255]), "/wCA/w==");
+
+        let standard = CursorStateDto::default();
+        let standard_json = serde_json::to_value(&standard).expect("serialize standard cursor");
+        assert_eq!(standard_json["shape"], "arrow");
+        assert!(standard_json.get("custom_rgba_base64").is_none());
+
+        let rgba = [255u8, 64, 32, 200, 0, 255, 0, 255];
+        let custom = CursorStateDto {
+            shape: "arrow".to_owned(),
+            host_cursor_embedded: false,
+            custom_width: Some(2),
+            custom_height: Some(1),
+            hotspot_x: Some(1),
+            hotspot_y: Some(0),
+            custom_rgba_base64: Some(super::encode_base64(&rgba)),
+        };
+        let custom_json = serde_json::to_value(&custom).expect("serialize custom cursor");
+        assert_eq!(custom_json["custom_width"], 2);
+        assert_eq!(custom_json["custom_height"], 1);
+        assert_eq!(
+            custom_json["custom_rgba_base64"],
+            super::encode_base64(&rgba)
+        );
     }
 }

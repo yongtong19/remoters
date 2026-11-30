@@ -1205,5 +1205,60 @@ struct RemotersAppTests {
             #expect(RemoteCursorMapper.isKnownShape(shape))
         }
         #expect(!RemoteCursorMapper.isKnownShape("unknown_future_shape"))
+
+        // Custom RGBA bitmap cursor decoding, scaling, hotspot, caching, and fallback
+        let scale4kTo1728 = RemoteCursorMapper.computeCustomCursorDrawScale(
+            viewportSize: CGSize(width: 1728, height: 972),
+            frameSize: CGSize(width: 3456, height: 1944),
+            customWidth: 64,
+            customHeight: 64
+        )
+        #expect(abs(scale4kTo1728 - 0.5) < 0.001)
+
+        let clampLow = RemoteCursorMapper.computeCustomCursorDrawScale(
+            viewportSize: CGSize(width: 400, height: 225),
+            frameSize: CGSize(width: 3840, height: 2160),
+            customWidth: 32,
+            customHeight: 32
+        )
+        #expect(clampLow == 0.5)
+
+        let pixels = Data([
+            255, 0, 0, 255,     0, 255, 0, 128,
+            0, 0, 255, 255,     255, 255, 255, 0,
+            255, 0, 0, 255,     0, 255, 0, 128,
+            0, 0, 255, 255,     255, 255, 255, 0,
+            255, 0, 0, 255,     0, 255, 0, 128,
+            0, 0, 255, 255,     255, 255, 255, 0,
+            255, 0, 0, 255,     0, 255, 0, 128,
+            0, 0, 255, 255,     255, 255, 255, 0,
+        ])
+        let payload = RemoteCursorPayload(
+            shape: "arrow",
+            customWidth: 4,
+            customHeight: 4,
+            hotspotX: 2,
+            hotspotY: 2,
+            customRgbaBase64: pixels.base64EncodedString()
+        )
+        let custom1 = RemoteCursorMapper.cursor(for: payload, drawScale: 0.5)
+        let custom2 = RemoteCursorMapper.cursor(for: payload, drawScale: 0.5)
+        let notArrow = (custom1 !== NSCursor.arrow)
+        let sameCached = (custom1 === custom2)
+        #expect(notArrow)
+        #expect(sameCached)
+        #expect(custom1.image.size == NSSize(width: 2, height: 2))
+        #expect(custom1.hotSpot == NSPoint(x: 1, y: 1))
+
+        let badPayload = RemoteCursorPayload(
+            shape: "crosshair",
+            customWidth: 32,
+            customHeight: 32,
+            hotspotX: 0,
+            hotspotY: 0,
+            customRgbaBase64: "AAAA"
+        )
+        let fallbackMatches = (RemoteCursorMapper.cursor(for: badPayload, drawScale: 1.0) === NSCursor.crosshair)
+        #expect(fallbackMatches)
     }
 }

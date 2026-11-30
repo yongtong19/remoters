@@ -187,6 +187,33 @@ public enum ViewerResolutionOption: String, CaseIterable, Identifiable, Codable,
     }
 }
 
+public struct RemoteCursorPayload: Equatable, Sendable {
+    public let shape: String
+    public let customWidth: Int?
+    public let customHeight: Int?
+    public let hotspotX: Int?
+    public let hotspotY: Int?
+    public let customRgbaBase64: String?
+
+    public static let arrow = RemoteCursorPayload(shape: "arrow")
+
+    public init(
+        shape: String,
+        customWidth: Int? = nil,
+        customHeight: Int? = nil,
+        hotspotX: Int? = nil,
+        hotspotY: Int? = nil,
+        customRgbaBase64: String? = nil
+    ) {
+        self.shape = shape
+        self.customWidth = customWidth
+        self.customHeight = customHeight
+        self.hotspotX = hotspotX
+        self.hotspotY = hotspotY
+        self.customRgbaBase64 = customRgbaBase64
+    }
+}
+
 public enum CursorMode: String, CaseIterable, Identifiable, Codable, Sendable {
     case local
     case hostNative
@@ -688,7 +715,7 @@ public struct SessionTabState: Identifiable, Equatable, Sendable {
     public var cadenceResetToken: UInt64 = 0
     public var statsHudOffsetX: Double = 0
     public var statsHudOffsetY: Double = 0
-    public var remoteCursorShape: String = "arrow"
+    public var remoteCursor: RemoteCursorPayload = .arrow
 
     public init(
         id: UInt64,

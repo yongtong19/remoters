@@ -369,6 +369,144 @@ public enum RemoteCursorMapper {
         return nwse ? diagonalNwseCursor : diagonalNeswCursor
     }
 
+    private struct CustomCursorCacheKey: Hashable {
+        let base64: String
+        let width: Int
+        let height: Int
+        let hotspotX: Int
+        let hotspotY: Int
+        let quantizedScalePct: Int
+    }
+
+    private static var customCursorCache: [CustomCursorCacheKey: NSCursor] = [:]
+    private static var customCursorCacheOrder: [CustomCursorCacheKey] = []
+    private static let maxCustomCursorCacheEntries = 32
+
+    public static func computeCustomCursorDrawScale(
+        viewportSize: CGSize,
+        frameSize: CGSize,
+        customWidth: Int,
+        customHeight: Int
+    ) -> CGFloat {
+        if viewportSize.width > 0, viewportSize.height > 0,
+           frameSize.width > 0, frameSize.height > 0 {
+            let scale = min(viewportSize.width / frameSize.width, viewportSize.height / frameSize.height)
+            if scale.isFinite && scale > 0 {
+                return min(2.0, max(0.5, scale))
+            }
+        }
+        return (customWidth > 48 || customHeight > 48) ? 0.5 : 1.0
+    }
+
+    public static func cursor(for payload: RemoteCursorPayload, drawScale: CGFloat? = nil) -> NSCursor {
+        if let w = payload.customWidth,
+           let h = payload.customHeight,
+           (1...128).contains(w),
+           (1...128).contains(h),
+           let b64 = payload.customRgbaBase64,
+           !b64.isEmpty {
+            let hx = payload.hotspotX ?? 0
+            let hy = payload.hotspotY ?? 0
+            let resolvedScale = min(2.0, max(0.5, drawScale ?? ((w > 48 || h > 48) ? 0.5 : 1.0)))
+            let key = CustomCursorCacheKey(
+                base64: b64,
+                width: w,
+                height: h,
+                hotspotX: hx,
+                hotspotY: hy,
+                quantizedScalePct: Int((resolvedScale * 100.0).rounded())
+            )
+            if let cached = customCursorCache[key] {
+                return cached
+            }
+            if let custom = buildCustomCursor(
+                width: w,
+                height: h,
+                hotspotX: hx,
+                hotspotY: hy,
+                base64: b64,
+                drawScale: resolvedScale
+            ) {
+                cacheCustomCursor(custom, for: key)
+                return custom
+            }
+        }
+        return cursor(for: payload.shape)
+    }
+
+    private static func cacheCustomCursor(_ cursor: NSCursor, for key: CustomCursorCacheKey) {
+        if customCursorCache.count >= maxCustomCursorCacheEntries,
+           let oldest = customCursorCacheOrder.first {
+            customCursorCacheOrder.removeFirst()
+            customCursorCache.removeValue(forKey: oldest)
+        }
+        customCursorCache[key] = cursor
+        customCursorCacheOrder.append(key)
+    }
+
+    private static func buildCustomCursor(
+        width: Int,
+        height: Int,
+        hotspotX: Int,
+        hotspotY: Int,
+        base64: String,
+        drawScale: CGFloat
+    ) -> NSCursor? {
+        guard let rgba = Data(base64Encoded: base64),
+              rgba.count == width * height * 4,
+              let rep = NSBitmapImageRep(
+                  bitmapDataPlanes: nil,
+                  pixelsWide: width,
+                  pixelsHigh: height,
+                  bitsPerSample: 8,
+                  samplesPerPixel: 4,
+                  hasAlpha: true,
+                  isPlanar: false,
+                  colorSpaceName: .deviceRGB,
+                  bytesPerRow: width * 4,
+                  bitsPerPixel: 32
+              ),
+              let dst = rep.bitmapData else {
+            return nil
+        }
+
+        rgba.withUnsafeBytes { rawBuf in
+            guard let src = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return }
+            let pixelCount = width * height
+            for idx in 0..<pixelCount {
+                let off = idx * 4
+                let a = Int(src[off + 3])
+                if a == 255 {
+                    dst[off] = src[off]
+                    dst[off + 1] = src[off + 1]
+                    dst[off + 2] = src[off + 2]
+                    dst[off + 3] = 255
+                } else if a == 0 {
+                    dst[off] = 0
+                    dst[off + 1] = 0
+                    dst[off + 2] = 0
+                    dst[off + 3] = 0
+                } else {
+                    dst[off] = UInt8((Int(src[off]) * a + 127) / 255)
+                    dst[off + 1] = UInt8((Int(src[off + 1]) * a + 127) / 255)
+                    dst[off + 2] = UInt8((Int(src[off + 2]) * a + 127) / 255)
+                    dst[off + 3] = UInt8(a)
+                }
+            }
+        }
+
+        let pointSize = NSSize(
+            width: max(1, min(128, CGFloat(width) * drawScale)),
+            height: max(1, min(128, CGFloat(height) * drawScale))
+        )
+        let image = NSImage(size: pointSize)
+        image.addRepresentation(rep)
+
+        let clampedHotspotX = max(0, min(pointSize.width - 1, CGFloat(hotspotX) * drawScale))
+        let clampedHotspotY = max(0, min(pointSize.height - 1, CGFloat(hotspotY) * drawScale))
+        return NSCursor(image: image, hotSpot: NSPoint(x: clampedHotspotX, y: clampedHotspotY))
+    }
+
     public static func cursor(for shape: String) -> NSCursor {
         switch shape {
         case "ibeam": return .iBeam
@@ -447,9 +585,9 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
     public var canControl: Bool = true
     public var controlling: Bool = true
     public var swapCmdCtrl: Bool = true
-    public var remoteCursorShape: String = "arrow" {
+    public var remoteCursor: RemoteCursorPayload = .arrow {
         didSet {
-            guard oldValue != remoteCursorShape else { return }
+            guard oldValue != remoteCursor else { return }
             applyRemoteCursorIfActive()
         }
     }
@@ -486,6 +624,16 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
         trackingAreaRef = area
     }
 
+    private func currentRemoteCursor() -> NSCursor {
+        let scale = RemoteCursorMapper.computeCustomCursorDrawScale(
+            viewportSize: activeVideoRect().size,
+            frameSize: frameSize,
+            customWidth: remoteCursor.customWidth ?? 32,
+            customHeight: remoteCursor.customHeight ?? 32
+        )
+        return RemoteCursorMapper.cursor(for: remoteCursor, drawScale: scale)
+    }
+
     private func applyRemoteCursorIfActive() {
         guard pointerInside,
               canControl,
@@ -494,12 +642,12 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
               HoverCursorCoordinator.shared.activeHoverCount == 0 else {
             return
         }
-        RemoteCursorMapper.cursor(for: remoteCursorShape).set()
+        currentRemoteCursor().set()
     }
 
     public override func cursorUpdate(with event: NSEvent) {
         if pointerInside && canControl && controlling && HoverCursorCoordinator.shared.activeHoverCount == 0 {
-            RemoteCursorMapper.cursor(for: remoteCursorShape).set()
+            currentRemoteCursor().set()
         } else {
             super.cursorUpdate(with: event)
         }
@@ -737,7 +885,7 @@ public struct RemoteInputRepresentable: NSViewRepresentable {
     public let canControl: Bool
     public let controlling: Bool
     public let swapCmdCtrl: Bool
-    public var remoteCursorShape: String = "arrow"
+    public var remoteCursor: RemoteCursorPayload = .arrow
     public let onLocalHotkey: (LocalSessionHotkey) -> Void
 
     public func makeNSView(context: Context) -> RemoteInputNSView {
@@ -757,7 +905,7 @@ public struct RemoteInputRepresentable: NSViewRepresentable {
         nsView.canControl = canControl
         nsView.controlling = controlling
         nsView.swapCmdCtrl = swapCmdCtrl
-        nsView.remoteCursorShape = remoteCursorShape
+        nsView.remoteCursor = remoteCursor
         nsView.onLocalHotkey = onLocalHotkey
     }
 }

@@ -463,9 +463,9 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     var hostOs: HostOS = .macos
     var canControl: Bool = true
     var swapCmdCtrl: Bool = false
-    var remoteCursorShape: String = "arrow" {
+    var remoteCursor: RemoteCursorPayload = .arrow {
         didSet {
-            guard oldValue != remoteCursorShape else { return }
+            guard oldValue != remoteCursor else { return }
             applyRemoteCursorIfActive()
         }
     }
@@ -542,7 +542,17 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
         }
         if horiz { return .resizeLeftRight }
         if vert { return .resizeUpDown }
-        return canControl && pointerInside ? RemoteCursorMapper.cursor(for: remoteCursorShape) : .arrow
+        return canControl && pointerInside ? currentRemoteCursor() : .arrow
+    }
+
+    private func currentRemoteCursor() -> NSCursor {
+        let scale = RemoteCursorMapper.computeCustomCursorDrawScale(
+            viewportSize: bounds.size,
+            frameSize: CGSize(width: descriptor.bounds.width, height: descriptor.bounds.height),
+            customWidth: remoteCursor.customWidth ?? 32,
+            customHeight: remoteCursor.customHeight ?? 32
+        )
+        return RemoteCursorMapper.cursor(for: remoteCursor, drawScale: scale)
     }
 
     private func applyRemoteCursorIfActive() {
@@ -553,7 +563,7 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
               HoverCursorCoordinator.shared.activeHoverCount == 0 else {
             return
         }
-        RemoteCursorMapper.cursor(for: remoteCursorShape).set()
+        currentRemoteCursor().set()
     }
 
     private func applyHoverCursor(for edge: CoherenceResizeEdge) {
@@ -561,7 +571,7 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
             if !hoverResizeEdge.isEmpty {
                 hoverResizeEdge = []
                 if HoverCursorCoordinator.shared.activeHoverCount == 0 {
-                    (canControl && pointerInside ? RemoteCursorMapper.cursor(for: remoteCursorShape) : .arrow).set()
+                    (canControl && pointerInside ? currentRemoteCursor() : .arrow).set()
                 }
             }
             return
@@ -584,7 +594,7 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
         if !hoverResizeEdge.isEmpty {
             cursor(for: hoverResizeEdge).set()
         } else if pointerInside && canControl && HoverCursorCoordinator.shared.activeHoverCount == 0 {
-            RemoteCursorMapper.cursor(for: remoteCursorShape).set()
+            currentRemoteCursor().set()
         } else {
             super.cursorUpdate(with: event)
         }
@@ -1388,7 +1398,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
     private var lastFocusedWindowId: UInt64?
     private var isLiveCoherenceActive = false
     private var isObservingStore = false
-    private var remoteCursorShape: String = "arrow"
+    private var remoteCursor: RemoteCursorPayload = .arrow
 
     // Main window auto-hide & guaranteed restoration
     private weak var hiddenMainWindow: NSWindow?
@@ -1443,7 +1453,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
             entry.cropView.hostOs = hostOs
             entry.cropView.canControl = canControl
             entry.cropView.swapCmdCtrl = swapCmdCtrl
-            entry.cropView.remoteCursorShape = remoteCursorShape
+            entry.cropView.remoteCursor = remoteCursor
             entry.cropView.onExitCoherence = { [weak self] in
                 self?.triggerExitCoherence()
             }
@@ -1451,11 +1461,11 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         }
     }
 
-    public func updateRemoteCursor(_ shape: String) {
-        let resolved = shape.isEmpty ? "arrow" : shape
-        remoteCursorShape = resolved
+    public func updateRemoteCursor(_ payload: RemoteCursorPayload) {
+        guard remoteCursor != payload else { return }
+        remoteCursor = payload
         for entry in entries.values {
-            entry.cropView.remoteCursorShape = resolved
+            entry.cropView.remoteCursor = payload
         }
     }
 
@@ -2125,7 +2135,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         cropView.hostOs = hostOs
         cropView.canControl = canControl
         cropView.swapCmdCtrl = swapCmdCtrl
-        cropView.remoteCursorShape = remoteCursorShape
+        cropView.remoteCursor = remoteCursor
         let wid = desc.windowId
         cropView.onRequestRemoteFocus = { [weak self] in
             self?.requestRemoteFocus(wid)

@@ -322,7 +322,14 @@ public final class AppStore {
         case UInt32(REMOTERS_EVENT_SESSION_CURSOR_UPDATED):
             if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }),
                let shape = dict?["shape"] as? String, !shape.isEmpty {
-                sessions[idx].remoteCursorShape = shape
+                sessions[idx].remoteCursor = RemoteCursorPayload(
+                    shape: shape,
+                    customWidth: (dict?["custom_width"] as? NSNumber)?.intValue,
+                    customHeight: (dict?["custom_height"] as? NSNumber)?.intValue,
+                    hotspotX: (dict?["hotspot_x"] as? NSNumber)?.intValue,
+                    hotspotY: (dict?["hotspot_y"] as? NSNumber)?.intValue,
+                    customRgbaBase64: dict?["custom_rgba_base64"] as? String
+                )
             }
         case UInt32(REMOTERS_EVENT_SESSION_PRIVACY_CHANGED):
             if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }),
