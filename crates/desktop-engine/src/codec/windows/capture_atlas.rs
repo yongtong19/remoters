@@ -110,6 +110,8 @@ const ATLAS_BLIT_HLSL: &str = r#"
 cbuffer AtlasBlitParams : register(b0) {
     float2 uv_origin;
     float2 uv_size;
+    float2 tap_offset;
+    float2 _pad;
 };
 struct VSOut {
     float4 pos : SV_POSITION;
@@ -125,7 +127,14 @@ VSOut vs_atlas(uint id : SV_VertexID) {
 Texture2D<float4> SrcTex : register(t0);
 SamplerState LinearSamp : register(s0);
 float4 ps_atlas(VSOut i) : SV_TARGET {
-    return float4(SrcTex.SampleLevel(LinearSamp, i.uv, 0).rgb, 1.0);
+    float2 uv_min = uv_origin;
+    float2 uv_max = uv_origin + uv_size;
+    float2 d = tap_offset;
+    float3 c0 = SrcTex.SampleLevel(LinearSamp, clamp(i.uv + float2(-d.x, -d.y), uv_min, uv_max), 0).rgb;
+    float3 c1 = SrcTex.SampleLevel(LinearSamp, clamp(i.uv + float2( d.x, -d.y), uv_min, uv_max), 0).rgb;
+    float3 c2 = SrcTex.SampleLevel(LinearSamp, clamp(i.uv + float2(-d.x,  d.y), uv_min, uv_max), 0).rgb;
+    float3 c3 = SrcTex.SampleLevel(LinearSamp, clamp(i.uv + float2( d.x,  d.y), uv_min, uv_max), 0).rgb;
+    return float4((c0 + c1 + c2 + c3) * 0.25, 1.0);
 }
 "#;
 
@@ -133,6 +142,8 @@ float4 ps_atlas(VSOut i) : SV_TARGET {
 struct AtlasBlitConstants {
     uv_origin: [f32; 2],
     uv_size: [f32; 2],
+    tap_offset: [f32; 2],
+    _pad: [f32; 2],
 }
 
 fn compile_atlas_hlsl(entry: &[u8], target: &[u8]) -> Result<Vec<u8>> {
@@ -214,7 +225,7 @@ impl AtlasBlitter {
         unsafe { device.CreateSamplerState(&samp_desc, Some(&mut sampler)) }?;
 
         let cbuf_desc = D3D11_BUFFER_DESC {
-            ByteWidth: 16,
+            ByteWidth: std::mem::size_of::<AtlasBlitConstants>() as u32,
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             ..Default::default()
@@ -292,6 +303,16 @@ impl AtlasBlitter {
         let (sx, sy, sw, sh) = src_crop;
         let tw = desc.Width.max(1) as f32;
         let th = desc.Height.max(1) as f32;
+        let tap_x = if sw > dst_rect.width {
+            (0.25 * (sw as f32 / dst_rect.width.max(1) as f32) / tw).clamp(0.0, 0.02)
+        } else {
+            0.0
+        };
+        let tap_y = if sh > dst_rect.height {
+            (0.25 * (sh as f32 / dst_rect.height.max(1) as f32) / th).clamp(0.0, 0.02)
+        } else {
+            0.0
+        };
         let constants = AtlasBlitConstants {
             uv_origin: [
                 (sx as f32 / tw).clamp(0.0, 1.0),
@@ -301,6 +322,8 @@ impl AtlasBlitter {
                 (sw as f32 / tw).clamp(0.0, 1.0),
                 (sh as f32 / th).clamp(0.0, 1.0),
             ],
+            tap_offset: [tap_x, tap_y],
+            _pad: [0.0, 0.0],
         };
         let vp = D3D11_VIEWPORT {
             TopLeftX: dst_rect.x as f32,
@@ -651,6 +674,8 @@ impl WgcWindowAtlasCapture {
         gpu: &VideoDevice,
         wake: &Arc<CaptureWake>,
         bridge: Arc<CoherenceAtlasBridge>,
+        encoder_width: u32,
+        encoder_height: u32,
         log_enabled: bool,
     ) -> Result<Self> {
         let interop: IGraphicsCaptureItemInterop = factory::<GraphicsCaptureItem, _>()
@@ -669,7 +694,7 @@ impl WgcWindowAtlasCapture {
             bridge,
             sessions: HashMap::with_capacity(MAX_ATLAS_WINDOWS),
             failed_backoff: HashMap::new(),
-            planner: AtlasLayoutPlanner::new(),
+            planner: AtlasLayoutPlanner::with_preferred_canvas(encoder_width, encoder_height),
             current_layout: None,
             atlas_canvas: None,
             blitter: None,

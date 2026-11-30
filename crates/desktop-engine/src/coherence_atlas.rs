@@ -37,7 +37,10 @@ pub const ATLAS_SLOT_SLACK_PX: u32 = 64;
 pub const ATLAS_TIER_SHRINK_COOLDOWN: Duration = Duration::from_secs(2);
 
 const UNFOCUSED_DOWNSCALE_STEPS: [f32; 5] = [0.75, 0.625, 0.50, 0.375, 0.25];
-const DUAL_DOWNSCALE_STEPS: [(f32, f32); 6] = [
+const BACKGROUND_DOWNSCALE_STEPS: [f32; 4] = [0.625, 0.50, 0.375, 0.25];
+const DUAL_DOWNSCALE_STEPS: [(f32, f32); 8] = [
+    (0.85, 0.50),
+    (0.85, 0.375),
     (0.75, 0.50),
     (0.75, 0.375),
     (0.75, 0.25),
@@ -377,6 +380,7 @@ pub fn select_atlas_targets(
 
 /// Stateful shelf-packing planner with sticky slot slack and tier-shrink hysteresis.
 pub struct AtlasLayoutPlanner {
+    preferred_canvas: Option<(u32, u32)>,
     current_tier: Option<(u32, u32)>,
     current_slots: HashMap<u64, AtlasPlacement>,
     shrink_eligible_since: Option<Instant>,
@@ -394,8 +398,21 @@ impl AtlasLayoutPlanner {
         Self::with_shrink_cooldown(ATLAS_TIER_SHRINK_COOLDOWN)
     }
 
+    pub fn with_preferred_canvas(width: u32, height: u32) -> Self {
+        let clamped_w = (width.clamp(640, MAX_ATLAS_WIDTH) & !1).max(640);
+        let clamped_h = (height.clamp(360, MAX_ATLAS_HEIGHT) & !1).max(360);
+        Self {
+            preferred_canvas: Some((clamped_w, clamped_h)),
+            current_tier: Some((clamped_w, clamped_h)),
+            current_slots: HashMap::new(),
+            shrink_eligible_since: None,
+            shrink_cooldown: ATLAS_TIER_SHRINK_COOLDOWN,
+        }
+    }
+
     pub fn with_shrink_cooldown(shrink_cooldown: Duration) -> Self {
         Self {
+            preferred_canvas: None,
             current_tier: None,
             current_slots: HashMap::new(),
             shrink_eligible_since: None,
@@ -404,7 +421,7 @@ impl AtlasLayoutPlanner {
     }
 
     pub fn reset(&mut self) {
-        self.current_tier = None;
+        self.current_tier = self.preferred_canvas;
         self.current_slots.clear();
         self.shrink_eligible_since = None;
     }
@@ -459,15 +476,20 @@ impl AtlasLayoutPlanner {
             })
         {
             // Check whether a strictly smaller tier could hold these windows at 1:1.
-            let smaller_tier = find_smallest_1to1_tier(&unique, focused_id, false);
-            let should_shrink = match smaller_tier {
-                Some((sw, sh)) if tier_area(sw, sh) < tier_area(cur_w, cur_h) => {
-                    let since = *self.shrink_eligible_since.get_or_insert(now);
-                    now.saturating_duration_since(since) >= self.shrink_cooldown
-                }
-                _ => {
-                    self.shrink_eligible_since = None;
-                    false
+            let should_shrink = if self.preferred_canvas.is_some() {
+                self.shrink_eligible_since = None;
+                false
+            } else {
+                let smaller_tier = find_smallest_1to1_tier(&unique, focused_id, false);
+                match smaller_tier {
+                    Some((sw, sh)) if tier_area(sw, sh) < tier_area(cur_w, cur_h) => {
+                        let since = *self.shrink_eligible_since.get_or_insert(now);
+                        now.saturating_duration_since(since) >= self.shrink_cooldown
+                    }
+                    _ => {
+                        self.shrink_eligible_since = None;
+                        false
+                    }
                 }
             };
 
@@ -519,6 +541,11 @@ impl AtlasLayoutPlanner {
         focused_id: u64,
         now: Instant,
     ) -> AtlasLayout {
+        if let Some((pref_w, pref_h)) = self.preferred_canvas {
+            self.shrink_eligible_since = None;
+            return pack_within_canvas(unique, focused_id, pref_w, pref_h, true);
+        }
+
         // 1. Try 1:1 across fixed tiers (preferring slack first, then tight 1:1).
         if let Some((best_w, best_h)) = find_smallest_1to1_tier(unique, focused_id, false) {
             // Apply shrink hysteresis if current_tier is larger and cooldown has not expired.
@@ -556,72 +583,239 @@ impl AtlasLayoutPlanner {
             }
         }
 
-        // 2. Exceeds 3840x2160 at 1:1: keep focused window at full 1:1 and scale unfocused down.
+        // 2. Exceeds 3840x2160 at 1:1: pack into max 4K canvas prioritizing focused & active windows.
         self.shrink_eligible_since = None;
-        for &unfocused_scale in &UNFOCUSED_DOWNSCALE_STEPS {
-            let items = build_scaled_items(unique, focused_id, 1.0, unfocused_scale);
-            if let Some(placements) = shelf_pack(&items, MAX_ATLAS_WIDTH, MAX_ATLAS_HEIGHT, 0) {
-                return AtlasLayout {
-                    atlas_width: MAX_ATLAS_WIDTH,
-                    atlas_height: MAX_ATLAS_HEIGHT,
-                    placements,
-                    full_repack: true,
-                };
+        pack_within_canvas(unique, focused_id, MAX_ATLAS_WIDTH, MAX_ATLAS_HEIGHT, false)
+    }
+}
+
+fn priority_sorted_targets(
+    unique: &[AtlasWindowTarget],
+    focused_id: u64,
+) -> Vec<AtlasWindowTarget> {
+    let mut ranked = unique.to_vec();
+    ranked.sort_by_key(|w| {
+        (
+            w.window_id != focused_id,
+            w.is_popup,
+            w.z_order,
+            w.window_id,
+        )
+    });
+    ranked
+}
+
+fn build_tiered_items(
+    ranked: &[AtlasWindowTarget],
+    full_count: usize,
+    active_end: usize,
+    active_scale: f32,
+    background_scale: f32,
+    canvas_w: u32,
+    canvas_h: u32,
+) -> Vec<PackItem> {
+    ranked
+        .iter()
+        .enumerate()
+        .map(|(idx, w)| {
+            let scale = if idx < full_count {
+                1.0
+            } else if idx < active_end {
+                active_scale
+            } else {
+                background_scale
+            };
+            let (raw_w, raw_h) = if (scale - 1.0).abs() < 1e-4 {
+                (w.width, w.height)
+            } else {
+                (
+                    round_even(w.width as f32 * scale).max(16),
+                    round_even(w.height as f32 * scale).max(16),
+                )
+            };
+            let (packed_width, packed_height) = fit_within_bounds(raw_w, raw_h, canvas_w, canvas_h);
+            PackItem {
+                window_id: w.window_id,
+                src_width: w.width,
+                src_height: w.height,
+                packed_width,
+                packed_height,
+                is_focused: idx == 0,
+                z_order: w.z_order,
+            }
+        })
+        .collect()
+}
+
+fn pack_within_canvas(
+    unique: &[AtlasWindowTarget],
+    focused_id: u64,
+    canvas_w: u32,
+    canvas_h: u32,
+    try_all_1to1: bool,
+) -> AtlasLayout {
+    let ranked = priority_sorted_targets(unique, focused_id);
+
+    // 1. All windows at 1:1 (only if none needs clamping to canvas bounds).
+    if try_all_1to1 {
+        let items_1to1 = build_tiered_items(
+            &ranked,
+            ranked.len(),
+            ranked.len(),
+            1.0,
+            1.0,
+            canvas_w,
+            canvas_h,
+        );
+        let fits_1to1 = items_1to1
+            .iter()
+            .all(|i| i.packed_width == i.src_width && i.packed_height == i.src_height);
+        if fits_1to1
+            && let Some(placements) =
+                shelf_pack(&items_1to1, canvas_w, canvas_h, ATLAS_SLOT_SLACK_PX)
+                    .or_else(|| shelf_pack(&items_1to1, canvas_w, canvas_h, 0))
+        {
+            return AtlasLayout {
+                atlas_width: canvas_w,
+                atlas_height: canvas_h,
+                placements,
+                full_repack: true,
+            };
+        }
+    }
+
+    // 2. Keep top-K priority windows (focused + active foreground) at full 1:1 while scaling only buried background windows.
+    for full_k in [3usize, 2] {
+        if ranked.len() > full_k {
+            for &bg_scale in &BACKGROUND_DOWNSCALE_STEPS {
+                let items =
+                    build_tiered_items(&ranked, full_k, full_k, 1.0, bg_scale, canvas_w, canvas_h);
+                if items[..full_k]
+                    .iter()
+                    .all(|i| i.packed_width == i.src_width && i.packed_height == i.src_height)
+                    && let Some(placements) = shelf_pack(&items, canvas_w, canvas_h, 0)
+                {
+                    return AtlasLayout {
+                        atlas_width: canvas_w,
+                        atlas_height: canvas_h,
+                        placements,
+                        full_repack: true,
+                    };
+                }
             }
         }
+    }
 
-        // 3. Extreme overlap (e.g., multiple maximized 4K windows where focused alone fills 3840x2112):
-        //    gently scale focused window down as well so unfocused windows still fit cleanly.
-        for &(focused_scale, unfocused_scale) in &DUAL_DOWNSCALE_STEPS {
-            let items = build_scaled_items(unique, focused_id, focused_scale, unfocused_scale);
-            if let Some(placements) = shelf_pack(&items, MAX_ATLAS_WIDTH, MAX_ATLAS_HEIGHT, 0) {
-                return AtlasLayout {
-                    atlas_width: MAX_ATLAS_WIDTH,
-                    atlas_height: MAX_ATLAS_HEIGHT,
-                    placements,
-                    full_repack: true,
-                };
+    // 3. Keep focused window at 1:1, top-2 active foreground windows sharp (0.85x / 0.75x), background compact.
+    if ranked.len() > 2 {
+        let active_end = ranked.len().min(3);
+        for active_scale in [0.85f32, 0.75] {
+            for bg_scale in [0.375f32, 0.25] {
+                let items = build_tiered_items(
+                    &ranked,
+                    1,
+                    active_end,
+                    active_scale,
+                    bg_scale,
+                    canvas_w,
+                    canvas_h,
+                );
+                if items[0].packed_width == items[0].src_width
+                    && items[0].packed_height == items[0].src_height
+                    && let Some(placements) = shelf_pack(&items, canvas_w, canvas_h, 0)
+                {
+                    return AtlasLayout {
+                        atlas_width: canvas_w,
+                        atlas_height: canvas_h,
+                        placements,
+                        full_repack: true,
+                    };
+                }
             }
         }
+    }
 
-        // 4. Last-resort guard: pack highest-priority subset at 0.5x focused / 0.25x unfocused.
-        let mut prioritized = unique.to_vec();
-        prioritized.sort_by_key(|w| (w.window_id != focused_id, w.is_popup, w.z_order));
-        while !prioritized.is_empty() {
-            let items = build_scaled_items(&prioritized, focused_id, 0.50, 0.25);
-            if let Some(placements) = shelf_pack(&items, MAX_ATLAS_WIDTH, MAX_ATLAS_HEIGHT, 0) {
-                return AtlasLayout {
-                    atlas_width: MAX_ATLAS_WIDTH,
-                    atlas_height: MAX_ATLAS_HEIGHT,
-                    placements,
-                    full_repack: true,
-                };
-            }
-            prioritized.pop();
+    // 4. Focused window 1:1, all unfocused uniformly downscaled.
+    for &unfocused_scale in &UNFOCUSED_DOWNSCALE_STEPS {
+        let items = build_tiered_items(
+            &ranked,
+            1,
+            ranked.len(),
+            unfocused_scale,
+            unfocused_scale,
+            canvas_w,
+            canvas_h,
+        );
+        if items[0].packed_width == items[0].src_width
+            && items[0].packed_height == items[0].src_height
+            && let Some(placements) = shelf_pack(&items, canvas_w, canvas_h, 0)
+        {
+            return AtlasLayout {
+                atlas_width: canvas_w,
+                atlas_height: canvas_h,
+                placements,
+                full_repack: true,
+            };
         }
+    }
 
-        // Unreachable for valid inputs, but guarantee a safe non-empty fallback.
-        let w0 = &unique[0];
-        let (pw, ph) = fit_within_bounds(w0.width, w0.height, MAX_ATLAS_WIDTH, MAX_ATLAS_HEIGHT);
-        AtlasLayout {
-            atlas_width: MAX_ATLAS_WIDTH,
-            atlas_height: MAX_ATLAS_HEIGHT,
-            placements: vec![AtlasPlacement {
-                window_id: w0.window_id,
-                atlas_rect: CoherenceWindowRect {
-                    x: 0,
-                    y: 0,
-                    width: pw,
-                    height: ph,
-                },
-                slot_width: pw,
-                slot_height: ph,
-                src_width: w0.width,
-                src_height: w0.height,
-                needs_scale: pw != w0.width || ph != w0.height,
-            }],
-            full_repack: true,
+    // 5. Extreme overlap: gently scale focused window too.
+    for &(focused_scale, unfocused_scale) in &DUAL_DOWNSCALE_STEPS {
+        let items = build_tiered_items(
+            &ranked,
+            0,
+            1,
+            focused_scale,
+            unfocused_scale,
+            canvas_w,
+            canvas_h,
+        );
+        if let Some(placements) = shelf_pack(&items, canvas_w, canvas_h, 0) {
+            return AtlasLayout {
+                atlas_width: canvas_w,
+                atlas_height: canvas_h,
+                placements,
+                full_repack: true,
+            };
         }
+    }
+
+    // 6. Last-resort guard: pack highest-priority subset at 0.5x focused / 0.25x unfocused.
+    let mut subset = ranked;
+    while !subset.is_empty() {
+        let items = build_tiered_items(&subset, 0, 1, 0.50, 0.25, canvas_w, canvas_h);
+        if let Some(placements) = shelf_pack(&items, canvas_w, canvas_h, 0) {
+            return AtlasLayout {
+                atlas_width: canvas_w,
+                atlas_height: canvas_h,
+                placements,
+                full_repack: true,
+            };
+        }
+        subset.pop();
+    }
+
+    // Unreachable for valid inputs, but guarantee a safe non-empty fallback.
+    let w0 = &unique[0];
+    let (pw, ph) = fit_within_bounds(w0.width, w0.height, canvas_w, canvas_h);
+    AtlasLayout {
+        atlas_width: canvas_w,
+        atlas_height: canvas_h,
+        placements: vec![AtlasPlacement {
+            window_id: w0.window_id,
+            atlas_rect: CoherenceWindowRect {
+                x: 0,
+                y: 0,
+                width: pw,
+                height: ph,
+            },
+            slot_width: pw,
+            slot_height: ph,
+            src_width: w0.width,
+            src_height: w0.height,
+            needs_scale: pw != w0.width || ph != w0.height,
+        }],
+        full_repack: true,
     }
 }
 
@@ -1126,5 +1320,77 @@ mod tests {
         assert_eq!(snap.atlas_width, None);
         assert_eq!(snap.atlas_height, None);
         assert_eq!(snap.windows[0].atlas_rect, None);
+    }
+
+    #[test]
+    fn preferred_canvas_pins_tier_to_encoder_resolution() {
+        let mut planner = AtlasLayoutPlanner::with_preferred_canvas(3840, 2160);
+        let inputs = vec![
+            AtlasWindowTarget {
+                window_id: 1,
+                width: 960,
+                height: 600,
+                is_focused: true,
+                is_popup: false,
+                z_order: 0,
+            },
+            AtlasWindowTarget {
+                window_id: 2,
+                width: 800,
+                height: 520,
+                is_focused: false,
+                is_popup: false,
+                z_order: 1,
+            },
+        ];
+        let layout = planner
+            .plan(&inputs, Instant::now())
+            .expect("layout should pack");
+        // Must stay locked on encoder 4K canvas (never shrinking to 1920x1080) and keep both 1:1.
+        assert_eq!((layout.atlas_width, layout.atlas_height), (3840, 2160));
+        assert!(layout.placements.iter().all(|p| !p.needs_scale));
+    }
+
+    #[test]
+    fn priority_tiered_scaling_keeps_foreground_windows_sharp_over_background() {
+        let mut planner = AtlasLayoutPlanner::with_preferred_canvas(3840, 2160);
+        // 6 large 4K-desktop windows: 1 focused + 2 active + 3 buried background.
+        let inputs: Vec<AtlasWindowTarget> = (1..=6)
+            .map(|idx| AtlasWindowTarget {
+                window_id: idx,
+                width: 1800,
+                height: 1100,
+                is_focused: idx == 1,
+                is_popup: false,
+                z_order: idx as u32,
+            })
+            .collect();
+        let layout = planner
+            .plan(&inputs, Instant::now())
+            .expect("layout should pack");
+        assert_eq!((layout.atlas_width, layout.atlas_height), (3840, 2160));
+
+        let scale_of = |wid: u64| -> f32 {
+            let p = layout
+                .placements
+                .iter()
+                .find(|p| p.window_id == wid)
+                .unwrap();
+            p.atlas_rect.width as f32 / p.src_width as f32
+        };
+        // Focused + front active windows remain sharp (>= 0.75x; focused is 1.0x), strictly
+        // sharper than buried background windows which absorb the downscale.
+        assert!(scale_of(1) >= 0.99, "focused window should stay 1:1");
+        assert!(
+            scale_of(2) >= 0.74,
+            "top active window should stay sharp (>=0.75x), got {}",
+            scale_of(2)
+        );
+        assert!(
+            scale_of(2) > scale_of(5),
+            "active window ({}) should stay sharper than background ({})",
+            scale_of(2),
+            scale_of(5)
+        );
     }
 }

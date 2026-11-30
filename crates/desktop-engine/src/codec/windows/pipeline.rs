@@ -1053,6 +1053,8 @@ impl NativeEncoder {
                             &self.gpu,
                             &self.wake,
                             Arc::clone(&bridge),
+                            u32::from(self.format.width),
+                            u32::from(self.format.height),
                             self.log_enabled,
                         ) {
                             Ok(atlas) if atlas.has_capturable_sessions() => {

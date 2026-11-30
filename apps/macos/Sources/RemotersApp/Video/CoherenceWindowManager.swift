@@ -7,6 +7,16 @@ import Observation
 import QuartzCore
 import SwiftUI
 
+public struct CoherenceResizeEdge: OptionSet, Equatable, Sendable {
+    public let rawValue: UInt8
+    public init(rawValue: UInt8) { self.rawValue = rawValue }
+
+    public static let left = CoherenceResizeEdge(rawValue: 1 << 0)
+    public static let right = CoherenceResizeEdge(rawValue: 1 << 1)
+    public static let top = CoherenceResizeEdge(rawValue: 1 << 2)
+    public static let bottom = CoherenceResizeEdge(rawValue: 1 << 3)
+}
+
 /// Pure crop placement, HiDPI projection scale, window frame/resize math, and input coordinate
 /// mapping for projecting remote Coherence windows from either an Atlas frame or a shared
 /// `screenWidth x screenHeight` remote desktop frame into local macOS `NSWindow` surfaces.
@@ -174,18 +184,110 @@ public struct CoherenceCropPlacement: Equatable, Sendable {
         return CGRect(x: x, y: y, width: w, height: h)
     }
 
+    /// Computes which edge or corner resize zone `localPoint` (AppKit bottom-left view coordinates)
+    /// falls inside on a projected top-level window.
+    public static func hitTestResizeEdge(
+        localPoint: CGPoint,
+        canvasSize: CGSize,
+        edgeThickness: CGFloat = 7,
+        cornerSize: CGFloat = 15,
+        topRightCornerSize: CGFloat = 6,
+        topCenterExclusionWidth: CGFloat = 148,
+        topRightCaptionInset: CGFloat = 140
+    ) -> CoherenceResizeEdge {
+        let w = canvasSize.width
+        let h = canvasSize.height
+        guard w > cornerSize * 2, h > cornerSize * 2,
+              localPoint.x >= 0, localPoint.x <= w,
+              localPoint.y >= 0, localPoint.y <= h else {
+            return []
+        }
+        let x = localPoint.x
+        let y = localPoint.y
+
+        if x <= cornerSize && y <= cornerSize { return [.left, .bottom] }
+        if x >= w - cornerSize && y <= cornerSize { return [.right, .bottom] }
+        if x <= cornerSize && y >= h - cornerSize { return [.left, .top] }
+        if x >= w - topRightCornerSize && y >= h - topRightCornerSize { return [.right, .top] }
+
+        let inCaptionBand = y >= h - 34 && x >= w - topRightCaptionInset
+        if x <= edgeThickness { return .left }
+        if x >= w - edgeThickness && !inCaptionBand { return .right }
+        if y <= edgeThickness { return .bottom }
+        if y >= h - edgeThickness {
+            let inTopCenterPill = abs(x - w * 0.5) <= topCenterExclusionWidth * 0.5
+            let inTopRightCaption = x >= w - topRightCaptionInset && x < w - topRightCornerSize
+            if !inTopCenterPill && !inTopRightCaption {
+                return .top
+            }
+        }
+        return []
+    }
+
+    /// Computes a smooth local macOS frame resize anchored cleanly on the opposite edge/corner.
+    public static func computeLocalResizedFrame(
+        startFrame: NSRect,
+        edge: CoherenceResizeEdge,
+        deltaScreen: CGSize,
+        minSize: CGSize = CGSize(width: 260, height: 180),
+        maxSize: CGSize? = nil
+    ) -> NSRect {
+        guard !edge.isEmpty else { return startFrame }
+        var minX = startFrame.minX
+        var maxX = startFrame.maxX
+        var minY = startFrame.minY
+        var maxY = startFrame.maxY
+
+        let minW = max(120, minSize.width)
+        let minH = max(80, minSize.height)
+        let maxW = maxSize.map { max(minW, $0.width) } ?? CGFloat.greatestFiniteMagnitude
+        let maxH = maxSize.map { max(minH, $0.height) } ?? CGFloat.greatestFiniteMagnitude
+
+        if edge.contains(.left) {
+            let proposed = maxX - (minX + deltaScreen.width)
+            let clamped = min(maxW, max(minW, proposed))
+            minX = maxX - clamped
+        } else if edge.contains(.right) {
+            let proposed = (maxX + deltaScreen.width) - minX
+            let clamped = min(maxW, max(minW, proposed))
+            maxX = minX + clamped
+        }
+
+        if edge.contains(.bottom) {
+            let proposed = maxY - (minY + deltaScreen.height)
+            let clamped = min(maxH, max(minH, proposed))
+            minY = maxY - clamped
+        } else if edge.contains(.top) {
+            let proposed = (maxY + deltaScreen.height) - minY
+            let clamped = min(maxH, max(minH, proposed))
+            maxY = minY + clamped
+        }
+
+        return NSRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+    }
+
     /// Computes the host `move_resize_window` bounds corresponding to a resized local `NSWindow`.
     public static func computeResizedHostBounds(
         localFrameSize: CGSize,
         scale: CGFloat,
         originX: Int,
         originY: Int,
-        chromeHeight: CGFloat = 0
+        chromeHeight: CGFloat = 0,
+        screenWidth: Int = 0,
+        screenHeight: Int = 0
     ) -> CoherenceWindowRect {
         let safeScale = max(0.25, scale)
-        let hostW = max(120, Int((localFrameSize.width / safeScale).rounded()))
-        let hostH = max(80, Int(((localFrameSize.height - chromeHeight) / safeScale).rounded()))
-        return CoherenceWindowRect(x: originX, y: originY, width: hostW, height: hostH)
+        var hostW = max(120, Int((localFrameSize.width / safeScale).rounded()))
+        var hostH = max(80, Int(((localFrameSize.height - chromeHeight) / safeScale).rounded()))
+        var x = originX
+        var y = originY
+        if screenWidth > 0 && screenHeight > 0 {
+            hostW = min(hostW, max(120, screenWidth))
+            hostH = min(hostH, max(80, screenHeight))
+            x = max(0, min(x, screenWidth - hostW))
+            y = max(0, min(y, screenHeight - hostH))
+        }
+        return CoherenceWindowRect(x: x, y: y, width: hostW, height: hostH)
     }
 
     /// Applies host-side `bounds` deltas (from native Windows titlebar drags or edge resizes)
@@ -345,6 +447,8 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     private var deferredClickGeneration: UInt64 = 0
     private var waitingForFocusClick: Bool = false
     private var queuedUpDuringFocusWait: (UInt16, UInt16)?
+    private var hoverResizeEdge: CoherenceResizeEdge = []
+    private var activeResize: (edge: CoherenceResizeEdge, startScreenPoint: NSPoint, startFrame: NSRect)?
     let rendererBox: CropVideoRendererBox
 
     var descriptor: CoherenceWindowDescriptor
@@ -359,6 +463,7 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     var canControl: Bool = true
     var swapCmdCtrl: Bool = false
     var onRequestRemoteFocus: (() -> Void)?
+    var onLiveResizeFrame: ((NSRect, Bool) -> Void)?
     var onExitCoherence: (() -> Void)?
 
     init(
@@ -401,12 +506,93 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .activeAlways, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
         addTrackingArea(area)
         trackingAreaRef = area
+    }
+
+    private static let diagonalNwseCursor = makeDiagonalResizeCursor(nwse: true)
+    private static let diagonalNeswCursor = makeDiagonalResizeCursor(nwse: false)
+
+    private static func makeDiagonalResizeCursor(nwse: Bool) -> NSCursor {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let ctx = NSGraphicsContext.current?.cgContext
+            ctx?.saveGState()
+            let (p1, p2) = nwse
+                ? (CGPoint(x: 4.5, y: 13.5), CGPoint(x: 13.5, y: 4.5))
+                : (CGPoint(x: 4.5, y: 4.5), CGPoint(x: 13.5, y: 13.5))
+            let a: CGFloat = nwse ? (3 * CGFloat.pi / 4) : (-3 * CGFloat.pi / 4)
+            let b: CGFloat = nwse ? (-CGFloat.pi / 4) : (CGFloat.pi / 4)
+
+            func arrowPath() -> NSBezierPath {
+                let path = NSBezierPath()
+                path.move(to: p1)
+                path.line(to: p2)
+                let head: CGFloat = 4.6
+                for (tip, ang) in [(p1, a), (p2, b)] {
+                    path.move(to: CGPoint(x: tip.x - cos(ang - 0.55) * head, y: tip.y - sin(ang - 0.55) * head))
+                    path.line(to: tip)
+                    path.line(to: CGPoint(x: tip.x - cos(ang + 0.55) * head, y: tip.y - sin(ang + 0.55) * head))
+                }
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                return path
+            }
+
+            let outline = arrowPath()
+            outline.lineWidth = 3.2
+            NSColor.white.withAlphaComponent(0.92).setStroke()
+            outline.stroke()
+
+            let inner = arrowPath()
+            inner.lineWidth = 1.6
+            NSColor.black.setStroke()
+            inner.stroke()
+            ctx?.restoreGState()
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 9, y: 9))
+    }
+
+    private func cursor(for edge: CoherenceResizeEdge) -> NSCursor {
+        let horiz = edge.contains(.left) || edge.contains(.right)
+        let vert = edge.contains(.top) || edge.contains(.bottom)
+        if horiz && vert {
+            let isNwse = (edge.contains(.top) && edge.contains(.left))
+                || (edge.contains(.bottom) && edge.contains(.right))
+            if #available(macOS 15.0, *) {
+                let pos: NSCursor.FrameResizePosition = {
+                    switch (edge.contains(.top), edge.contains(.left)) {
+                    case (true, true): return .topLeft
+                    case (true, false): return .topRight
+                    case (false, true): return .bottomLeft
+                    case (false, false): return .bottomRight
+                    }
+                }()
+                return NSCursor.frameResize(position: pos, directions: .all)
+            }
+            return isNwse ? Self.diagonalNwseCursor : Self.diagonalNeswCursor
+        }
+        if horiz { return .resizeLeftRight }
+        if vert { return .resizeUpDown }
+        return .arrow
+    }
+
+    private func applyHoverCursor(for edge: CoherenceResizeEdge) {
+        guard hoverResizeEdge != edge else { return }
+        hoverResizeEdge = edge
+        cursor(for: edge).set()
+    }
+
+    private func clearResizeHoverCursorIfNeeded() {
+        if !hoverResizeEdge.isEmpty {
+            hoverResizeEdge = []
+            NSCursor.arrow.set()
+        }
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -420,12 +606,29 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     override func resignFirstResponder() -> Bool {
         remoteLeftButtonDown = false
         pendingTitlebarDrag = nil
+        activeResize = nil
         waitingForFocusClick = false
         queuedUpDuringFocusWait = nil
         deferredClickGeneration &+= 1
+        clearResizeHoverCursorIfNeeded()
         NSEvent.isMouseCoalescingEnabled = true
         keyForwarder.resetState(bridge: bridge, sessionId: sessionId)
         return super.resignFirstResponder()
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil {
+            clearResizeHoverCursorIfNeeded()
+            activeResize = nil
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        if activeResize == nil {
+            clearResizeHoverCursorIfNeeded()
+        }
     }
 
     override func setFrameSize(_ newSize: NSSize) {
@@ -484,11 +687,36 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     }
 
     override func mouseMoved(with event: NSEvent) {
+        let local = convert(event.locationInWindow, from: nil)
+        if !descriptor.isPopup {
+            let edge = CoherenceCropPlacement.hitTestResizeEdge(localPoint: local, canvasSize: bounds.size)
+            applyHoverCursor(for: edge)
+            if !edge.isEmpty {
+                return
+            }
+        }
         guard canControl, let (x, y) = normalizedPoint(for: event, clamp: false) else { return }
         bridge?.sendPointerMove(sessionId: sessionId, x: x, y: y)
     }
 
     override func mouseDragged(with event: NSEvent) {
+        if let resize = activeResize, let win = window {
+            let cur = NSEvent.mouseLocation
+            let delta = CGSize(
+                width: cur.x - resize.startScreenPoint.x,
+                height: cur.y - resize.startScreenPoint.y
+            )
+            let nextFrame = CoherenceCropPlacement.computeLocalResizedFrame(
+                startFrame: resize.startFrame,
+                edge: resize.edge,
+                deltaScreen: delta,
+                minSize: win.minSize
+            )
+            win.setFrame(nextFrame, display: true)
+            onLiveResizeFrame?(nextFrame, false)
+            cursor(for: resize.edge).set()
+            return
+        }
         if let pending = pendingTitlebarDrag {
             let local = convert(event.locationInWindow, from: nil)
             if hypot(local.x - pending.startPoint.x, local.y - pending.startPoint.y) >= 4.0 {
@@ -534,6 +762,17 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
             return
         }
         let local = convert(event.locationInWindow, from: nil)
+        if !descriptor.isPopup, let win = window {
+            let edge = CoherenceCropPlacement.hitTestResizeEdge(localPoint: local, canvasSize: bounds.size)
+            if !edge.isEmpty {
+                pendingTitlebarDrag = nil
+                remoteLeftButtonDown = false
+                activeResize = (edge: edge, startScreenPoint: NSEvent.mouseLocation, startFrame: win.frame)
+                applyHoverCursor(for: edge)
+                onLiveResizeFrame?(win.frame, false)
+                return
+            }
+        }
         guard canControl, let pt = normalizedPoint(for: event, clamp: false) else { return }
 
         if !descriptor.isPopup,
@@ -587,6 +826,30 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     }
 
     override func mouseUp(with event: NSEvent) {
+        if let resize = activeResize {
+            activeResize = nil
+            if let win = window {
+                let cur = NSEvent.mouseLocation
+                let delta = CGSize(
+                    width: cur.x - resize.startScreenPoint.x,
+                    height: cur.y - resize.startScreenPoint.y
+                )
+                let finalFrame = CoherenceCropPlacement.computeLocalResizedFrame(
+                    startFrame: resize.startFrame,
+                    edge: resize.edge,
+                    deltaScreen: delta,
+                    minSize: win.minSize
+                )
+                win.setFrame(finalFrame, display: true)
+                onLiveResizeFrame?(finalFrame, true)
+            }
+            let local = convert(event.locationInWindow, from: nil)
+            if !descriptor.isPopup {
+                let edge = CoherenceCropPlacement.hitTestResizeEdge(localPoint: local, canvasSize: bounds.size)
+                applyHoverCursor(for: edge)
+            }
+            return
+        }
         if let pending = pendingTitlebarDrag {
             pendingTitlebarDrag = nil
             let delay: TimeInterval = descriptor.isFocused ? 0.0 : 0.030
@@ -1086,6 +1349,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         var lastResizeSyncAt: Date
         var suppressHostBoundsUntil: Date
         var isHiddenMinimized: Bool
+        var isLocallyResizing: Bool
         var preMaximizeFrame: NSRect?
     }
 
@@ -1266,7 +1530,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
                     newlyVisibleBoxes.append(existing.cropView.rendererBox)
                 }
 
-                if now >= existing.suppressHostBoundsUntil {
+                if !existing.isLocallyResizing && !existing.window.inLiveResize && now >= existing.suppressHostBoundsUntil {
                     if desc.isPopup {
                         let rect = projectedFrame(
                             for: desc,
@@ -1814,6 +2078,9 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         win.isOpaque = false
         win.backgroundColor = .clear
         win.hasShadow = true
+        if !desc.isPopup {
+            win.minSize = NSSize(width: 260, height: 180)
+        }
         win.level = desc.isPopup ? .floating : .normal
         win.delegate = self
 
@@ -1836,8 +2103,12 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         cropView.hostOs = hostOs
         cropView.canControl = canControl
         cropView.swapCmdCtrl = swapCmdCtrl
+        let wid = desc.windowId
         cropView.onRequestRemoteFocus = { [weak self] in
-            self?.requestRemoteFocus(desc.windowId)
+            self?.requestRemoteFocus(wid)
+        }
+        cropView.onLiveResizeFrame = { [weak self] frame, isFinal in
+            self?.handleLocalResize(windowId: wid, frame: frame, isFinal: isFinal)
         }
         cropView.onExitCoherence = { [weak self] in
             self?.triggerExitCoherence()
@@ -1900,7 +2171,45 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
             lastResizeSyncAt: .distantPast,
             suppressHostBoundsUntil: .distantPast,
             isHiddenMinimized: false,
+            isLocallyResizing: false,
             preMaximizeFrame: nil
+        )
+    }
+
+    private func handleLocalResize(windowId wid: UInt64, frame: NSRect, isFinal: Bool) {
+        guard var entry = entries[wid], !entry.descriptor.isPopup else { return }
+        let now = Date()
+        entry.isLocallyResizing = !isFinal
+        entry.suppressHostBoundsUntil = now.addingTimeInterval(isFinal ? 0.60 : Self.hostBoundsSuppressWindow)
+        if !isFinal && now.timeIntervalSince(entry.lastResizeSyncAt) < Self.resizeThrottleInterval {
+            entries[wid] = entry
+            return
+        }
+        entry.lastResizeSyncAt = now
+        entries[wid] = entry
+
+        guard canControl else { return }
+        let resized = CoherenceCropPlacement.computeResizedHostBounds(
+            localFrameSize: frame.size,
+            scale: entry.projectionScale,
+            originX: entry.descriptor.bounds.x,
+            originY: entry.descriptor.bounds.y,
+            chromeHeight: Self.chromeHeight,
+            screenWidth: screenWidth,
+            screenHeight: screenHeight
+        )
+        bridge?.sendCoherenceCommand(
+            sessionId: sessionId,
+            command: [
+                "type": "move_resize_window",
+                "window_id": wid,
+                "bounds": [
+                    "x": resized.x,
+                    "y": resized.y,
+                    "width": resized.width,
+                    "height": resized.height,
+                ],
+            ]
         )
     }
 
@@ -1936,40 +2245,30 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         }
     }
 
+    public func windowWillStartLiveResize(_ notification: Notification) {
+        guard !isSyncingFromHost,
+              let win = notification.object as? NSWindow,
+              let wid = entries.first(where: { $0.value.window === win })?.key else {
+            return
+        }
+        handleLocalResize(windowId: wid, frame: win.frame, isFinal: false)
+    }
+
     public func windowDidResize(_ notification: Notification) {
         guard !isSyncingFromHost,
               let win = notification.object as? NSWindow,
-              let wid = entries.first(where: { $0.value.window === win })?.key,
-              var entry = entries[wid],
-              !entry.descriptor.isPopup else {
+              let wid = entries.first(where: { $0.value.window === win })?.key else {
             return
         }
-        let now = Date()
-        guard now.timeIntervalSince(entry.lastResizeSyncAt) >= Self.resizeThrottleInterval else { return }
-        entry.lastResizeSyncAt = now
-        entry.suppressHostBoundsUntil = now.addingTimeInterval(Self.hostBoundsSuppressWindow)
-        entries[wid] = entry
+        handleLocalResize(windowId: wid, frame: win.frame, isFinal: false)
+    }
 
-        guard canControl else { return }
-        let resized = CoherenceCropPlacement.computeResizedHostBounds(
-            localFrameSize: win.frame.size,
-            scale: entry.projectionScale,
-            originX: entry.descriptor.bounds.x,
-            originY: entry.descriptor.bounds.y,
-            chromeHeight: Self.chromeHeight
-        )
-        bridge?.sendCoherenceCommand(
-            sessionId: sessionId,
-            command: [
-                "type": "move_resize_window",
-                "window_id": wid,
-                "bounds": [
-                    "x": resized.x,
-                    "y": resized.y,
-                    "width": resized.width,
-                    "height": resized.height,
-                ],
-            ]
-        )
+    public func windowDidEndLiveResize(_ notification: Notification) {
+        guard !isSyncingFromHost,
+              let win = notification.object as? NSWindow,
+              let wid = entries.first(where: { $0.value.window === win })?.key else {
+            return
+        }
+        handleLocalResize(windowId: wid, frame: win.frame, isFinal: true)
     }
 }

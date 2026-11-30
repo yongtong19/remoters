@@ -1104,4 +1104,72 @@ struct RemotersAppTests {
         )
         #expect(unmeasured == CGSize(width: 120, height: 0))
     }
+
+    @Test("Coherence corner/edge resize hit-testing, anchored frame math, and host bounds clamping")
+    func coherenceCornerEdgeResizeAndClamping() {
+        let size = CGSize(width: 900, height: 600)
+
+        // All 4 corners
+        #expect(CoherenceCropPlacement.hitTestResizeEdge(localPoint: CGPoint(x: 4, y: 4), canvasSize: size) == [.left, .bottom])
+        #expect(CoherenceCropPlacement.hitTestResizeEdge(localPoint: CGPoint(x: 892, y: 8), canvasSize: size) == [.right, .bottom])
+        #expect(CoherenceCropPlacement.hitTestResizeEdge(localPoint: CGPoint(x: 6, y: 592), canvasSize: size) == [.left, .top])
+        #expect(CoherenceCropPlacement.hitTestResizeEdge(localPoint: CGPoint(x: 897, y: 597), canvasSize: size) == [.right, .top])
+
+        // All 4 edges
+        #expect(CoherenceCropPlacement.hitTestResizeEdge(localPoint: CGPoint(x: 3, y: 300), canvasSize: size) == .left)
+        #expect(CoherenceCropPlacement.hitTestResizeEdge(localPoint: CGPoint(x: 897, y: 300), canvasSize: size) == .right)
+        #expect(CoherenceCropPlacement.hitTestResizeEdge(localPoint: CGPoint(x: 450, y: 3), canvasSize: size) == .bottom)
+        #expect(CoherenceCropPlacement.hitTestResizeEdge(localPoint: CGPoint(x: 120, y: 597), canvasSize: size) == .top)
+
+        // Top-center drag pill, top-right caption buttons (close X), and interior return []
+        #expect(CoherenceCropPlacement.hitTestResizeEdge(localPoint: CGPoint(x: 450, y: 597), canvasSize: size) == [])
+        #expect(CoherenceCropPlacement.hitTestResizeEdge(localPoint: CGPoint(x: 882, y: 584), canvasSize: size) == [])
+        #expect(CoherenceCropPlacement.hitTestResizeEdge(localPoint: CGPoint(x: 450, y: 300), canvasSize: size) == [])
+
+        // Anchored frame resize for all 4 corners + minSize clamp without anchor drift
+        let start = NSRect(x: 200, y: 150, width: 600, height: 400)
+        let br = CoherenceCropPlacement.computeLocalResizedFrame(
+            startFrame: start,
+            edge: [.right, .bottom],
+            deltaScreen: CGSize(width: 80, height: -40)
+        )
+        #expect(br == NSRect(x: 200, y: 110, width: 680, height: 440))
+
+        let tl = CoherenceCropPlacement.computeLocalResizedFrame(
+            startFrame: start,
+            edge: [.left, .top],
+            deltaScreen: CGSize(width: -50, height: 60)
+        )
+        #expect(tl == NSRect(x: 150, y: 150, width: 650, height: 460))
+
+        let tr = CoherenceCropPlacement.computeLocalResizedFrame(
+            startFrame: start,
+            edge: [.right, .top],
+            deltaScreen: CGSize(width: 40, height: 30)
+        )
+        #expect(tr == NSRect(x: 200, y: 150, width: 640, height: 430))
+
+        let blClamp = CoherenceCropPlacement.computeLocalResizedFrame(
+            startFrame: start,
+            edge: [.left, .bottom],
+            deltaScreen: CGSize(width: 900, height: 900),
+            minSize: CGSize(width: 260, height: 180)
+        )
+        #expect(blClamp.width == 260)
+        #expect(blClamp.height == 180)
+        #expect(blClamp.maxX == start.maxX)
+        #expect(blClamp.maxY == start.maxY)
+
+        // Enlarging near right/bottom edge of desktop shifts origin inward instead of clipping width/height
+        let hostBounds = CoherenceCropPlacement.computeResizedHostBounds(
+            localFrameSize: CGSize(width: 1000, height: 600),
+            scale: 0.5,
+            originX: 2500,
+            originY: 1400,
+            chromeHeight: 0,
+            screenWidth: 3840,
+            screenHeight: 2160
+        )
+        #expect(hostBounds == CoherenceWindowRect(x: 1840, y: 960, width: 2000, height: 1200))
+    }
 }
