@@ -1172,4 +1172,38 @@ struct RemotersAppTests {
         )
         #expect(hostBounds == CoherenceWindowRect(x: 1840, y: 960, width: 2000, height: 1200))
     }
+
+    @Test("RemoteCursorMapper maps wire cursor shapes to native NSCursor instances")
+    @MainActor
+    func remoteCursorMapperCoversShapes() {
+        _ = NSApplication.shared
+        let pairs: [(String, NSCursor)] = [
+            ("arrow", .arrow),
+            ("ibeam", .iBeam),
+            ("ibeam_vertical", .iBeamCursorForVerticalLayout),
+            ("pointing_hand", .pointingHand),
+            ("crosshair", .crosshair),
+            ("open_hand", .openHand),
+            ("closed_hand", .closedHand),
+            ("not_allowed", .operationNotAllowed),
+            ("resize_ew", .resizeLeftRight),
+            ("resize_ns", .resizeUpDown),
+            ("hidden", RemoteCursorMapper.hiddenCursor),
+            ("unknown_future_shape", .arrow),
+        ]
+        for (shape, expected) in pairs {
+            let matches = (RemoteCursorMapper.cursor(for: shape) === expected)
+            #expect(matches)
+        }
+
+        let nwseNotArrow = (RemoteCursorMapper.cursor(for: "resize_nwse") !== NSCursor.arrow)
+        let neswNotArrow = (RemoteCursorMapper.cursor(for: "resize_nesw") !== NSCursor.arrow)
+        #expect(nwseNotArrow)
+        #expect(neswNotArrow)
+
+        for shape in ["arrow", "ibeam", "pointing_hand", "crosshair", "resize_ew", "resize_ns", "resize_nwse", "resize_nesw", "hidden"] {
+            #expect(RemoteCursorMapper.isKnownShape(shape))
+        }
+        #expect(!RemoteCursorMapper.isKnownShape("unknown_future_shape"))
+    }
 }

@@ -93,6 +93,7 @@ public struct SessionView: View {
                                 canControl: tab.canControl,
                                 controlling: tab.controlling,
                                 swapCmdCtrl: store.swapCmdCtrlForNonMac,
+                                remoteCursorShape: tab.remoteCursorShape,
                                 onLocalHotkey: { handleHotkey($0) }
                             )
                         } else {
@@ -277,7 +278,11 @@ public struct SessionView: View {
         )
         .onAppear {
             configureCoherenceManager(tab: tab, coherenceManager: coherenceManager)
+            coherenceManager.updateRemoteCursor(tab.remoteCursorShape)
             coherenceManager.syncSnapshot(tab.coherence)
+        }
+        .onChange(of: tab.remoteCursorShape) { _, nextShape in
+            coherenceManager.updateRemoteCursor(nextShape)
         }
         .onChange(of: tab.coherence) { _, next in
             configureCoherenceManager(tab: tab, coherenceManager: coherenceManager)

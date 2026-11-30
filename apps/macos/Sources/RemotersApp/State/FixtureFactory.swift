@@ -335,6 +335,14 @@ public enum FixtureFactory {
             store.sessions = [tab]
             store.activeTab = .session(1)
 
+        case "session-stats":
+            var tab = makeSession(id: 1, title: "Studio Mac", hostOs: .macos)
+            tab.controlMenuOpen = true
+            tab.activeInset = .stats
+            tab.statsHudPinned = false
+            store.sessions = [tab]
+            store.activeTab = .session(1)
+
         case "session-replay":
             var tab = makeSession(id: 1, title: "Studio Mac", hostOs: .macos)
             tab.controlMenuOpen = true

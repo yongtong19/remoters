@@ -449,6 +449,7 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     private var queuedUpDuringFocusWait: (UInt16, UInt16)?
     private var hoverResizeEdge: CoherenceResizeEdge = []
     private var activeResize: (edge: CoherenceResizeEdge, startScreenPoint: NSPoint, startFrame: NSRect)?
+    private var pointerInside: Bool = false
     let rendererBox: CropVideoRendererBox
 
     var descriptor: CoherenceWindowDescriptor
@@ -462,6 +463,12 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     var hostOs: HostOS = .macos
     var canControl: Bool = true
     var swapCmdCtrl: Bool = false
+    var remoteCursorShape: String = "arrow" {
+        didSet {
+            guard oldValue != remoteCursorShape else { return }
+            applyRemoteCursorIfActive()
+        }
+    }
     var onRequestRemoteFocus: (() -> Void)?
     var onLiveResizeFrame: ((NSRect, Bool) -> Void)?
     var onExitCoherence: (() -> Void)?
@@ -506,56 +513,12 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
         addTrackingArea(area)
         trackingAreaRef = area
-    }
-
-    private static let diagonalNwseCursor = makeDiagonalResizeCursor(nwse: true)
-    private static let diagonalNeswCursor = makeDiagonalResizeCursor(nwse: false)
-
-    private static func makeDiagonalResizeCursor(nwse: Bool) -> NSCursor {
-        let size = NSSize(width: 18, height: 18)
-        let image = NSImage(size: size, flipped: false) { rect in
-            let ctx = NSGraphicsContext.current?.cgContext
-            ctx?.saveGState()
-            let (p1, p2) = nwse
-                ? (CGPoint(x: 4.5, y: 13.5), CGPoint(x: 13.5, y: 4.5))
-                : (CGPoint(x: 4.5, y: 4.5), CGPoint(x: 13.5, y: 13.5))
-            let a: CGFloat = nwse ? (3 * CGFloat.pi / 4) : (-3 * CGFloat.pi / 4)
-            let b: CGFloat = nwse ? (-CGFloat.pi / 4) : (CGFloat.pi / 4)
-
-            func arrowPath() -> NSBezierPath {
-                let path = NSBezierPath()
-                path.move(to: p1)
-                path.line(to: p2)
-                let head: CGFloat = 4.6
-                for (tip, ang) in [(p1, a), (p2, b)] {
-                    path.move(to: CGPoint(x: tip.x - cos(ang - 0.55) * head, y: tip.y - sin(ang - 0.55) * head))
-                    path.line(to: tip)
-                    path.line(to: CGPoint(x: tip.x - cos(ang + 0.55) * head, y: tip.y - sin(ang + 0.55) * head))
-                }
-                path.lineCapStyle = .round
-                path.lineJoinStyle = .round
-                return path
-            }
-
-            let outline = arrowPath()
-            outline.lineWidth = 3.2
-            NSColor.white.withAlphaComponent(0.92).setStroke()
-            outline.stroke()
-
-            let inner = arrowPath()
-            inner.lineWidth = 1.6
-            NSColor.black.setStroke()
-            inner.stroke()
-            ctx?.restoreGState()
-            return true
-        }
-        return NSCursor(image: image, hotSpot: NSPoint(x: 9, y: 9))
     }
 
     private func cursor(for edge: CoherenceResizeEdge) -> NSCursor {
@@ -575,14 +538,34 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
                 }()
                 return NSCursor.frameResize(position: pos, directions: .all)
             }
-            return isNwse ? Self.diagonalNwseCursor : Self.diagonalNeswCursor
+            return RemoteCursorMapper.diagonalResizeCursor(nwse: isNwse)
         }
         if horiz { return .resizeLeftRight }
         if vert { return .resizeUpDown }
-        return .arrow
+        return canControl && pointerInside ? RemoteCursorMapper.cursor(for: remoteCursorShape) : .arrow
+    }
+
+    private func applyRemoteCursorIfActive() {
+        guard hoverResizeEdge.isEmpty,
+              activeResize == nil,
+              pointerInside,
+              canControl,
+              HoverCursorCoordinator.shared.activeHoverCount == 0 else {
+            return
+        }
+        RemoteCursorMapper.cursor(for: remoteCursorShape).set()
     }
 
     private func applyHoverCursor(for edge: CoherenceResizeEdge) {
+        if edge.isEmpty {
+            if !hoverResizeEdge.isEmpty {
+                hoverResizeEdge = []
+                if HoverCursorCoordinator.shared.activeHoverCount == 0 {
+                    (canControl && pointerInside ? RemoteCursorMapper.cursor(for: remoteCursorShape) : .arrow).set()
+                }
+            }
+            return
+        }
         guard hoverResizeEdge != edge else { return }
         hoverResizeEdge = edge
         cursor(for: edge).set()
@@ -591,8 +574,26 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     private func clearResizeHoverCursorIfNeeded() {
         if !hoverResizeEdge.isEmpty {
             hoverResizeEdge = []
-            NSCursor.arrow.set()
+            if HoverCursorCoordinator.shared.activeHoverCount == 0 {
+                NSCursor.arrow.set()
+            }
         }
+    }
+
+    override func cursorUpdate(with event: NSEvent) {
+        if !hoverResizeEdge.isEmpty {
+            cursor(for: hoverResizeEdge).set()
+        } else if pointerInside && canControl && HoverCursorCoordinator.shared.activeHoverCount == 0 {
+            RemoteCursorMapper.cursor(for: remoteCursorShape).set()
+        } else {
+            super.cursorUpdate(with: event)
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        pointerInside = true
+        applyRemoteCursorIfActive()
     }
 
     override func becomeFirstResponder() -> Bool {
@@ -607,6 +608,7 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
         remoteLeftButtonDown = false
         pendingTitlebarDrag = nil
         activeResize = nil
+        pointerInside = false
         waitingForFocusClick = false
         queuedUpDuringFocusWait = nil
         deferredClickGeneration &+= 1
@@ -618,16 +620,24 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow == nil {
+            pointerInside = false
             clearResizeHoverCursorIfNeeded()
             activeResize = nil
+            if HoverCursorCoordinator.shared.activeHoverCount == 0 {
+                NSCursor.arrow.set()
+            }
         }
         super.viewWillMove(toWindow: newWindow)
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        pointerInside = false
         if activeResize == nil {
             clearResizeHoverCursorIfNeeded()
+            if HoverCursorCoordinator.shared.activeHoverCount == 0 {
+                NSCursor.arrow.set()
+            }
         }
     }
 
@@ -687,6 +697,7 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
     }
 
     override func mouseMoved(with event: NSEvent) {
+        pointerInside = true
         let local = convert(event.locationInWindow, from: nil)
         if !descriptor.isPopup {
             let edge = CoherenceCropPlacement.hitTestResizeEdge(localPoint: local, canvasSize: bounds.size)
@@ -695,6 +706,7 @@ private final class CoherenceCropSurfaceView: NSView, @preconcurrency NSTextInpu
                 return
             }
         }
+        applyRemoteCursorIfActive()
         guard canControl, let (x, y) = normalizedPoint(for: event, clamp: false) else { return }
         bridge?.sendPointerMove(sessionId: sessionId, x: x, y: y)
     }
@@ -1376,6 +1388,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
     private var lastFocusedWindowId: UInt64?
     private var isLiveCoherenceActive = false
     private var isObservingStore = false
+    private var remoteCursorShape: String = "arrow"
 
     // Main window auto-hide & guaranteed restoration
     private weak var hiddenMainWindow: NSWindow?
@@ -1430,10 +1443,19 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
             entry.cropView.hostOs = hostOs
             entry.cropView.canControl = canControl
             entry.cropView.swapCmdCtrl = swapCmdCtrl
+            entry.cropView.remoteCursorShape = remoteCursorShape
             entry.cropView.onExitCoherence = { [weak self] in
                 self?.triggerExitCoherence()
             }
             entries[wid] = entry
+        }
+    }
+
+    public func updateRemoteCursor(_ shape: String) {
+        let resolved = shape.isEmpty ? "arrow" : shape
+        remoteCursorShape = resolved
+        for entry in entries.values {
+            entry.cropView.remoteCursorShape = resolved
         }
     }
 
@@ -2103,6 +2125,7 @@ public final class CoherenceWindowManager: NSObject, NSWindowDelegate {
         cropView.hostOs = hostOs
         cropView.canControl = canControl
         cropView.swapCmdCtrl = swapCmdCtrl
+        cropView.remoteCursorShape = remoteCursorShape
         let wid = desc.windowId
         cropView.onRequestRemoteFocus = { [weak self] in
             self?.requestRemoteFocus(wid)

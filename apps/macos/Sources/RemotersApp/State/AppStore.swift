@@ -319,6 +319,11 @@ public final class AppStore {
             if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }), let dict {
                 applyTelemetryDict(dict, at: idx)
             }
+        case UInt32(REMOTERS_EVENT_SESSION_CURSOR_UPDATED):
+            if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }),
+               let shape = dict?["shape"] as? String, !shape.isEmpty {
+                sessions[idx].remoteCursorShape = shape
+            }
         case UInt32(REMOTERS_EVENT_SESSION_PRIVACY_CHANGED):
             if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }),
                let enabled = dict?["enabled"] as? Bool {

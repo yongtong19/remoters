@@ -337,6 +337,105 @@ public final class RemoteKeyboardForwarder {
     }
 }
 
+/// Maps wire cursor shape identifiers from `remoters_desktop` (`SessionCursorUpdated`)
+/// to native `NSCursor` instances, keeping diagonal and hidden cursors safe on macOS 14+.
+@MainActor
+public enum RemoteCursorMapper {
+    public static let knownShapes: Set<String> = [
+        "arrow", "ibeam", "ibeam_vertical", "pointing_hand", "crosshair",
+        "open_hand", "closed_hand", "not_allowed", "drag_link", "drag_copy",
+        "context_menu", "resize_w", "resize_e", "resize_ew", "resize_col",
+        "resize_n", "resize_s", "resize_ns", "resize_row", "resize_nwse",
+        "resize_nesw", "hidden",
+    ]
+    public static let diagonalNwseCursor = makeDiagonalResizeCursor(nwse: true)
+    public static let diagonalNeswCursor = makeDiagonalResizeCursor(nwse: false)
+    public static let hiddenCursor: NSCursor = {
+        let img = NSImage(size: NSSize(width: 1, height: 1))
+        return NSCursor(image: img, hotSpot: .zero)
+    }()
+
+    public static func isKnownShape(_ shape: String) -> Bool {
+        knownShapes.contains(shape)
+    }
+
+    public static func diagonalResizeCursor(nwse: Bool) -> NSCursor {
+        if #available(macOS 15.0, *) {
+            return NSCursor.frameResize(
+                position: nwse ? .topLeft : .topRight,
+                directions: .all
+            )
+        }
+        return nwse ? diagonalNwseCursor : diagonalNeswCursor
+    }
+
+    public static func cursor(for shape: String) -> NSCursor {
+        switch shape {
+        case "ibeam": return .iBeam
+        case "ibeam_vertical": return .iBeamCursorForVerticalLayout
+        case "pointing_hand": return .pointingHand
+        case "crosshair": return .crosshair
+        case "open_hand": return .openHand
+        case "closed_hand": return .closedHand
+        case "not_allowed": return .operationNotAllowed
+        case "drag_link": return .dragLink
+        case "drag_copy": return .dragCopy
+        case "context_menu": return .contextualMenu
+        case "resize_w": return .resizeLeft
+        case "resize_e": return .resizeRight
+        case "resize_ew", "resize_col": return .resizeLeftRight
+        case "resize_n": return .resizeUp
+        case "resize_s": return .resizeDown
+        case "resize_ns", "resize_row": return .resizeUpDown
+        case "resize_nwse": return diagonalResizeCursor(nwse: true)
+        case "resize_nesw": return diagonalResizeCursor(nwse: false)
+        case "hidden": return hiddenCursor
+        default: return .arrow
+        }
+    }
+
+    private static func makeDiagonalResizeCursor(nwse: Bool) -> NSCursor {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let ctx = NSGraphicsContext.current?.cgContext
+            ctx?.saveGState()
+            let (p1, p2) = nwse
+                ? (CGPoint(x: 4.5, y: 13.5), CGPoint(x: 13.5, y: 4.5))
+                : (CGPoint(x: 4.5, y: 4.5), CGPoint(x: 13.5, y: 13.5))
+            let a: CGFloat = nwse ? (3 * CGFloat.pi / 4) : (-3 * CGFloat.pi / 4)
+            let b: CGFloat = nwse ? (-CGFloat.pi / 4) : (CGFloat.pi / 4)
+
+            func arrowPath() -> NSBezierPath {
+                let path = NSBezierPath()
+                path.move(to: p1)
+                path.line(to: p2)
+                let head: CGFloat = 4.6
+                for (tip, ang) in [(p1, a), (p2, b)] {
+                    path.move(to: CGPoint(x: tip.x - cos(ang - 0.55) * head, y: tip.y - sin(ang - 0.55) * head))
+                    path.line(to: tip)
+                    path.line(to: CGPoint(x: tip.x - cos(ang + 0.55) * head, y: tip.y - sin(ang + 0.55) * head))
+                }
+                path.lineCapStyle = .round
+                path.lineJoinStyle = .round
+                return path
+            }
+
+            let outline = arrowPath()
+            outline.lineWidth = 3.2
+            NSColor.white.withAlphaComponent(0.92).setStroke()
+            outline.stroke()
+
+            let inner = arrowPath()
+            inner.lineWidth = 1.6
+            NSColor.black.setStroke()
+            inner.stroke()
+            ctx?.restoreGState()
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 9, y: 9))
+    }
+}
+
 /// Transparent AppKit input capture & IME (`NSTextInputClient`) overlay placed above
 /// `VideoSurfaceNSView` to forward pointer, scroll, keyboard, IME text, and file drops directly
 /// to `EngineBridge` without SwiftUI round-trips.
@@ -348,10 +447,17 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
     public var canControl: Bool = true
     public var controlling: Bool = true
     public var swapCmdCtrl: Bool = true
+    public var remoteCursorShape: String = "arrow" {
+        didSet {
+            guard oldValue != remoteCursorShape else { return }
+            applyRemoteCursorIfActive()
+        }
+    }
     public var onLocalHotkey: ((LocalSessionHotkey) -> Void)?
 
     private let keyForwarder = RemoteKeyboardForwarder()
     private var trackingAreaRef: NSTrackingArea?
+    private var pointerInside: Bool = false
 
     public override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -372,12 +478,45 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
         }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseMoved, .mouseEnteredAndExited, .cursorUpdate, .activeInKeyWindow, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
         addTrackingArea(area)
         trackingAreaRef = area
+    }
+
+    private func applyRemoteCursorIfActive() {
+        guard pointerInside,
+              canControl,
+              controlling,
+              window?.isKeyWindow == true,
+              HoverCursorCoordinator.shared.activeHoverCount == 0 else {
+            return
+        }
+        RemoteCursorMapper.cursor(for: remoteCursorShape).set()
+    }
+
+    public override func cursorUpdate(with event: NSEvent) {
+        if pointerInside && canControl && controlling && HoverCursorCoordinator.shared.activeHoverCount == 0 {
+            RemoteCursorMapper.cursor(for: remoteCursorShape).set()
+        } else {
+            super.cursorUpdate(with: event)
+        }
+    }
+
+    public override func mouseEntered(with event: NSEvent) {
+        super.mouseEntered(with: event)
+        pointerInside = true
+        applyRemoteCursorIfActive()
+    }
+
+    public override func mouseExited(with event: NSEvent) {
+        super.mouseExited(with: event)
+        pointerInside = false
+        if HoverCursorCoordinator.shared.activeHoverCount == 0 {
+            NSCursor.arrow.set()
+        }
     }
 
     private func activeVideoRect() -> CGRect {
@@ -394,6 +533,8 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
     }
 
     public override func mouseMoved(with event: NSEvent) {
+        pointerInside = true
+        applyRemoteCursorIfActive()
         guard canControl, controlling, let (x, y) = normalizedPoint(for: event) else { return }
         bridge?.sendPointerMove(sessionId: sessionId, x: x, y: y)
     }
@@ -418,8 +559,12 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil {
+            pointerInside = false
             resetModifierState()
             NSEvent.isMouseCoalescingEnabled = true
+            if HoverCursorCoordinator.shared.activeHoverCount == 0 {
+                NSCursor.arrow.set()
+            }
         } else if canControl && controlling {
             DispatchQueue.main.async { [weak self] in
                 guard let self, let win = self.window, self.canControl, self.controlling else { return }
@@ -592,6 +737,7 @@ public struct RemoteInputRepresentable: NSViewRepresentable {
     public let canControl: Bool
     public let controlling: Bool
     public let swapCmdCtrl: Bool
+    public var remoteCursorShape: String = "arrow"
     public let onLocalHotkey: (LocalSessionHotkey) -> Void
 
     public func makeNSView(context: Context) -> RemoteInputNSView {
@@ -611,6 +757,7 @@ public struct RemoteInputRepresentable: NSViewRepresentable {
         nsView.canControl = canControl
         nsView.controlling = controlling
         nsView.swapCmdCtrl = swapCmdCtrl
+        nsView.remoteCursorShape = remoteCursorShape
         nsView.onLocalHotkey = onLocalHotkey
     }
 }

@@ -7,7 +7,22 @@ public struct DeviceDetailView: View {
     public let device: DeviceRecord
     public let palette: AppPalette
 
+    @State private var previewHovered = false
+    @State private var previewHoverToken = UUID()
+
     private var s: L10nStrings { store.strings }
+
+    private func connectToDevice() {
+        let hostOs: HostOS = device.platform.lowercased().contains("win") ? .windows
+            : (device.platform.lowercased().contains("lin") ? .linux : .macos)
+        store.openNewSession(
+            title: device.name,
+            address: device.hostAddress ?? "",
+            pairingCode: device.pairingCode ?? "",
+            deviceId: device.deviceId,
+            hostOs: hostOs
+        )
+    }
 
     public var body: some View {
         let p = palette
@@ -50,35 +65,76 @@ public struct DeviceDetailView: View {
             // Screen preview card
             VStack(spacing: 0) {
                 ZStack {
-                    if !store.isLiveMode && device.online && device.sharing {
-                        SyntheticDesktopView(
-                            hostTitle: device.name,
-                            hostAddress: device.hostAddress ?? "198.51.100.14:47821",
-                            isDark: p.isDark,
-                            compactPreview: true
-                        )
-                        .allowsHitTesting(false)
-                    } else if store.isLiveMode, let previewImg = store.previewImage(forDeviceId: device.deviceId, hostAddress: device.hostAddress) {
-                        Color.black.opacity(0.92)
-                        Image(nsImage: previewImg)
-                            .resizable()
-                            .aspectRatio(contentMode: .fit)
-                            .allowsHitTesting(false)
-                    } else {
-                        p.surface
-                        VStack(spacing: 8) {
-                            if store.isLiveMode && store.previewLoadingKeys.contains(device.deviceId) {
-                                ProgressView()
-                                    .controlSize(.small)
+                    Button(action: connectToDevice) {
+                        ZStack {
+                            if !store.isLiveMode && device.online && device.sharing {
+                                SyntheticDesktopView(
+                                    hostTitle: device.name,
+                                    hostAddress: device.hostAddress ?? "198.51.100.14:47821",
+                                    isDark: p.isDark,
+                                    compactPreview: true
+                                )
+                                .allowsHitTesting(false)
+                            } else if store.isLiveMode, let previewImg = store.previewImage(forDeviceId: device.deviceId, hostAddress: device.hostAddress) {
+                                Color.black.opacity(0.92)
+                                Image(nsImage: previewImg)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .allowsHitTesting(false)
                             } else {
-                                Image(systemName: device.online ? "display" : "display.trianglebadge.exclamationmark")
-                                    .font(.system(size: 24))
-                                    .foregroundStyle(p.subtle)
+                                p.surface
+                                VStack(spacing: 8) {
+                                    if store.isLiveMode && store.previewLoadingKeys.contains(device.deviceId) {
+                                        ProgressView()
+                                            .controlSize(.small)
+                                    } else {
+                                        Image(systemName: device.online ? "display" : "display.trianglebadge.exclamationmark")
+                                            .font(.system(size: 24))
+                                            .foregroundStyle(p.subtle)
+                                    }
+                                    Text(statusLabel)
+                                        .font(.system(size: 13, weight: .medium))
+                                        .foregroundStyle(p.muted)
+                                }
                             }
-                            Text(statusLabel)
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(p.muted)
+
+                            if canConnect {
+                                Color.black
+                                    .opacity(previewHovered ? 0.22 : 0.0)
+                                    .allowsHitTesting(false)
+                                Label(s.enterDesktop, systemImage: "arrow.up.right.square")
+                                    .font(.system(size: 12, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(.black.opacity(0.62), in: Capsule())
+                                    .overlay(Capsule().stroke(.white.opacity(0.22), lineWidth: 1))
+                                    .opacity(previewHovered ? 1 : 0)
+                                    .scaleEffect(previewHovered ? 1.0 : 0.96)
+                                    .allowsHitTesting(false)
+                            }
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(!canConnect)
+                    .help(canConnect ? s.enterDesktop : "")
+                    .animation(.easeOut(duration: 0.14), value: previewHovered)
+                    .onHover { hovering in
+                        let active = hovering && canConnect
+                        previewHovered = active
+                        HoverCursorCoordinator.shared.setHovering(active, token: previewHoverToken)
+                    }
+                    .onChange(of: canConnect) { _, enabled in
+                        if !enabled && previewHovered {
+                            previewHovered = false
+                            HoverCursorCoordinator.shared.setHovering(false, token: previewHoverToken)
+                        }
+                    }
+                    .onDisappear {
+                        previewHovered = false
+                        HoverCursorCoordinator.shared.setHovering(false, token: previewHoverToken)
                     }
 
                     if store.isLiveMode && canConnect {
@@ -142,17 +198,7 @@ public struct DeviceDetailView: View {
                     }
 
                     if canConnect {
-                        Button {
-                            let hostOs: HostOS = device.platform.lowercased().contains("win") ? .windows
-                                : (device.platform.lowercased().contains("lin") ? .linux : .macos)
-                            store.openNewSession(
-                                title: device.name,
-                                address: device.hostAddress ?? "",
-                                pairingCode: device.pairingCode ?? "",
-                                deviceId: device.deviceId,
-                                hostOs: hostOs
-                            )
-                        } label: {
+                        Button(action: connectToDevice) {
                             Label(s.enterDesktop, systemImage: "arrow.up.right.square")
                                 .font(.system(size: 12.5, weight: .semibold))
                                 .foregroundStyle(p.ctaText)

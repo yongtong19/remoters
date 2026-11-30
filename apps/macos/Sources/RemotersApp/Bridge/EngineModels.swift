@@ -688,6 +688,7 @@ public struct SessionTabState: Identifiable, Equatable, Sendable {
     public var cadenceResetToken: UInt64 = 0
     public var statsHudOffsetX: Double = 0
     public var statsHudOffsetY: Double = 0
+    public var remoteCursorShape: String = "arrow"
 
     public init(
         id: UInt64,

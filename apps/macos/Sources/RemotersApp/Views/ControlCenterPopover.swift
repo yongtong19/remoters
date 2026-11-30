@@ -92,10 +92,11 @@ public struct ControlCenterPopover: View {
                         .help(tab.statsHudPinned ? s.hideStatsOverlay : s.pinStatsOverlay)
                     }
                 }
-                .padding(.horizontal, 9)
-                .padding(.vertical, 8)
-                .background(p.hudCardBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(RoundedRectangle(cornerRadius: 8).stroke(p.hudDivider, lineWidth: 1))
+                .padding(.horizontal, 8)
+                .padding(.top, 5)
+                .padding(.bottom, 4)
+
+                Divider().overlay(p.hudDivider).padding(.vertical, 2)
 
                 if tab.activeInset == .sessions {
                     sessionsInset(tab, p: p)
@@ -103,6 +104,7 @@ public struct ControlCenterPopover: View {
 
                 if tab.activeInset == .stats {
                     statsInset(tab.telemetry, p: p)
+                    Divider().overlay(p.hudDivider).padding(.vertical, 2)
                 }
 
                 // 4 Quick Toggle Tiles: Sound, Mic, Privacy, Fullscreen
@@ -290,9 +292,12 @@ public struct ControlCenterPopover: View {
         .frame(width: 304)
         .frame(maxHeight: 540)
         .fixedSize(horizontal: false, vertical: true)
-        .background(p.hudBg, in: RoundedRectangle(cornerRadius: 11, style: .continuous))
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(p.hudBg)
+                .shadow(color: .black.opacity(p.isDark ? 0.26 : 0.12), radius: 14, y: 4)
+        )
         .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(p.hudBorder, lineWidth: 1))
-        .shadow(color: .black.opacity(0.32), radius: 18, y: 6)
         }
     }
 
@@ -450,7 +455,7 @@ public struct ControlCenterPopover: View {
     }
 
     private func statsInset(_ t: SessionTelemetry, p: AppPalette) -> some View {
-        insetBox(p: p) {
+        VStack(alignment: .leading, spacing: 5) {
             statLine(s.codec, "\(t.codec)\(t.hdr ? " HDR10" : " SDR")", p)
             statLine(s.frameRate, String(format: "%.1f fps", t.fps), p)
             statLine(s.bitrate, Formatters.bitrate(t.videoBps), p)
@@ -458,6 +463,9 @@ public struct ControlCenterPopover: View {
             statLine(s.encodeDecode, "\(Formatters.latency(t.encodeMs)) / \(Formatters.latency(t.decodeMs))", p)
             statLine(s.rttLoss, "\(Formatters.latency(t.rttMs)) · \(t.lostPackets) loss", p)
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func statLine(_ k: String, _ v: String, _ p: AppPalette) -> some View {
