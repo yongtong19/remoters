@@ -15,6 +15,10 @@ pub mod file_drop;
 #[cfg(target_os = "linux")]
 pub mod linux;
 pub mod ui_tree;
+#[cfg(target_os = "linux")]
+pub mod wayland_ei;
+#[cfg(target_os = "linux")]
+pub mod wayland_portal;
 
 #[cfg(target_os = "windows")]
 unsafe extern "C" {
@@ -579,6 +583,17 @@ fn native_button(button: Button) -> enigo::Button {
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct LinuxVideoSurface(pub std::sync::Arc<Vec<u8>>);
+
+#[cfg(target_os = "linux")]
+impl LinuxVideoSurface {
+    pub fn as_bytes(&self, frame_index: usize) -> Option<&[u8]> {
+        if frame_index == 0 {
+            Some(self.0.as_slice())
+        } else {
+            None
+        }
+    }
+}
 
 pub struct VideoFrame {
     #[cfg(target_os = "windows")]

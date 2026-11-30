@@ -19,15 +19,24 @@ COPY Cargo.toml Cargo.lock ./
 COPY crates/core/Cargo.toml crates/core/Cargo.toml
 COPY crates/server/Cargo.toml crates/server/Cargo.toml
 COPY crates/desktop/Cargo.toml crates/desktop/Cargo.toml
+COPY crates/desktop-engine/Cargo.toml crates/desktop-engine/Cargo.toml
+COPY crates/desktop-ffi/Cargo.toml crates/desktop-ffi/Cargo.toml
+COPY crates/windows-shell/Cargo.toml crates/windows-shell/Cargo.toml
 COPY crates/android-ffi/Cargo.toml crates/android-ffi/Cargo.toml
 COPY vendor/gpui vendor/gpui
 
-RUN mkdir -p crates/core/src crates/server/src crates/desktop/src crates/android-ffi/src && \
+RUN mkdir -p crates/core/src crates/server/src crates/desktop/src crates/desktop-engine/src crates/desktop-ffi/src crates/windows-shell/src crates/android-ffi/src && \
     printf "pub fn _stub() {}\n" > crates/core/src/lib.rs && \
     printf "pub fn _stub() {}\n" > crates/server/src/lib.rs && \
     printf "fn main() {}\n" > crates/server/src/main.rs && \
     printf "fn main() {}\n" > crates/desktop/src/main.rs && \
     printf "fn main() {}\n" > crates/desktop/build.rs && \
+    printf "pub fn _stub() {}\n" > crates/desktop-engine/src/lib.rs && \
+    printf "fn main() {}\n" > crates/desktop-engine/build.rs && \
+    printf "pub fn _stub() {}\n" > crates/desktop-ffi/src/lib.rs && \
+    printf "fn main() {}\n" > crates/desktop-ffi/build.rs && \
+    printf "fn main() {}\n" > crates/windows-shell/src/main.rs && \
+    printf "fn main() {}\n" > crates/windows-shell/build.rs && \
     printf "pub fn _stub() {}\n" > crates/android-ffi/src/lib.rs && \
     cargo build --release --locked -p remoters-server
 

@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
-#[cfg(test)]
+#[cfg(any(target_os = "linux", test))]
 use remoters_core::session::ClipboardImageFormat;
 use remoters_core::session::{
     ClipboardData, MAX_DROP_FILES_COUNT, MAX_FILE_TRANSFER_BYTES, default_file_staging_dir,
@@ -519,7 +519,7 @@ fn find_mutter_xwayland_auth(dir: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-mod linux {
+pub mod linux {
     use std::{
         io::Write,
         os::unix::fs::MetadataExt,

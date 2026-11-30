@@ -10,6 +10,6 @@ pub mod windows_video_layer;
 
 #[cfg(target_os = "macos")]
 pub use remoters_desktop_engine::platform::install_drag_handlers;
-#[cfg(target_os = "linux")]
-pub use remoters_desktop_engine::platform::linux;
 pub use remoters_desktop_engine::platform::{VideoFrame, file_drop, request_host_permissions};
+#[cfg(target_os = "linux")]
+pub use remoters_desktop_engine::platform::{linux, wayland_portal};

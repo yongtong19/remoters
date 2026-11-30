@@ -1,30 +1,35 @@
-//! GPUI-free Linux platform placeholder (full Linux X11/Wayland backend stays in `crates/desktop`).
+#[cfg(any(target_os = "linux", test))]
+mod display_mode;
+#[cfg(target_os = "linux")]
+mod input;
+#[cfg(any(target_os = "linux", test))]
+mod keymap;
+#[cfg(target_os = "linux")]
+mod monitor;
 
-use anyhow::{Result, bail};
-use enigo::{Direction, Enigo};
-use xcap::Monitor;
-
-pub fn monitor_physical_bounds(monitor: &Monitor) -> Result<(i32, i32, u32, u32)> {
-    Ok((
-        monitor.x()?,
-        monitor.y()?,
-        monitor.width()?,
-        monitor.height()?,
-    ))
-}
-
-pub fn move_pointer(_input: &mut Enigo, _x: i32, _y: i32) -> Result<()> {
-    bail!("Linux pointer injection is not wired in remoters-desktop-engine yet.")
-}
-
-pub fn inject_key(_input: &mut Enigo, _code: u16, _direction: Direction) -> Result<bool> {
-    bail!("Linux key injection is not wired in remoters-desktop-engine yet.")
-}
-
-pub fn query_linux_displays() -> Result<Vec<String>> {
-    Ok(Vec::new())
-}
-
-pub fn linux_primary_display_spec() -> Result<(String, u32, u32, u16)> {
-    bail!("Linux display spec is not wired in remoters-desktop-engine yet.")
-}
+#[cfg(any(target_os = "linux", test))]
+#[allow(unused_imports)]
+pub use display_mode::{
+    LinuxDisplayInfo, LinuxDisplayMode, parse_gdctl_show, parse_xrandr_query, select_best_mode,
+};
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)]
+pub use display_mode::{
+    gdctl_available, linux_primary_display_spec, query_linux_displays, restore_linux_display_mode,
+    set_linux_display_mode, xrandr_available,
+};
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)]
+pub use input::{InputInjector, inject_key, move_pointer};
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)]
+pub use keymap::vk_to_enigo_key;
+#[cfg(any(target_os = "linux", test))]
+#[allow(unused_imports)]
+pub use keymap::{LinuxKey, linux_key_to_keysym, vk_to_linux_key};
+#[cfg(target_os = "linux")]
+#[allow(unused_imports)]
+pub use monitor::{
+    CursorDetector, clear_wayland_cursor, display_label, list_displays, make_video_frame,
+    monitor_physical_bounds, set_wayland_cursor, video_frame_dimensions,
+};
