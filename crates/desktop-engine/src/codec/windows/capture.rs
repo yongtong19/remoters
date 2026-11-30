@@ -5,6 +5,7 @@ use anyhow::Result;
 use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 
 use super::{
+    capture_atlas::WgcWindowAtlasCapture,
     capture_dda::{DdaCapture, DdaSlotLease},
     capture_wgc::{WgcCapture, WgcSlotLease},
 };
@@ -13,6 +14,7 @@ use super::{
 pub(super) enum InputLease {
     Dda(DdaSlotLease),
     Wgc(WgcSlotLease),
+    Atlas,
 }
 
 pub(super) struct AcquiredInput {
@@ -28,6 +30,7 @@ pub(super) struct AcquiredInput {
 pub(super) enum CaptureBackend {
     Dda(DdaCapture),
     Wgc(WgcCapture),
+    Atlas(WgcWindowAtlasCapture),
 }
 
 impl CaptureBackend {
@@ -35,6 +38,7 @@ impl CaptureBackend {
         match self {
             Self::Dda(_) => "dda",
             Self::Wgc(_) => "wgc",
+            Self::Atlas(_) => "wgc-atlas",
         }
     }
 
@@ -42,6 +46,7 @@ impl CaptureBackend {
         match self {
             Self::Dda(dda) => dda.acquire(),
             Self::Wgc(wgc) => wgc.acquire(),
+            Self::Atlas(atlas) => atlas.acquire(),
         }
     }
 }

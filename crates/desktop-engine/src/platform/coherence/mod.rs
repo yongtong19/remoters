@@ -24,6 +24,8 @@ mod windows;
 pub struct CoherencePlatformSnapshot {
     pub screen_width: u32,
     pub screen_height: u32,
+    pub atlas_width: Option<u32>,
+    pub atlas_height: Option<u32>,
     pub windows: Vec<CoherenceWindowDescriptor>,
 }
 
@@ -326,6 +328,7 @@ mod tests {
                     width: 220,
                     height: 180,
                 },
+                atlas_rect: None,
                 z_order: 0,
                 state: CoherenceWindowState::Normal,
                 is_popup: true,
@@ -343,6 +346,7 @@ mod tests {
                     width: 1200,
                     height: 820,
                 },
+                atlas_rect: None,
                 z_order: 1,
                 state: CoherenceWindowState::Normal,
                 is_popup: false,
@@ -400,6 +404,7 @@ mod tests {
                 width,
                 height,
             },
+            atlas_rect: None,
             z_order,
             state,
             is_popup,

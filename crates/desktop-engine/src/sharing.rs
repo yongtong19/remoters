@@ -1722,6 +1722,7 @@ struct ActiveBroadcast {
     mic_sink: Arc<StdMutex<Option<MicSink>>>,
     mic_peers: HashSet<u64>,
     mic_access: Arc<MicAccessState>,
+    coherence_atlas: Arc<crate::coherence_atlas::CoherenceAtlasBridge>,
     coherence: Option<crate::coherence_runtime::HostCoherenceController>,
     coherence_pointer_down: bool,
     peer_events_tx: mpsc::Sender<PeerEvent>,
@@ -1779,10 +1780,12 @@ impl ActiveBroadcast {
                 let Some(aux) = self.peers.get(&peer_id).and_then(|p| p.aux.quic_aux()) else {
                     return;
                 };
+                let atlas = Arc::clone(&self.coherence_atlas);
                 let ctrl = self.coherence.get_or_insert_with(|| {
-                    crate::coherence_runtime::HostCoherenceController::new(
+                    crate::coherence_runtime::HostCoherenceController::new_with_atlas(
                         crate::platform::coherence::native_backend(),
                         monitor_bounds,
+                        Some(atlas),
                     )
                 });
                 ctrl.enable_peer(peer_id, aux);
@@ -1794,16 +1797,22 @@ impl ActiveBroadcast {
                     .is_some_and(|ctrl| ctrl.disable_peer(peer_id, true));
                 if should_drop {
                     self.coherence = None;
+                    self.coherence_atlas.deactivate();
+                    if let Some(media) = self.media.as_ref() {
+                        media.static_overlay.on_peer_joined();
+                    }
                 }
             }
             CoherenceViewerCommand::ListApps => {
                 let Some(aux) = self.peers.get(&peer_id).and_then(|p| p.aux.quic_aux()) else {
                     return;
                 };
+                let atlas = Arc::clone(&self.coherence_atlas);
                 let ctrl = self.coherence.get_or_insert_with(|| {
-                    crate::coherence_runtime::HostCoherenceController::new(
+                    crate::coherence_runtime::HostCoherenceController::new_with_atlas(
                         crate::platform::coherence::native_backend(),
                         monitor_bounds,
+                        Some(atlas),
                     )
                 });
                 ctrl.list_apps_for_peer(aux);
@@ -1812,10 +1821,12 @@ impl ActiveBroadcast {
                 if !allow_control {
                     return;
                 }
+                let atlas = Arc::clone(&self.coherence_atlas);
                 let ctrl = self.coherence.get_or_insert_with(|| {
-                    crate::coherence_runtime::HostCoherenceController::new(
+                    crate::coherence_runtime::HostCoherenceController::new_with_atlas(
                         crate::platform::coherence::native_backend(),
                         monitor_bounds,
+                        Some(atlas),
                     )
                 });
                 ctrl.execute_mutating_command(mutating);
@@ -2470,6 +2481,8 @@ impl ActiveBroadcast {
                     }
                 };
                 new_encoder.cursor_control().set_embedded(embedded_cursor);
+                self.coherence_atlas.reset_published();
+                codec::attach_coherence_atlas(&new_encoder, Arc::clone(&self.coherence_atlas));
 
                 let new_desktop = match NativeDesktop::new(self.view_only, monitor) {
                     Ok(desktop) => desktop,
@@ -2739,6 +2752,10 @@ impl ActiveBroadcast {
             .is_some_and(|ctrl| ctrl.disable_peer(peer_id, false))
         {
             self.coherence = None;
+            self.coherence_atlas.deactivate();
+            if let Some(media) = self.media.as_ref() {
+                media.static_overlay.on_peer_joined();
+            }
         }
         self.sync_aux_peers();
         crate::debug::record_event(
@@ -3483,14 +3500,22 @@ fn finalize_broadcast(
         )?,
     };
     let virtual_gamepads = (!view_only).then(crate::gamepad::VirtualGamepadHost::new);
+    let coherence_atlas = Arc::new(crate::coherence_atlas::CoherenceAtlasBridge::new());
+    codec::attach_coherence_atlas(&encoder, Arc::clone(&coherence_atlas));
     let aux_peers = Arc::new(StdMutex::new(Vec::new()));
     let cursor_watcher = CursorWatcher::start(aux_peers.clone())?;
     let static_has_peers_ref = aux_peers.clone();
+    let static_atlas_ref = Arc::clone(&coherence_atlas);
     let static_send_peers_ref = aux_peers.clone();
     let static_overlay = crate::static_overlay::HostStaticOverlayWatcher::start(
         captured_display_id,
         format,
         Arc::new(move || {
+            // Suppress full-desktop lossless RGB overlay while Coherence GPU Atlas is active
+            // so static monitor screenshots never overwrite the packed per-window Atlas stream.
+            if static_atlas_ref.is_desired_active() || static_atlas_ref.is_published_active() {
+                return false;
+            }
             static_has_peers_ref
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -3575,6 +3600,7 @@ fn finalize_broadcast(
         mic_sink: Arc::new(StdMutex::new(None)),
         mic_peers: HashSet::new(),
         mic_access,
+        coherence_atlas,
         coherence: None,
         coherence_pointer_down: false,
         peer_events_tx,

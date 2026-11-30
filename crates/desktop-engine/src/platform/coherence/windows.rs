@@ -492,6 +492,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: *mut c_void, lparam: isize) ->
         title: display_title,
         app_name,
         bounds,
+        atlas_rect: None,
         z_order,
         state,
         is_popup,
@@ -646,6 +647,8 @@ impl CoherenceBackend for WindowsCoherenceBackend {
         Ok(CoherencePlatformSnapshot {
             screen_width: logical_w,
             screen_height: logical_h,
+            atlas_width: None,
+            atlas_height: None,
             windows: ctx.windows,
         })
     }

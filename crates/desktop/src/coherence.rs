@@ -81,6 +81,7 @@ impl CoherenceClientState {
                     width: 620,
                     height: 390,
                 },
+                atlas_rect: None,
                 z_order: 0,
                 state: CoherenceWindowState::Normal,
                 is_popup: false,
@@ -98,6 +99,7 @@ impl CoherenceClientState {
                     width: 210,
                     height: 148,
                 },
+                atlas_rect: None,
                 z_order: 1,
                 state: CoherenceWindowState::Normal,
                 is_popup: true,
@@ -115,6 +117,7 @@ impl CoherenceClientState {
                     width: 470,
                     height: 270,
                 },
+                atlas_rect: None,
                 z_order: 2,
                 state: CoherenceWindowState::Normal,
                 is_popup: false,
@@ -132,6 +135,7 @@ impl CoherenceClientState {
                     width: 520,
                     height: 360,
                 },
+                atlas_rect: None,
                 z_order: 3,
                 state: CoherenceWindowState::Minimized,
                 is_popup: false,
@@ -209,6 +213,8 @@ impl CoherenceClientState {
         generation: u64,
         screen_width: u32,
         screen_height: u32,
+        atlas_width: Option<u32>,
+        atlas_height: Option<u32>,
         windows: Vec<CoherenceWindowDescriptor>,
     ) -> bool {
         if generation < self.generation && self.generation != 0 {
@@ -225,6 +231,8 @@ impl CoherenceClientState {
             let mut guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard.screen_width = self.screen_width;
             guard.screen_height = self.screen_height;
+            guard.atlas_width = atlas_width;
+            guard.atlas_height = atlas_height;
             guard.focused_window_id = focused;
             let now = Instant::now();
             guard
@@ -310,6 +318,7 @@ mod tests {
                 width: 640,
                 height: 480,
             },
+            atlas_rect: None,
             z_order: id as u32,
             state,
             is_popup,
@@ -408,6 +417,8 @@ mod tests {
         let s1 = CoherencePlatformSnapshot {
             screen_width: 1920,
             screen_height: 1080,
+            atlas_width: None,
+            atlas_height: None,
             windows: vec![sample_win(
                 1,
                 None,

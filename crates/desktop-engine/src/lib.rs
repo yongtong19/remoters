@@ -12,6 +12,7 @@ pub mod cli;
 pub mod clipboard;
 pub mod codec;
 pub mod coherence;
+pub mod coherence_atlas;
 pub mod coherence_runtime;
 pub mod debug;
 pub mod discovery;

@@ -183,7 +183,16 @@ impl Render for CoherenceWindowView {
         self.sync_local_bounds_to_host(window, cx);
         let p = super::theme::palette(window);
 
-        let (desc, screen_w, screen_h, can_control, host_os, session_title, frame_surface) = {
+        let (
+            desc,
+            screen_w,
+            screen_h,
+            atlas_dims,
+            can_control,
+            host_os,
+            session_title,
+            frame_surface,
+        ) = {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             let Some(desc) = guard.windows.get(&self.window_id).cloned() else {
                 return div().size_full().into_any_element();
@@ -196,6 +205,7 @@ impl Render for CoherenceWindowView {
                 desc,
                 guard.screen_width,
                 guard.screen_height,
+                guard.atlas_width.zip(guard.atlas_height),
                 guard.can_control,
                 guard.host_os,
                 guard.session_title.clone(),
@@ -205,7 +215,12 @@ impl Render for CoherenceWindowView {
 
         let is_popup = desc.is_popup;
         let is_focused = desc.is_focused;
-        let window_rect = desc.bounds;
+        let (crop_rect, crop_space_w, crop_space_h) = match (atlas_dims, desc.atlas_rect) {
+            (Some((aw, ah)), Some(ar)) if aw > 0 && ah > 0 && ar.width > 0 && ar.height > 0 => {
+                (ar, aw, ah)
+            }
+            _ => (desc.bounds, screen_w, screen_h),
+        };
         let capture_bounds = self.canvas_bounds.clone();
         let tab_id = self.tab_id;
         let window_id = self.window_id;
@@ -243,9 +258,9 @@ impl Render for CoherenceWindowView {
                             return;
                         };
                         let Some(placement) = compute_surface_crop_placement(
-                            window_rect,
-                            screen_w,
-                            screen_h,
+                            crop_rect,
+                            crop_space_w,
+                            crop_space_h,
                             frame_w,
                             frame_h,
                             f32::from(bounds.size.width),

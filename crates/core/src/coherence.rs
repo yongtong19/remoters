@@ -90,6 +90,8 @@ pub struct CoherenceWindowDescriptor {
     pub title: String,
     pub app_name: String,
     pub bounds: CoherenceWindowRect,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas_rect: Option<CoherenceWindowRect>,
     pub z_order: u32,
     pub state: CoherenceWindowState,
     pub is_popup: bool,
@@ -106,6 +108,14 @@ impl CoherenceWindowDescriptor {
         }
         if self.bounds.height > MAX_COHERENCE_DIMENSION {
             self.bounds.height = MAX_COHERENCE_DIMENSION;
+        }
+        if let Some(atlas) = &mut self.atlas_rect {
+            if atlas.width > MAX_COHERENCE_DIMENSION {
+                atlas.width = MAX_COHERENCE_DIMENSION;
+            }
+            if atlas.height > MAX_COHERENCE_DIMENSION {
+                atlas.height = MAX_COHERENCE_DIMENSION;
+            }
         }
     }
 }
@@ -136,6 +146,10 @@ pub enum CoherenceHostEvent {
         generation: u64,
         screen_width: u32,
         screen_height: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        atlas_width: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        atlas_height: Option<u32>,
         windows: Vec<CoherenceWindowDescriptor>,
     },
     AppsList {
@@ -361,6 +375,8 @@ mod tests {
             generation: 42,
             screen_width: 2560,
             screen_height: 1440,
+            atlas_width: None,
+            atlas_height: None,
             windows: vec![
                 CoherenceWindowDescriptor {
                     window_id: 1001,
@@ -374,6 +390,7 @@ mod tests {
                         width: 1280,
                         height: 820,
                     },
+                    atlas_rect: None,
                     z_order: 0,
                     state: CoherenceWindowState::Normal,
                     is_popup: false,
@@ -391,6 +408,7 @@ mod tests {
                         width: 640,
                         height: 440,
                     },
+                    atlas_rect: None,
                     z_order: 1,
                     state: CoherenceWindowState::Normal,
                     is_popup: true,
@@ -425,6 +443,8 @@ mod tests {
             generation: 99,
             screen_width: 3840,
             screen_height: 2160,
+            atlas_width: None,
+            atlas_height: None,
             windows: (1..=600)
                 .map(|i| CoherenceWindowDescriptor {
                     window_id: i,
@@ -438,6 +458,7 @@ mod tests {
                         width: 600,
                         height: 400,
                     },
+                    atlas_rect: None,
                     z_order: i as u32,
                     state: CoherenceWindowState::Normal,
                     is_popup: false,
@@ -575,5 +596,119 @@ mod tests {
             height: 300,
         };
         assert!(!off_right.intersects_screen(1920, 1080));
+    }
+
+    #[test]
+    fn coherence_atlas_wire_backwards_compat_and_roundtrip() {
+        // Legacy Snapshot JSON without atlas_width / atlas_height / atlas_rect must decode cleanly.
+        let legacy_json = r#"{
+            "type": "snapshot",
+            "generation": 7,
+            "screen_width": 2560,
+            "screen_height": 1440,
+            "windows": [{
+                "window_id": 500,
+                "pid": 1234,
+                "title": "Notepad",
+                "app_name": "notepad",
+                "bounds": {"x": 100, "y": 80, "width": 800, "height": 600},
+                "z_order": 0,
+                "state": "normal",
+                "is_popup": false,
+                "is_focused": true
+            }]
+        }"#;
+        let decoded_legacy =
+            CoherenceHostEvent::decode_json(legacy_json.as_bytes()).expect("decode legacy");
+        match &decoded_legacy {
+            CoherenceHostEvent::Snapshot {
+                generation,
+                screen_width,
+                screen_height,
+                atlas_width,
+                atlas_height,
+                windows,
+            } => {
+                assert_eq!(*generation, 7);
+                assert_eq!((*screen_width, *screen_height), (2560, 1440));
+                assert_eq!(*atlas_width, None);
+                assert_eq!(*atlas_height, None);
+                assert_eq!(windows.len(), 1);
+                assert_eq!(windows[0].atlas_rect, None);
+            }
+            other => panic!("expected Snapshot, got {other:?}"),
+        }
+
+        // Re-encoding when Atlas fields are None must omit them completely from JSON.
+        let reencoded = decoded_legacy.encode_json().expect("re-encode legacy");
+        let reencoded_str = std::str::from_utf8(&reencoded).expect("utf8");
+        assert!(!reencoded_str.contains("atlas_width"));
+        assert!(!reencoded_str.contains("atlas_height"));
+        assert!(!reencoded_str.contains("atlas_rect"));
+
+        // Atlas-enabled Snapshot carries exact field names and roundtrips faithfully.
+        let atlas_snapshot = CoherenceHostEvent::Snapshot {
+            generation: 8,
+            screen_width: 2560,
+            screen_height: 1440,
+            atlas_width: Some(2560),
+            atlas_height: Some(1440),
+            windows: vec![
+                CoherenceWindowDescriptor {
+                    window_id: 500,
+                    owner_id: None,
+                    pid: 1234,
+                    title: "Notepad".into(),
+                    app_name: "notepad".into(),
+                    bounds: CoherenceWindowRect {
+                        x: 100,
+                        y: 80,
+                        width: 800,
+                        height: 600,
+                    },
+                    atlas_rect: Some(CoherenceWindowRect {
+                        x: 0,
+                        y: 0,
+                        width: 1200,
+                        height: 900,
+                    }),
+                    z_order: 0,
+                    state: CoherenceWindowState::Normal,
+                    is_popup: false,
+                    is_focused: true,
+                },
+                CoherenceWindowDescriptor {
+                    window_id: 501,
+                    owner_id: None,
+                    pid: 5678,
+                    title: "Minimized App".into(),
+                    app_name: "calc".into(),
+                    bounds: CoherenceWindowRect {
+                        x: 0,
+                        y: 0,
+                        width: 400,
+                        height: 300,
+                    },
+                    atlas_rect: None,
+                    z_order: 1,
+                    state: CoherenceWindowState::Minimized,
+                    is_popup: false,
+                    is_focused: false,
+                },
+            ],
+        };
+        let encoded = atlas_snapshot.encode_json().expect("encode atlas snapshot");
+        let value: serde_json::Value = serde_json::from_slice(&encoded).expect("json value");
+        assert_eq!(value["atlas_width"], 2560);
+        assert_eq!(value["atlas_height"], 1440);
+        assert_eq!(value["windows"][0]["atlas_rect"]["x"], 0);
+        assert_eq!(value["windows"][0]["atlas_rect"]["y"], 0);
+        assert_eq!(value["windows"][0]["atlas_rect"]["width"], 1200);
+        assert_eq!(value["windows"][0]["atlas_rect"]["height"], 900);
+        assert!(value["windows"][1].get("atlas_rect").is_none());
+
+        let roundtripped =
+            CoherenceHostEvent::decode_json(&encoded).expect("decode atlas snapshot");
+        assert_eq!(roundtripped, atlas_snapshot);
     }
 }

@@ -3184,6 +3184,8 @@ impl Desktop {
                                 generation,
                                 screen_width,
                                 screen_height,
+                                atlas_width,
+                                atlas_height,
                                 windows,
                             } => {
                                 if let Some(coherence) = tab.viewer.coherence.as_mut()
@@ -3191,6 +3193,8 @@ impl Desktop {
                                         generation,
                                         screen_width,
                                         screen_height,
+                                        atlas_width,
+                                        atlas_height,
                                         windows,
                                     )
                                 {

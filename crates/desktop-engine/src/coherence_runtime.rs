@@ -22,9 +22,12 @@ use remoters_core::{
 };
 use tokio::{sync::Notify, task::JoinHandle};
 
-use crate::platform::{
-    VideoFrame,
-    coherence::{CoherenceBackend, CoherencePlatformSnapshot},
+use crate::{
+    coherence_atlas::{CoherenceAtlasBridge, select_atlas_targets},
+    platform::{
+        VideoFrame,
+        coherence::{CoherenceBackend, CoherencePlatformSnapshot},
+    },
 };
 
 /// Idle polling cadence while Coherence Mode is active (~12.5 Hz).
@@ -49,6 +52,7 @@ pub const MOVE_RESIZE_THROTTLE: Duration = Duration::from_millis(33);
 struct HostCoherenceShared {
     backend: Arc<dyn CoherenceBackend>,
     monitor_bounds: Arc<Mutex<Option<(i32, i32, u32, u32)>>>,
+    atlas_bridge: Option<Arc<CoherenceAtlasBridge>>,
     peers: Mutex<HashMap<u64, AuxSender>>,
     pending_full_peers: Mutex<HashSet<u64>>,
     cached_apps: Mutex<Vec<CoherenceAppEntry>>,
@@ -73,10 +77,19 @@ impl HostCoherenceController {
         backend: Arc<dyn CoherenceBackend>,
         monitor_bounds: Arc<Mutex<Option<(i32, i32, u32, u32)>>>,
     ) -> Self {
+        Self::new_with_atlas(backend, monitor_bounds, None)
+    }
+
+    pub fn new_with_atlas(
+        backend: Arc<dyn CoherenceBackend>,
+        monitor_bounds: Arc<Mutex<Option<(i32, i32, u32, u32)>>>,
+        atlas_bridge: Option<Arc<CoherenceAtlasBridge>>,
+    ) -> Self {
         Self {
             shared: Arc::new(HostCoherenceShared {
                 backend,
                 monitor_bounds,
+                atlas_bridge,
                 peers: Mutex::new(HashMap::new()),
                 pending_full_peers: Mutex::new(HashSet::new()),
                 cached_apps: Mutex::new(Vec::new()),
@@ -296,6 +309,9 @@ impl HostCoherenceController {
 
     fn stop_tracker(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
+        if let Some(bridge) = self.shared.atlas_bridge.as_ref() {
+            bridge.deactivate();
+        }
         self.shared.wake.notify_waiters();
         if let Some(handle) = self.tracker_task.take() {
             handle.abort();
@@ -322,6 +338,8 @@ pub fn snapshot_differs(
 
 async fn run_host_tracker(shared: Arc<HostCoherenceShared>) {
     let mut last_snapshot: Option<CoherencePlatformSnapshot> = None;
+    let mut atlas_lru: Vec<u64> = Vec::new();
+    let atlas_notify = shared.atlas_bridge.as_ref().map(|b| b.tracker_notify());
 
     loop {
         if shared.stop.load(Ordering::Acquire) {
@@ -350,7 +368,19 @@ async fn run_host_tracker(shared: Arc<HostCoherenceShared>) {
             break;
         }
 
-        if let Ok(Ok(next)) = polled {
+        if let Ok(Ok(mut next)) = polled {
+            if let Some(bridge) = shared.atlas_bridge.as_ref() {
+                let targets = select_atlas_targets(
+                    &next.windows,
+                    monitor_bounds,
+                    next.screen_width,
+                    next.screen_height,
+                    &mut atlas_lru,
+                );
+                bridge.update_desired(!targets.is_empty(), targets);
+                bridge.apply_to_snapshot(&mut next);
+            }
+
             let changed = snapshot_differs(last_snapshot.as_ref(), &next);
             let pending_full: HashSet<u64> = {
                 let mut guard = shared
@@ -374,6 +404,8 @@ async fn run_host_tracker(shared: Arc<HostCoherenceShared>) {
                     generation,
                     screen_width: next.screen_width,
                     screen_height: next.screen_height,
+                    atlas_width: next.atlas_width,
+                    atlas_height: next.atlas_height,
                     windows: next.windows.clone(),
                 };
                 last_snapshot = Some(next);
@@ -402,10 +434,22 @@ async fn run_host_tracker(shared: Arc<HostCoherenceShared>) {
                 HOST_POLL_IDLE
             }
         };
-        tokio::select! {
-            _ = tokio::time::sleep(interval) => {}
-            _ = shared.wake.notified() => {}
+        if let Some(notify) = atlas_notify.as_ref() {
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = shared.wake.notified() => {}
+                _ = notify.notified() => {}
+            }
+        } else {
+            tokio::select! {
+                _ = tokio::time::sleep(interval) => {}
+                _ = shared.wake.notified() => {}
+            }
         }
+    }
+
+    if let Some(bridge) = shared.atlas_bridge.as_ref() {
+        bridge.deactivate();
     }
 }
 
@@ -717,6 +761,8 @@ pub struct CoherenceSharedViewState {
     pub session_title: String,
     pub screen_width: u32,
     pub screen_height: u32,
+    pub atlas_width: Option<u32>,
+    pub atlas_height: Option<u32>,
     pub windows: HashMap<u64, CoherenceWindowDescriptor>,
     pub focused_window_id: Option<u64>,
     pub can_control: bool,
@@ -734,6 +780,8 @@ impl CoherenceSharedViewState {
             session_title,
             screen_width: 1920,
             screen_height: 1080,
+            atlas_width: None,
+            atlas_height: None,
             windows: HashMap::new(),
             focused_window_id: None,
             can_control,

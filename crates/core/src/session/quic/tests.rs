@@ -3719,6 +3719,8 @@ async fn quic_aux_coherence_roundtrip_and_view_only_enforcement() -> Result<()> 
                 generation: 1,
                 screen_width: 1920,
                 screen_height: 1080,
+                atlas_width: None,
+                atlas_height: None,
                 windows: vec![CoherenceWindowDescriptor {
                     window_id: 101,
                     owner_id: None,
@@ -3731,6 +3733,7 @@ async fn quic_aux_coherence_roundtrip_and_view_only_enforcement() -> Result<()> 
                         width: 1200,
                         height: 800,
                     },
+                    atlas_rect: None,
                     z_order: 0,
                     state: CoherenceWindowState::Normal,
                     is_popup: false,

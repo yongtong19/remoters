@@ -4,6 +4,7 @@
 mod amf;
 mod amf_ffi;
 mod capture;
+mod capture_atlas;
 mod capture_dda;
 mod capture_wgc;
 mod common;

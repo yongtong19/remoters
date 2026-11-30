@@ -122,6 +122,8 @@ impl CoherenceBackend for LinuxCoherenceBackend {
         Ok(CoherencePlatformSnapshot {
             screen_width,
             screen_height,
+            atlas_width: None,
+            atlas_height: None,
             windows: Vec::new(),
         })
     }

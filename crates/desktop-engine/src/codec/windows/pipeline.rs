@@ -6,7 +6,7 @@ use std::{
     collections::VecDeque,
     mem::ManuallyDrop,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     thread,
@@ -45,15 +45,19 @@ use windows::Win32::{
 };
 use windows_core::Interface;
 
-use crate::codec::{
-    BitrateControl, CursorControl, effective_bitrate, effective_bitrate_from_raw,
-    encode_bitrate_override, host_latency_us_from_100ns,
+use crate::{
+    codec::{
+        BitrateControl, CursorControl, effective_bitrate, effective_bitrate_from_raw,
+        encode_bitrate_override, host_latency_us_from_100ns,
+    },
+    coherence_atlas::CoherenceAtlasBridge,
 };
 
 use super::{
     amf::AmfEncoder,
     amf_ffi::AmfFrameInfo,
     capture::CaptureBackend,
+    capture_atlas::WgcWindowAtlasCapture,
     capture_dda::DdaCapture,
     capture_wgc::WgcCapture,
     common::{
@@ -175,6 +179,7 @@ pub struct Encoder {
     wake: Arc<CaptureWake>,
     bitrate_override: Arc<AtomicU32>,
     embed_cursor: Arc<AtomicBool>,
+    atlas_bridge: Arc<Mutex<Option<Arc<CoherenceAtlasBridge>>>>,
     supports_rfi: bool,
     pub units: mpsc::Receiver<Result<AccessUnit>>,
 }
@@ -204,11 +209,14 @@ impl Encoder {
         let wake = Arc::new(CaptureWake::new()?);
         let bitrate_override = Arc::new(AtomicU32::new(encode_bitrate_override(bitrate_mbps)));
         let embed_cursor = Arc::new(AtomicBool::new(false));
+        let atlas_bridge: Arc<Mutex<Option<Arc<CoherenceAtlasBridge>>>> =
+            Arc::new(Mutex::new(None));
         let worker_request = request.clone();
         let worker_rfi = rfi_last_good_seq.clone();
         let worker_wake = wake.clone();
         let worker_bitrate = bitrate_override.clone();
         let worker_embed_cursor = embed_cursor.clone();
+        let worker_atlas = atlas_bridge.clone();
         let (output, units) = mpsc::channel(2);
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         thread::Builder::new()
@@ -225,6 +233,7 @@ impl Encoder {
                     bitrate_mbps,
                     &worker_bitrate,
                     worker_embed_cursor,
+                    worker_atlas,
                     &output,
                     &mut ready,
                 ) {
@@ -244,9 +253,20 @@ impl Encoder {
             wake,
             bitrate_override,
             embed_cursor,
+            atlas_bridge,
             supports_rfi,
             units,
         })
+    }
+
+    /// Attaches the shared Coherence GPU Atlas bridge so this encoder automatically switches
+    /// between normal monitor capture and per-window WGC GPU Atlas capture when Coherence Mode
+    /// is active.
+    pub fn attach_coherence_atlas(&self, bridge: Arc<CoherenceAtlasBridge>) {
+        let wake = Arc::clone(&self.wake);
+        bridge.set_encoder_wake(Arc::new(move || wake.signal()));
+        *self.atlas_bridge.lock().unwrap_or_else(|p| p.into_inner()) = Some(bridge);
+        self.wake.signal();
     }
 
     pub fn keyframe_trigger(&self) -> KeyframeTrigger {
@@ -289,6 +309,14 @@ impl Encoder {
 
 impl Drop for Encoder {
     fn drop(&mut self) {
+        if let Some(bridge) = self
+            .atlas_bridge
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+        {
+            bridge.clear_encoder_wake();
+        }
         self.units.close();
         self.wake.signal();
     }
@@ -528,6 +556,9 @@ struct NativeEncoder {
     bitrate_override: Arc<AtomicU32>,
     embed_cursor: Arc<AtomicBool>,
     applied_embed_cursor: bool,
+    force_wgc: bool,
+    atlas_bridge: Arc<Mutex<Option<Arc<CoherenceAtlasBridge>>>>,
+    atlas_failed_revision: Option<u64>,
     active_bitrate: u32,
     duration: i64,
     last_capture_stamp: Option<i64>,
@@ -677,6 +708,63 @@ fn try_init_dda(
     Ok((gpu, backend, use_p010, dda))
 }
 
+fn try_start_dda_on_gpu(
+    monitor: HMONITOR,
+    gpu: &VideoDevice,
+    hdr: bool,
+    wake: &Arc<CaptureWake>,
+) -> Result<DdaCapture> {
+    let (adapter, output1) = find_monitor_output(monitor)?;
+    let dxgi_adapter: IDXGIAdapter = adapter.cast()?;
+    let mut cap_device = None;
+    let mut cap_context = None;
+    unsafe {
+        D3D11CreateDevice(
+            Some(&dxgi_adapter),
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut cap_device),
+            None,
+            Some(&mut cap_context),
+        )
+    }
+    .context("Could not create dedicated D3D11 device for Desktop Duplication.")?;
+    let cap_device = cap_device.context("Missing capture D3D11 device.")?;
+    let cap_context = cap_context.context("Missing capture D3D11 context.")?;
+    if let Ok(dxgi) = cap_device.cast::<IDXGIDevice>() {
+        let _ = unsafe { dxgi.SetGPUThreadPriority(7) };
+    }
+
+    let duplication = super::capture_dda::duplicate_output(&output1, &cap_device, hdr)?;
+    let desc = unsafe { output1.GetDesc() }?;
+    let dw = u32::try_from(desc.DesktopCoordinates.right - desc.DesktopCoordinates.left)?;
+    let dh = u32::try_from(desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top)?;
+    ensure!(dw > 0 && dh > 0, "Invalid DXGI output dimensions.");
+    let initial_format = if hdr {
+        DXGI_FORMAT_R16G16B16A16_FLOAT
+    } else {
+        DXGI_FORMAT_B8G8R8A8_UNORM
+    };
+    let dda = DdaCapture::start(
+        cap_device,
+        cap_context,
+        gpu.device.clone(),
+        output1,
+        duplication,
+        (dw, dh),
+        initial_format,
+        hdr,
+        wake.clone(),
+    )?;
+    unsafe {
+        remoters_nudge_monitor(desc.DesktopCoordinates.left, desc.DesktopCoordinates.top);
+    }
+    Ok(dda)
+}
+
 impl NativeEncoder {
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -684,6 +772,7 @@ impl NativeEncoder {
         bitrate: u32,
         bitrate_override: Arc<AtomicU32>,
         embed_cursor: Arc<AtomicBool>,
+        atlas_bridge: Arc<Mutex<Option<Arc<CoherenceAtlasBridge>>>>,
         monitor_id: Option<u32>,
         center: (i32, i32),
         wake: Arc<CaptureWake>,
@@ -838,6 +927,9 @@ impl NativeEncoder {
             bitrate_override,
             embed_cursor,
             applied_embed_cursor: initial_embed_cursor,
+            force_wgc,
+            atlas_bridge,
+            atlas_failed_revision: None,
             active_bitrate: bitrate,
             duration: 10_000_000 / i64::from(fps.max(1)),
             last_capture_stamp: None,
@@ -892,7 +984,117 @@ impl NativeEncoder {
         }
     }
 
-    fn sync_cursor_capture_mode(&mut self) {
+    fn revert_to_monitor_capture(&mut self, reason: &'static str) {
+        let want_embed = self.embed_cursor.load(Ordering::Acquire);
+        self.applied_embed_cursor = want_embed;
+        if !self.force_wgc && !want_embed {
+            match try_start_dda_on_gpu(self.monitor, &self.gpu, self.format.hdr, &self.wake) {
+                Ok(dda) => {
+                    self.capture = CaptureBackend::Dda(dda);
+                    self.converter.last_surface_idx = None;
+                    self.keyframe = true;
+                    if self.log_enabled {
+                        eprintln!("[remoters:win] reverted capture=dda ({reason})");
+                    }
+                    return;
+                }
+                Err(err) if self.log_enabled => {
+                    eprintln!(
+                        "[remoters:win] DDA revert failed ({err:#}); falling back to monitor WGC"
+                    );
+                }
+                Err(_) => {}
+            }
+        }
+        match WgcCapture::start(
+            self.monitor,
+            &self.gpu,
+            &self.wake,
+            self.format.hdr,
+            self.embed_cursor.clone(),
+        ) {
+            Ok(wgc) => {
+                self.capture = CaptureBackend::Wgc(wgc);
+                self.converter.last_surface_idx = None;
+                self.keyframe = true;
+                if self.log_enabled {
+                    eprintln!("[remoters:win] reverted capture=wgc ({reason})");
+                }
+            }
+            Err(err) => {
+                eprintln!("[remoters:win] monitor WGC revert failed ({err:#})");
+            }
+        }
+    }
+
+    fn sync_capture_mode(&mut self) {
+        let bridge = self
+            .atlas_bridge
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let want_atlas = bridge.as_ref().is_some_and(|b| b.is_desired_active());
+
+        if want_atlas {
+            let bridge = bridge.unwrap();
+            match &self.capture {
+                CaptureBackend::Atlas(atlas) => {
+                    if !atlas.has_capturable_sessions() {
+                        let failed_rev = atlas.desired_revision();
+                        self.atlas_failed_revision = Some(failed_rev);
+                        bridge.publish_layout(None);
+                        self.revert_to_monitor_capture("atlas_no_capturable_windows");
+                    }
+                }
+                CaptureBackend::Dda(_) | CaptureBackend::Wgc(_) => {
+                    let desired_rev = bridge.desired_snapshot().revision;
+                    if self.atlas_failed_revision != Some(desired_rev) {
+                        match WgcWindowAtlasCapture::start(
+                            &self.gpu,
+                            &self.wake,
+                            Arc::clone(&bridge),
+                            self.log_enabled,
+                        ) {
+                            Ok(atlas) if atlas.has_capturable_sessions() => {
+                                self.capture = CaptureBackend::Atlas(atlas);
+                                self.converter.last_surface_idx = None;
+                                self.keyframe = true;
+                                self.atlas_failed_revision = None;
+                                if self.log_enabled {
+                                    eprintln!(
+                                        "[remoters:win] switched capture=wgc-atlas for Coherence Mode"
+                                    );
+                                }
+                            }
+                            Ok(_) => {
+                                self.atlas_failed_revision = Some(desired_rev);
+                                bridge.publish_layout(None);
+                                if self.log_enabled {
+                                    eprintln!(
+                                        "[remoters:win] WGC Atlas found 0 capturable windows (rev={desired_rev}); staying on monitor capture"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                self.atlas_failed_revision = Some(desired_rev);
+                                bridge.publish_layout(None);
+                                eprintln!(
+                                    "[remoters:win] WGC Atlas init failed ({err:#}); staying on monitor capture"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
+
+        self.atlas_failed_revision = None;
+        if matches!(self.capture, CaptureBackend::Atlas(_)) {
+            self.revert_to_monitor_capture("coherence_atlas_off");
+            return;
+        }
+
         let want_embed = self.embed_cursor.load(Ordering::Acquire);
         if want_embed == self.applied_embed_cursor {
             return;
@@ -924,9 +1126,18 @@ impl NativeEncoder {
         &mut self,
         out: Option<&mut EncodedOutput<'_>>,
     ) -> Result<Option<PreparedFrame>> {
-        self.sync_cursor_capture_mode();
-        let Some(acquired) = self.capture.acquire()? else {
-            return Ok(None);
+        self.sync_capture_mode();
+        let acquired = match self.capture.acquire()? {
+            Some(input) => input,
+            None => {
+                if let CaptureBackend::Atlas(atlas) = &self.capture
+                    && !atlas.has_capturable_sessions()
+                {
+                    self.atlas_failed_revision = Some(atlas.desired_revision());
+                    self.revert_to_monitor_capture("atlas_sessions_emptied");
+                }
+                return Ok(None);
+            }
         };
         let submit_start_100ns = query_qpc_100ns();
         let cap_age_ms =
@@ -1951,6 +2162,7 @@ fn capture(
     bitrate_mbps: Option<u16>,
     bitrate_override: &Arc<AtomicU32>,
     embed_cursor: Arc<AtomicBool>,
+    atlas_bridge: Arc<Mutex<Option<Arc<CoherenceAtlasBridge>>>>,
     output: &mpsc::Sender<Result<AccessUnit>>,
     ready: &mut Option<std::sync::mpsc::SyncSender<Result<bool>>>,
 ) -> Result<()> {
@@ -1962,6 +2174,7 @@ fn capture(
         bitrate,
         bitrate_override.clone(),
         embed_cursor,
+        atlas_bridge,
         monitor_id,
         center,
         wake.clone(),

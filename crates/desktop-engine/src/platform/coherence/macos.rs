@@ -453,6 +453,8 @@ impl CoherenceBackend for MacosCoherenceBackend {
             return Ok(CoherencePlatformSnapshot {
                 screen_width,
                 screen_height,
+                atlas_width: None,
+                atlas_height: None,
                 windows: Vec::new(),
             });
         }
@@ -557,6 +559,7 @@ impl CoherenceBackend for MacosCoherenceBackend {
                         title,
                         app_name,
                         bounds,
+                        atlas_rect: None,
                         z_order,
                         state: CoherenceWindowState::Normal,
                         is_popup,
@@ -575,6 +578,8 @@ impl CoherenceBackend for MacosCoherenceBackend {
         Ok(CoherencePlatformSnapshot {
             screen_width,
             screen_height,
+            atlas_width: None,
+            atlas_height: None,
             windows,
         })
     }

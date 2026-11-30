@@ -42,6 +42,10 @@ pub struct CoherenceSnapshotDto {
     pub generation: u64,
     pub screen_width: u32,
     pub screen_height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atlas_height: Option<u32>,
     pub host_os: HostOs,
     pub windows: Vec<CoherenceWindowDescriptor>,
     pub apps: Vec<CoherenceAppEntry>,
@@ -51,6 +55,8 @@ struct ActiveCoherence {
     generation: u64,
     screen_width: u32,
     screen_height: u32,
+    atlas_width: Option<u32>,
+    atlas_height: Option<u32>,
     windows: Vec<CoherenceWindowDescriptor>,
     apps: Vec<CoherenceAppEntry>,
 }
@@ -89,6 +95,8 @@ impl CoherenceSessionState {
                     generation: 0,
                     screen_width: 1920,
                     screen_height: 1080,
+                    atlas_width: None,
+                    atlas_height: None,
                     windows: Vec::new(),
                     apps: Vec::new(),
                 });
@@ -110,6 +118,8 @@ impl CoherenceSessionState {
                             generation: 0,
                             screen_width: 1920,
                             screen_height: 1080,
+                            atlas_width: None,
+                            atlas_height: None,
                             windows: Vec::new(),
                             apps: Vec::new(),
                         });
@@ -121,12 +131,16 @@ impl CoherenceSessionState {
                     generation,
                     screen_width,
                     screen_height,
+                    atlas_width,
+                    atlas_height,
                     windows,
                 } => {
                     let state = guard.get_or_insert_with(|| ActiveCoherence {
                         generation: 0,
                         screen_width,
                         screen_height,
+                        atlas_width: None,
+                        atlas_height: None,
                         windows: Vec::new(),
                         apps: Vec::new(),
                     });
@@ -134,6 +148,8 @@ impl CoherenceSessionState {
                         state.generation = generation;
                         state.screen_width = screen_width;
                         state.screen_height = screen_height;
+                        state.atlas_width = atlas_width;
+                        state.atlas_height = atlas_height;
                         state.windows = windows;
                     }
                 }
@@ -168,6 +184,8 @@ impl CoherenceSessionState {
                 generation: state.generation,
                 screen_width: state.screen_width,
                 screen_height: state.screen_height,
+                atlas_width: state.atlas_width,
+                atlas_height: state.atlas_height,
                 host_os,
                 windows: state.windows.clone(),
                 apps: state.apps.clone(),
@@ -177,10 +195,89 @@ impl CoherenceSessionState {
                 generation: 0,
                 screen_width: 0,
                 screen_height: 0,
+                atlas_width: None,
+                atlas_height: None,
                 host_os,
                 windows: Vec::new(),
                 apps: Vec::new(),
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use remoters_core::{CoherenceWindowRect, CoherenceWindowState};
+
+    use super::*;
+
+    #[test]
+    fn coherence_snapshot_dto_carries_atlas_fields_and_omits_when_none() {
+        let state = CoherenceSessionState::new(HostOs::Windows);
+        let non_atlas = state.apply_host_event(CoherenceHostEvent::Snapshot {
+            generation: 1,
+            screen_width: 2560,
+            screen_height: 1440,
+            atlas_width: None,
+            atlas_height: None,
+            windows: vec![CoherenceWindowDescriptor {
+                window_id: 1,
+                owner_id: None,
+                pid: 100,
+                title: "Term".into(),
+                app_name: "wt".into(),
+                bounds: CoherenceWindowRect {
+                    x: 10,
+                    y: 20,
+                    width: 800,
+                    height: 600,
+                },
+                atlas_rect: None,
+                z_order: 0,
+                state: CoherenceWindowState::Normal,
+                is_popup: false,
+                is_focused: true,
+            }],
+        });
+        let non_atlas_json = serde_json::to_value(&non_atlas).expect("serialize non-atlas dto");
+        assert!(non_atlas_json.get("atlas_width").is_none());
+        assert!(non_atlas_json.get("atlas_height").is_none());
+        assert!(non_atlas_json["windows"][0].get("atlas_rect").is_none());
+
+        let atlas = state.apply_host_event(CoherenceHostEvent::Snapshot {
+            generation: 2,
+            screen_width: 2560,
+            screen_height: 1440,
+            atlas_width: Some(2560),
+            atlas_height: Some(1440),
+            windows: vec![CoherenceWindowDescriptor {
+                window_id: 1,
+                owner_id: None,
+                pid: 100,
+                title: "Term".into(),
+                app_name: "wt".into(),
+                bounds: CoherenceWindowRect {
+                    x: 10,
+                    y: 20,
+                    width: 800,
+                    height: 600,
+                },
+                atlas_rect: Some(CoherenceWindowRect {
+                    x: 0,
+                    y: 0,
+                    width: 1200,
+                    height: 900,
+                }),
+                z_order: 0,
+                state: CoherenceWindowState::Normal,
+                is_popup: false,
+                is_focused: true,
+            }],
+        });
+        let atlas_json = serde_json::to_value(&atlas).expect("serialize atlas dto");
+        assert_eq!(atlas_json["atlas_width"], 2560);
+        assert_eq!(atlas_json["atlas_height"], 1440);
+        assert_eq!(atlas_json["windows"][0]["atlas_rect"]["width"], 1200);
+        assert_eq!(atlas_json["windows"][0]["atlas_rect"]["height"], 900);
     }
 }

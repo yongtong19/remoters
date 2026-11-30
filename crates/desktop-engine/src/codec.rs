@@ -90,6 +90,22 @@ impl BitrateControl {
     }
 }
 
+/// Attaches the shared Coherence GPU Atlas bridge to the active host encoder
+/// (active on Windows WGC per-window Atlas capture; no-op on other platforms).
+pub fn attach_coherence_atlas(
+    encoder: &Encoder,
+    bridge: Arc<crate::coherence_atlas::CoherenceAtlasBridge>,
+) {
+    #[cfg(target_os = "windows")]
+    {
+        encoder.attach_coherence_atlas(bridge);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (encoder, bridge);
+    }
+}
+
 /// Triggers encoder loss recovery by emitting an immediate IDR keyframe on all
 /// platforms so QUIC viewers (`synchronized = false`) resynchronize in 1 RTT.
 pub fn request_loss_recovery(encoder: &Encoder) {
