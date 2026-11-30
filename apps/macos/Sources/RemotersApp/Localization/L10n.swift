@@ -186,6 +186,12 @@ public struct L10nStrings: Sendable {
     public let queueJitter: String
     public let rttLoss: String
     public let frameDrops: String
+    public let displayRefresh: String
+    public let presentCadence: String
+    public let hitchesLabel: String
+    public let resetProbe: String
+    public let copyDiagnosis: String
+    public let diagnosisCopied: String
     public let menuSectionActions: String
     public let menuSectionSettings: String
     public let menuTileAudio: String
@@ -467,6 +473,12 @@ public struct L10nStrings: Sendable {
         queueJitter: "Queue / Jitter",
         rttLoss: "RTT / Loss",
         frameDrops: "Drops",
+        displayRefresh: "Display Hz",
+        presentCadence: "Present Δt",
+        hitchesLabel: "Hitches",
+        resetProbe: "Reset",
+        copyDiagnosis: "Copy diagnosis",
+        diagnosisCopied: "Copied",
         menuSectionActions: "Actions",
         menuSectionSettings: "Settings",
         menuTileAudio: "Sound",
@@ -702,6 +714,12 @@ public struct L10nStrings: Sendable {
         queueJitter: "队列 / 抖动",
         rttLoss: "RTT / 丢包",
         frameDrops: "丢帧",
+        displayRefresh: "屏幕刷新",
+        presentCadence: "呈现间隔",
+        hitchesLabel: "卡顿 / 跳帧",
+        resetProbe: "重置",
+        copyDiagnosis: "复制诊断",
+        diagnosisCopied: "已复制",
         menuSectionActions: "功能",
         menuSectionSettings: "设置",
         menuTileAudio: "声音",

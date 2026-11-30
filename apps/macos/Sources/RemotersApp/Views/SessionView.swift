@@ -22,8 +22,12 @@ public struct SessionView: View {
                     sessionId: tab.id,
                     rewindMode: tab.rewind != nil,
                     primaryLayerHidden: tab.coherence != nil,
+                    cadenceResetToken: tab.cadenceResetToken,
                     onPresentedPixelBuffer: { buffer, _, _, isHdr in
                         coherenceManager.broadcastFrame(buffer, isHdr: isHdr)
+                    },
+                    onCadenceSnapshot: { stats in
+                        store.updateSessionCadence(sessionId: tab.id, stats: stats)
                     }
                 )
             }
@@ -76,9 +80,15 @@ public struct SessionView: View {
             if tab.statsHudPinned && tab.coherence == nil && tab.reconnecting == nil {
                 VStack {
                     HStack {
-                        StatsHudCard(telemetry: tab.telemetry, palette: p, strings: s)
-                            .padding(.top, 12)
-                            .padding(.leading, 12)
+                        StatsHudCard(
+                            telemetry: tab.telemetry,
+                            palette: p,
+                            strings: s,
+                            onResetProbe: { store.resetSessionCadence(sessionId: tab.id) },
+                            onCopyDiagnosis: { store.copySessionDiagnostics(sessionId: tab.id) }
+                        )
+                        .padding(.top, 12)
+                        .padding(.leading, 12)
                         Spacer()
                     }
                     Spacer()
@@ -382,10 +392,44 @@ public struct StatsHudCard: View {
     public let telemetry: SessionTelemetry
     public let palette: AppPalette
     public let strings: L10nStrings
+    public var onResetProbe: (() -> Void)? = nil
+    public var onCopyDiagnosis: (() -> Void)? = nil
+
+    @State private var copiedRecently = false
 
     public var body: some View {
         let p = palette
         let s = strings
+        let c = telemetry.cadence
+        let displayHzText: String = {
+            guard c.displayMaxHz > 0 else { return "—" }
+            if c.displayHz > 0 {
+                return String(format: "%.1f / %d Hz", c.displayHz, c.displayMaxHz)
+            }
+            return "— / \(c.displayMaxHz) Hz"
+        }()
+        let displayHzColor: Color = {
+            if c.displayMaxHz > 0 && c.displayHz > 0 && c.displayHz < Double(c.displayMaxHz) - 10.0 {
+                return p.amber
+            }
+            return p.ink
+        }()
+        let presentCadenceText: String = {
+            if c.sampleCount > 0 {
+                return String(format: "%.1f / %.1f / %.1f ms", c.p50Ms, c.p95Ms, c.maxMs)
+            }
+            if telemetry.presentIntervalP95Ms > 0 || telemetry.presentIntervalMaxMs > 0 {
+                return String(format: "— / %.1f / %.1f ms", telemetry.presentIntervalP95Ms, telemetry.presentIntervalMaxMs)
+            }
+            return "—"
+        }()
+        let hitchText = ">14ms \(c.stutter14Ms) · >22ms \(c.stutter22Ms) · skip \(c.mailboxSkips)"
+        let hitchColor: Color = {
+            if c.stutter22Ms > 0 { return p.danger }
+            if c.stutter14Ms > 0 || c.mailboxSkips > 0 { return p.amber }
+            return p.ink
+        }()
+
         VStack(alignment: .leading, spacing: 5) {
             HStack {
                 Circle().fill(p.online).frame(width: 6, height: 6)
@@ -407,15 +451,69 @@ public struct StatsHudCard: View {
             row(s.queueJitter, "\(Formatters.latency(telemetry.queueMs)) · ±\(String(format: "%.1f", telemetry.jitterMs)) ms", p)
             row(s.rttLoss, "\(Formatters.latency(telemetry.rttMs)) · \(telemetry.lostPackets) loss", p)
             row(s.frameDrops, "\(telemetry.droppedFrames)", p)
+            Divider().overlay(p.hudDivider)
+            row(s.displayRefresh, displayHzText, p, valueColor: displayHzColor)
+            row(s.presentCadence, presentCadenceText, p)
+            row(s.hitchesLabel, hitchText, p, valueColor: hitchColor)
+            if onResetProbe != nil || onCopyDiagnosis != nil {
+                HStack(spacing: 6) {
+                    if let onResetProbe {
+                        Button {
+                            onResetProbe()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                Text(s.resetProbe)
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(p.muted)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(p.hudBadgeBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                    if let onCopyDiagnosis {
+                        Button {
+                            onCopyDiagnosis()
+                            copiedRecently = true
+                            Task { @MainActor in
+                                try? await Task.sleep(for: .seconds(1.5))
+                                copiedRecently = false
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: copiedRecently ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 9.5, weight: .medium))
+                                Text(copiedRecently ? s.diagnosisCopied : s.copyDiagnosis)
+                                    .font(.system(size: 10.5, weight: .medium))
+                            }
+                            .foregroundStyle(copiedRecently ? p.online : p.ink)
+                            .padding(.horizontal, 8)
+                            .frame(height: 22)
+                            .background(
+                                (copiedRecently ? p.hudBadgeActiveBg : p.hudBadgeBg),
+                                in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            )
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.top, 2)
+            }
         }
         .padding(10)
-        .frame(width: 244)
+        .frame(width: 274)
         .background(p.hudBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.hudBorder, lineWidth: 1))
         .shadow(color: .black.opacity(0.28), radius: 14, y: 4)
     }
 
-    private func row(_ label: String, _ value: String, _ p: AppPalette) -> some View {
+    private func row(_ label: String, _ value: String, _ p: AppPalette, valueColor: Color? = nil) -> some View {
         HStack {
             Text(label)
                 .font(.system(size: 10.5))
@@ -423,7 +521,7 @@ public struct StatsHudCard: View {
             Spacer(minLength: 8)
             Text(value)
                 .font(.system(size: 10.5, weight: .medium, design: .monospaced).monospacedDigit())
-                .foregroundStyle(p.ink)
+                .foregroundStyle(valueColor ?? p.ink)
                 .lineLimit(1)
         }
     }

@@ -112,12 +112,20 @@ pub struct SessionTelemetryDto {
     pub rtt_ms: f64,
     pub rtt_p95_ms: f64,
     pub encode_ms: f64,
+    pub encode_p95_ms: f64,
     pub decode_ms: f64,
+    pub decode_p95_ms: f64,
     pub queue_ms: f64,
+    pub queue_p95_ms: f64,
     pub e2e_ms: f64,
+    pub e2e_p95_ms: f64,
     pub jitter_ms: f64,
     pub lost_packets: u64,
     pub dropped_frames: u64,
+    pub present_interval_p95_ms: f64,
+    pub present_interval_max_ms: f64,
+    pub present_stutters: u64,
+    pub mailbox_overwrites: u64,
     pub present_queue_depth: u8,
 }
 
@@ -216,6 +224,7 @@ pub struct ViewerSessionSlot {
     bitrate_mbps: AtomicU16,
     frame_pacing: AtomicU8,
     closed: AtomicBool,
+    mailbox_overwrites: AtomicU64,
     video_mailbox: VideoMailbox,
     rewind_mailbox: VideoMailbox,
     static_overlay: StaticOverlayMailbox,
@@ -278,6 +287,7 @@ impl ViewerSessionSlot {
             bitrate_mbps: AtomicU16::new(params.bitrate_mbps.unwrap_or(0)),
             frame_pacing: AtomicU8::new(params.frame_pacing.as_u8()),
             closed: AtomicBool::new(false),
+            mailbox_overwrites: AtomicU64::new(0),
             video_mailbox: VideoMailbox::new(),
             rewind_mailbox: VideoMailbox::new(),
             static_overlay: StaticOverlayMailbox::new(),
@@ -679,12 +689,20 @@ impl ViewerSessionSlot {
                 rtt_ms: t.rtt_ms,
                 rtt_p95_ms: t.rtt_p95_ms,
                 encode_ms: t.encode_ms,
+                encode_p95_ms: t.encode_p95_ms,
                 decode_ms: t.decode_ms,
+                decode_p95_ms: t.decode_p95_ms,
                 queue_ms: t.queue_ms,
+                queue_p95_ms: t.queue_p95_ms,
                 e2e_ms: t.e2e_ms,
+                e2e_p95_ms: t.e2e_p95_ms,
                 jitter_ms: t.jitter_ms,
                 lost_packets: t.lost_packets,
                 dropped_frames: t.total_dropped_frames(),
+                present_interval_p95_ms: t.present_interval_p95_ms,
+                present_interval_max_ms: t.present_interval_max_ms,
+                present_stutters: t.present_stutters,
+                mailbox_overwrites: self.mailbox_overwrites.load(Ordering::Relaxed),
                 present_queue_depth: t.present_queue_depth,
             };
         }
@@ -710,7 +728,9 @@ impl ViewerSessionSlot {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        self.video_mailbox.publish(frame);
+        if self.video_mailbox.publish(frame) {
+            self.mailbox_overwrites.fetch_add(1, Ordering::Relaxed);
+        }
         self.events
             .notify_video_frame(self.session_id, FrameSource::Live as u32);
     }
@@ -719,7 +739,7 @@ impl ViewerSessionSlot {
         if self.closed.load(Ordering::Acquire) {
             return;
         }
-        self.rewind_mailbox.publish(frame);
+        let _ = self.rewind_mailbox.publish(frame);
         self.events
             .notify_video_frame(self.session_id, FrameSource::Rewind as u32);
     }
@@ -754,7 +774,7 @@ impl ViewerSessionSlot {
             }
         };
         if let Some(snap) = maybe_frame {
-            self.rewind_mailbox.publish(snap);
+            let _ = self.rewind_mailbox.publish(snap);
         }
         self.rewind_mailbox.acquire_if_newer(last_seen_seq)
     }
@@ -1794,6 +1814,90 @@ mod tests {
         wake.notify_one();
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(cap.count.load(Ordering::Acquire), count_after_exit);
+
+        events.silence_wake();
+        rt.shutdown_timeout(Duration::from_secs(1));
+    }
+
+    fn make_cpu_snapshot(session_id: u64, seq: u64) -> VideoFrameSnapshot {
+        use crate::video::{ColorSpace, VideoSurfacePayload};
+
+        VideoFrameSnapshot {
+            session_id,
+            frame_seq: seq,
+            width: 4,
+            height: 4,
+            frame_source: FrameSource::Live,
+            color_space: ColorSpace::SdrSrgbBt709,
+            pixel_format: 0,
+            is_hdr: false,
+            is_sdr_8bit: true,
+            timestamp_us: seq * 8_333,
+            payload: VideoSurfacePayload::CpuBgra8 {
+                data: Arc::new(vec![0u8; 64]),
+                stride: 16,
+            },
+        }
+    }
+
+    #[test]
+    fn video_mailbox_tracks_unconsumed_overwrites_and_telemetry_json_fields() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let events = Arc::new(EventBus::new(
+            None,
+            std::ptr::null_mut(),
+            None,
+            std::ptr::null_mut(),
+        ));
+        let gpu = Arc::new(EngineGpuContext::new());
+        let params = ConnectParams {
+            address: "198.51.100.14:47821".to_owned(),
+            pairing_code: "A".repeat(75),
+            ..ConnectParams::default()
+        };
+        let slot =
+            ViewerSessionSlot::new(88, &params, Arc::clone(&events), gpu, rt.handle().clone());
+
+        // First publish is fresh (not an overwrite).
+        slot.publish_video_frame(make_cpu_snapshot(88, 1));
+        assert_eq!(slot.mailbox_overwrites.load(Ordering::Relaxed), 0);
+
+        // Acquiring seq 1, then publishing seq 2 is clean (not an overwrite).
+        let acquired = slot.acquire_video_frame(0).expect("seq 1");
+        assert_eq!(acquired.frame_seq, 1);
+        slot.publish_video_frame(make_cpu_snapshot(88, 2));
+        assert_eq!(slot.mailbox_overwrites.load(Ordering::Relaxed), 0);
+
+        // Publishing seq 3 before seq 2 was acquired overwrites an unconsumed frame.
+        slot.publish_video_frame(make_cpu_snapshot(88, 3));
+        assert_eq!(slot.mailbox_overwrites.load(Ordering::Relaxed), 1);
+        let latest = slot.acquire_video_frame(1).expect("seq 3");
+        assert_eq!(latest.frame_seq, 3);
+
+        // Verify SessionTelemetryDto serializes precision probe fields to JSON.
+        let dto = SessionTelemetryDto {
+            encode_p95_ms: 3.2,
+            decode_p95_ms: 2.1,
+            queue_p95_ms: 0.9,
+            e2e_p95_ms: 10.4,
+            present_interval_p95_ms: 8.6,
+            present_interval_max_ms: 15.1,
+            present_stutters: 2,
+            mailbox_overwrites: 1,
+            ..SessionTelemetryDto::default()
+        };
+        let v = serde_json::to_value(&dto).expect("serialize telemetry dto");
+        assert_eq!(v["encode_p95_ms"], 3.2);
+        assert_eq!(v["decode_p95_ms"], 2.1);
+        assert_eq!(v["queue_p95_ms"], 0.9);
+        assert_eq!(v["e2e_p95_ms"], 10.4);
+        assert_eq!(v["present_interval_p95_ms"], 8.6);
+        assert_eq!(v["present_interval_max_ms"], 15.1);
+        assert_eq!(v["present_stutters"], 2);
+        assert_eq!(v["mailbox_overwrites"], 1);
 
         events.silence_wake();
         rt.shutdown_timeout(Duration::from_secs(1));

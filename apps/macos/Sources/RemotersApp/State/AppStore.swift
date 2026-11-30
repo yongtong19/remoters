@@ -1156,15 +1156,55 @@ public final class AppStore {
         if let rx = (dict["net_rx_bytes_per_sec"] as? NSNumber)?.doubleValue { t.netRxBytesPerSec = rx }
         if let tx = (dict["net_tx_bytes_per_sec"] as? NSNumber)?.doubleValue { t.netTxBytesPerSec = tx }
         if let rtt = (dict["rtt_ms"] as? NSNumber)?.doubleValue { t.rttMs = rtt }
-        if let rtt95 = (dict["rtt_p95_ms"] as? NSNumber)?.doubleValue { t.e2eP95Ms = rtt95 }
+        if let rtt95 = (dict["rtt_p95_ms"] as? NSNumber)?.doubleValue { t.rttP95Ms = rtt95 }
         if let enc = (dict["encode_ms"] as? NSNumber)?.doubleValue { t.encodeMs = enc }
+        if let enc95 = (dict["encode_p95_ms"] as? NSNumber)?.doubleValue { t.encodeP95Ms = enc95 }
         if let dec = (dict["decode_ms"] as? NSNumber)?.doubleValue { t.decodeMs = dec }
+        if let dec95 = (dict["decode_p95_ms"] as? NSNumber)?.doubleValue { t.decodeP95Ms = dec95 }
         if let q = (dict["queue_ms"] as? NSNumber)?.doubleValue { t.queueMs = q }
+        if let q95 = (dict["queue_p95_ms"] as? NSNumber)?.doubleValue { t.queueP95Ms = q95 }
         if let e2e = (dict["e2e_ms"] as? NSNumber)?.doubleValue { t.e2eMs = e2e }
+        if let e2e95 = (dict["e2e_p95_ms"] as? NSNumber)?.doubleValue { t.e2eP95Ms = e2e95 }
         if let jit = (dict["jitter_ms"] as? NSNumber)?.doubleValue { t.jitterMs = jit }
         if let lost = (dict["lost_packets"] as? NSNumber)?.intValue { t.lostPackets = lost }
         if let drops = (dict["dropped_frames"] as? NSNumber)?.intValue { t.droppedFrames = drops }
+        if let p95 = (dict["present_interval_p95_ms"] as? NSNumber)?.doubleValue { t.presentIntervalP95Ms = p95 }
+        if let pmax = (dict["present_interval_max_ms"] as? NSNumber)?.doubleValue { t.presentIntervalMaxMs = pmax }
+        if let stutters = (dict["present_stutters"] as? NSNumber)?.intValue { t.presentStutters = stutters }
+        if let overwrites = (dict["mailbox_overwrites"] as? NSNumber)?.intValue { t.mailboxOverwrites = overwrites }
         sessions[idx].telemetry = t
+    }
+
+    public func updateSessionCadence(sessionId: UInt64, stats: PresentCadenceStats) {
+        guard let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+        sessions[idx].telemetry.cadence = stats
+    }
+
+    public func resetSessionCadence(sessionId: UInt64) {
+        guard let idx = sessions.firstIndex(where: { $0.id == sessionId }) else { return }
+        sessions[idx].cadenceResetToken &+= 1
+        sessions[idx].telemetry.cadence = PresentCadenceStats()
+    }
+
+    public func formatDiagnosticsReport(for tab: SessionTabState) -> String {
+        let t = tab.telemetry
+        let c = t.cadence
+        return """
+        Remote.rs Precision Cadence Probe — \(tab.title) (\(tab.hostOs.rawValue))
+        Stream: \(t.width)x\(t.height) @ \(String(format: "%.1f", t.fps))/\(t.targetFps) fps | \(t.codec)\(t.hdr ? " HDR10" : " SDR") | \(Formatters.bitrate(t.videoBps)) | pacing=\(tab.framePacing.rawValue)
+        Network: RTT \(String(format: "%.2f", t.rttMs)) ms (p95 \(String(format: "%.2f", t.rttP95Ms)) ms) | jitter \(String(format: "%.2f", t.jitterMs)) ms | loss \(t.lostPackets)
+        Pipeline: Encode \(String(format: "%.2f", t.encodeMs)) (p95 \(String(format: "%.2f", t.encodeP95Ms))) ms | Decode \(String(format: "%.2f", t.decodeMs)) (p95 \(String(format: "%.2f", t.decodeP95Ms))) ms | Queue \(String(format: "%.2f", t.queueMs)) (p95 \(String(format: "%.2f", t.queueP95Ms))) ms | E2E \(String(format: "%.2f", t.e2eMs)) (p95 \(String(format: "%.2f", t.e2eP95Ms))) ms
+        Engine Decode: pres_p95 \(String(format: "%.2f", t.presentIntervalP95Ms)) ms | pres_max \(String(format: "%.2f", t.presentIntervalMaxMs)) ms | stutters \(t.presentStutters) | drops \(t.droppedFrames) | mailbox_overwrites \(t.mailboxOverwrites)
+        AVSB Enqueue (n=\(c.sampleCount)): \(String(format: "%.1f", c.presentedFps)) fps | p50 \(String(format: "%.2f", c.p50Ms)) | p95 \(String(format: "%.2f", c.p95Ms)) | p99 \(String(format: "%.2f", c.p99Ms)) | max \(String(format: "%.2f", c.maxMs)) ms | enqueue_p95 \(String(format: "%.0f", c.enqueueCostP95Us)) us
+        Histogram: <10ms=\(c.bucketUnder10) | 10-14ms=\(c.bucket10to14) | 14-22ms=\(c.bucket14to22) | >22ms=\(c.bucketOver22) | hitches(>14/>22)=\(c.stutter14Ms)/\(c.stutter22Ms) | skips=\(c.mailboxSkips)
+        ProMotion CADisplayLink: \(String(format: "%.1f", c.displayHz)) / \(c.displayMaxHz) Hz | vsync_p95 \(String(format: "%.2f", c.vsyncP95Ms)) ms | vsync_max \(String(format: "%.2f", c.vsyncMaxMs)) ms
+        """
+    }
+
+    public func copySessionDiagnostics(sessionId: UInt64) {
+        guard let tab = sessions.first(where: { $0.id == sessionId }) else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(formatDiagnosticsReport(for: tab), forType: .string)
     }
 
     private func applyCoherenceSnapshot(_ dict: [String: Any], at idx: Int) {

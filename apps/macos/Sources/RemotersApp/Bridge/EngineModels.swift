@@ -212,6 +212,67 @@ public struct HostDisplayInfo: Identifiable, Codable, Equatable, Sendable {
     public var isVirtual: Bool
 }
 
+public struct PresentCadenceStats: Codable, Equatable, Sendable {
+    public var presentedFps: Double = 0
+    public var p50Ms: Double = 0
+    public var p95Ms: Double = 0
+    public var p99Ms: Double = 0
+    public var maxMs: Double = 0
+    public var bucketUnder10: Int = 0
+    public var bucket10to14: Int = 0
+    public var bucket14to22: Int = 0
+    public var bucketOver22: Int = 0
+    public var stutter14Ms: Int = 0
+    public var stutter22Ms: Int = 0
+    public var mailboxSkips: Int = 0
+    public var enqueueCostP95Us: Double = 0
+    public var displayHz: Double = 0
+    public var displayMaxHz: Int = 0
+    public var vsyncP95Ms: Double = 0
+    public var vsyncMaxMs: Double = 0
+    public var sampleCount: Int = 0
+
+    public init(
+        presentedFps: Double = 0,
+        p50Ms: Double = 0,
+        p95Ms: Double = 0,
+        p99Ms: Double = 0,
+        maxMs: Double = 0,
+        bucketUnder10: Int = 0,
+        bucket10to14: Int = 0,
+        bucket14to22: Int = 0,
+        bucketOver22: Int = 0,
+        stutter14Ms: Int = 0,
+        stutter22Ms: Int = 0,
+        mailboxSkips: Int = 0,
+        enqueueCostP95Us: Double = 0,
+        displayHz: Double = 0,
+        displayMaxHz: Int = 0,
+        vsyncP95Ms: Double = 0,
+        vsyncMaxMs: Double = 0,
+        sampleCount: Int = 0
+    ) {
+        self.presentedFps = presentedFps
+        self.p50Ms = p50Ms
+        self.p95Ms = p95Ms
+        self.p99Ms = p99Ms
+        self.maxMs = maxMs
+        self.bucketUnder10 = bucketUnder10
+        self.bucket10to14 = bucket10to14
+        self.bucket14to22 = bucket14to22
+        self.bucketOver22 = bucketOver22
+        self.stutter14Ms = stutter14Ms
+        self.stutter22Ms = stutter22Ms
+        self.mailboxSkips = mailboxSkips
+        self.enqueueCostP95Us = enqueueCostP95Us
+        self.displayHz = displayHz
+        self.displayMaxHz = displayMaxHz
+        self.vsyncP95Ms = vsyncP95Ms
+        self.vsyncMaxMs = vsyncMaxMs
+        self.sampleCount = sampleCount
+    }
+}
+
 public struct SessionTelemetry: Codable, Equatable, Sendable {
     public var width: Int = 2560
     public var height: Int = 1440
@@ -225,13 +286,22 @@ public struct SessionTelemetry: Codable, Equatable, Sendable {
     public var e2eMs: Double = 9.2
     public var e2eP95Ms: Double = 11.4
     public var encodeMs: Double = 2.8
+    public var encodeP95Ms: Double = 3.4
     public var decodeMs: Double = 1.9
+    public var decodeP95Ms: Double = 2.4
     public var queueMs: Double = 0.8
+    public var queueP95Ms: Double = 1.2
     public var jitterMs: Double = 0.4
     public var rttMs: Double = 4.1
+    public var rttP95Ms: Double = 4.6
     public var lostPackets: Int = 0
     public var droppedFrames: Int = 0
+    public var presentIntervalP95Ms: Double = 9.1
+    public var presentIntervalMaxMs: Double = 14.2
+    public var presentStutters: Int = 0
+    public var mailboxOverwrites: Int = 0
     public var connectedGamepads: Int = 0
+    public var cadence: PresentCadenceStats = PresentCadenceStats()
 }
 
 public struct TransferProgress: Equatable, Sendable {
@@ -372,6 +442,7 @@ public struct SessionTabState: Identifiable, Equatable, Sendable {
     public var reconnecting: ReconnectingState?
     public var syntheticBackdrop: Bool
     public var errorMessage: String?
+    public var cadenceResetToken: UInt64 = 0
 
     public init(
         id: UInt64,

@@ -223,7 +223,7 @@ pub struct VideoFrameSnapshot {
 /// Lock-isolated latest-frame mailbox (never contended by account/control/network locks).
 #[derive(Default)]
 pub struct VideoMailbox {
-    latest: Mutex<Option<VideoFrameSnapshot>>,
+    state: Mutex<(Option<VideoFrameSnapshot>, u64)>,
 }
 
 impl VideoMailbox {
@@ -231,22 +231,32 @@ impl VideoMailbox {
         Self::default()
     }
 
-    pub fn publish(&self, frame: VideoFrameSnapshot) {
-        *self.latest.lock().unwrap_or_else(|p| p.into_inner()) = Some(frame);
+    /// Publishes `frame` into the latest-frame slot.
+    /// Returns `true` when an unconsumed frame (`frame_seq > last_acquired_seq`) was overwritten.
+    pub fn publish(&self, frame: VideoFrameSnapshot) -> bool {
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let last_acquired_seq = guard.1;
+        let overwritten = guard
+            .0
+            .as_ref()
+            .is_some_and(|prev| prev.frame_seq > last_acquired_seq);
+        guard.0 = Some(frame);
+        overwritten
     }
 
     pub fn clear(&self) {
-        *self.latest.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        *self.state.lock().unwrap_or_else(|p| p.into_inner()) = (None, 0);
     }
 
     /// Acquires a refcounted clone only when `latest.frame_seq != last_seen_seq`.
     pub fn acquire_if_newer(&self, last_seen_seq: u64) -> Option<VideoFrameSnapshot> {
-        let guard = self.latest.lock().unwrap_or_else(|p| p.into_inner());
-        let frame = guard.as_ref()?;
+        let mut guard = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let frame = guard.0.as_ref()?.clone();
         if frame.frame_seq == last_seen_seq {
             return None;
         }
-        Some(frame.clone())
+        guard.1 = frame.frame_seq;
+        Some(frame)
     }
 }
 

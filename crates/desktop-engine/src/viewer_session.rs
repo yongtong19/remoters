@@ -1486,6 +1486,8 @@ async fn run(
     let decode_stats = stats.clone();
     let decode_telemetry = telemetry.clone();
     let decode_pacing = frame_pacing.clone();
+    let decode_rtt_us = rtt_us.clone();
+    let decode_target_fps = target_fps.clone();
     let decoder_thread =
         thread::Builder::new()
             .name("video-decoder".into())
@@ -1513,7 +1515,14 @@ async fn run(
                     }
                     let now = Instant::now();
                     if let Some(ref sink) = direct_frame_sink {
-                        let _ = (decode_queue_wait, received_at, host_latency_us);
+                        let viewer_elapsed = now.saturating_duration_since(received_at);
+                        let rtt = Duration::from_micros(decode_rtt_us.load(Ordering::Relaxed));
+                        decode_telemetry.record_queue_wait(decode_queue_wait);
+                        decode_telemetry.record_e2e(host_latency_us, rtt, viewer_elapsed);
+                        decode_telemetry.record_present_interval(
+                            now,
+                            decode_target_fps.load(Ordering::Relaxed),
+                        );
                         decode_telemetry.record_present();
                         decode_telemetry.record_present_queue_state(0, 1);
                         decode_stats.lock().unwrap().record_decode(elapsed, true);

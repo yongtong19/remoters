@@ -269,4 +269,68 @@ struct RemotersAppTests {
             }
         }
     }
+
+    @Test("PresenterCadenceProbe tracks percentiles, idle gap exclusion, hitch buckets, skips, and ProMotion vsync")
+    @MainActor
+    func presenterCadenceProbeAccuracy() {
+        var probe = PresenterCadenceProbe()
+        var t = 100.0
+        probe.recordFrame(atSeconds: t, frameSeq: 1, enqueueDurationUs: 42)
+        // 10 steady ~120 Hz frames (8.3 ms step)
+        for seq in UInt64(2)...11 {
+            t += 0.0083
+            probe.recordFrame(atSeconds: t, frameSeq: seq, enqueueDurationUs: 55)
+        }
+        // Static-desktop idle gap (> 100 ms) must NOT pollute stutters or percentiles
+        t += 0.350
+        probe.recordFrame(atSeconds: t, frameSeq: 12, enqueueDurationUs: 48)
+        // Mailbox skip (seq jumps from 12 to 15 -> 2 missed frames) + 12.0 ms frame (10..14ms bucket)
+        t += 0.012
+        probe.recordFrame(atSeconds: t, frameSeq: 15, enqueueDurationUs: 70)
+        // 16.5 ms hitch (>14ms bucket & stutter14Ms)
+        t += 0.0165
+        probe.recordFrame(atSeconds: t, frameSeq: 16, enqueueDurationUs: 90)
+        // 25.0 ms hitch (>22ms bucket, increments both stutter14Ms and stutter22Ms)
+        t += 0.025
+        probe.recordFrame(atSeconds: t, frameSeq: 17, enqueueDurationUs: 110)
+
+        // ProMotion vsync ticks @ ~120 Hz
+        var vt = 200.0
+        probe.recordVsync(atSeconds: vt, maxHz: 120)
+        for _ in 0..<10 {
+            vt += 0.00833
+            probe.recordVsync(atSeconds: vt, maxHz: 120)
+        }
+
+        let snap = probe.snapshot()
+        #expect(snap.sampleCount == 13)
+        #expect(snap.bucketUnder10 == 10)
+        #expect(snap.bucket10to14 == 1)
+        #expect(snap.bucket14to22 == 1)
+        #expect(snap.bucketOver22 == 1)
+        #expect(snap.stutter14Ms == 2)
+        #expect(snap.stutter22Ms == 1)
+        #expect(snap.mailboxSkips == 2)
+        #expect(abs(snap.p50Ms - 8.3) < 0.2)
+        #expect(abs(snap.maxMs - 25.0) < 0.1)
+        #expect(snap.enqueueCostP95Us >= 90)
+        #expect(snap.displayMaxHz == 120)
+        #expect(abs(snap.displayHz - 120.0) < 2.0)
+        #expect(abs(snap.vsyncP95Ms - 8.33) < 0.2)
+
+        // Verify diagnostic formatting includes all key probe sections without crashing
+        let store = AppStore()
+        store.applyFixture(scene: "session-transfer")
+        let report = store.formatDiagnosticsReport(for: store.sessions[0])
+        #expect(report.contains("AVSB Enqueue"))
+        #expect(report.contains("ProMotion CADisplayLink"))
+        #expect(report.contains("119.9 / 120 Hz"))
+
+        probe.reset()
+        let resetSnap = probe.snapshot()
+        #expect(resetSnap.sampleCount == 0)
+        #expect(resetSnap.stutter14Ms == 0)
+        #expect(resetSnap.mailboxSkips == 0)
+        #expect(resetSnap.displayMaxHz == 120)
+    }
 }
