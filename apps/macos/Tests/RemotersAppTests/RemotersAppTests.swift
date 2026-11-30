@@ -178,6 +178,51 @@ struct RemotersAppTests {
         #expect(desc1 != nil && cachedDesc != nil && desc1 === cachedDesc)
     }
 
+    @Test("Live bootstrap loads persisted settings and account.json from Rust EngineBridge")
+    @MainActor
+    func liveBootstrapLoadsAccountAndSettingsFromEngine() throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remoters-swift-bootstrap-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let accountJSON = """
+        {
+          "server_url": "https://tower.example.invalid",
+          "device_id": "dev-local-fixture",
+          "session": {
+            "token": "tok-fixture",
+            "user": {
+              "id": "u-fixture",
+              "username": "fixture_user",
+              "display_name": "Fixture User",
+              "created_at_unix_ms": 0,
+              "role": "member",
+              "totp_enabled": false
+            }
+          }
+        }
+        """
+        try accountJSON.write(to: tmpDir.appendingPathComponent("account.json"), atomically: true, encoding: .utf8)
+        try "zh-CN".write(to: tmpDir.appendingPathComponent("locale"), atomically: true, encoding: .utf8)
+        try "dark".write(to: tmpDir.appendingPathComponent("theme"), atomically: true, encoding: .utf8)
+
+        let bridge = EngineBridge(configDir: tmpDir.path)
+        let store = AppStore(bridge: bridge)
+        store.bootstrapLiveEngine()
+        defer {
+            store.stopLiveTimers()
+            bridge.shutdown()
+        }
+
+        #expect(store.locale == .zhCN)
+        #expect(store.themePreference == .dark)
+        #expect(store.user?.username == "fixture_user")
+        #expect(store.user?.label == "Fixture User")
+        #expect(store.authServerUrl == "https://tower.example.invalid")
+        #expect(store.localDeviceId == "dev-local-fixture")
+    }
+
     @Test("All fixture scenes use RFC 5737 addresses and masked pairing codes")
     @MainActor
     func fixtureScenesHygiene() {

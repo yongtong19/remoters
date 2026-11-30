@@ -52,6 +52,41 @@ public struct DeviceRecord: Identifiable, Codable, Equatable, Sendable {
     public var macAddress: String?
     public var encoderHint: String?
     public var isThisDevice: Bool
+    public var relayAvailable: Bool
+
+    public init(
+        deviceId: String,
+        name: String,
+        platform: String,
+        hostAddress: String?,
+        pairingCode: String?,
+        sharing: Bool,
+        viewOnly: Bool,
+        displayLabel: String,
+        online: Bool,
+        groupName: String?,
+        ownerName: String?,
+        macAddress: String?,
+        encoderHint: String?,
+        isThisDevice: Bool,
+        relayAvailable: Bool = false
+    ) {
+        self.deviceId = deviceId
+        self.name = name
+        self.platform = platform
+        self.hostAddress = hostAddress
+        self.pairingCode = pairingCode
+        self.sharing = sharing
+        self.viewOnly = viewOnly
+        self.displayLabel = displayLabel
+        self.online = online
+        self.groupName = groupName
+        self.ownerName = ownerName
+        self.macAddress = macAddress
+        self.encoderHint = encoderHint
+        self.isThisDevice = isThisDevice
+        self.relayAvailable = relayAvailable
+    }
 
     public var isShared: Bool {
         guard let owner = ownerName?.trimmingCharacters(in: .whitespacesAndNewlines) else {
@@ -336,6 +371,77 @@ public struct SessionTabState: Identifiable, Equatable, Sendable {
     public var coherence: CoherenceState?
     public var reconnecting: ReconnectingState?
     public var syntheticBackdrop: Bool
+    public var errorMessage: String?
+
+    public init(
+        id: UInt64,
+        title: String,
+        hostAddress: String,
+        hostOs: HostOS,
+        status: SessionStatus,
+        canControl: Bool,
+        controlling: Bool,
+        audioMuted: Bool,
+        micEnabled: Bool,
+        remotePrivacyScreen: Bool,
+        fullscreen: Bool,
+        controlBarHidden: Bool,
+        controlMenuOpen: Bool,
+        activeInset: MenuInset,
+        statsHudPinned: Bool,
+        staticFullColorEnabled: Bool,
+        cursorMode: CursorMode,
+        resolution: ViewerResolutionOption,
+        maxFps: Int?,
+        bitrateMbps: Int?,
+        framePacing: FramePacingMode,
+        hostDisplays: [HostDisplayInfo],
+        activeDisplayId: String?,
+        telemetry: SessionTelemetry,
+        transferProgress: TransferProgress?,
+        largeClipboardPrompt: LargeClipboardPrompt?,
+        replayPreset: ReplayDurationPreset,
+        rewind: RewindState?,
+        savedClipToast: SavedClipToast?,
+        coherence: CoherenceState?,
+        reconnecting: ReconnectingState?,
+        syntheticBackdrop: Bool,
+        errorMessage: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.hostAddress = hostAddress
+        self.hostOs = hostOs
+        self.status = status
+        self.canControl = canControl
+        self.controlling = controlling
+        self.audioMuted = audioMuted
+        self.micEnabled = micEnabled
+        self.remotePrivacyScreen = remotePrivacyScreen
+        self.fullscreen = fullscreen
+        self.controlBarHidden = controlBarHidden
+        self.controlMenuOpen = controlMenuOpen
+        self.activeInset = activeInset
+        self.statsHudPinned = statsHudPinned
+        self.staticFullColorEnabled = staticFullColorEnabled
+        self.cursorMode = cursorMode
+        self.resolution = resolution
+        self.maxFps = maxFps
+        self.bitrateMbps = bitrateMbps
+        self.framePacing = framePacing
+        self.hostDisplays = hostDisplays
+        self.activeDisplayId = activeDisplayId
+        self.telemetry = telemetry
+        self.transferProgress = transferProgress
+        self.largeClipboardPrompt = largeClipboardPrompt
+        self.replayPreset = replayPreset
+        self.rewind = rewind
+        self.savedClipToast = savedClipToast
+        self.coherence = coherence
+        self.reconnecting = reconnecting
+        self.syntheticBackdrop = syntheticBackdrop
+        self.errorMessage = errorMessage
+    }
 }
 
 public enum ScreenEdge: String, CaseIterable, Identifiable, Codable, Sendable {

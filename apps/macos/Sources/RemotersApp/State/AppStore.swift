@@ -26,6 +26,7 @@ public final class AppStore {
 
     // Account, Devices & Nearby LAN
     public var user: AccountUser? = nil
+    public var localDeviceId: String = ""
     public var devices: [DeviceRecord] = []
     public var nearbyHosts: [NearbyHost] = []
     public var pendingRemoveDeviceId: String? = nil
@@ -39,12 +40,15 @@ public final class AppStore {
 
     // Auth form
     public var authRegisterMode: Bool = false
-    public var authServerUrl: String = "https://tower.example.invalid"
+    public var authServerUrl: String = ""
     public var authUsername: String = ""
     public var authDisplayName: String = ""
     public var authPassword: String = ""
     public var authTotpCode: String = ""
     public var authShowPassword: Bool = false
+    public var authBusy: Bool = false
+    public var authError: String? = nil
+    public var authNeedsTotp: Bool = false
 
     // Host Share, KVM/Sidecar, Approvals, Updates
     public var share: ShareConfig = ShareConfig()
@@ -55,6 +59,9 @@ public final class AppStore {
     public var statusBanner: (message: String, isError: Bool)? = nil
 
     @ObservationIgnored nonisolated(unsafe) private var wakeHandlerId: UUID?
+    @ObservationIgnored private var pollTimer: Timer?
+    @ObservationIgnored private var pollTickCount: Int = 0
+    @ObservationIgnored private var isLiveBootstrapped: Bool = false
     private var eventDrainScheduled = false
     private var nextLocalSessionId: UInt64 = 100
     @ObservationIgnored private var coherenceManagers: [UInt64: CoherenceWindowManager] = [:]
@@ -102,6 +109,66 @@ public final class AppStore {
         }
     }
 
+    // MARK: - Live Engine Bootstrap & Periodic Polling
+
+    public func bootstrapLiveEngine() {
+        isLiveBootstrapped = true
+        loadSettingsFromEngine()
+        loadLocalNetworkAndDisplaysFromEngine()
+        syncAccountFromEngine()
+        syncHostFromEngine()
+        syncDiscoveryFromEngine()
+
+        bridge.pollServiceStatus()
+        bridge.refreshDiscovery()
+        if user != nil {
+            bridge.refreshDevices()
+        }
+
+        // Drain any synchronous startup events before the first window renders.
+        scheduleEventDrain()
+
+        pollTimer?.invalidate()
+        let weakSelf = WeakStoreRef(self)
+        let timer = Timer(timeInterval: 1.0, repeats: true) { _ in
+            Task { @MainActor in
+                weakSelf.value?.onPollTick()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.pollTimer = timer
+    }
+
+    public func stopLiveTimers() {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
+    private func onPollTick() {
+        pollTickCount += 1
+        // Drain any pending engine events safely.
+        scheduleEventDrain()
+
+        // Update live telemetry once per second when viewing a session tab.
+        if let idx = activeSessionIndex {
+            let sid = sessions[idx].id
+            if !sessions[idx].syntheticBackdrop,
+               sessions[idx].status == .live,
+               let json = bridge.getSessionTelemetryJSON(sessionId: sid),
+               let obj = parseJSONDict(json) {
+                applyTelemetryDict(obj, at: idx)
+            }
+        }
+
+        // Periodically refresh LAN discovery & account devices while on Home tab.
+        if activeTab == .home, pollTickCount % 8 == 0 {
+            bridge.refreshDiscovery()
+            if user != nil {
+                bridge.refreshDevices()
+            }
+        }
+    }
+
     private func scheduleEventDrain() {
         guard !eventDrainScheduled else { return }
         eventDrainScheduled = true
@@ -114,27 +181,184 @@ public final class AppStore {
 
     private func handleEngineEvent(_ event: EngineEventPacket) {
         // Video frames (REMOTERS_EVENT_SESSION_VIDEO_FRAME_READY / REWIND_FRAME_READY)
-        // are handled directly by VideoFramePresenter on .commonModes so SwiftUI never diffs on frames.
+        // are handled directly by OffMainVideoPresenter on GCD so SwiftUI never diffs on frames.
         if event.kind == UInt32(REMOTERS_EVENT_SESSION_VIDEO_FRAME_READY)
             || event.kind == UInt32(REMOTERS_EVENT_REPLAY_REWIND_FRAME_READY) {
             return
         }
-        // State-level events (telemetry, approvals, coherence snapshots, etc.) update observable state here.
+
+        let dict = event.payloadJSON.flatMap(parseJSONDict)
+        let array = event.payloadJSON.flatMap(parseJSONArray)
+
         switch event.kind {
+        // Account & Control Tower
+        case UInt32(REMOTERS_EVENT_ACCOUNT_AUTH_BUSY):
+            if let busy = dict?["busy"] as? Bool {
+                authBusy = busy
+            }
+        case UInt32(REMOTERS_EVENT_ACCOUNT_SIGNED_IN):
+            authBusy = false
+            authError = nil
+            authNeedsTotp = false
+            authPassword = ""
+            authTotpCode = ""
+            syncAccountFromEngine()
+            bridge.refreshDevices()
+            if homeSection == .auth {
+                homeSection = .connect
+            }
+        case UInt32(REMOTERS_EVENT_ACCOUNT_SIGNED_OUT):
+            authBusy = false
+            user = nil
+            devices = []
+            homeSection = .auth
+        case UInt32(REMOTERS_EVENT_ACCOUNT_TOTP_REQUIRED):
+            authBusy = false
+            authNeedsTotp = true
+            authError = (dict?["message"] as? String) ?? "Two-factor authentication code required."
+        case UInt32(REMOTERS_EVENT_ACCOUNT_AUTH_ERROR):
+            authBusy = false
+            authError = (dict?["error"] as? String) ?? "Authentication failed."
+        case UInt32(REMOTERS_EVENT_ACCOUNT_DEVICES_UPDATED):
+            if let array {
+                applyDevicesArray(array)
+            } else {
+                syncAccountFromEngine()
+            }
+        case UInt32(REMOTERS_EVENT_ACCOUNT_DEVICES_SYNC_FAILED),
+             UInt32(REMOTERS_EVENT_ACCOUNT_ACTION_ERROR):
+            if let err = dict?["error"] as? String {
+                statusBanner = (err, true)
+            }
+        case UInt32(REMOTERS_EVENT_ACCOUNT_DEVICE_REMOVED):
+            if let devId = dict?["device_id"] as? String {
+                devices.removeAll { $0.deviceId == devId }
+                if case .device(let current) = homeSection, current == devId {
+                    homeSection = .connect
+                }
+            }
+        case UInt32(REMOTERS_EVENT_ACCOUNT_WOL_RESULT):
+            let devId = (dict?["device_id"] as? String) ?? ""
+            if wolBusyDeviceId == devId { wolBusyDeviceId = nil }
+            if let ok = dict?["ok"] as? Bool, ok {
+                let mac = (dict?["mac_address"] as? String) ?? "MAC"
+                wolFeedback = (devId, strings.fmtWolSent(mac), false)
+            } else if let err = dict?["error"] as? String {
+                wolFeedback = (devId, err, true)
+            }
+
+        // LAN Discovery
+        case UInt32(REMOTERS_EVENT_DISCOVERY_HOSTS_UPDATED):
+            if let array {
+                applyNearbyArray(array)
+            } else {
+                syncDiscoveryFromEngine()
+            }
+
+        // Host Sharing & Service
+        case UInt32(REMOTERS_EVENT_HOST_STATE_CHANGED),
+             UInt32(REMOTERS_EVENT_HOST_PEERS_CHANGED),
+             UInt32(REMOTERS_EVENT_HOST_APPROVALS_CHANGED),
+             UInt32(REMOTERS_EVENT_SERVICE_SNAPSHOT_UPDATED):
+            syncHostFromEngine()
+        case UInt32(REMOTERS_EVENT_HOST_ERROR):
+            if let err = dict?["error"] as? String {
+                statusBanner = (err, true)
+            }
+            syncHostFromEngine()
+
+        // Viewer Session Events
+        case UInt32(REMOTERS_EVENT_SESSION_STATE_CHANGED):
+            if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }), let dict {
+                applySessionStateDict(dict, at: idx)
+            }
+        case UInt32(REMOTERS_EVENT_SESSION_HOST_DISPLAYS):
+            if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }), let dict {
+                if let list = dict["displays"] as? [[String: Any]] {
+                    sessions[idx].hostDisplays = list.compactMap { parseHostDisplay($0) }
+                }
+                if let activeId = dict["active_id"] as? String, !activeId.isEmpty {
+                    sessions[idx].activeDisplayId = activeId
+                }
+            }
+        case UInt32(REMOTERS_EVENT_SESSION_TELEMETRY_UPDATED):
+            if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }), let dict {
+                applyTelemetryDict(dict, at: idx)
+            }
         case UInt32(REMOTERS_EVENT_SESSION_PRIVACY_CHANGED):
             if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }),
-               let data = event.payloadJSON?.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let enabled = obj["enabled"] as? Bool {
+               let enabled = dict?["enabled"] as? Bool {
                 sessions[idx].remotePrivacyScreen = enabled
             }
         case UInt32(REMOTERS_EVENT_SESSION_MIC_STATUS_CHANGED):
             if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }),
-               let data = event.payloadJSON?.data(using: .utf8),
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-               let enabled = obj["enabled"] as? Bool {
+               let enabled = dict?["enabled"] as? Bool {
                 sessions[idx].micEnabled = enabled
             }
+        case UInt32(REMOTERS_EVENT_SESSION_TRANSFER_PROGRESS):
+            if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }), let dict,
+               let transferId = (dict["transfer_id"] as? NSNumber)?.uint64Value {
+                let fileName = (dict["file_name"] as? String) ?? ""
+                let fileIndex = (dict["file_index"] as? NSNumber)?.intValue ?? 1
+                let totalFiles = (dict["total_files"] as? NSNumber)?.intValue ?? 1
+                let bytesSent = (dict["bytes_sent"] as? NSNumber)?.uint64Value ?? 0
+                let totalBytes = (dict["total_bytes"] as? NSNumber)?.uint64Value ?? 0
+                let speed = (dict["speed_bytes_per_sec"] as? NSNumber)?.doubleValue ?? 0
+                sessions[idx].transferProgress = TransferProgress(
+                    transferId: transferId,
+                    fileName: fileName,
+                    fileIndex: fileIndex,
+                    totalFiles: totalFiles,
+                    bytesSent: bytesSent,
+                    totalBytes: totalBytes,
+                    speedBytesPerSec: speed
+                )
+            }
+        case UInt32(REMOTERS_EVENT_SESSION_TRANSFER_FINISHED):
+            if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }) {
+                sessions[idx].transferProgress = nil
+                if let err = dict?["error"] as? String, !err.isEmpty {
+                    statusBanner = (err, true)
+                } else if let msg = dict?["message"] as? String, !msg.isEmpty {
+                    statusBanner = (msg, false)
+                }
+            }
+
+        // Coherence Mode
+        case UInt32(REMOTERS_EVENT_COHERENCE_WINDOWS_UPDATED),
+             UInt32(REMOTERS_EVENT_COHERENCE_MODE_CHANGED):
+            if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }), let dict {
+                applyCoherenceSnapshot(dict, at: idx)
+            }
+        case UInt32(REMOTERS_EVENT_COHERENCE_APPS_LIST_UPDATED):
+            if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }), let array {
+                let apps = array.compactMap { parseCoherenceApp($0) }
+                sessions[idx].coherence?.apps = apps
+            }
+
+        // Instant Replay
+        case UInt32(REMOTERS_EVENT_REPLAY_STATUS_UPDATED):
+            if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }), let dict {
+                applyReplayStatus(dict, at: idx)
+            }
+        case UInt32(REMOTERS_EVENT_REPLAY_CLIP_SAVED):
+            if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }), let dict {
+                let path = (dict["path"] as? String) ?? ""
+                let name = URL(fileURLWithPath: path).lastPathComponent
+                let secs = (dict["duration_secs"] as? NSNumber)?.intValue ?? 60
+                let size = (dict["size_bytes"] as? NSNumber)?.uint64Value ?? 0
+                sessions[idx].savedClipToast = SavedClipToast(
+                    fileName: name.isEmpty ? "Remote.rs-Replay.mp4" : name,
+                    fullPath: path,
+                    durationSecs: secs,
+                    sizeBytes: size
+                )
+            }
+        case UInt32(REMOTERS_EVENT_REPLAY_CLIP_SAVE_FAILED):
+            if let err = dict?["error"] as? String {
+                statusBanner = (err, true)
+            }
+
         default:
             break
         }
@@ -163,24 +387,132 @@ public final class AppStore {
         statusBanner = (feedback, false)
     }
 
-    public func openNewSession(title: String, address: String, hostOs: HostOS = .macos) {
-        let sid = bridge.openSession(params: [
-            "address": address,
-            "pairing_code": connectCode,
-            "codec": defaultCodec.rawValue,
+    public func refreshDevicesAndDiscovery() {
+        bridge.refreshDiscovery()
+        if user != nil {
+            bridge.refreshDevices()
+        }
+        syncDiscoveryFromEngine()
+        syncAccountFromEngine()
+    }
+
+    public func submitAuth() {
+        let server = authServerUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        let username = authUsername.trimmingCharacters(in: .whitespacesAndNewlines)
+        let password = authPassword
+        guard !server.isEmpty, !username.isEmpty, !password.isEmpty else {
+            authError = "Server URL, username, and password are required."
+            return
+        }
+        authError = nil
+        authBusy = true
+        let res: Result<Void, EngineCallError> = if authRegisterMode {
+            bridge.register(
+                serverUrl: server,
+                username: username,
+                password: password,
+                displayName: authDisplayName.trimmingCharacters(in: .whitespacesAndNewlines),
+                inviteCode: nil
+            )
+        } else {
+            bridge.signIn(
+                serverUrl: server,
+                username: username,
+                password: password,
+                totpCode: authTotpCode.trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+        }
+        if case .failure(let err) = res {
+            authBusy = false
+            authError = err.localizedDescription
+        }
+    }
+
+    public func signOut() {
+        bridge.signOut()
+        user = nil
+        devices = []
+        authError = nil
+        authNeedsTotp = false
+        homeSection = .auth
+    }
+
+    public func deleteDevice(_ deviceId: String) {
+        bridge.deleteDevice(deviceId: deviceId)
+        devices.removeAll { $0.deviceId == deviceId }
+        pendingRemoveDeviceId = nil
+        homeSection = .connect
+    }
+
+    public func openNewSession(
+        title: String,
+        address: String,
+        pairingCode: String? = nil,
+        deviceId: String? = nil,
+        hostOs: HostOS = .macos
+    ) {
+        let trimmedAddr = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let effectiveCode = (pairingCode ?? connectCode).trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var resolutionDict: [String: Any] = ["mode": defaultResolution.rawValue]
+        switch defaultResolution {
+        case .matchLocal:
+            resolutionDict = ["mode": "match"]
+        case .hostDefault:
+            resolutionDict = ["mode": "host_default"]
+        case .fhd1080:
+            resolutionDict = ["mode": "custom", "width": 1920, "height": 1080]
+        case .qhd1440:
+            resolutionDict = ["mode": "custom", "width": 2560, "height": 1440]
+        case .wqxga1600:
+            resolutionDict = ["mode": "custom", "width": 2560, "height": 1600]
+        case .uhd4k:
+            resolutionDict = ["mode": "custom", "width": 3840, "height": 2160]
+        }
+
+        var params: [String: Any] = [
+            "address": trimmedAddr,
+            "pairing_code": effectiveCode,
+            "title": title.isEmpty ? trimmedAddr : title,
+            "codec_preference": defaultCodec.rawValue,
             "hdr": defaultHdrEnabled,
-        ]) ?? {
-            let id = nextLocalSessionId
-            nextLocalSessionId += 1
-            return id
-        }()
+            "resolution": resolutionDict,
+            "frame_pacing": defaultFramePacing == .balanced ? "balanced" : "low_latency",
+            "host_os": hostOs.rawValue,
+        ]
+        if let fps = defaultMaxFps {
+            params["fps_cap"] = fps
+        }
+        if let bitrate = defaultBitrateMbps {
+            params["bitrate_mbps"] = bitrate
+        }
+        if let deviceId, !deviceId.isEmpty {
+            params["remote_control_device_id"] = deviceId
+        }
+
+        let sid: UInt64
+        if isLiveBootstrapped {
+            switch bridge.openSessionWithError(params: params) {
+            case .success(let openedId):
+                sid = openedId
+            case .failure(let err):
+                statusBanner = (err.localizedDescription, true)
+                return
+            }
+        } else {
+            sid = bridge.openSession(params: params) ?? {
+                let id = nextLocalSessionId
+                nextLocalSessionId += 1
+                return id
+            }()
+        }
 
         let tab = SessionTabState(
             id: sid,
-            title: title.isEmpty ? address : title,
-            hostAddress: address,
+            title: title.isEmpty ? trimmedAddr : title,
+            hostAddress: trimmedAddr,
             hostOs: hostOs,
-            status: .live,
+            status: isLiveBootstrapped ? .connecting : .live,
             canControl: true,
             controlling: true,
             audioMuted: false,
@@ -197,11 +529,11 @@ public final class AppStore {
             maxFps: defaultMaxFps,
             bitrateMbps: defaultBitrateMbps,
             framePacing: defaultFramePacing,
-            hostDisplays: [
+            hostDisplays: isLiveBootstrapped ? [] : [
                 HostDisplayInfo(id: "main", label: "Display 1", width: 2560, height: 1440, isVirtual: false),
                 HostDisplayInfo(id: "virt-1", label: "Virtual Display", width: 2560, height: 1600, isVirtual: true),
             ],
-            activeDisplayId: "main",
+            activeDisplayId: isLiveBootstrapped ? nil : "main",
             telemetry: SessionTelemetry(),
             transferProgress: nil,
             largeClipboardPrompt: nil,
@@ -210,7 +542,8 @@ public final class AppStore {
             savedClipToast: nil,
             coherence: nil,
             reconnecting: nil,
-            syntheticBackdrop: true
+            syntheticBackdrop: !isLiveBootstrapped,
+            errorMessage: nil
         )
         sessions.append(tab)
         activeTab = .session(sid)
@@ -260,7 +593,9 @@ public final class AppStore {
                 s.coherence = nil
                 bridge.setCoherenceEnabled(sessionId: s.id, enabled: false)
             } else {
-                s.coherence = FixtureFactory.makeCoherenceState(isFixtureStage: s.syntheticBackdrop)
+                if s.syntheticBackdrop {
+                    s.coherence = FixtureFactory.makeCoherenceState(isFixtureStage: true)
+                }
                 s.controlMenuOpen = false
                 bridge.setCoherenceEnabled(sessionId: s.id, enabled: true)
             }
@@ -285,9 +620,9 @@ public final class AppStore {
             } else if s.replayPreset.isEnabled {
                 s.rewind = RewindState(
                     durationSecs: Double(s.replayPreset.rawValue),
-                    behindLiveSecs: 14.2,
+                    behindLiveSecs: s.syntheticBackdrop ? 14.2 : 0.0,
                     playing: false,
-                    keyframeFractions: [0.05, 0.22, 0.41, 0.58, 0.76, 0.92]
+                    keyframeFractions: s.syntheticBackdrop ? [0.05, 0.22, 0.41, 0.58, 0.76, 0.92] : []
                 )
                 bridge.enterRewind(sessionId: s.id)
             }
@@ -299,19 +634,43 @@ public final class AppStore {
             guard var rw = s.rewind else { return }
             rw.behindLiveSecs = max(0, min(rw.durationSecs, rw.behindLiveSecs - delta))
             s.rewind = rw
+            let posUs = UInt64(max(0.0, rw.durationSecs - rw.behindLiveSecs) * 1_000_000.0)
+            bridge.rewindSeek(sessionId: s.id, positionUs: posUs)
+        }
+    }
+
+    public func seekRewind(fraction: Double) {
+        let clamped = max(0.0, min(1.0, fraction))
+        updateActiveSession { s in
+            guard var rw = s.rewind else { return }
+            rw.behindLiveSecs = max(0, rw.durationSecs * (1.0 - clamped))
+            s.rewind = rw
+            let posUs = UInt64(max(0.0, rw.durationSecs - rw.behindLiveSecs) * 1_000_000.0)
+            bridge.rewindSeek(sessionId: s.id, positionUs: posUs)
+        }
+    }
+
+    public func toggleRewindPlaying() {
+        updateActiveSession { s in
+            guard var rw = s.rewind else { return }
+            rw.playing.toggle()
+            s.rewind = rw
+            bridge.rewindSetPlaying(sessionId: s.id, playing: rw.playing)
         }
     }
 
     public func saveActiveReplayClip() {
         updateActiveSession { s in
             bridge.saveReplayClip(sessionId: s.id)
-            let secs = max(30, s.replayPreset.rawValue)
-            s.savedClipToast = SavedClipToast(
-                fileName: "Remote.rs-Replay-20261130-142500.mp4",
-                fullPath: "\(NSHomeDirectory())/Movies/Remote.rs/Remote.rs-Replay-20261130-142500.mp4",
-                durationSecs: secs,
-                sizeBytes: 44_879_052
-            )
+            if s.syntheticBackdrop {
+                let secs = max(30, s.replayPreset.rawValue)
+                s.savedClipToast = SavedClipToast(
+                    fileName: "Remote.rs-Replay-20261130-142500.mp4",
+                    fullPath: "\(NSHomeDirectory())/Movies/Remote.rs/Remote.rs-Replay-20261130-142500.mp4",
+                    durationSecs: secs,
+                    sizeBytes: 44_879_052
+                )
+            }
         }
     }
 
@@ -321,16 +680,392 @@ public final class AppStore {
     }
 
     public func wakeOfflineDevice(_ device: DeviceRecord) {
-        let mac = device.macAddress ?? "AA:BB:CC:DD:EE:42"
-        wolFeedback = (device.deviceId, strings.fmtWolSent(mac), false)
+        if isLiveBootstrapped {
+            wolBusyDeviceId = device.deviceId
+            if bridge.wakeDevice(deviceId: device.deviceId) == nil {
+                wolBusyDeviceId = nil
+                wolFeedback = (device.deviceId, "Failed to send Wake-on-LAN request.", true)
+            }
+        } else {
+            let mac = device.macAddress ?? "AA:BB:CC:DD:EE:42"
+            wolFeedback = (device.deviceId, strings.fmtWolSent(mac), false)
+        }
     }
 
     public func toggleShare() {
-        share.isSharing.toggle()
+        if !isLiveBootstrapped {
+            share.isSharing.toggle()
+            return
+        }
+        if share.isSharing {
+            bridge.stopHost()
+            syncHostFromEngine()
+        } else {
+            let portNum = UInt16(share.port.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 47821
+            let ip = share.selectedIp.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bind = ip.isEmpty ? "0.0.0.0:\(portNum)" : "\(ip):\(portNum)"
+            let cfg: [String: Any] = [
+                "bind": bind,
+                "display": share.selectedDisplayId,
+                "view_only": share.viewOnly,
+                "control_mode": share.controlMode == .singleController ? "single_controller" : "collaborative",
+                "privacy_screen": share.privacyScreen,
+            ]
+            if case .failure(let err) = bridge.startHost(config: cfg) {
+                statusBanner = (err.localizedDescription, true)
+            } else {
+                syncHostFromEngine()
+            }
+        }
     }
 
     public func applyFixture(scene: String) {
         FixtureFactory.apply(scene: scene, to: self)
+    }
+
+    // MARK: - Live JSON Sync Helpers
+
+    private func loadSettingsFromEngine() {
+        guard let json = bridge.getSettingsJSON(), let dict = parseJSONDict(json) else { return }
+        if let loc = dict["locale"] as? String {
+            locale = AppLocale.parse(loc)
+        }
+        if let themeStr = dict["theme"] as? String {
+            switch themeStr.lowercased() {
+            case "light": themePreference = .light
+            case "dark": themePreference = .dark
+            default: themePreference = .system
+            }
+            NSApp?.appearance = themePreference.nsAppearance
+        }
+        if let pacing = dict["frame_pacing"] as? String {
+            defaultFramePacing = pacing == "balanced" ? .balanced : .lowestLatency
+        }
+        if let codec = dict["codec_preference"] as? String {
+            defaultCodec = CodecPreference(rawValue: codec) ?? .auto
+        }
+        if let hdr = dict["hdr_enabled"] as? Bool {
+            defaultHdrEnabled = hdr
+        }
+        if let fps = dict["fps_cap"] as? NSNumber {
+            defaultMaxFps = fps.intValue
+        }
+        if let bps = dict["bitrate_mbps"] as? NSNumber {
+            defaultBitrateMbps = bps.intValue
+        }
+    }
+
+    private func loadLocalNetworkAndDisplaysFromEngine() {
+        if let json = bridge.getLocalAddressesJSON(), let arr = parseJSONArray(json) {
+            let ips = arr.compactMap { $0["ip"] as? String }.filter { !$0.isEmpty }
+            if !ips.isEmpty {
+                share.availableIps = ips
+                if !ips.contains(share.selectedIp) {
+                    share.selectedIp = ips[0]
+                }
+            }
+        }
+        if let json = bridge.getLocalDisplaysJSON(), let arr = parseJSONArray(json) {
+            let displays = arr.compactMap { parseHostDisplay($0) }
+            if !displays.isEmpty {
+                share.availableDisplays = displays
+                if !displays.contains(where: { $0.id == share.selectedDisplayId }) {
+                    share.selectedDisplayId = displays.first(where: { $0.id == "main" })?.id
+                        ?? displays[0].id
+                }
+            }
+        }
+    }
+
+    private func syncAccountFromEngine() {
+        guard let json = bridge.getAccountStateJSON(), let dict = parseJSONDict(json) else { return }
+        let serverUrl = (dict["server_url"] as? String) ?? ""
+        if !serverUrl.isEmpty, authServerUrl.isEmpty {
+            authServerUrl = serverUrl
+        }
+        if let localId = dict["local_device_id"] as? String {
+            localDeviceId = localId
+        }
+        let signedIn = (dict["signed_in"] as? Bool) ?? false
+        if signedIn, let u = dict["user"] as? [String: Any] {
+            let uid = (u["id"] as? String) ?? ""
+            let uname = (u["username"] as? String) ?? ""
+            let dname = u["display_name"] as? String
+            let totp = (u["totp_enabled"] as? Bool) ?? false
+            user = AccountUser(
+                id: uid,
+                username: uname,
+                displayName: dname,
+                totpEnabled: totp,
+                serverUrl: serverUrl
+            )
+            if let devArr = dict["devices"] as? [[String: Any]] {
+                applyDevicesArray(devArr)
+            }
+        } else {
+            user = nil
+            devices = []
+        }
+    }
+
+    private func syncDiscoveryFromEngine() {
+        guard let json = bridge.getDiscoveryHostsJSON(), let arr = parseJSONArray(json) else { return }
+        applyNearbyArray(arr)
+    }
+
+    private func syncHostFromEngine() {
+        guard let json = bridge.getHostStateJSON(), let dict = parseJSONDict(json) else { return }
+        share.isSharing = (dict["sharing"] as? Bool) ?? false
+        share.serviceManaged = (dict["managed_by_service"] as? Bool) ?? false
+        let running = (dict["service_running"] as? Bool) ?? false
+        let installed = (dict["service_installed"] as? Bool) ?? false
+        share.serviceStatus = running ? .running : (installed ? .installedStopped : .notInstalled)
+        if let code = dict["pairing_code"] as? String, !code.isEmpty {
+            share.invitationCode = code
+        } else if !share.isSharing {
+            share.invitationCode = ""
+        }
+        if let bind = dict["bind_addr"] as? String, !bind.isEmpty {
+            share.invitationAddress = bind
+        }
+        share.viewOnly = (dict["view_only"] as? Bool) ?? share.viewOnly
+        share.privacyScreen = (dict["privacy_screen"] as? Bool) ?? share.privacyScreen
+        if let mode = dict["control_mode"] as? String {
+            share.controlMode = mode == "single" ? .singleController : .collaborative
+        }
+        if let peers = dict["peers"] as? [[String: Any]] {
+            share.connectedViewers = peers.count
+        }
+        if let approvals = dict["pending_approvals"] as? [[String: Any]] {
+            let nowMs = UInt64(Date().timeIntervalSince1970 * 1000.0)
+            pendingApprovals = approvals.compactMap { raw in
+                guard let reqId = raw["request_id"] as? String,
+                      let requester = raw["requester"] as? String else { return nil }
+                let sourceIp = (raw["source_ip"] as? String) ?? ""
+                let viewOnly = (raw["requested_view_only"] as? Bool) ?? false
+                let expMs = (raw["expires_at_unix_ms"] as? NSNumber)?.uint64Value ?? nowMs
+                let remSecs = expMs > nowMs ? Int((expMs - nowMs) / 1000) : 0
+                return PendingApprovalRequest(
+                    requestId: reqId,
+                    requester: requester,
+                    sourceIp: sourceIp,
+                    requestedViewOnly: viewOnly,
+                    remainingSecs: remSecs,
+                    totalSecs: 30
+                )
+            }
+        }
+    }
+
+    private func applyDevicesArray(_ arr: [[String: Any]]) {
+        devices = arr.compactMap { raw in
+            guard let devId = raw["device_id"] as? String,
+                  let name = raw["name"] as? String else { return nil }
+            let platform = (raw["platform"] as? String) ?? "unknown"
+            let hostAddr = raw["host_address"] as? String
+            let code = raw["pairing_code"] as? String
+            let sharing = (raw["sharing"] as? Bool) ?? false
+            let viewOnly = (raw["view_only"] as? Bool) ?? false
+            let label = (raw["display_label"] as? String) ?? ""
+            let online = (raw["online"] as? Bool) ?? false
+            let group = raw["group_name"] as? String
+            let accessRole = (raw["access_role"] as? String) ?? "owner"
+            let ownerUser = raw["owner_username"] as? String
+            let ownerName = accessRole == "shared" ? (ownerUser ?? "Shared") : nil
+            let mac = raw["mac_address"] as? String
+            let metrics = raw["metrics"] as? [String: Any]
+            let encoder = metrics?["encoder"] as? String
+            let relayAvail = (raw["relay_available"] as? Bool) ?? false
+            return DeviceRecord(
+                deviceId: devId,
+                name: name,
+                platform: platform,
+                hostAddress: hostAddr,
+                pairingCode: code,
+                sharing: sharing,
+                viewOnly: viewOnly,
+                displayLabel: label,
+                online: online,
+                groupName: group,
+                ownerName: ownerName,
+                macAddress: mac,
+                encoderHint: encoder,
+                isThisDevice: !localDeviceId.isEmpty && devId == localDeviceId,
+                relayAvailable: relayAvail
+            )
+        }
+    }
+
+    private func applyNearbyArray(_ arr: [[String: Any]]) {
+        nearbyHosts = arr.compactMap { raw in
+            guard let addr = raw["address"] as? String,
+                  let hostName = raw["host_name"] as? String else { return nil }
+            return NearbyHost(
+                hostName: hostName,
+                platform: (raw["platform"] as? String) ?? "unknown",
+                address: addr,
+                displayLabel: (raw["display_label"] as? String) ?? "",
+                viewOnly: (raw["view_only"] as? Bool) ?? false
+            )
+        }
+    }
+
+    private func applySessionStateDict(_ dict: [String: Any], at idx: Int) {
+        if let statusStr = dict["status"] as? String {
+            switch statusStr {
+            case "live":
+                sessions[idx].status = .live
+                sessions[idx].reconnecting = nil
+                sessions[idx].errorMessage = nil
+            case "reconnecting":
+                sessions[idx].status = .reconnecting
+            case "closed":
+                sessions[idx].status = .closed
+                sessions[idx].reconnecting = nil
+            default:
+                sessions[idx].status = .connecting
+            }
+        }
+        if let canControl = dict["can_control"] as? Bool {
+            sessions[idx].canControl = canControl
+        }
+        if let osStr = dict["host_os"] as? String, let parsed = HostOS(rawValue: osStr) {
+            sessions[idx].hostOs = parsed
+        }
+        if let muted = dict["audio_muted"] as? Bool {
+            sessions[idx].audioMuted = muted
+        }
+        if let mic = dict["mic_enabled"] as? Bool {
+            sessions[idx].micEnabled = mic
+        }
+        if let privacy = dict["remote_privacy"] as? Bool {
+            sessions[idx].remotePrivacyScreen = privacy
+        }
+        if let staticRgb = dict["static_rgb_enabled"] as? Bool {
+            sessions[idx].staticFullColorEnabled = staticRgb
+        }
+        if let err = dict["error"] as? String, !err.isEmpty {
+            sessions[idx].errorMessage = err
+        }
+    }
+
+    private func applyTelemetryDict(_ dict: [String: Any], at idx: Int) {
+        var t = sessions[idx].telemetry
+        if let w = (dict["width"] as? NSNumber)?.intValue, w > 0 { t.width = w }
+        if let h = (dict["height"] as? NSNumber)?.intValue, h > 0 { t.height = h }
+        if let tfps = (dict["target_fps"] as? NSNumber)?.intValue { t.targetFps = tfps }
+        if let codec = dict["codec"] as? String, !codec.isEmpty { t.codec = codec }
+        if let hdr = dict["hdr"] as? Bool { t.hdr = hdr }
+        if let fps = (dict["fps"] as? NSNumber)?.doubleValue { t.fps = fps }
+        if let bps = (dict["video_bps"] as? NSNumber)?.doubleValue { t.videoBps = bps }
+        if let rx = (dict["net_rx_bytes_per_sec"] as? NSNumber)?.doubleValue { t.netRxBytesPerSec = rx }
+        if let tx = (dict["net_tx_bytes_per_sec"] as? NSNumber)?.doubleValue { t.netTxBytesPerSec = tx }
+        if let rtt = (dict["rtt_ms"] as? NSNumber)?.doubleValue { t.rttMs = rtt }
+        if let rtt95 = (dict["rtt_p95_ms"] as? NSNumber)?.doubleValue { t.e2eP95Ms = rtt95 }
+        if let enc = (dict["encode_ms"] as? NSNumber)?.doubleValue { t.encodeMs = enc }
+        if let dec = (dict["decode_ms"] as? NSNumber)?.doubleValue { t.decodeMs = dec }
+        if let q = (dict["queue_ms"] as? NSNumber)?.doubleValue { t.queueMs = q }
+        if let e2e = (dict["e2e_ms"] as? NSNumber)?.doubleValue { t.e2eMs = e2e }
+        if let jit = (dict["jitter_ms"] as? NSNumber)?.doubleValue { t.jitterMs = jit }
+        if let lost = (dict["lost_packets"] as? NSNumber)?.intValue { t.lostPackets = lost }
+        if let drops = (dict["dropped_frames"] as? NSNumber)?.intValue { t.droppedFrames = drops }
+        sessions[idx].telemetry = t
+    }
+
+    private func applyCoherenceSnapshot(_ dict: [String: Any], at idx: Int) {
+        let enabled = (dict["enabled"] as? Bool) ?? false
+        guard enabled else {
+            sessions[idx].coherence = nil
+            return
+        }
+        let sw = (dict["screen_width"] as? NSNumber)?.intValue ?? sessions[idx].telemetry.width
+        let sh = (dict["screen_height"] as? NSNumber)?.intValue ?? sessions[idx].telemetry.height
+        let winArr = (dict["windows"] as? [[String: Any]]) ?? []
+        let appArr = (dict["apps"] as? [[String: Any]]) ?? []
+        let windows = winArr.compactMap { parseCoherenceWindow($0) }
+        let apps = appArr.compactMap { parseCoherenceApp($0) }
+        let prevLauncher = sessions[idx].coherence?.launcherOpen ?? false
+        sessions[idx].coherence = CoherenceState(
+            screenWidth: sw,
+            screenHeight: sh,
+            windows: windows,
+            apps: apps,
+            launcherOpen: prevLauncher,
+            isFixtureStage: false
+        )
+    }
+
+    private func applyReplayStatus(_ dict: [String: Any], at idx: Int) {
+        let presetSecs = (dict["preset_secs"] as? NSNumber)?.intValue ?? 0
+        sessions[idx].replayPreset = ReplayDurationPreset(rawValue: presetSecs) ?? .off
+        let rewindActive = (dict["rewind_active"] as? Bool) ?? false
+        if rewindActive {
+            let durationUs = (dict["buffered_duration_us"] as? NSNumber)?.doubleValue ?? Double(presetSecs) * 1_000_000.0
+            let posUs = (dict["rewind_position_us"] as? NSNumber)?.doubleValue ?? durationUs
+            let durationSecs = max(0.1, durationUs / 1_000_000.0)
+            let behindSecs = max(0.0, (durationUs - posUs) / 1_000_000.0)
+            let playing = (dict["rewind_playing"] as? Bool) ?? false
+            sessions[idx].rewind = RewindState(
+                durationSecs: durationSecs,
+                behindLiveSecs: behindSecs,
+                playing: playing,
+                keyframeFractions: []
+            )
+        } else {
+            sessions[idx].rewind = nil
+        }
+    }
+
+    private func parseHostDisplay(_ raw: [String: Any]) -> HostDisplayInfo? {
+        guard let id = raw["id"] as? String else { return nil }
+        let label = (raw["label"] as? String) ?? (raw["name"] as? String) ?? id
+        let w = (raw["width"] as? NSNumber)?.intValue ?? 1920
+        let h = (raw["height"] as? NSNumber)?.intValue ?? 1080
+        let isVirtual = (raw["is_virtual"] as? Bool) ?? false
+        return HostDisplayInfo(id: id, label: label, width: w, height: h, isVirtual: isVirtual)
+    }
+
+    private func parseCoherenceWindow(_ raw: [String: Any]) -> CoherenceWindowDescriptor? {
+        guard let wid = (raw["window_id"] as? NSNumber)?.uint64Value,
+              let bounds = raw["bounds"] as? [String: Any] else { return nil }
+        let stateStr = (raw["state"] as? String) ?? "normal"
+        return CoherenceWindowDescriptor(
+            windowId: wid,
+            ownerId: (raw["owner_id"] as? NSNumber)?.uint64Value,
+            pid: (raw["pid"] as? NSNumber)?.uint32Value ?? 0,
+            title: (raw["title"] as? String) ?? "",
+            appName: (raw["app_name"] as? String) ?? "",
+            bounds: CoherenceWindowRect(
+                x: (bounds["x"] as? NSNumber)?.intValue ?? 0,
+                y: (bounds["y"] as? NSNumber)?.intValue ?? 0,
+                width: (bounds["width"] as? NSNumber)?.intValue ?? 0,
+                height: (bounds["height"] as? NSNumber)?.intValue ?? 0
+            ),
+            zOrder: (raw["z_order"] as? NSNumber)?.uint32Value ?? 0,
+            state: CoherenceWindowState(rawValue: stateStr) ?? .normal,
+            isPopup: (raw["is_popup"] as? Bool) ?? false,
+            isFocused: (raw["is_focused"] as? Bool) ?? false
+        )
+    }
+
+    private func parseCoherenceApp(_ raw: [String: Any]) -> CoherenceAppEntry? {
+        guard let id = raw["id"] as? String,
+              let name = raw["name"] as? String else { return nil }
+        return CoherenceAppEntry(
+            id: id,
+            name: name,
+            execHint: (raw["exec_hint"] as? String) ?? ""
+        )
+    }
+
+    private func parseJSONDict(_ json: String) -> [String: Any]? {
+        guard let data = json.data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+    }
+
+    private func parseJSONArray(_ json: String) -> [[String: Any]]? {
+        guard let data = json.data(using: .utf8) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]]
     }
 }
 

@@ -11,7 +11,7 @@ public struct DeviceDetailView: View {
 
     public var body: some View {
         let p = palette
-        let canConnect = device.online && device.sharing && device.hostAddress != nil
+        let canConnect = device.online && device.sharing && (device.hostAddress != nil || device.relayAvailable)
         let statusLabel = device.online ? (device.sharing ? s.statusSharing : s.statusOnline) : s.statusOffline
 
         VStack(alignment: .leading, spacing: 18) {
@@ -110,6 +110,8 @@ public struct DeviceDetailView: View {
                             store.openNewSession(
                                 title: device.name,
                                 address: device.hostAddress ?? "",
+                                pairingCode: device.pairingCode ?? "",
+                                deviceId: device.deviceId,
                                 hostOs: hostOs
                             )
                         } label: {
@@ -196,9 +198,7 @@ public struct DeviceDetailView: View {
                     let confirming = store.pendingRemoveDeviceId == device.deviceId
                     Button {
                         if confirming {
-                            store.devices.removeAll { $0.deviceId == device.deviceId }
-                            store.pendingRemoveDeviceId = nil
-                            store.homeSection = .connect
+                            store.deleteDevice(device.deviceId)
                         } else {
                             store.pendingRemoveDeviceId = device.deviceId
                         }
@@ -287,9 +287,16 @@ public struct ConnectView: View {
 
             HStack(spacing: 10) {
                 Button {
+                    let nearbyOs: HostOS = if let plat = nearby?.platform.lowercased() {
+                        plat.contains("win") ? .windows : (plat.contains("lin") ? .linux : .macos)
+                    } else {
+                        .macos
+                    }
                     store.openNewSession(
                         title: nearby?.hostName ?? store.connectAddress,
-                        address: store.connectAddress
+                        address: store.connectAddress,
+                        pairingCode: store.connectCode,
+                        hostOs: nearbyOs
                     )
                 } label: {
                     Text(s.connectBtn)
@@ -685,24 +692,40 @@ public struct AuthView: View {
                 }
             }
 
+            if let err = store.authError, !err.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(p.danger)
+                    Text(err)
+                        .font(.system(size: 12))
+                        .foregroundStyle(p.danger)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(p.dangerBg, in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).stroke(p.dangerBorder, lineWidth: 1))
+            }
+
             Button {
-                store.user = AccountUser(
-                    id: "user-local",
-                    username: store.authUsername.isEmpty ? "alex" : store.authUsername,
-                    displayName: store.authDisplayName.isEmpty ? "Alex Chen" : store.authDisplayName,
-                    totpEnabled: !store.authTotpCode.isEmpty,
-                    serverUrl: store.authServerUrl
-                )
-                store.homeSection = .connect
+                store.submitAuth()
             } label: {
-                Text(store.authRegisterMode ? s.createAccount : s.signIn)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(p.ctaText)
-                    .padding(.horizontal, 16)
-                    .frame(height: 32)
-                    .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                HStack(spacing: 6) {
+                    if store.authBusy {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                    Text(store.authRegisterMode ? s.createAccount : s.signIn)
+                        .font(.system(size: 13, weight: .semibold))
+                }
+                .foregroundStyle(p.ctaText)
+                .padding(.horizontal, 16)
+                .frame(height: 32)
+                .background(p.ctaBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
             }
             .buttonStyle(.plain)
+            .disabled(store.authBusy)
         }
         .frame(maxWidth: 420, alignment: .leading)
     }

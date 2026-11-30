@@ -63,8 +63,12 @@ public struct SessionView: View {
                 }
             }
 
-            // Reconnecting overlay
-            if let reconn = tab.reconnecting {
+            // Connecting / Closed / Reconnecting overlays
+            if !tab.syntheticBackdrop && tab.status == .connecting {
+                connectingOverlay(tab: tab, p: p)
+            } else if !tab.syntheticBackdrop && tab.status == .closed {
+                closedOverlay(tab: tab, p: p)
+            } else if let reconn = tab.reconnecting {
                 reconnectingOverlay(tab: tab, reconn: reconn, p: p)
             }
 
@@ -157,16 +161,8 @@ public struct SessionView: View {
                         palette: p,
                         strings: s,
                         onStep: { delta in store.stepRewind(seconds: delta) },
-                        onTogglePlay: {
-                            store.updateActiveSession { $0.rewind?.playing.toggle() }
-                        },
-                        onSeekFraction: { frac in
-                            store.updateActiveSession {
-                                guard var rw = $0.rewind else { return }
-                                rw.behindLiveSecs = max(0, rw.durationSecs * (1.0 - frac))
-                                $0.rewind = rw
-                            }
-                        },
+                        onTogglePlay: { store.toggleRewindPlaying() },
+                        onSeekFraction: { frac in store.seekRewind(fraction: frac) },
                         onSaveClip: { store.saveActiveReplayClip() },
                         onReturnLive: { store.toggleActiveRewind() }
                     )
@@ -263,6 +259,72 @@ public struct SessionView: View {
                 .buttonStyle(.plain)
                 .help(s.sessionControls)
             }
+        }
+    }
+
+    private func connectingOverlay(tab: SessionTabState, p: AppPalette) -> some View {
+        ZStack {
+            Color.black.opacity(0.86)
+            VStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.regular)
+                    .tint(.white)
+                Text(tab.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                Text(s.waitingForRemoteDisplay)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(.white.opacity(0.72))
+            }
+            .padding(28)
+        }
+    }
+
+    private func closedOverlay(tab: SessionTabState, p: AppPalette) -> some View {
+        ZStack {
+            Color.black.opacity(0.86)
+            VStack(spacing: 12) {
+                Image(systemName: "bolt.slash")
+                    .font(.system(size: 28, weight: .medium))
+                    .foregroundStyle(p.danger)
+                Text(tab.title)
+                    .font(.system(size: 15, weight: .semibold))
+                    .foregroundStyle(.white)
+                if let err = tab.errorMessage, !err.isEmpty {
+                    Text(err)
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.76))
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 420)
+                }
+                HStack(spacing: 10) {
+                    Button {
+                        store.bridge.reconnectSession(tab.id)
+                    } label: {
+                        Text(s.retryNow)
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.black)
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                            .background(.white, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        store.closeSession(tab.id)
+                    } label: {
+                        Text(s.closeTab)
+                            .font(.system(size: 12.5, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.85))
+                            .padding(.horizontal, 14)
+                            .frame(height: 30)
+                            .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.top, 4)
+            }
+            .padding(28)
         }
     }
 

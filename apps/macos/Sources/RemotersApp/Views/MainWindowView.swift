@@ -69,6 +69,35 @@ public struct MainWindowView: View {
                     }
                 )
             }
+
+            // Global status / error banner toast
+            if let banner = store.statusBanner {
+                VStack {
+                    Spacer()
+                    HStack(spacing: 8) {
+                        Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                            .foregroundStyle(banner.isError ? p.danger : p.online)
+                        Text(banner.message)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(2)
+                        Button {
+                            store.statusBanner = nil
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(p.subtle)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                    .background(p.hudBg, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).stroke(banner.isError ? p.dangerBorder : p.hudBorder, lineWidth: 1))
+                    .shadow(color: .black.opacity(0.2), radius: 12, y: 4)
+                    .padding(.bottom, 16)
+                }
+            }
         }
         .preferredColorScheme(store.themePreference.preferredColorScheme)
     }

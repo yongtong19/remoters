@@ -1054,8 +1054,24 @@ pub unsafe extern "C" fn remoters_session_open(
         unsafe { *out_session_id = 0 };
         let eng = unsafe { engine_ref(engine)? };
         let raw = unsafe { read_required_str(connect_params_json, "connect_params_json")? };
-        let params: ConnectParams = serde_json::from_str(raw)
+        let mut params: ConnectParams = serde_json::from_str(raw)
             .map_err(|e| err_arg(format!("Invalid connect_params JSON: {e}")))?;
+        if let Some(dev_id) = params
+            .remote_control_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some((relay, pairing_code)) = eng.account().connection_hints_for_device(dev_id)
+        {
+            if params.relay_fallback.is_none() {
+                params.relay_fallback = Some(relay);
+            }
+            if params.pairing_code.trim().is_empty()
+                && let Some(code) = pairing_code
+            {
+                params.pairing_code = code;
+            }
+        }
         let id = eng.sessions().open(params).map_err(map_anyhow)?;
         unsafe { *out_session_id = id };
         Ok(())

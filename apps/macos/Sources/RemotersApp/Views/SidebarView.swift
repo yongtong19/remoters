@@ -31,7 +31,7 @@ public struct SidebarView: View {
                             Spacer()
                             if store.user != nil {
                                 Button {
-                                    // Refresh trigger
+                                    store.refreshDevicesAndDiscovery()
                                 } label: {
                                     Image(systemName: "arrow.clockwise")
                                         .font(.system(size: 11))
@@ -207,8 +207,7 @@ public struct SidebarView: View {
                     }
                     Spacer(minLength: 4)
                     Button {
-                        store.user = nil
-                        store.homeSection = .auth
+                        store.signOut()
                     } label: {
                         Image(systemName: "rectangle.portrait.and.arrow.right")
                             .font(.system(size: 12))

@@ -644,6 +644,24 @@ impl AccountService {
         Ok(())
     }
 
+    pub fn connection_hints_for_device(
+        &self,
+        device_id: &str,
+    ) -> Option<(crate::viewer::RelayFallbackParams, Option<String>)> {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let session = guard.storage.session.as_ref()?;
+        let dev = guard.devices.iter().find(|d| d.device_id == device_id)?;
+        let relay = crate::viewer::RelayFallbackParams {
+            server_url: guard.storage.server_url.clone(),
+            token: session.token.clone(),
+            device_id: dev.device_id.clone(),
+            iroh_endpoint_id: dev.iroh_endpoint_id.clone(),
+            iroh_relay_url: dev.iroh_relay_url.clone(),
+            iroh_direct_addrs: dev.iroh_direct_addrs.clone(),
+        };
+        Some((relay, dev.pairing_code.clone()))
+    }
+
     fn require_auth(&self) -> Result<(String, String)> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let Some(session) = guard.storage.session.as_ref() else {
@@ -662,5 +680,93 @@ pub const fn host_platform() -> &'static str {
         "linux"
     } else {
         "desktop"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use remoters_core::account::{AccountUser, AuthSession, DeviceRecord};
+    use tokio::runtime::Builder;
+
+    use super::*;
+
+    #[test]
+    fn connection_hints_for_device_requires_auth_and_returns_relay_and_code() {
+        let rt = Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+        let events = Arc::new(EventBus::new(
+            None,
+            std::ptr::null_mut(),
+            None,
+            std::ptr::null_mut(),
+        ));
+        let host = Arc::new(HostController::new(
+            Arc::clone(&events),
+            rt.handle().clone(),
+        ));
+        let tmp = std::env::temp_dir().join(format!(
+            "remoters-account-hints-test-{}",
+            std::process::id()
+        ));
+        let svc = AccountService::new(
+            tmp.clone(),
+            Some("https://tower.example.invalid".to_owned()),
+            events,
+            host,
+            rt.handle().clone(),
+        );
+
+        assert!(svc.connection_hints_for_device("dev-1").is_none());
+
+        {
+            let mut guard = svc.inner.lock().unwrap();
+            guard.storage.session = Some(AuthSession {
+                token: "tok-fixture".to_owned(),
+                user: AccountUser {
+                    id: "u1".to_owned(),
+                    username: "alex".to_owned(),
+                    display_name: Some("Alex Chen".to_owned()),
+                    created_at_unix_ms: 0,
+                    role: "member".to_owned(),
+                    totp_enabled: false,
+                },
+                expires_at_unix_ms: None,
+            });
+            guard.devices = vec![DeviceRecord {
+                device_id: "dev-1".to_owned(),
+                name: "Studio Mac".to_owned(),
+                platform: "macos".to_owned(),
+                host_address: Some("198.51.100.14:47821".to_owned()),
+                pairing_code: Some("FXTR-CODE-1234".to_owned()),
+                sharing: true,
+                view_only: false,
+                display_label: "2560x1440".to_owned(),
+                last_seen_unix_ms: 0,
+                online: true,
+                iroh_endpoint_id: Some("ep-fixture".to_owned()),
+                iroh_relay_url: Some("https://relay.example.invalid".to_owned()),
+                iroh_direct_addrs: vec!["198.51.100.14:47821".to_owned()],
+                ..DeviceRecord::default()
+            }];
+        }
+
+        let (relay, code) = svc
+            .connection_hints_for_device("dev-1")
+            .expect("hints when signed in");
+        assert_eq!(relay.server_url, "https://tower.example.invalid");
+        assert_eq!(relay.token, "tok-fixture");
+        assert_eq!(relay.device_id, "dev-1");
+        assert_eq!(relay.iroh_endpoint_id.as_deref(), Some("ep-fixture"));
+        assert_eq!(
+            relay.iroh_relay_url.as_deref(),
+            Some("https://relay.example.invalid")
+        );
+        assert_eq!(relay.iroh_direct_addrs, vec!["198.51.100.14:47821"]);
+        assert_eq!(code.as_deref(), Some("FXTR-CODE-1234"));
+
+        let _ = std::fs::remove_dir_all(tmp);
     }
 }

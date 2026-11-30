@@ -10,6 +10,13 @@ public struct EngineEventPacket: Sendable {
     public let payloadJSON: String?
 }
 
+public struct EngineCallError: LocalizedError, Sendable {
+    public let code: Int32
+    public let message: String
+
+    public var errorDescription: String? { message }
+}
+
 /// RAII wrapper around a `+1` retained `RemotersVideoFrame` returned by `crates/desktop-ffi`.
 /// Guarantees `remoters_video_frame_release` is called exactly once on `deinit`.
 public final class OwnedVideoFrame: @unchecked Sendable {
@@ -389,6 +396,186 @@ public final class EngineBridge: @unchecked Sendable {
 
     // MARK: - Settings, Account, Host, Session & Coherence Controls
 
+    private static func takeOwnedString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
+        guard let ptr else { return nil }
+        defer { remoters_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
+    private static func lastError(fallbackStatus: Int32) -> EngineCallError {
+        let msg = takeOwnedString(remoters_last_error_message())
+            ?? "Engine call failed (status \(fallbackStatus))."
+        return EngineCallError(code: fallbackStatus, message: msg)
+    }
+
+    private func fetchJSON(_ call: (OpaquePointer, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>) -> RemotersStatus) -> String? {
+        withEngine { ptr in
+            var raw: UnsafeMutablePointer<CChar>?
+            let status = call(ptr, &raw)
+            guard status == REMOTERS_OK else {
+                remoters_string_free(raw)
+                return nil
+            }
+            return Self.takeOwnedString(raw)
+        } ?? nil
+    }
+
+    public func getSettingsJSON() -> String? {
+        fetchJSON { remoters_settings_get_json($0, $1) }
+    }
+
+    public func getLocalAddressesJSON() -> String? {
+        var raw: UnsafeMutablePointer<CChar>?
+        let status = remoters_network_local_addresses_json(&raw)
+        guard status == REMOTERS_OK else {
+            remoters_string_free(raw)
+            return nil
+        }
+        return Self.takeOwnedString(raw)
+    }
+
+    public func getLocalDisplaysJSON() -> String? {
+        var raw: UnsafeMutablePointer<CChar>?
+        let status = remoters_display_list_local_json(&raw)
+        guard status == REMOTERS_OK else {
+            remoters_string_free(raw)
+            return nil
+        }
+        return Self.takeOwnedString(raw)
+    }
+
+    public func refreshDiscovery() {
+        _ = withEngine { remoters_discovery_refresh($0) }
+    }
+
+    public func getDiscoveryHostsJSON() -> String? {
+        fetchJSON { remoters_discovery_get_hosts_json($0, $1) }
+    }
+
+    public func getAccountStateJSON() -> String? {
+        fetchJSON { remoters_account_get_state_json($0, $1) }
+    }
+
+    public func signIn(
+        serverUrl: String,
+        username: String,
+        password: String,
+        totpCode: String?
+    ) -> Result<Void, EngineCallError> {
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            serverUrl.withCString { urlC in
+                username.withCString { userC in
+                    password.withCString { passC in
+                        let status: RemotersStatus = if let totp = totpCode, !totp.isEmpty {
+                            totp.withCString { remoters_account_sign_in(ptr, urlC, userC, passC, $0) }
+                        } else {
+                            remoters_account_sign_in(ptr, urlC, userC, passC, nil)
+                        }
+                        if status == REMOTERS_OK {
+                            return .success(())
+                        }
+                        return .failure(Self.lastError(fallbackStatus: status))
+                    }
+                }
+            }
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    public func register(
+        serverUrl: String,
+        username: String,
+        password: String,
+        displayName: String?,
+        inviteCode: String?
+    ) -> Result<Void, EngineCallError> {
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            serverUrl.withCString { urlC in
+                username.withCString { userC in
+                    password.withCString { passC in
+                        let dispC = displayName.flatMap { $0.isEmpty ? nil : strdup($0) }
+                        let invC = inviteCode.flatMap { $0.isEmpty ? nil : strdup($0) }
+                        defer {
+                            free(dispC)
+                            free(invC)
+                        }
+                        let status = remoters_account_register(ptr, urlC, userC, passC, dispC, invC)
+                        if status == REMOTERS_OK {
+                            return .success(())
+                        }
+                        return .failure(Self.lastError(fallbackStatus: status))
+                    }
+                }
+            }
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    public func signOut() {
+        _ = withEngine { remoters_account_sign_out($0) }
+    }
+
+    public func refreshDevices() {
+        _ = withEngine { remoters_account_refresh_devices($0) }
+    }
+
+    public func deleteDevice(deviceId: String) {
+        _ = withEngine { ptr in
+            deviceId.withCString { remoters_account_delete_device(ptr, $0) }
+        }
+    }
+
+    @discardableResult
+    public func wakeDevice(deviceId: String) -> UInt64? {
+        withEngine { ptr in
+            var reqId: UInt64 = 0
+            let status = deviceId.withCString { remoters_account_wake_device(ptr, $0, &reqId) }
+            return status == REMOTERS_OK ? reqId : nil
+        } ?? nil
+    }
+
+    public func getHostStateJSON() -> String? {
+        fetchJSON { remoters_host_get_state_json($0, $1) }
+    }
+
+    public func startHost(config: [String: Any]) -> Result<Void, EngineCallError> {
+        guard let data = try? JSONSerialization.data(withJSONObject: config),
+              let json = String(data: data, encoding: .utf8) else {
+            return .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_ARG), message: "Invalid host config."))
+        }
+        let result: Result<Void, EngineCallError>? = withEngine { ptr in
+            let status = json.withCString { remoters_host_start(ptr, $0) }
+            if status == REMOTERS_OK {
+                return .success(())
+            }
+            return .failure(Self.lastError(fallbackStatus: status))
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    public func stopHost() {
+        _ = withEngine { remoters_host_stop($0) }
+    }
+
+    public func rotatePairingCode() {
+        _ = withEngine { remoters_host_rotate_pairing_code($0) }
+    }
+
+    public func setHostControlMode(_ mode: HostControlMode) {
+        let raw = mode == .singleController
+            ? UInt32(REMOTERS_CONTROL_MODE_SINGLE_CONTROLLER)
+            : UInt32(REMOTERS_CONTROL_MODE_COLLABORATIVE)
+        _ = withEngine { remoters_host_set_control_mode($0, raw) }
+    }
+
+    public func setHostPrivacyScreen(_ enabled: Bool) {
+        _ = withEngine { remoters_host_set_privacy_screen($0, enabled) }
+    }
+
+    public func pollServiceStatus() {
+        _ = withEngine { remoters_service_poll_status($0) }
+    }
+
     public func setLocale(_ locale: AppLocale) {
         _ = withEngine { ptr in
             locale.rawValue.withCString { remoters_i18n_set_locale(ptr, $0) }
@@ -404,14 +591,28 @@ public final class EngineBridge: @unchecked Sendable {
         _ = withEngine { remoters_theme_set($0, raw) }
     }
 
-    public func openSession(params: [String: Any]) -> UInt64? {
+    public func openSessionWithError(params: [String: Any]) -> Result<UInt64, EngineCallError> {
         guard let data = try? JSONSerialization.data(withJSONObject: params),
-              let json = String(data: data, encoding: .utf8) else { return nil }
-        return withEngine { ptr in
+              let json = String(data: data, encoding: .utf8) else {
+            return .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_ARG), message: "Invalid connection parameters."))
+        }
+        let result: Result<UInt64, EngineCallError>? = withEngine { ptr in
             var sid: UInt64 = 0
             let status = json.withCString { remoters_session_open(ptr, $0, &sid) }
-            return status == REMOTERS_OK ? sid : nil
-        } ?? nil
+            if status == REMOTERS_OK {
+                return .success(sid)
+            }
+            return .failure(Self.lastError(fallbackStatus: status))
+        }
+        return result ?? .failure(EngineCallError(code: Int32(REMOTERS_ERR_INVALID_STATE), message: "Engine is not initialized."))
+    }
+
+    public func openSession(params: [String: Any]) -> UInt64? {
+        try? openSessionWithError(params: params).get()
+    }
+
+    public func getSessionTelemetryJSON(sessionId: UInt64) -> String? {
+        fetchJSON { remoters_session_get_telemetry_json($0, sessionId, $1) }
     }
 
     public func closeSession(_ sessionId: UInt64) {
@@ -469,6 +670,14 @@ public final class EngineBridge: @unchecked Sendable {
 
     public func exitRewind(sessionId: UInt64) {
         _ = withEngine { remoters_session_rewind_exit($0, sessionId) }
+    }
+
+    public func rewindSeek(sessionId: UInt64, positionUs: UInt64) {
+        _ = withEngine { remoters_session_rewind_seek($0, sessionId, positionUs) }
+    }
+
+    public func rewindSetPlaying(sessionId: UInt64, playing: Bool) {
+        _ = withEngine { remoters_session_rewind_set_playing($0, sessionId, playing) }
     }
 
     public func setCoherenceEnabled(sessionId: UInt64, enabled: Bool) {
