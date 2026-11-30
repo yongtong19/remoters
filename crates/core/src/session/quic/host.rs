@@ -24,8 +24,8 @@ use tokio::{
 
 use super::{
     aux_stream::{
-        AuxFileConfig, AuxSender, accept_aux_loop, audio_send_loop, cursor_send_loop,
-        recv_optional_aux, static_frame_send_loop,
+        AgentStreamHandler, AuxFileConfig, AuxSender, accept_aux_loop, audio_send_loop,
+        cursor_send_loop, recv_optional_aux, static_frame_send_loop,
     },
     aux_types::{
         AudioFrame, AudioSendQueue, ClipboardData, CursorUpdate, HOST_MIC_QUEUE_CAPACITY,
@@ -86,6 +86,7 @@ pub struct SessionHost {
     udp_video_enabled: bool,
     iroh_relay_url: Option<String>,
     ui_tree_handler: Option<UiTreeHandler>,
+    agent_stream_handler: Option<AgentStreamHandler>,
 }
 
 impl SessionHost {
@@ -149,11 +150,17 @@ impl SessionHost {
         )
         .await?;
         peer.ui_tree_handler = self.ui_tree_handler.clone();
+        peer.agent_stream_handler = self.agent_stream_handler.clone();
         Ok(peer)
     }
 
     pub fn with_ui_tree_handler(mut self, handler: Option<UiTreeHandler>) -> Self {
         self.ui_tree_handler = handler;
+        self
+    }
+
+    pub fn with_agent_stream_handler(mut self, handler: Option<AgentStreamHandler>) -> Self {
+        self.agent_stream_handler = handler;
         self
     }
 
@@ -288,6 +295,7 @@ impl SessionHost {
             udp_video_enabled: true,
             iroh_relay_url: None,
             ui_tree_handler: None,
+            agent_stream_handler: None,
         })
     }
 
@@ -320,6 +328,7 @@ impl SessionHost {
             udp_video_enabled: false,
             iroh_relay_url: config.relay_url,
             ui_tree_handler: None,
+            agent_stream_handler: None,
         })
     }
 
@@ -407,6 +416,7 @@ impl SessionHost {
             udp_video_enabled: self.udp_video_enabled,
             file_staging_dir: None,
             ui_tree_handler: self.ui_tree_handler.clone(),
+            agent_stream_handler: self.agent_stream_handler.clone(),
             #[cfg(test)]
             udp_offer_port_override: None,
             #[cfg(test)]
@@ -436,6 +446,7 @@ pub struct PendingHostSession {
     udp_video_enabled: bool,
     file_staging_dir: Option<PathBuf>,
     ui_tree_handler: Option<UiTreeHandler>,
+    agent_stream_handler: Option<AgentStreamHandler>,
     #[cfg(test)]
     udp_offer_port_override: Option<u16>,
     #[cfg(test)]
@@ -487,6 +498,11 @@ impl PendingHostSession {
 
     pub fn with_ui_tree_handler(mut self, handler: Option<UiTreeHandler>) -> Self {
         self.ui_tree_handler = handler;
+        self
+    }
+
+    pub fn with_agent_stream_handler(mut self, handler: Option<AgentStreamHandler>) -> Self {
+        self.agent_stream_handler = handler;
         self
     }
 
@@ -729,6 +745,7 @@ impl PendingHostSession {
         };
         let peer_aux_caps = Arc::new(AtomicU64::new(0));
         let ui_tree_handler = self.ui_tree_handler.take();
+        let agent_stream_handler = self.agent_stream_handler.take();
         let aux_worker = tokio::spawn(accept_aux_loop(
             self.connection.clone(),
             !effective_view_only,
@@ -738,6 +755,7 @@ impl PendingHostSession {
             None,
             mic_queue.clone(),
             ui_tree_handler,
+            agent_stream_handler,
             peer_aux_caps.clone(),
         ));
         let (cursor_worker, static_frame_worker, audio_worker) = if input_only {

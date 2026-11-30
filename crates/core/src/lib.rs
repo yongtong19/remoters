@@ -21,7 +21,10 @@ pub use kvm::{
     SidecarDisplaySpec,
 };
 pub use protocol::{Button, Control, GamepadState, HostDisplayDescriptor, Input, Point};
-pub use session::{CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC};
+pub use session::{
+    AgentQuicRecv, AgentQuicSend, AgentStreamFuture, AgentStreamHandler, CAP_AUX_AGENT,
+    CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC,
+};
 pub use ui_tree::{UiNode, UiRect, UiTreeHandler, UiTreeRequest, UiTreeScope, UiTreeSnapshot};
 
 pub const DEFAULT_PORT: u16 = 47821;

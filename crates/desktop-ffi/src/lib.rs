@@ -1837,6 +1837,252 @@ pub unsafe extern "C" fn remoters_session_sidecar_get_state_json(
     })
 }
 
+// ============================================================================
+// herdr-core Multi-Machine Coding Agent Console (Additive v1 Extension)
+// ============================================================================
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_engine_set_agent_output_callback(
+    engine: *mut RemotersEngine,
+    callback: Option<RemotersAgentOutputCallback>,
+    user_data: *mut c_void,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        eng.agents().set_output_callback(callback, user_data);
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_list_machines_json(
+    engine: *mut RemotersEngine,
+    out_json: *mut *mut c_char,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        let machines = eng.agents().list_machines_snapshot();
+        unsafe { write_out_json(out_json, &machines) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_connect_machine(
+    engine: *mut RemotersEngine,
+    machine_id: *const c_char,
+    display_name: *const c_char,
+    address: *const c_char,
+    pairing_code: *const c_char,
+    relay_fallback_json_nullable: *const c_char,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        let id = unsafe { read_required_str(machine_id, "machine_id")? }.to_owned();
+        let display = unsafe { read_optional_str(display_name, "display_name")? }
+            .unwrap_or("")
+            .to_owned();
+        let addr = unsafe { read_optional_str(address, "address")? }
+            .unwrap_or("")
+            .to_owned();
+        let code = unsafe { read_optional_str(pairing_code, "pairing_code")? }
+            .unwrap_or("")
+            .to_owned();
+        let relay =
+            unsafe { read_optional_str(relay_fallback_json_nullable, "relay_fallback_json")? }
+                .map(ToOwned::to_owned);
+        eng.agents()
+            .connect_machine(id, display, addr, code, relay)
+            .map_err(map_anyhow)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_disconnect_machine(
+    engine: *mut RemotersEngine,
+    machine_id: *const c_char,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        let id = unsafe { read_required_str(machine_id, "machine_id")? };
+        eng.agents().disconnect_machine(id).map_err(map_anyhow)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_run_terminal(
+    engine: *mut RemotersEngine,
+    machine_id: *const c_char,
+    params_json: *const c_char,
+    out_terminal_json: *mut *mut c_char,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        if out_terminal_json.is_null() {
+            return Err(err_null("out_terminal_json"));
+        }
+        unsafe { *out_terminal_json = std::ptr::null_mut() };
+        let eng = unsafe { engine_ref(engine)? };
+        let id = unsafe { read_required_str(machine_id, "machine_id")? };
+        let params = unsafe { read_optional_str(params_json, "params_json")? }.unwrap_or("{}");
+        let terminal = eng.agents().run_terminal(id, params).map_err(map_anyhow)?;
+        unsafe { write_out_json(out_terminal_json, &terminal) }
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_attach_terminal(
+    engine: *mut RemotersEngine,
+    machine_id: *const c_char,
+    terminal_address: *const c_char,
+    cols: u16,
+    rows: u16,
+    out_attach_id: *mut u64,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        if out_attach_id.is_null() {
+            return Err(err_null("out_attach_id"));
+        }
+        unsafe { *out_attach_id = 0 };
+        let eng = unsafe { engine_ref(engine)? };
+        let id = unsafe { read_required_str(machine_id, "machine_id")? };
+        let addr = unsafe { read_required_str(terminal_address, "terminal_address")? };
+        let attach_id = eng
+            .agents()
+            .attach_terminal(id, addr, cols, rows)
+            .map_err(map_anyhow)?;
+        unsafe { *out_attach_id = attach_id };
+        Ok(())
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_detach_terminal(
+    engine: *mut RemotersEngine,
+    attach_id: u64,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        eng.agents().detach_terminal(attach_id).map_err(map_anyhow)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_send_bytes(
+    engine: *mut RemotersEngine,
+    attach_id: u64,
+    data: *const u8,
+    len: usize,
+    automatic_input: bool,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        if len > 0 && data.is_null() {
+            return Err(err_null("data"));
+        }
+        let bytes = if len == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(data, len) }
+        };
+        eng.agents()
+            .send_bytes(attach_id, bytes, automatic_input)
+            .map_err(map_anyhow)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_resize_terminal(
+    engine: *mut RemotersEngine,
+    attach_id: u64,
+    cols: u16,
+    rows: u16,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        eng.agents()
+            .resize_terminal(attach_id, cols, rows)
+            .map_err(map_anyhow)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_set_focus(
+    engine: *mut RemotersEngine,
+    attach_id: u64,
+    focused: bool,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        eng.agents()
+            .set_focus(attach_id, focused)
+            .map_err(map_anyhow)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_interrupt_terminal(
+    engine: *mut RemotersEngine,
+    machine_id: *const c_char,
+    terminal_address: *const c_char,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        let id = unsafe { read_required_str(machine_id, "machine_id")? };
+        let addr = unsafe { read_required_str(terminal_address, "terminal_address")? };
+        eng.agents()
+            .interrupt_terminal(id, addr)
+            .map_err(map_anyhow)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_kill_terminal(
+    engine: *mut RemotersEngine,
+    machine_id: *const c_char,
+    terminal_address: *const c_char,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        let id = unsafe { read_required_str(machine_id, "machine_id")? };
+        let addr = unsafe { read_required_str(terminal_address, "terminal_address")? };
+        eng.agents().kill_terminal(id, addr).map_err(map_anyhow)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_remove_terminal(
+    engine: *mut RemotersEngine,
+    machine_id: *const c_char,
+    terminal_address: *const c_char,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        let id = unsafe { read_required_str(machine_id, "machine_id")? };
+        let addr = unsafe { read_required_str(terminal_address, "terminal_address")? };
+        eng.agents().remove_terminal(id, addr).map_err(map_anyhow)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn remoters_agent_put_file(
+    engine: *mut RemotersEngine,
+    machine_id: *const c_char,
+    terminal_address: *const c_char,
+    local_file_path: *const c_char,
+    out_request_id: *mut u64,
+) -> RemotersStatus {
+    ffi_guard(|| {
+        let eng = unsafe { engine_ref(engine)? };
+        let id = unsafe { read_required_str(machine_id, "machine_id")? };
+        let addr = unsafe { read_required_str(terminal_address, "terminal_address")? };
+        let path = unsafe { read_required_str(local_file_path, "local_file_path")? };
+        let req_id = eng.agents().put_file(id, addr, path).map_err(map_anyhow)?;
+        if !out_request_id.is_null() {
+            unsafe { *out_request_id = req_id };
+        }
+        Ok(())
+    })
+}
+
 // Keep unused import check happy across targets.
 #[allow(dead_code)]
 fn _version_ref() -> &'static str {

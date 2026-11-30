@@ -47,8 +47,10 @@ pub(super) const HANDSHAKE_CAPS_SIZE: usize = 9;
 /// Capability flag: peer supports adaptive LZ4 auxiliary streams (`AUX_CLIPBOARD_LZ4 = 14`,
 /// `AUX_FILE_BATCH_LZ4 = 15`).
 pub const CAP_AUX_LZ4: u64 = 1 << 0;
+/// Capability flag: peer supports multiplexed `AUX_AGENT` (`17`) terminal/agent streams.
+pub const CAP_AUX_AGENT: u64 = 1 << 1;
 /// Capability mask advertised by this build.
-pub(super) const LOCAL_AUX_CAPABILITIES: u64 = CAP_AUX_LZ4;
+pub(super) const LOCAL_AUX_CAPABILITIES: u64 = CAP_AUX_LZ4 | CAP_AUX_AGENT;
 
 pub(super) fn encode_handshake_caps(caps: u64) -> [u8; HANDSHAKE_CAPS_SIZE] {
     let mut out = [0u8; HANDSHAKE_CAPS_SIZE];

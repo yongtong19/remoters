@@ -73,6 +73,13 @@ pub enum EngineEventKind {
 
     // App Auto-Updater (550..599)
     UpdateStateChanged = 550,
+
+    // herdr-core Multi-Machine Coding Agent Console (600..649)
+    AgentMachinesUpdated = 600,
+    AgentTerminalsUpdated = 601,
+    AgentNotification = 602,
+    AgentAttachState = 603,
+    AgentFilePutResult = 604,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,6 +92,7 @@ pub struct EngineEvent {
 
 pub type WakeCallbackFn = unsafe extern "C" fn(*mut c_void);
 pub type VideoWakeCallbackFn = unsafe extern "C" fn(u64, u32, *mut c_void);
+pub type AgentOutputCallbackFn = unsafe extern "C" fn(u64, *const u8, usize, *mut c_void);
 pub type RustWakeFn = Arc<dyn Fn() + Send + Sync>;
 pub type RustVideoWakeFn = Arc<dyn Fn(u64, u32) + Send + Sync>;
 

@@ -4066,3 +4066,92 @@ async fn quic_input_only_zero_video_session_mode() -> Result<()> {
     })
     .await?
 }
+
+#[tokio::test]
+async fn quic_aux_agent_bidirectional_stream_and_view_only_rejection() -> Result<()> {
+    use std::sync::Arc;
+
+    use super::aux_stream::{AUX_AGENT, AgentStreamHandler};
+
+    assert_eq!(AUX_AGENT, 17);
+    assert_eq!(CAP_AUX_AGENT, 2);
+
+    let echo_handler: AgentStreamHandler = Arc::new(|mut send, mut recv| {
+        Box::pin(async move {
+            while let Some(chunk) = recv.read_chunk(1024).await? {
+                send.write_all(&chunk).await?;
+            }
+            let _ = send.finish();
+            Ok(())
+        })
+    });
+
+    timeout(Duration::from_secs(15), async {
+        // 1. Interactive input_only session negotiates CAP_AUX_AGENT and echoes bidirectionally.
+        let host = SessionHost::bind_dynamic(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            false,
+        )?
+        .with_agent_stream_handler(Some(echo_handler.clone()));
+        let addr = host.address()?;
+        let pairing = Pairing::parse(&host.pairing_code())?;
+
+        let host_fut = async {
+            let pending = host.accept_pending().await?;
+            pending.start_input_only(None, None).await
+        };
+        let viewer_fut = ViewerSession::connect_with_options(
+            addr,
+            pairing,
+            StreamPreference::default(),
+            ViewerConnectOptions { input_only: true },
+        );
+        let (host_res, viewer_res) = tokio::join!(host_fut, viewer_fut);
+        let host_session = host_res?;
+        let viewer = viewer_res?;
+
+        assert!(viewer.peer_supports_agent());
+        let (mut send, mut recv) = viewer.open_agent_stream().await?;
+        let payload = b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"hello\"}\n";
+        send.write_all(payload).await?;
+        let mut echoed = vec![0u8; payload.len()];
+        recv.read_exact(&mut echoed).await?;
+        assert_eq!(&echoed, payload);
+        drop(send);
+        drop(recv);
+        viewer.disconnect().await;
+        drop(host_session);
+
+        // 2. View-only host rejects AUX_AGENT with NACK [1].
+        let ro_host = SessionHost::bind_dynamic(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            true,
+        )?
+        .with_agent_stream_handler(Some(echo_handler));
+        let ro_addr = ro_host.address()?;
+        let ro_pairing = Pairing::parse(&ro_host.pairing_code())?;
+
+        let ro_host_fut = async {
+            let pending = ro_host.accept_pending().await?;
+            pending.start_input_only(Some(true), None).await
+        };
+        let ro_viewer_fut = ViewerSession::connect_with_options(
+            ro_addr,
+            ro_pairing,
+            StreamPreference::default(),
+            ViewerConnectOptions { input_only: true },
+        );
+        let (ro_host_res, ro_viewer_res) = tokio::join!(ro_host_fut, ro_viewer_fut);
+        let ro_host_session = ro_host_res?;
+        let ro_viewer = ro_viewer_res?;
+
+        assert!(
+            ro_viewer.open_agent_stream().await.is_err(),
+            "view-only host must reject AUX_AGENT stream"
+        );
+        ro_viewer.disconnect().await;
+        drop(ro_host_session);
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

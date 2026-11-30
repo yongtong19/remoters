@@ -225,7 +225,14 @@ enum {
     REMOTERS_EVENT_SIDECAR_STATE_CHANGED        = 501,
 
     /* App Auto-Updater (550..599) */
-    REMOTERS_EVENT_UPDATE_STATE_CHANGED         = 550
+    REMOTERS_EVENT_UPDATE_STATE_CHANGED         = 550,
+
+    /* herdr-core Multi-Machine Coding Agent Console (600..649) */
+    REMOTERS_EVENT_AGENT_MACHINES_UPDATED       = 600,
+    REMOTERS_EVENT_AGENT_TERMINALS_UPDATED      = 601,
+    REMOTERS_EVENT_AGENT_NOTIFICATION           = 602,
+    REMOTERS_EVENT_AGENT_ATTACH_STATE           = 603,
+    REMOTERS_EVENT_AGENT_FILE_PUT_RESULT        = 604
 };
 
 /* ============================================================================
@@ -247,6 +254,19 @@ typedef void (*RemotersWakeCallback)(void* user_data);
 typedef void (*RemotersVideoWakeCallback)(
     uint64_t session_id,
     RemotersFrameSource frame_source,
+    void* user_data
+);
+
+/*
+ * High-throughput terminal PTY output callback for `herdr-core` attached
+ * channels. Fired directly from the framed reader task with zero JSON or
+ * base64 overhead; implementations MUST copy/enqueue `data[0..len]` quickly
+ * without blocking or calling back into `remoters_*` synchronously.
+ */
+typedef void (*RemotersAgentOutputCallback)(
+    uint64_t attach_id,
+    const uint8_t* data,
+    size_t len,
     void* user_data
 );
 
@@ -981,6 +1001,103 @@ REMOTERS_API RemotersStatus remoters_session_sidecar_get_state_json(
     RemotersEngine* engine,
     uint64_t session_id,
     char** out_json
+);
+
+/* ============================================================================
+ * herdr-core Multi-Machine Coding Agent Console (Additive v1 Extension)
+ * ============================================================================ */
+
+REMOTERS_API RemotersStatus remoters_engine_set_agent_output_callback(
+    RemotersEngine* engine,
+    RemotersAgentOutputCallback callback,
+    void* user_data
+);
+
+REMOTERS_API RemotersStatus remoters_agent_list_machines_json(
+    RemotersEngine* engine,
+    char** out_json
+);
+
+REMOTERS_API RemotersStatus remoters_agent_connect_machine(
+    RemotersEngine* engine,
+    const char* machine_id,
+    const char* display_name,
+    const char* address,
+    const char* pairing_code,
+    const char* relay_fallback_json_nullable
+);
+
+REMOTERS_API RemotersStatus remoters_agent_disconnect_machine(
+    RemotersEngine* engine,
+    const char* machine_id
+);
+
+REMOTERS_API RemotersStatus remoters_agent_run_terminal(
+    RemotersEngine* engine,
+    const char* machine_id,
+    const char* params_json,
+    char** out_terminal_json
+);
+
+REMOTERS_API RemotersStatus remoters_agent_attach_terminal(
+    RemotersEngine* engine,
+    const char* machine_id,
+    const char* terminal_address,
+    uint16_t cols,
+    uint16_t rows,
+    uint64_t* out_attach_id
+);
+
+REMOTERS_API RemotersStatus remoters_agent_detach_terminal(
+    RemotersEngine* engine,
+    uint64_t attach_id
+);
+
+REMOTERS_API RemotersStatus remoters_agent_send_bytes(
+    RemotersEngine* engine,
+    uint64_t attach_id,
+    const uint8_t* data,
+    size_t len,
+    bool automatic_input
+);
+
+REMOTERS_API RemotersStatus remoters_agent_resize_terminal(
+    RemotersEngine* engine,
+    uint64_t attach_id,
+    uint16_t cols,
+    uint16_t rows
+);
+
+REMOTERS_API RemotersStatus remoters_agent_set_focus(
+    RemotersEngine* engine,
+    uint64_t attach_id,
+    bool focused
+);
+
+REMOTERS_API RemotersStatus remoters_agent_interrupt_terminal(
+    RemotersEngine* engine,
+    const char* machine_id,
+    const char* terminal_address
+);
+
+REMOTERS_API RemotersStatus remoters_agent_kill_terminal(
+    RemotersEngine* engine,
+    const char* machine_id,
+    const char* terminal_address
+);
+
+REMOTERS_API RemotersStatus remoters_agent_remove_terminal(
+    RemotersEngine* engine,
+    const char* machine_id,
+    const char* terminal_address
+);
+
+REMOTERS_API RemotersStatus remoters_agent_put_file(
+    RemotersEngine* engine,
+    const char* machine_id,
+    const char* terminal_address,
+    const char* local_file_path,
+    uint64_t* out_request_id
 );
 
 #ifdef __cplusplus

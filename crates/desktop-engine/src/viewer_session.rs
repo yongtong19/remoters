@@ -1007,7 +1007,7 @@ pub(crate) fn build_iroh_connect_config(
         .with_use_n0_defaults(use_n0_defaults))
 }
 
-async fn connect_viewer_with_optional_relay(
+pub(crate) async fn connect_viewer_with_optional_relay(
     address: SocketAddrV4,
     pairing: Pairing,
     stream_preference: StreamPreference,

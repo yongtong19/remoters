@@ -363,6 +363,9 @@ impl Host {
             SessionHost::bind_dynamic(address, view_only)
                 .with_context(|| format!("Could not listen on {address}."))?
                 .with_ui_tree_handler(Some(ui_tree_handler))
+                .with_agent_stream_handler(Some(
+                    crate::herdr::host_bridge::make_host_agent_stream_handler(),
+                ))
         };
         let address = host.address()?;
         let code = host.pairing_code();

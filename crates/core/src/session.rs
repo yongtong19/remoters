@@ -22,7 +22,8 @@ pub use crate::ui_tree::{
 };
 pub use delay_cc::DelayFeedback;
 pub use quic::{
-    AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioFrame, AuxSender, CAP_AUX_LZ4, CODEC_BIT_AV1,
+    AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AgentQuicRecv, AgentQuicSend, AgentStreamFuture,
+    AgentStreamHandler, AudioFrame, AuxSender, CAP_AUX_AGENT, CAP_AUX_LZ4, CODEC_BIT_AV1,
     CODEC_BIT_H264, CODEC_BIT_HEVC, ClipboardData, ClipboardImageFormat, CodecPreference,
     CursorImage, CursorShape, CursorUpdate, DisplayPreference, FileTransferMetadata,
     FileTransferPurpose, HostInput, HostInputReceiver, HostSession, HostVideoSender,

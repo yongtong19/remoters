@@ -1,6 +1,8 @@
 use std::{
+    future::Future,
     io::{Read as _, Write as _},
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
         Arc, Mutex as StdMutex,
         atomic::{AtomicU64, Ordering},
@@ -26,7 +28,7 @@ use super::{
         validate_audio_params,
     },
     conn::{QuicConnection, QuicReadExactError, QuicRecvStream, QuicSendStream},
-    protocol::{CAP_AUX_LZ4, LOCAL_AUX_CAPABILITIES},
+    protocol::{CAP_AUX_AGENT, CAP_AUX_LZ4, LOCAL_AUX_CAPABILITIES},
     transport::{normal_close, normal_read_close},
 };
 
@@ -63,6 +65,59 @@ pub(super) const AUX_KVM: u8 = 13;
 pub(super) const AUX_CLIPBOARD_LZ4: u8 = 14;
 pub(super) const AUX_FILE_BATCH_LZ4: u8 = 15;
 pub(super) const AUX_CAPABILITIES: u8 = 16;
+pub(super) const AUX_AGENT: u8 = 17;
+
+/// Write half of a multiplexed bidirectional `AUX_AGENT` QUIC stream.
+pub struct AgentQuicSend(QuicSendStream);
+
+impl AgentQuicSend {
+    pub async fn write_all(&mut self, buf: &[u8]) -> Result<()> {
+        self.0
+            .write_all(buf)
+            .await
+            .map_err(|err| anyhow::anyhow!("Agent QUIC stream write failed: {err}"))
+    }
+
+    pub fn finish(&mut self) -> Result<()> {
+        self.0.finish()
+    }
+
+    pub fn reset(&mut self, code: u32) {
+        self.0.reset(code);
+    }
+}
+
+/// Read half of a multiplexed bidirectional `AUX_AGENT` QUIC stream.
+pub struct AgentQuicRecv(QuicRecvStream);
+
+impl AgentQuicRecv {
+    pub async fn read_chunk(&mut self, max_len: usize) -> Result<Option<Vec<u8>>> {
+        let mut buf = vec![0u8; max_len.max(1)];
+        match self.0.read(&mut buf).await {
+            Ok(Some(n)) => {
+                buf.truncate(n);
+                Ok(Some(buf))
+            }
+            Ok(None) => Ok(None),
+            Err(err) => Err(anyhow::anyhow!("Agent QUIC stream read failed: {err}")),
+        }
+    }
+
+    pub async fn read_exact(&mut self, buf: &mut [u8]) -> Result<()> {
+        self.0
+            .read_exact(buf)
+            .await
+            .map_err(|err| anyhow::anyhow!("Agent QUIC stream read_exact failed: {err}"))
+    }
+
+    pub fn stop(&mut self, code: u32) {
+        self.0.stop(code);
+    }
+}
+
+pub type AgentStreamFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+pub type AgentStreamHandler =
+    Arc<dyn Fn(AgentQuicSend, AgentQuicRecv) -> AgentStreamFuture + Send + Sync>;
 const FILE_PURPOSE_DROP_NO_POINT: u8 = 0;
 const FILE_PURPOSE_DROP_POINT: u8 = 1;
 const FILE_PURPOSE_CLIPBOARD: u8 = 2;
@@ -261,6 +316,31 @@ impl AuxSender {
     /// Returns `true` if the remote peer negotiated `CAP_AUX_LZ4` support.
     pub fn peer_supports_aux_lz4(&self) -> bool {
         (self.peer_aux_caps.load(Ordering::Acquire) & CAP_AUX_LZ4) != 0
+    }
+
+    /// Returns `true` if the remote peer negotiated `CAP_AUX_AGENT` support.
+    pub fn peer_supports_agent(&self) -> bool {
+        (self.peer_aux_caps.load(Ordering::Acquire) & CAP_AUX_AGENT) != 0
+    }
+
+    /// Opens a long-lived bidirectional `AUX_AGENT` stream to the remote host.
+    pub async fn open_agent_stream(&self) -> Result<(AgentQuicSend, AgentQuicRecv)> {
+        let (mut send, mut recv) = timeout(AUX_ACK_TIMEOUT, self.connection.open_bi())
+            .await
+            .context("Timed out opening AUX_AGENT stream.")??;
+        send.set_priority(3)?;
+        timeout(AUX_ACK_TIMEOUT, send.write_all(&[AUX_AGENT]))
+            .await
+            .context("Timed out writing AUX_AGENT stream header.")??;
+        let mut ack = [0u8; 1];
+        timeout(AUX_ACK_TIMEOUT, recv.read_exact(&mut ack))
+            .await
+            .context("Timed out waiting for AUX_AGENT stream acknowledgement.")??;
+        ensure!(
+            ack[0] == 0,
+            "Remote host rejected AUX_AGENT stream (view-only or unavailable)."
+        );
+        Ok((AgentQuicSend(send), AgentQuicRecv(recv)))
     }
 
     #[cfg(test)]
@@ -1366,6 +1446,7 @@ pub(super) async fn accept_aux_loop(
     audio_tx: Option<mpsc::Sender<AudioFrame>>,
     mic_tx: Option<Arc<MicFrameQueue>>,
     ui_tree_handler: Option<UiTreeHandler>,
+    agent_stream_handler: Option<AgentStreamHandler>,
     peer_aux_caps: Arc<AtomicU64>,
 ) -> Result<()> {
     let _mic_guard = mic_tx.clone().map(MicQueueGuard);
@@ -1383,6 +1464,7 @@ pub(super) async fn accept_aux_loop(
                     let batch_tracker = batch_tracker.clone();
                     let ui_tree_handler = ui_tree_handler.clone();
                     let ui_tree_semaphore = ui_tree_semaphore.clone();
+                    let agent_stream_handler = agent_stream_handler.clone();
                     let peer_aux_caps = peer_aux_caps.clone();
                     tasks.spawn(async move {
                         let _ = handle_aux_stream(
@@ -1397,6 +1479,7 @@ pub(super) async fn accept_aux_loop(
                             mic_tx,
                             ui_tree_handler,
                             ui_tree_semaphore,
+                            agent_stream_handler,
                             peer_aux_caps,
                         )
                         .await;
@@ -1423,12 +1506,27 @@ async fn handle_aux_stream(
     mic_tx: Option<Arc<MicFrameQueue>>,
     ui_tree_handler: Option<UiTreeHandler>,
     ui_tree_semaphore: Arc<Semaphore>,
+    agent_stream_handler: Option<AgentStreamHandler>,
     peer_aux_caps: Arc<AtomicU64>,
 ) -> Result<()> {
     let mut kind = [0u8; 1];
     recv.read_exact(&mut kind).await?;
     if kind[0] == AUX_UI_TREE {
         return handle_ui_tree_stream(send, recv, ui_tree_handler, ui_tree_semaphore).await;
+    }
+    if kind[0] == AUX_AGENT {
+        if !allow_incoming {
+            let _ = send.write_all(&[1u8]).await;
+            let _ = send.finish();
+            bail!("Agent streams are disabled for view-only sessions.");
+        }
+        let Some(handler) = agent_stream_handler else {
+            let _ = send.write_all(&[1u8]).await;
+            let _ = send.finish();
+            bail!("Agent streams are not supported on this host.");
+        };
+        send.write_all(&[0u8]).await?;
+        return handler(AgentQuicSend(send), AgentQuicRecv(recv)).await;
     }
     if kind[0] == AUX_CURSOR {
         if !allow_cursor {

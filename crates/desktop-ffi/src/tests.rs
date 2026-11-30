@@ -436,3 +436,316 @@ fn windows_d3d11_device_binding_and_device_lost_reset() {
     unsafe { remoters_engine_destroy(engine) };
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn agent_console_ffi_smoke_and_null_safety() {
+    let dir = temp_config_dir("agent-ffi");
+    let dir_c = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+
+    let cfg = RemotersEngineConfig {
+        abi_version: REMOTERS_DESKTOP_ABI_VERSION,
+        config_dir: dir_c.as_ptr(),
+        ..RemotersEngineConfig::default()
+    };
+    let mut engine: *mut RemotersEngine = std::ptr::null_mut();
+    assert_eq!(
+        unsafe { remoters_engine_create(&cfg, &mut engine) },
+        REMOTERS_OK
+    );
+
+    // Null pointer checks on new additive v1 agent APIs
+    let local_c = CString::new("local").unwrap();
+    let empty_c = CString::new("").unwrap();
+    let dummy_term = CString::new("term-1").unwrap();
+    let dummy_path = CString::new("/tmp/nonexistent").unwrap();
+    let mut dummy_attach = 0u64;
+    let mut dummy_out: *mut c_char = std::ptr::null_mut();
+
+    assert_eq!(
+        unsafe {
+            remoters_engine_set_agent_output_callback(
+                std::ptr::null_mut(),
+                None,
+                std::ptr::null_mut(),
+            )
+        },
+        REMOTERS_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe { remoters_agent_list_machines_json(engine, std::ptr::null_mut()) },
+        REMOTERS_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe {
+            remoters_agent_connect_machine(
+                engine,
+                std::ptr::null(),
+                empty_c.as_ptr(),
+                empty_c.as_ptr(),
+                empty_c.as_ptr(),
+                std::ptr::null(),
+            )
+        },
+        REMOTERS_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe { remoters_agent_disconnect_machine(engine, std::ptr::null()) },
+        REMOTERS_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe {
+            remoters_agent_run_terminal(
+                engine,
+                local_c.as_ptr(),
+                empty_c.as_ptr(),
+                std::ptr::null_mut(),
+            )
+        },
+        REMOTERS_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe {
+            remoters_agent_attach_terminal(
+                engine,
+                local_c.as_ptr(),
+                dummy_term.as_ptr(),
+                80,
+                24,
+                std::ptr::null_mut(),
+            )
+        },
+        REMOTERS_ERR_NULL_POINTER
+    );
+    assert_eq!(
+        unsafe { remoters_agent_send_bytes(engine, 999, std::ptr::null(), 4, false) },
+        REMOTERS_ERR_NULL_POINTER
+    );
+
+    // Inactive attach handle returns REMOTERS_ERR_INVALID_STATE
+    let sample = b"hi";
+    assert_eq!(
+        unsafe { remoters_agent_send_bytes(engine, 999, sample.as_ptr(), sample.len(), false) },
+        REMOTERS_ERR_INVALID_STATE
+    );
+    assert_eq!(
+        unsafe { remoters_agent_resize_terminal(engine, 999, 100, 30) },
+        REMOTERS_ERR_INVALID_STATE
+    );
+    assert_eq!(
+        unsafe { remoters_agent_set_focus(engine, 999, true) },
+        REMOTERS_ERR_INVALID_STATE
+    );
+    // Detach on unknown attach_id is idempotent
+    assert_eq!(
+        unsafe { remoters_agent_detach_terminal(engine, 999) },
+        REMOTERS_OK
+    );
+
+    // Register output callback
+    struct OutputCapture {
+        bytes: std::sync::Mutex<Vec<u8>>,
+        last_attach_id: AtomicU64,
+    }
+
+    unsafe extern "C" fn on_agent_output(
+        attach_id: u64,
+        data: *const u8,
+        len: usize,
+        user_data: *mut c_void,
+    ) {
+        if data.is_null() || len == 0 || user_data.is_null() {
+            return;
+        }
+        let cap = unsafe { &*(user_data.cast::<OutputCapture>()) };
+        cap.last_attach_id.store(attach_id, Ordering::Relaxed);
+        let slice = unsafe { std::slice::from_raw_parts(data, len) };
+        if let Ok(mut guard) = cap.bytes.lock() {
+            guard.extend_from_slice(slice);
+        }
+    }
+
+    let capture = Box::new(OutputCapture {
+        bytes: std::sync::Mutex::new(Vec::new()),
+        last_attach_id: AtomicU64::new(0),
+    });
+    assert_eq!(
+        unsafe {
+            remoters_engine_set_agent_output_callback(
+                engine,
+                Some(on_agent_output),
+                (&*capture as *const OutputCapture).cast_mut().cast(),
+            )
+        },
+        REMOTERS_OK
+    );
+
+    // List machines includes the local machine entry
+    assert_eq!(
+        unsafe { remoters_agent_list_machines_json(engine, &mut dummy_out) },
+        REMOTERS_OK
+    );
+    let machines: serde_json::Value =
+        serde_json::from_str(&unsafe { take_c_string(dummy_out) }).expect("machines json");
+    let arr = machines.as_array().expect("machines array");
+    assert!(arr.iter().any(|m| m["machine_id"] == "local"));
+
+    // Connect and disconnect a remote fixture machine (RFC 5737 address, masked code)
+    let remote_id = CString::new("remote-fixture").unwrap();
+    let remote_name = CString::new("Fixture Host").unwrap();
+    let remote_addr = CString::new("198.51.100.10:47821").unwrap();
+    let remote_code = CString::new("A".repeat(75)).unwrap();
+    assert_eq!(
+        unsafe {
+            remoters_agent_connect_machine(
+                engine,
+                remote_id.as_ptr(),
+                remote_name.as_ptr(),
+                remote_addr.as_ptr(),
+                remote_code.as_ptr(),
+                std::ptr::null(),
+            )
+        },
+        REMOTERS_OK
+    );
+    assert_eq!(
+        unsafe { remoters_agent_disconnect_machine(engine, remote_id.as_ptr()) },
+        REMOTERS_OK
+    );
+
+    // Unknown machine operations return error cleanly
+    assert_ne!(
+        unsafe {
+            remoters_agent_interrupt_terminal(engine, remote_id.as_ptr(), dummy_term.as_ptr())
+        },
+        REMOTERS_OK
+    );
+    assert_ne!(
+        unsafe { remoters_agent_kill_terminal(engine, remote_id.as_ptr(), dummy_term.as_ptr()) },
+        REMOTERS_OK
+    );
+    assert_ne!(
+        unsafe { remoters_agent_remove_terminal(engine, remote_id.as_ptr(), dummy_term.as_ptr()) },
+        REMOTERS_OK
+    );
+    let mut put_req_id = 0u64;
+    assert_ne!(
+        unsafe {
+            remoters_agent_put_file(
+                engine,
+                remote_id.as_ptr(),
+                dummy_term.as_ptr(),
+                dummy_path.as_ptr(),
+                &mut put_req_id,
+            )
+        },
+        REMOTERS_OK
+    );
+
+    // If `hc` is installed locally, exercise live terminal run + attach + callback + teardown
+    if remoters_desktop_engine::herdr::host_bridge::find_hc_binary().is_some() {
+        let mut connected = false;
+        for _ in 0..40 {
+            let mut list_out: *mut c_char = std::ptr::null_mut();
+            if unsafe { remoters_agent_list_machines_json(engine, &mut list_out) } == REMOTERS_OK {
+                let val: serde_json::Value =
+                    serde_json::from_str(&unsafe { take_c_string(list_out) }).unwrap();
+                if val
+                    .as_array()
+                    .and_then(|a| a.iter().find(|m| m["machine_id"] == "local"))
+                    .and_then(|m| m["connection_state"].as_str())
+                    == Some("connected")
+                {
+                    connected = true;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+
+        if connected {
+            #[cfg(target_os = "windows")]
+            let params_str = r#"{"argv":["cmd.exe","/C","echo HERDR_FFI_OK & timeout /t 1 /nobreak >nul"],"cols":80,"rows":24}"#;
+            #[cfg(not(target_os = "windows"))]
+            let params_str =
+                r#"{"argv":["/bin/sh","-c","echo HERDR_FFI_OK; sleep 0.4"],"cols":80,"rows":24}"#;
+
+            let params_c = CString::new(params_str).unwrap();
+            let mut term_out: *mut c_char = std::ptr::null_mut();
+            let run_st = unsafe {
+                remoters_agent_run_terminal(
+                    engine,
+                    local_c.as_ptr(),
+                    params_c.as_ptr(),
+                    &mut term_out,
+                )
+            };
+            if run_st == REMOTERS_OK {
+                let term_val: serde_json::Value =
+                    serde_json::from_str(&unsafe { take_c_string(term_out) }).unwrap();
+                let addr = term_val["address"].as_str().expect("terminal address");
+                let addr_c = CString::new(addr).unwrap();
+
+                let att_st = unsafe {
+                    remoters_agent_attach_terminal(
+                        engine,
+                        local_c.as_ptr(),
+                        addr_c.as_ptr(),
+                        80,
+                        24,
+                        &mut dummy_attach,
+                    )
+                };
+                assert_eq!(att_st, REMOTERS_OK);
+                assert!(dummy_attach > 0);
+                assert_eq!(
+                    unsafe { remoters_agent_resize_terminal(engine, dummy_attach, 100, 30) },
+                    REMOTERS_OK
+                );
+                assert_eq!(
+                    unsafe { remoters_agent_set_focus(engine, dummy_attach, true) },
+                    REMOTERS_OK
+                );
+                assert_eq!(
+                    unsafe {
+                        remoters_agent_send_bytes(engine, dummy_attach, b"".as_ptr(), 0, false)
+                    },
+                    REMOTERS_OK
+                );
+
+                for _ in 0..40 {
+                    let text = String::from_utf8_lossy(&capture.bytes.lock().unwrap()).into_owned();
+                    if text.contains("HERDR_FFI_OK") {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let captured = String::from_utf8_lossy(&capture.bytes.lock().unwrap()).into_owned();
+                assert!(
+                    captured.contains("HERDR_FFI_OK"),
+                    "expected HERDR_FFI_OK in FFI output callback, got: {captured:?}"
+                );
+                assert_eq!(capture.last_attach_id.load(Ordering::Relaxed), dummy_attach);
+
+                assert_eq!(
+                    unsafe { remoters_agent_detach_terminal(engine, dummy_attach) },
+                    REMOTERS_OK
+                );
+                let _ = unsafe {
+                    remoters_agent_kill_terminal(engine, local_c.as_ptr(), addr_c.as_ptr())
+                };
+                let _ = unsafe {
+                    remoters_agent_remove_terminal(engine, local_c.as_ptr(), addr_c.as_ptr())
+                };
+            }
+        }
+    }
+
+    // Unregister callback & shutdown cleanly
+    assert_eq!(
+        unsafe { remoters_engine_set_agent_output_callback(engine, None, std::ptr::null_mut()) },
+        REMOTERS_OK
+    );
+    assert_eq!(unsafe { remoters_engine_shutdown(engine) }, REMOTERS_OK);
+    unsafe { remoters_engine_destroy(engine) };
+    let _ = std::fs::remove_dir_all(&dir);
+}

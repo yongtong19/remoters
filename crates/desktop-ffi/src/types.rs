@@ -1,7 +1,7 @@
 use std::ffi::{c_char, c_void};
 
 use remoters_desktop_engine::{
-    events::{VideoWakeCallbackFn, WakeCallbackFn},
+    events::{AgentOutputCallbackFn, VideoWakeCallbackFn, WakeCallbackFn},
     video::StaticPatchRect,
 };
 
@@ -31,6 +31,13 @@ pub type RemotersControlMode = u32;
 pub type RemotersFramePacing = u8;
 pub type RemotersMouseButton = u8;
 pub type RemotersClipboardImageFormat = u8;
+pub type RemotersAgentOutputCallback = AgentOutputCallbackFn;
+
+pub const REMOTERS_EVENT_AGENT_MACHINES_UPDATED: u32 = 600;
+pub const REMOTERS_EVENT_AGENT_TERMINALS_UPDATED: u32 = 601;
+pub const REMOTERS_EVENT_AGENT_NOTIFICATION: u32 = 602;
+pub const REMOTERS_EVENT_AGENT_ATTACH_STATE: u32 = 603;
+pub const REMOTERS_EVENT_AGENT_FILE_PUT_RESULT: u32 = 604;
 
 /// Opaque engine handle exposed across C-ABI.
 pub struct RemotersEngine {

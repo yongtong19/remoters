@@ -19,6 +19,7 @@ pub mod discovery;
 pub mod events;
 pub mod gamepad;
 pub mod headless;
+pub mod herdr;
 pub mod host;
 pub mod host_service;
 pub mod i18n;
@@ -62,6 +63,7 @@ use crate::{
     account::AccountService,
     discovery::DiscoveryController,
     events::{EngineEvent, EngineEventKind, EventBus, VideoWakeCallbackFn, WakeCallbackFn},
+    herdr::AgentHub,
     host::HostController,
     kvm_sidecar::KvmController,
     settings::SettingsStore,
@@ -107,6 +109,7 @@ pub struct DesktopEngine {
     host: Arc<HostController>,
     sessions: SessionManager,
     kvm: KvmController,
+    agents: Arc<AgentHub>,
     shut_down: AtomicBool,
 }
 
@@ -144,8 +147,9 @@ impl DesktopEngine {
             handle.clone(),
         );
         let discovery = DiscoveryController::new(Arc::clone(&events));
-        let sessions = SessionManager::new(Arc::clone(&events), Arc::clone(&gpu), handle);
+        let sessions = SessionManager::new(Arc::clone(&events), Arc::clone(&gpu), handle.clone());
         let kvm = KvmController::new(settings.config_dir(), Arc::clone(&events));
+        let agents = AgentHub::new(Arc::clone(&events), handle);
 
         Ok(Self {
             runtime: Mutex::new(Some(runtime)),
@@ -157,6 +161,7 @@ impl DesktopEngine {
             host,
             sessions,
             kvm,
+            agents,
             shut_down: AtomicBool::new(false),
         })
     }
@@ -195,6 +200,10 @@ impl DesktopEngine {
 
     pub fn kvm(&self) -> &KvmController {
         &self.kvm
+    }
+
+    pub fn agents(&self) -> &Arc<AgentHub> {
+        &self.agents
     }
 
     pub fn runtime_handle(&self) -> Result<tokio::runtime::Handle> {
@@ -266,6 +275,7 @@ impl DesktopEngine {
             return;
         }
         self.events.silence_wake();
+        self.agents.shutdown();
         self.sessions.close_all();
         self.host.stop_host();
         self.discovery.shutdown();

@@ -18,7 +18,9 @@ mod tests;
 
 pub use crate::network::nat_relay::{IrohConnectConfig, IrohHostConfig, TransportPath};
 pub use crate::static_frame::{StaticFrameBatch, StaticFramePatch};
-pub use aux_stream::AuxSender;
+pub use aux_stream::{
+    AgentQuicRecv, AgentQuicSend, AgentStreamFuture, AgentStreamHandler, AuxSender,
+};
 pub use aux_types::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_RATE, AudioFrame, ClipboardData, ClipboardImageFormat,
     CursorImage, CursorShape, CursorUpdate, FileTransferMetadata, FileTransferPurpose,
@@ -33,8 +35,8 @@ pub use host::{
     HostInput, HostInputReceiver, HostSession, HostVideoSender, PendingHostSession, SessionHost,
 };
 pub use protocol::{
-    CAP_AUX_LZ4, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, CodecPreference, DisplayPreference,
-    RecoveryRequest, StreamPreference, negotiate_codec,
+    CAP_AUX_AGENT, CAP_AUX_LZ4, CODEC_BIT_AV1, CODEC_BIT_H264, CODEC_BIT_HEVC, CodecPreference,
+    DisplayPreference, RecoveryRequest, StreamPreference, negotiate_codec,
 };
 pub use transport::TransportStats;
 pub use viewer::{KeyframeRequestBreakdown, ViewerConnectOptions, ViewerSession};

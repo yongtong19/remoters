@@ -12,7 +12,10 @@ struct RemotersEngine {
     void* wake_user_data;
     RemotersVideoWakeCallback video_wake_cb;
     void* video_wake_user_data;
+    RemotersAgentOutputCallback agent_output_cb;
+    void* agent_output_user_data;
     uint64_t next_session_id;
+    uint64_t next_attach_id;
 };
 
 static char* dup_cstr(const char* s) {
@@ -73,6 +76,7 @@ RemotersStatus remoters_engine_create(const RemotersEngineConfig* config, Remote
     engine->video_wake_cb = config->video_wake_callback;
     engine->video_wake_user_data = config->video_wake_user_data;
     engine->next_session_id = 1;
+    engine->next_attach_id = 1;
     *out_engine = engine;
     return REMOTERS_OK;
 }
@@ -83,6 +87,8 @@ RemotersStatus remoters_engine_shutdown(RemotersEngine* engine) {
     engine->wake_user_data = NULL;
     engine->video_wake_cb = NULL;
     engine->video_wake_user_data = NULL;
+    engine->agent_output_cb = NULL;
+    engine->agent_output_user_data = NULL;
     return REMOTERS_OK;
 }
 
@@ -213,5 +219,76 @@ RemotersStatus remoters_kvm_get_state_json(RemotersEngine* engine, char** out_js
 RemotersStatus remoters_session_sidecar_request_json(RemotersEngine* engine, uint64_t sid, const char* spec) { (void)engine; (void)sid; (void)spec; return REMOTERS_OK; }
 RemotersStatus remoters_session_sidecar_stop(RemotersEngine* engine, uint64_t sid) { (void)engine; (void)sid; return REMOTERS_OK; }
 RemotersStatus remoters_session_sidecar_get_state_json(RemotersEngine* engine, uint64_t sid, char** out_json) { (void)engine; (void)sid; if (!out_json) return REMOTERS_ERR_NULL_POINTER; *out_json = dup_cstr("{}"); return REMOTERS_OK; }
+
+RemotersStatus remoters_engine_set_agent_output_callback(RemotersEngine* engine, RemotersAgentOutputCallback callback, void* user_data) {
+    if (!engine) return REMOTERS_ERR_NULL_POINTER;
+    engine->agent_output_cb = callback;
+    engine->agent_output_user_data = callback ? user_data : NULL;
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_list_machines_json(RemotersEngine* engine, char** out_json) {
+    if (!engine || !out_json) return REMOTERS_ERR_NULL_POINTER;
+    *out_json = dup_cstr("[]");
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_connect_machine(RemotersEngine* engine, const char* machine_id, const char* display_name, const char* address, const char* pairing_code, const char* relay_fallback_json_nullable) {
+    (void)display_name; (void)address; (void)pairing_code; (void)relay_fallback_json_nullable;
+    if (!engine || !machine_id) return REMOTERS_ERR_NULL_POINTER;
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_disconnect_machine(RemotersEngine* engine, const char* machine_id) {
+    if (!engine || !machine_id) return REMOTERS_ERR_NULL_POINTER;
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_run_terminal(RemotersEngine* engine, const char* machine_id, const char* params_json, char** out_terminal_json) {
+    (void)params_json;
+    if (!engine || !machine_id || !out_terminal_json) return REMOTERS_ERR_NULL_POINTER;
+    *out_terminal_json = dup_cstr("{}");
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_attach_terminal(RemotersEngine* engine, const char* machine_id, const char* terminal_address, uint16_t cols, uint16_t rows, uint64_t* out_attach_id) {
+    (void)cols; (void)rows;
+    if (!engine || !machine_id || !terminal_address || !out_attach_id) return REMOTERS_ERR_NULL_POINTER;
+    *out_attach_id = engine->next_attach_id++;
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_detach_terminal(RemotersEngine* engine, uint64_t attach_id) {
+    (void)attach_id;
+    if (!engine) return REMOTERS_ERR_NULL_POINTER;
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_send_bytes(RemotersEngine* engine, uint64_t attach_id, const uint8_t* data, size_t len, bool automatic_input) {
+    (void)attach_id; (void)automatic_input;
+    if (!engine) return REMOTERS_ERR_NULL_POINTER;
+    if (len > 0 && !data) return REMOTERS_ERR_NULL_POINTER;
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_resize_terminal(RemotersEngine* engine, uint64_t attach_id, uint16_t cols, uint16_t rows) {
+    (void)attach_id; (void)cols; (void)rows;
+    if (!engine) return REMOTERS_ERR_NULL_POINTER;
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_set_focus(RemotersEngine* engine, uint64_t attach_id, bool focused) {
+    (void)attach_id; (void)focused;
+    if (!engine) return REMOTERS_ERR_NULL_POINTER;
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_interrupt_terminal(RemotersEngine* engine, const char* machine_id, const char* terminal_address) {
+    if (!engine || !machine_id || !terminal_address) return REMOTERS_ERR_NULL_POINTER;
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_kill_terminal(RemotersEngine* engine, const char* machine_id, const char* terminal_address) {
+    if (!engine || !machine_id || !terminal_address) return REMOTERS_ERR_NULL_POINTER;
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_remove_terminal(RemotersEngine* engine, const char* machine_id, const char* terminal_address) {
+    if (!engine || !machine_id || !terminal_address) return REMOTERS_ERR_NULL_POINTER;
+    return REMOTERS_OK;
+}
+RemotersStatus remoters_agent_put_file(RemotersEngine* engine, const char* machine_id, const char* terminal_address, const char* local_file_path, uint64_t* out_request_id) {
+    if (!engine || !machine_id || !terminal_address || !local_file_path) return REMOTERS_ERR_NULL_POINTER;
+    if (out_request_id) *out_request_id = 1;
+    return REMOTERS_OK;
+}
 
 #endif /* !REMOTERS_LINKED_RUST_FFI */

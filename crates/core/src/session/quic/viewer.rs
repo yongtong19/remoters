@@ -20,7 +20,8 @@ use tokio::{
 
 use super::{
     aux_stream::{
-        AuxFileConfig, AuxSender, accept_aux_loop, advertise_aux_capabilities, mic_send_loop,
+        AgentQuicRecv, AgentQuicSend, AuxFileConfig, AuxSender, accept_aux_loop,
+        advertise_aux_capabilities, mic_send_loop,
     },
     aux_types::{
         AudioFrame, MicFrame, MicFrameQueue, SessionAuxiliary, VIEWER_AUDIO_CHANNEL_CAPACITY,
@@ -31,10 +32,11 @@ use super::{
         QuicSendStream,
     },
     protocol::{
-        BITRATE_REQUEST, CAP_AUX_LZ4, DisplayPreference, FRAME_HEADER, FecFeedbackReport,
-        HANDSHAKE_CAPS_MAGIC, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST,
-        LOCAL_AUX_CAPABILITIES, RFI_STREAM_LATENCY_FLAG, StreamPreference, encode_bitrate_mbps,
-        encode_delay_feedback, encode_fec_feedback, encode_rfi_request, parse_format_with_mode,
+        BITRATE_REQUEST, CAP_AUX_AGENT, CAP_AUX_LZ4, DisplayPreference, FRAME_HEADER,
+        FecFeedbackReport, HANDSHAKE_CAPS_MAGIC, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE,
+        KEYFRAME_REQUEST, LOCAL_AUX_CAPABILITIES, RFI_STREAM_LATENCY_FLAG, StreamPreference,
+        encode_bitrate_mbps, encode_delay_feedback, encode_fec_feedback, encode_rfi_request,
+        parse_format_with_mode,
     },
     transport::{
         ALPN, CLOSE_NORMAL, CONNECT_TIMEOUT, FRAME_EXPIRED, FRAME_TIMEOUT, MAX_VIDEO_STREAMS,
@@ -443,6 +445,7 @@ impl ViewerSession {
             audio_tx,
             None,
             None,
+            None,
             peer_aux_caps.clone(),
         ));
         let mic =
@@ -476,6 +479,14 @@ impl ViewerSession {
 
     pub fn peer_supports_aux_lz4(&self) -> bool {
         (self.peer_aux_caps.load(Ordering::Acquire) & CAP_AUX_LZ4) != 0
+    }
+
+    pub fn peer_supports_agent(&self) -> bool {
+        (self.peer_aux_caps.load(Ordering::Acquire) & CAP_AUX_AGENT) != 0
+    }
+
+    pub async fn open_agent_stream(&self) -> Result<(AgentQuicSend, AgentQuicRecv)> {
+        self.aux_sender().open_agent_stream().await
     }
 
     pub fn set_file_staging_dir(&self, dir: PathBuf) {
