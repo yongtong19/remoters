@@ -283,10 +283,7 @@ public struct CoherenceWorkspaceView: View {
                             }
                             Spacer()
                             Button {
-                                store.bridge.sendCoherenceCommand(
-                                    sessionId: tab.id,
-                                    command: ["type": "focus_window", "window_id": win.windowId]
-                                )
+                                store.focusCoherenceWindow(sessionId: tab.id, windowId: win.windowId)
                             } label: {
                                 Text(win.state == .minimized ? s.coherenceRestore : s.coherenceFocus)
                                     .font(.system(size: 11.5, weight: .medium))
@@ -386,18 +383,24 @@ public struct CoherenceWorkspaceView: View {
             Divider().frame(height: 16).overlay(p.hudDivider)
 
             ForEach(windows.prefix(4)) { win in
-                HStack(spacing: 5) {
-                    Circle().fill(win.isFocused ? p.online : p.subtle).frame(width: 6, height: 6)
-                    Text(win.appName)
-                        .font(.system(size: 11.5, weight: win.isFocused ? .semibold : .regular))
-                        .foregroundStyle(p.ink)
-                        .lineLimit(1)
+                Button {
+                    store.focusCoherenceWindow(sessionId: tab.id, windowId: win.windowId)
+                } label: {
+                    HStack(spacing: 5) {
+                        Circle().fill(win.isFocused ? p.online : p.subtle).frame(width: 6, height: 6)
+                        Text(win.appName)
+                            .font(.system(size: 11.5, weight: win.isFocused ? .semibold : .regular))
+                            .foregroundStyle(p.ink)
+                            .lineLimit(1)
+                    }
+                    .padding(.horizontal, 9)
+                    .frame(height: 26)
+                    .background(
+                        Capsule().fill(win.isFocused ? p.hudBadgeActiveBg : p.hudBadgeBg)
+                    )
+                    .contentShape(Capsule())
                 }
-                .padding(.horizontal, 9)
-                .frame(height: 26)
-                .background(
-                    Capsule().fill(win.isFocused ? p.hudBadgeActiveBg : p.hudBadgeBg)
-                )
+                .buttonStyle(.plain)
             }
 
             Divider().frame(height: 16).overlay(p.hudDivider)

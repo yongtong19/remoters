@@ -183,15 +183,43 @@ public struct SessionView: View {
             .padding(.bottom, 14)
         }
         .onAppear {
-            coherenceManager.configure(bridge: store.bridge, sessionId: tab.id)
+            configureCoherenceManager(tab: tab, coherenceManager: coherenceManager)
             coherenceManager.syncSnapshot(tab.coherence)
         }
         .onChange(of: tab.coherence) { _, next in
+            configureCoherenceManager(tab: tab, coherenceManager: coherenceManager)
             coherenceManager.syncSnapshot(next)
+        }
+        .onChange(of: tab.canControl) { _, _ in
+            configureCoherenceManager(tab: tab, coherenceManager: coherenceManager)
+        }
+        .onChange(of: tab.controlling) { _, _ in
+            configureCoherenceManager(tab: tab, coherenceManager: coherenceManager)
+        }
+        .onChange(of: store.swapCmdCtrlForNonMac) { _, _ in
+            configureCoherenceManager(tab: tab, coherenceManager: coherenceManager)
         }
         .onDisappear {
             coherenceManager.teardownAll()
         }
+    }
+
+    private func configureCoherenceManager(tab: SessionTabState, coherenceManager: CoherenceWindowManager) {
+        let sid = tab.id
+        coherenceManager.configure(
+            bridge: store.bridge,
+            sessionId: sid,
+            hostOs: tab.hostOs,
+            canControl: tab.canControl && tab.controlling,
+            swapCmdCtrl: store.swapCmdCtrlForNonMac,
+            onExitCoherence: {
+                store.updateActiveSession { s in
+                    guard s.id == sid, s.coherence != nil else { return }
+                    s.coherence = nil
+                    store.bridge.setCoherenceEnabled(sessionId: sid, enabled: false)
+                }
+            }
+        )
     }
 
     private func handleHotkey(_ hotkey: LocalSessionHotkey) {

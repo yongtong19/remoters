@@ -610,8 +610,19 @@ public final class AppStore {
                 }
                 s.controlMenuOpen = false
                 bridge.setCoherenceEnabled(sessionId: s.id, enabled: true)
+                if !s.syntheticBackdrop {
+                    bridge.listCoherenceApps(sessionId: s.id)
+                }
             }
         }
+    }
+
+    public func focusCoherenceWindow(sessionId: UInt64, windowId: UInt64) {
+        bridge.sendCoherenceCommand(
+            sessionId: sessionId,
+            command: ["type": "focus_window", "window_id": windowId]
+        )
+        coherenceManagers[sessionId]?.bringWindowToFront(windowId)
     }
 
     public func setActiveReplayPreset(_ preset: ReplayDurationPreset) {
@@ -1225,13 +1236,24 @@ public final class AppStore {
             sessions[idx].coherence = nil
             return
         }
-        let sw = (dict["screen_width"] as? NSNumber)?.intValue ?? sessions[idx].telemetry.width
-        let sh = (dict["screen_height"] as? NSNumber)?.intValue ?? sessions[idx].telemetry.height
-        let winArr = (dict["windows"] as? [[String: Any]]) ?? []
-        let appArr = (dict["apps"] as? [[String: Any]]) ?? []
-        let windows = winArr.compactMap { parseCoherenceWindow($0) }
-        let apps = appArr.compactMap { parseCoherenceApp($0) }
-        let prevLauncher = sessions[idx].coherence?.launcherOpen ?? false
+        let existing = sessions[idx].coherence
+        let rawSw = (dict["screen_width"] as? NSNumber)?.intValue ?? 0
+        let rawSh = (dict["screen_height"] as? NSNumber)?.intValue ?? 0
+        let sw = rawSw > 0 ? rawSw : (existing?.screenWidth ?? sessions[idx].telemetry.width)
+        let sh = rawSh > 0 ? rawSh : (existing?.screenHeight ?? sessions[idx].telemetry.height)
+        let windows: [CoherenceWindowDescriptor]
+        if let winArr = dict["windows"] as? [[String: Any]] {
+            windows = winArr.compactMap { parseCoherenceWindow($0) }
+        } else {
+            windows = existing?.windows ?? []
+        }
+        let apps: [CoherenceAppEntry]
+        if let appArr = dict["apps"] as? [[String: Any]] {
+            apps = appArr.compactMap { parseCoherenceApp($0) }
+        } else {
+            apps = existing?.apps ?? []
+        }
+        let prevLauncher = existing?.launcherOpen ?? false
         sessions[idx].coherence = CoherenceState(
             screenWidth: sw,
             screenHeight: sh,

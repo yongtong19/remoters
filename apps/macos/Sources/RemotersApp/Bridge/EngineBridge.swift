@@ -684,6 +684,10 @@ public final class EngineBridge: @unchecked Sendable {
         _ = withEngine { remoters_session_coherence_set_enabled($0, sessionId, enabled) }
     }
 
+    public func listCoherenceApps(sessionId: UInt64) {
+        _ = withEngine { remoters_session_coherence_list_apps($0, sessionId) }
+    }
+
     public func sendCoherenceCommand(sessionId: UInt64, command: [String: Any]) {
         guard let data = try? JSONSerialization.data(withJSONObject: command),
               let json = String(data: data, encoding: .utf8) else { return }

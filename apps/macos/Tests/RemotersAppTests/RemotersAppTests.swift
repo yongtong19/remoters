@@ -391,4 +391,87 @@ struct RemotersAppTests {
         }
         #expect(trimCount == 1)
     }
+
+    @Test("Coherence input coordinate mapping, HiDPI projection scale, and key-window capability")
+    @MainActor
+    func coherenceInteractionAndProjectionMath() {
+        let winRect = CoherenceWindowRect(x: 500, y: 200, width: 1000, height: 600)
+        let canvas = CGSize(width: 500, height: 300)
+        // AppKit origin (0, 300) is top-left of canvas -> Host (500, 200) on 2000x1000 screen
+        let topLeft = CoherenceCropPlacement.mapLocalPointToHostNormalized(
+            localPoint: CGPoint(x: 0, y: 300),
+            canvasSize: canvas,
+            windowRect: winRect,
+            screenWidth: 2000,
+            screenHeight: 1000,
+            clamp: false
+        )
+        #expect(topLeft != nil)
+        if let topLeft {
+            #expect(abs(Int(topLeft.0) - Int((0.25 * 65535.0).rounded())) <= 2)
+            #expect(abs(Int(topLeft.1) - Int((0.20 * 65535.0).rounded())) <= 2)
+        }
+
+        // AppKit center (250, 150) -> Host (1000, 500) -> (0.5, 0.5)
+        let center = CoherenceCropPlacement.mapLocalPointToHostNormalized(
+            localPoint: CGPoint(x: 250, y: 150),
+            canvasSize: canvas,
+            windowRect: winRect,
+            screenWidth: 2000,
+            screenHeight: 1000,
+            clamp: false
+        )
+        #expect(center != nil)
+        if let center {
+            #expect(abs(Int(center.0) - 32768) <= 2)
+            #expect(abs(Int(center.1) - 32768) <= 2)
+        }
+
+        // Out-of-bounds rejected when clamp == false, clamped when clamp == true
+        #expect(
+            CoherenceCropPlacement.mapLocalPointToHostNormalized(
+                localPoint: CGPoint(x: -10, y: 150),
+                canvasSize: canvas,
+                windowRect: winRect,
+                screenWidth: 2000,
+                screenHeight: 1000,
+                clamp: false
+            ) == nil
+        )
+        #expect(
+            CoherenceCropPlacement.mapLocalPointToHostNormalized(
+                localPoint: CGPoint(x: -10, y: 150),
+                canvasSize: canvas,
+                windowRect: winRect,
+                screenWidth: 2000,
+                screenHeight: 1000,
+                clamp: true
+            ) != nil
+        )
+
+        // Retina 2x projection scale preserves 0.5 (1:1 Retina points) when desktop fits 0.85 * visibleFrame
+        let scale = CoherenceCropPlacement.computeProjectionScale(
+            screenWidth: 2560,
+            screenHeight: 1440,
+            visibleFrame: CGRect(x: 0, y: 0, width: 1728, height: 1080),
+            backingScale: 2.0
+        )
+        #expect(abs(scale - 0.5) < 0.01)
+
+        // Borderless CoherenceProjectedWindow must allow becoming key for clicks and typing
+        let topWin = CoherenceProjectedWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 300),
+            styleMask: [.borderless, .resizable],
+            isPopupWindow: false
+        )
+        let popupWin = CoherenceProjectedWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 200, height: 120),
+            styleMask: [.borderless],
+            isPopupWindow: true
+        )
+        #expect(topWin.canBecomeKey == true)
+        #expect(topWin.canBecomeMain == true)
+        #expect(popupWin.canBecomeKey == true)
+        #expect(popupWin.canBecomeMain == false)
+    }
 }

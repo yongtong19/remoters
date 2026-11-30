@@ -1370,11 +1370,14 @@ impl ViewerSessionSlot {
             .as_ref()
         {
             conn.send_coherence_command(CoherenceViewerCommand::SetMode { enabled });
+            if enabled {
+                conn.send_coherence_command(CoherenceViewerCommand::ListApps);
+            }
         }
         self.events.emit_json(
             EngineEventKind::CoherenceModeChanged,
             self.session_id,
-            &serde_json::json!({ "enabled": enabled }),
+            &snap,
         );
         self.emit_state();
         snap
