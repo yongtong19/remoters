@@ -79,6 +79,18 @@ public enum RemoteKeyMapper {
         case 122: return 0x70; case 120: return 0x71; case 99: return 0x72; case 118: return 0x73
         case 96: return 0x74; case 97: return 0x75; case 98: return 0x76; case 100: return 0x77
         case 101: return 0x78; case 109: return 0x79; case 103: return 0x7A; case 111: return 0x7B
+        // Punctuation / OEM keys
+        case 27: return 0xBD  // - (VK_OEM_MINUS)
+        case 24: return 0xBB  // = (VK_OEM_PLUS)
+        case 33: return 0xDB  // [ (VK_OEM_4)
+        case 30: return 0xDD  // ] (VK_OEM_6)
+        case 42: return 0xDC  // \ (VK_OEM_5)
+        case 41: return 0xBA  // ; (VK_OEM_1)
+        case 39: return 0xDE  // ' (VK_OEM_7)
+        case 43: return 0xBC  // , (VK_OEM_COMMA)
+        case 47: return 0xBE  // . (VK_OEM_PERIOD)
+        case 44: return 0xBF  // / (VK_OEM_2)
+        case 50: return 0xC0  // ` (VK_OEM_3)
         default:
             return nil
         }
@@ -108,6 +120,7 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
 
     private var markedTextStorage = NSMutableAttributedString()
     private var lastModifiers: NSEvent.ModifierFlags = []
+    private var platformChordKeys: Set<UInt16> = []
     private var trackingAreaRef: NSTrackingArea?
 
     public override init(frame frameRect: NSRect) {
@@ -175,8 +188,25 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
     public override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         if window == nil {
+            resetModifierState()
             NSEvent.isMouseCoalescingEnabled = true
+        } else if canControl && controlling {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, let win = self.window, self.canControl, self.controlling else { return }
+                win.makeFirstResponder(self)
+            }
         }
+    }
+
+    public func resetModifierState() {
+        if !platformChordKeys.isEmpty || !lastModifiers.isEmpty {
+            for vk in platformChordKeys {
+                bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: false)
+            }
+            bridge?.sendReleaseAll(sessionId: sessionId)
+        }
+        platformChordKeys.removeAll()
+        lastModifiers = []
     }
 
     public override func mouseDown(with event: NSEvent) {
@@ -223,12 +253,43 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
         bridge?.sendScroll(sessionId: sessionId, x: x, y: y, vertical: v, horizontal: h)
     }
 
+    public override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard window?.firstResponder === self else {
+            return super.performKeyEquivalent(with: event)
+        }
+        if let hotkey = RemoteKeyMapper.detectLocalHotkey(keyCode: event.keyCode, modifiers: event.modifierFlags) {
+            onLocalHotkey?(hotkey)
+            return true
+        }
+        let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+        // Preserve Cmd+Q to quit the local app cleanly.
+        if mods == [.command] && event.keyCode == 12 {
+            return false
+        }
+        guard canControl, controlling, !mods.intersection([.command, .control, .option]).isEmpty else {
+            return false
+        }
+        syncModifiers(event.modifierFlags)
+        if let vk = RemoteKeyMapper.mapMacKeyCodeToVK(event.keyCode, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl) {
+            if mods.contains(.command) {
+                if platformChordKeys.contains(vk) {
+                    bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: false)
+                }
+                platformChordKeys.insert(vk)
+            }
+            bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: true)
+            return true
+        }
+        return false
+    }
+
     public override func keyDown(with event: NSEvent) {
         if let hotkey = RemoteKeyMapper.detectLocalHotkey(keyCode: event.keyCode, modifiers: event.modifierFlags) {
             onLocalHotkey?(hotkey)
             return
         }
         guard canControl, controlling else { return }
+        syncModifiers(event.modifierFlags)
 
         // Route through macOS IME inputContext when no command/control shortcut modifier is active
         // so CJK / dead-key composition works natively.
@@ -238,21 +299,42 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
         }
 
         if let vk = RemoteKeyMapper.mapMacKeyCodeToVK(event.keyCode, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl) {
+            if event.modifierFlags.contains(.command) {
+                if platformChordKeys.contains(vk) {
+                    bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: false)
+                }
+                platformChordKeys.insert(vk)
+            }
             bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: true)
         }
     }
 
     public override func keyUp(with event: NSEvent) {
         guard canControl, controlling else { return }
+        syncModifiers(event.modifierFlags)
         if let vk = RemoteKeyMapper.mapMacKeyCodeToVK(event.keyCode, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl) {
+            platformChordKeys.remove(vk)
             bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: false)
         }
     }
 
     public override func flagsChanged(with event: NSEvent) {
         guard canControl, controlling else { return }
-        let current = event.modifierFlags
+        syncModifiers(event.modifierFlags)
+    }
+
+    private func syncModifiers(_ current: NSEvent.ModifierFlags) {
         let shouldSwap = swapCmdCtrl && (hostOs == .windows || hostOs == .linux)
+        let wasCommand = lastModifiers.contains(.command)
+        let isCommand = current.contains(.command)
+        if wasCommand && !isCommand && !platformChordKeys.isEmpty {
+            // macOS suppresses keyUp for Cmd+key chords while Cmd is released; synthesize keyUp before releasing Win/Ctrl.
+            for vk in platformChordKeys {
+                bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: false)
+            }
+            platformChordKeys.removeAll()
+        }
+
         let mappings: [(NSEvent.ModifierFlags, UInt16)] = [
             (.command, shouldSwap ? RemoteKeyMapper.vkControl : RemoteKeyMapper.vkLWin),
             (.control, shouldSwap ? RemoteKeyMapper.vkLWin : RemoteKeyMapper.vkControl),
@@ -362,6 +444,9 @@ public struct RemoteInputRepresentable: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: RemoteInputNSView, context: Context) {
+        if nsView.sessionId != 0 && nsView.sessionId != sessionId {
+            nsView.resetModifierState()
+        }
         nsView.bridge = bridge
         nsView.sessionId = sessionId
         nsView.hostOs = hostOs

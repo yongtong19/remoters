@@ -218,6 +218,13 @@ private final class OffMainVideoPresenter: @unchecked Sendable {
         self.lastOverlayGen = 0
         stateLock.unlock()
 
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.cachedKey = nil
+            self.cachedFormatDesc = nil
+            self.renderer.flush(removingDisplayedImage: true, completionHandler: nil)
+        }
+
         let wakeId = bridge.addVideoWakeHandler { [weak self] wokenSid, _ in
             guard let self else { return }
             self.stateLock.lock()
@@ -344,6 +351,7 @@ public final class VideoSurfaceNSView: NSView {
     private let staticOverlayLayer = CALayer()
     private nonisolated(unsafe) var presenter: OffMainVideoPresenter?
     private var frameSize: CGSize = .zero
+    private var attachedSessionId: UInt64 = 0
 
     public var onPresentedPixelBuffer: (@Sendable (CVPixelBuffer, Int, Int, Bool) -> Void)? {
         didSet { presenter?.onPresentedPixelBuffer = onPresentedPixelBuffer }
@@ -410,6 +418,11 @@ public final class VideoSurfaceNSView: NSView {
     }
 
     public func attach(bridge: EngineBridge, sessionId: UInt64, rewindMode: Bool, primaryLayerHidden: Bool = false) {
+        if attachedSessionId != sessionId {
+            attachedSessionId = sessionId
+            frameSize = .zero
+            applyStaticOverlay(active: false, image: nil)
+        }
         isHidden = primaryLayerHidden
         presenter?.attach(
             bridge: bridge,

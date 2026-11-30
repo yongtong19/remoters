@@ -11,7 +11,7 @@ public final class AppStore {
     // Global appearance & i18n
     public var locale: AppLocale = .en
     public var themePreference: ThemePreference = .system
-    public var swapCmdCtrlForNonMac: Bool = true
+    public var swapCmdCtrlForNonMac: Bool = false
     public var defaultCodec: CodecPreference = .auto
     public var defaultHdrEnabled: Bool = false
     public var defaultMaxFps: Int? = 120

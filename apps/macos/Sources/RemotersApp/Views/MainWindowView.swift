@@ -28,6 +28,7 @@ public struct MainWindowView: View {
                     case .session(let sid):
                         if let idx = store.sessions.firstIndex(where: { $0.id == sid }) {
                             SessionView(store: store, sessionIndex: idx, palette: p)
+                                .id(sid)
                         } else {
                             homeWorkspace(p: p)
                         }
@@ -312,7 +313,7 @@ public struct MainWindowView: View {
                 }
                 .padding(.horizontal, 28)
                 .padding(.vertical, 24)
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .background(p.canvas)
         }

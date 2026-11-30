@@ -52,11 +52,22 @@ struct RemotersAppTests {
         }
     }
 
-    @Test("Cmd <-> Ctrl remapping for Windows/Linux vs macOS hosts and local hotkeys")
+    @Test("Cmd <-> Win default mapping and opt-in swap for Windows/Linux vs macOS hosts and local hotkeys")
+    @MainActor
     func cmdCtrlRemappingAndHotkeys() {
+        let store = AppStore()
+        #expect(store.swapCmdCtrlForNonMac == false)
+
+        // Default (swapCmdCtrl: false): Cmd -> Win (VK_LWIN) and Ctrl -> Ctrl on Windows/Linux
+        #expect(RemoteKeyMapper.mapMacKeyCodeToVK(55, hostOs: .windows, swapCmdCtrl: false) == RemoteKeyMapper.vkLWin)
+        #expect(RemoteKeyMapper.mapMacKeyCodeToVK(59, hostOs: .windows, swapCmdCtrl: false) == RemoteKeyMapper.vkControl)
+        // Opt-in swap (swapCmdCtrl: true): Cmd <-> Ctrl on Windows/Linux
         #expect(RemoteKeyMapper.mapMacKeyCodeToVK(55, hostOs: .windows, swapCmdCtrl: true) == RemoteKeyMapper.vkControl)
         #expect(RemoteKeyMapper.mapMacKeyCodeToVK(59, hostOs: .windows, swapCmdCtrl: true) == RemoteKeyMapper.vkLWin)
         #expect(RemoteKeyMapper.mapMacKeyCodeToVK(55, hostOs: .macos, swapCmdCtrl: true) == RemoteKeyMapper.vkLWin)
+        // Punctuation keys supported for chords (e.g. Win + .)
+        #expect(RemoteKeyMapper.mapMacKeyCodeToVK(47, hostOs: .windows, swapCmdCtrl: false) == 0xBE)
+
         #expect(RemoteKeyMapper.detectLocalHotkey(keyCode: 8, modifiers: [.command, .shift]) == .toggleCoherence)
         #expect(RemoteKeyMapper.detectLocalHotkey(keyCode: 15, modifiers: [.command, .shift]) == .toggleRewind)
         #expect(RemoteKeyMapper.detectLocalHotkey(keyCode: 1, modifiers: [.command, .shift]) == .saveReplayClip)
