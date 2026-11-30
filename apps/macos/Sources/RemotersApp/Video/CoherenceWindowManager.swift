@@ -709,50 +709,6 @@ private final class CoherenceDockModel {
     var canControl: Bool = true
 }
 
-private struct CoherenceDockHoverModifier: ViewModifier {
-    let cornerRadius: CGFloat
-    let isCapsule: Bool
-    let hoverFill: Color
-    let enabled: Bool
-
-    @State private var isHovered = false
-    @State private var cursorPushed = false
-
-    func body(content: Content) -> some View {
-        content
-            .overlay {
-                if isHovered && enabled {
-                    if isCapsule {
-                        Capsule().fill(hoverFill).allowsHitTesting(false)
-                    } else {
-                        RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                            .fill(hoverFill)
-                            .allowsHitTesting(false)
-                    }
-                }
-            }
-            .animation(.easeOut(duration: 0.12), value: isHovered)
-            .onHover { hovering in
-                isHovered = hovering
-                if hovering && enabled {
-                    if !cursorPushed {
-                        NSCursor.pointingHand.push()
-                        cursorPushed = true
-                    }
-                } else if cursorPushed {
-                    cursorPushed = false
-                    NSCursor.pop()
-                }
-            }
-            .onDisappear {
-                if cursorPushed {
-                    cursorPushed = false
-                    NSCursor.pop()
-                }
-            }
-    }
-}
-
 private struct CoherenceDockBarView: View {
     @Bindable var model: CoherenceDockModel
     @Environment(\.colorScheme) private var colorScheme
@@ -768,7 +724,6 @@ private struct CoherenceDockBarView: View {
     var body: some View {
         let p = palette
         let s = model.strings
-        let hoverTint = p.isDark ? Color.white.opacity(0.09) : Color.black.opacity(0.06)
 
         HStack(spacing: 7) {
             // Apps button
@@ -786,8 +741,7 @@ private struct CoherenceDockBarView: View {
                 .background(model.appsOpen ? p.accent : p.ctaBg, in: Capsule())
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
-            .modifier(CoherenceDockHoverModifier(cornerRadius: 14, isCapsule: true, hoverFill: Color.white.opacity(0.12), enabled: true))
+            .buttonStyle(.hoverPrimary(shape: .capsule))
 
             Rectangle()
                 .fill(p.hudDivider)
@@ -845,9 +799,8 @@ private struct CoherenceDockBarView: View {
                             .opacity(isMinimized ? 0.78 : 1.0)
                             .contentShape(Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverSurface(shape: .capsule))
                         .help(win.title.isEmpty ? label : win.title)
-                        .modifier(CoherenceDockHoverModifier(cornerRadius: 13, isCapsule: true, hoverFill: hoverTint, enabled: true))
                     }
                 }
             }
@@ -871,8 +824,7 @@ private struct CoherenceDockBarView: View {
                 .background(p.hudBadgeBg, in: Capsule())
                 .contentShape(Capsule())
             }
-            .buttonStyle(.plain)
-            .modifier(CoherenceDockHoverModifier(cornerRadius: 13, isCapsule: true, hoverFill: hoverTint, enabled: true))
+            .buttonStyle(.hoverSurface(shape: .capsule))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
@@ -895,7 +847,6 @@ private struct CoherenceAppsPopoverView: View {
     var body: some View {
         let p = palette
         let s = model.strings
-        let hoverTint = p.isDark ? Color.white.opacity(0.08) : Color.black.opacity(0.05)
 
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -913,8 +864,7 @@ private struct CoherenceAppsPopoverView: View {
                         .frame(width: 18, height: 18)
                         .contentShape(Circle())
                 }
-                .buttonStyle(.plain)
-                .modifier(CoherenceDockHoverModifier(cornerRadius: 9, isCapsule: true, hoverFill: hoverTint, enabled: true))
+                .buttonStyle(.hoverGhost(shape: .circle))
             }
             .padding(.horizontal, 8)
             .padding(.top, 4)
@@ -955,8 +905,7 @@ private struct CoherenceAppsPopoverView: View {
                                 .background(p.hudCardBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                                 .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
                             }
-                            .buttonStyle(.plain)
-                            .modifier(CoherenceDockHoverModifier(cornerRadius: 7, isCapsule: false, hoverFill: hoverTint, enabled: true))
+                            .buttonStyle(.hoverSurface(shape: .roundedRect(7)))
                         }
                     }
                 }

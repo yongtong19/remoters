@@ -284,7 +284,7 @@ public struct SessionView: View {
                 .overlay(Capsule().stroke(p.hudBorder, lineWidth: 1))
                 .shadow(color: .black.opacity(0.25), radius: 8, y: 2)
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.hoverSurface(shape: .capsule))
         } else {
             HStack(spacing: 6) {
                 // Quick Mic Pill
@@ -306,7 +306,7 @@ public struct SessionView: View {
                     }
                     .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverSurface(shape: .circle))
                 .opacity(tab.canControl ? 1.0 : 0.45)
 
                 // Control Center Toggle Pill
@@ -321,7 +321,7 @@ public struct SessionView: View {
                         .overlay(Circle().stroke(p.hudBorder, lineWidth: 1))
                         .shadow(color: .black.opacity(0.28), radius: 8, y: 2)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverSurface(shape: .circle))
                 .help(s.sessionControls)
             }
         }
@@ -373,7 +373,7 @@ public struct SessionView: View {
                             .frame(height: 30)
                             .background(.white, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverPrimary(shape: .roundedRect(7)))
 
                     Button {
                         store.closeSession(tab.id)
@@ -385,7 +385,7 @@ public struct SessionView: View {
                             .frame(height: 30)
                             .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .roundedRect(7)))
                 }
                 .padding(.top, 4)
             }
@@ -422,7 +422,7 @@ public struct SessionView: View {
                             .frame(height: 30)
                             .background(.white, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverPrimary(shape: .roundedRect(7)))
 
                     Button {
                         store.closeSession(tab.id)
@@ -434,7 +434,7 @@ public struct SessionView: View {
                             .frame(height: 30)
                             .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .roundedRect(7)))
                 }
                 .padding(.top, 4)
             }
@@ -528,7 +528,7 @@ public struct StatsHudCard: View {
                             .background(p.hudBadgeBg, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
                     }
                     Spacer()
                     if let onCopyDiagnosis {
@@ -555,7 +555,7 @@ public struct StatsHudCard: View {
                             )
                             .contentShape(Rectangle())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
                     }
                 }
                 .padding(.top, 2)

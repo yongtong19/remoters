@@ -356,7 +356,7 @@ public final class AppStore {
             }
         case UInt32(REMOTERS_EVENT_COHERENCE_APPS_LIST_UPDATED):
             if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }), let array {
-                let apps = array.compactMap { parseCoherenceApp($0) }
+                let apps = array.compactMap { CoherenceAppEntry.fromJSONDict($0) }
                 sessions[idx].coherence?.apps = apps
             }
 
@@ -1268,36 +1268,11 @@ public final class AppStore {
     }
 
     private func applyCoherenceSnapshot(_ dict: [String: Any], at idx: Int) {
-        let enabled = (dict["enabled"] as? Bool) ?? false
-        guard enabled else {
-            sessions[idx].coherence = nil
-            return
-        }
-        let existing = sessions[idx].coherence
-        let rawSw = (dict["screen_width"] as? NSNumber)?.intValue ?? 0
-        let rawSh = (dict["screen_height"] as? NSNumber)?.intValue ?? 0
-        let sw = rawSw > 0 ? rawSw : (existing?.screenWidth ?? sessions[idx].telemetry.width)
-        let sh = rawSh > 0 ? rawSh : (existing?.screenHeight ?? sessions[idx].telemetry.height)
-        let windows: [CoherenceWindowDescriptor]
-        if let winArr = dict["windows"] as? [[String: Any]] {
-            windows = winArr.compactMap { parseCoherenceWindow($0) }
-        } else {
-            windows = existing?.windows ?? []
-        }
-        let apps: [CoherenceAppEntry]
-        if let appArr = dict["apps"] as? [[String: Any]] {
-            apps = appArr.compactMap { parseCoherenceApp($0) }
-        } else {
-            apps = existing?.apps ?? []
-        }
-        let prevLauncher = existing?.launcherOpen ?? false
-        sessions[idx].coherence = CoherenceState(
-            screenWidth: sw,
-            screenHeight: sh,
-            windows: windows,
-            apps: apps,
-            launcherOpen: prevLauncher,
-            isFixtureStage: false
+        sessions[idx].coherence = CoherenceState.fromSnapshotDict(
+            dict,
+            fallbackWidth: sessions[idx].telemetry.width,
+            fallbackHeight: sessions[idx].telemetry.height,
+            existing: sessions[idx].coherence
         )
     }
 
@@ -1329,39 +1304,6 @@ public final class AppStore {
         let h = (raw["height"] as? NSNumber)?.intValue ?? 1080
         let isVirtual = (raw["is_virtual"] as? Bool) ?? false
         return HostDisplayInfo(id: id, label: label, width: w, height: h, isVirtual: isVirtual)
-    }
-
-    private func parseCoherenceWindow(_ raw: [String: Any]) -> CoherenceWindowDescriptor? {
-        guard let wid = (raw["window_id"] as? NSNumber)?.uint64Value,
-              let bounds = raw["bounds"] as? [String: Any] else { return nil }
-        let stateStr = (raw["state"] as? String) ?? "normal"
-        return CoherenceWindowDescriptor(
-            windowId: wid,
-            ownerId: (raw["owner_id"] as? NSNumber)?.uint64Value,
-            pid: (raw["pid"] as? NSNumber)?.uint32Value ?? 0,
-            title: (raw["title"] as? String) ?? "",
-            appName: (raw["app_name"] as? String) ?? "",
-            bounds: CoherenceWindowRect(
-                x: (bounds["x"] as? NSNumber)?.intValue ?? 0,
-                y: (bounds["y"] as? NSNumber)?.intValue ?? 0,
-                width: (bounds["width"] as? NSNumber)?.intValue ?? 0,
-                height: (bounds["height"] as? NSNumber)?.intValue ?? 0
-            ),
-            zOrder: (raw["z_order"] as? NSNumber)?.uint32Value ?? 0,
-            state: CoherenceWindowState(rawValue: stateStr) ?? .normal,
-            isPopup: (raw["is_popup"] as? Bool) ?? false,
-            isFocused: (raw["is_focused"] as? Bool) ?? false
-        )
-    }
-
-    private func parseCoherenceApp(_ raw: [String: Any]) -> CoherenceAppEntry? {
-        guard let id = raw["id"] as? String,
-              let name = raw["name"] as? String else { return nil }
-        return CoherenceAppEntry(
-            id: id,
-            name: name,
-            execHint: (raw["exec_hint"] as? String) ?? ""
-        )
     }
 
     private func parseJSONDict(_ json: String) -> [String: Any]? {

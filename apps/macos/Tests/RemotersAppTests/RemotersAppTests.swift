@@ -773,4 +773,52 @@ struct RemotersAppTests {
         #expect(fromDictLegacy.atlasHeight == nil)
         #expect(fromDictLegacy.windows[0].atlasRect == nil)
     }
+
+    @Test("Authentic tray template icon, fullscreen titlebar hiding, and ref-counted hover cursor")
+    @MainActor
+    func trayIconFullscreenTitlebarAndHoverCursor() {
+        let idleIcon = RemotersBrandIcon.makeTrayTemplateImage(sharing: false)
+        let sharingIcon = RemotersBrandIcon.makeTrayTemplateImage(sharing: true)
+        #expect(idleIcon.size == NSSize(width: 18, height: 18))
+        #expect(sharingIcon.size == NSSize(width: 18, height: 18))
+        #expect(idleIcon.isTemplate == true)
+        #expect(sharingIcon.isTemplate == true)
+
+        // Fullscreen titlebar hiding: hidden ONLY in fullscreen during an active non-Coherence session
+        let store = AppStore()
+        FixtureFactory.apply(scene: "session-transfer", to: store)
+        #expect(store.isFullScreen == false)
+        #expect(store.shouldHideTitleBar == false)
+
+        store.setFullScreen(true)
+        #expect(store.isFullScreen == true)
+        #expect(store.shouldHideTitleBar == true)
+
+        // Switching to Home tab in fullscreen keeps top bar visible
+        let activeSessionTab = store.activeTab
+        store.activeTab = .home
+        #expect(store.shouldHideTitleBar == false)
+        store.activeTab = activeSessionTab
+        #expect(store.shouldHideTitleBar == true)
+
+        // Coherence fixture tab keeps top bar visible even in fullscreen
+        let cohStore = AppStore()
+        FixtureFactory.apply(scene: "session-coherence", to: cohStore)
+        cohStore.setFullScreen(true)
+        #expect(cohStore.shouldHideTitleBar == false)
+
+        // Ref-counted hover cursor coordinator never leaks or underflows
+        let t1 = UUID()
+        let t2 = UUID()
+        let coord = HoverCursorCoordinator.shared
+        #expect(coord.activeHoverCount == 0)
+        coord.setHovering(true, token: t1)
+        coord.setHovering(true, token: t2)
+        #expect(coord.activeHoverCount == 2)
+        coord.setHovering(false, token: t1)
+        #expect(coord.activeHoverCount == 1)
+        coord.setHovering(false, token: t2)
+        coord.setHovering(false, token: t2) // idempotent double-pop guard
+        #expect(coord.activeHoverCount == 0)
+    }
 }

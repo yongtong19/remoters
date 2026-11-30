@@ -41,7 +41,7 @@ public struct CoherenceWorkspaceView: View {
                             .background(p.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
                             .overlay(RoundedRectangle(cornerRadius: 6).stroke(p.border, lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
                 }
                 .padding(.horizontal, 16)
                 .frame(height: 38)
@@ -311,7 +311,7 @@ public struct CoherenceWorkspaceView: View {
                                     .frame(height: 26)
                                     .background(p.surfaceHover, in: RoundedRectangle(cornerRadius: 6))
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
@@ -374,7 +374,7 @@ public struct CoherenceWorkspaceView: View {
                         .padding(.vertical, 6)
                         .background(p.hudCardBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(.hoverSurface(shape: .roundedRect(7)))
                 }
             }
         }
@@ -397,7 +397,7 @@ public struct CoherenceWorkspaceView: View {
                     .frame(height: 28)
                     .background(p.ctaBg, in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.hoverPrimary(shape: .capsule))
 
             Divider().frame(height: 16).overlay(p.hudDivider)
 
@@ -441,7 +441,7 @@ public struct CoherenceWorkspaceView: View {
                     .opacity(isMinimized ? 0.78 : 1.0)
                     .contentShape(Capsule())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.hoverSurface(shape: .capsule))
             }
 
             Divider().frame(height: 16).overlay(p.hudDivider)
@@ -460,7 +460,7 @@ public struct CoherenceWorkspaceView: View {
                 .frame(height: 26)
                 .background(p.hudBadgeBg, in: Capsule())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(.hoverSurface(shape: .capsule))
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
