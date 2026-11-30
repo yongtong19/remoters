@@ -26,7 +26,7 @@ static char* dup_cstr(const char* s) {
 }
 
 uint32_t remoters_abi_version(void) { return REMOTERS_DESKTOP_ABI_VERSION; }
-const char* remoters_engine_version(void) { return "0.4.0-stub"; }
+const char* remoters_engine_version(void) { return "0.4.1-stub"; }
 char* remoters_last_error_message(void) { return NULL; }
 void remoters_string_free(char* ptr) { free(ptr); }
 void remoters_bytes_free(uint8_t* ptr, size_t len) { (void)len; free(ptr); }

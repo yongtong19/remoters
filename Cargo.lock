@@ -7156,7 +7156,7 @@ dependencies = [
 
 [[package]]
 name = "remoters"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "ashpd 0.12.3",
@@ -7186,7 +7186,7 @@ dependencies = [
 
 [[package]]
 name = "remoters-android-ffi"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "if-addrs",
@@ -7199,7 +7199,7 @@ dependencies = [
 
 [[package]]
 name = "remoters-core"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7230,7 +7230,7 @@ dependencies = [
 
 [[package]]
 name = "remoters-desktop-engine"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "ashpd 0.12.3",
@@ -7255,7 +7255,7 @@ dependencies = [
 
 [[package]]
 name = "remoters-desktop-ffi"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "remoters-core",
@@ -7266,7 +7266,7 @@ dependencies = [
 
 [[package]]
 name = "remoters-server"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7293,7 +7293,7 @@ dependencies = [
 
 [[package]]
 name = "remoters-windows-shell"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "remoters-core",
  "remoters-desktop-engine",
