@@ -50,7 +50,7 @@ public struct DeviceDetailView: View {
             // Screen preview card
             VStack(spacing: 0) {
                 ZStack {
-                    if device.online && device.sharing {
+                    if !store.isLiveMode && device.online && device.sharing {
                         SyntheticDesktopView(
                             hostTitle: device.name,
                             hostAddress: device.hostAddress ?? "198.51.100.14:47821",
@@ -58,15 +58,53 @@ public struct DeviceDetailView: View {
                             compactPreview: true
                         )
                         .allowsHitTesting(false)
+                    } else if store.isLiveMode, let previewImg = store.previewImage(forDeviceId: device.deviceId, hostAddress: device.hostAddress) {
+                        Color.black.opacity(0.92)
+                        Image(nsImage: previewImg)
+                            .resizable()
+                            .aspectRatio(contentMode: .fit)
+                            .allowsHitTesting(false)
                     } else {
                         p.surface
                         VStack(spacing: 8) {
-                            Image(systemName: "display.trianglebadge.exclamationmark")
-                                .font(.system(size: 24))
-                                .foregroundStyle(p.subtle)
-                            Text(device.online ? s.statusOnline : s.statusOffline)
+                            if store.isLiveMode && store.previewLoadingKeys.contains(device.deviceId) {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Image(systemName: device.online ? "display" : "display.trianglebadge.exclamationmark")
+                                    .font(.system(size: 24))
+                                    .foregroundStyle(p.subtle)
+                            }
+                            Text(statusLabel)
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(p.muted)
+                        }
+                    }
+
+                    if store.isLiveMode && canConnect {
+                        VStack {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    store.ensurePreview(
+                                        key: device.deviceId,
+                                        hostAddress: device.hostAddress,
+                                        pairingCode: device.pairingCode,
+                                        force: true
+                                    )
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(.white)
+                                        .frame(width: 26, height: 26)
+                                        .background(.black.opacity(0.55), in: Circle())
+                                        .overlay(Circle().stroke(.white.opacity(0.18), lineWidth: 1))
+                                }
+                                .buttonStyle(.plain)
+                                .help(s.refreshPreview)
+                                .padding(10)
+                            }
+                            Spacer()
                         }
                     }
                 }
@@ -216,8 +254,23 @@ public struct DeviceDetailView: View {
                     .buttonStyle(.plain)
                 }
             }
+
+            if canConnect || device.online {
+                Divider().overlay(p.border)
+                AdvancedStreamOptionsSection(store: store, palette: p)
+            }
         }
         .frame(maxWidth: 640, alignment: .leading)
+        .task(id: "\(device.deviceId)|\(device.online)|\(device.sharing)|\(device.hostAddress ?? "")") {
+            if store.isLiveMode {
+                store.ensurePreview(
+                    key: device.deviceId,
+                    hostAddress: device.hostAddress,
+                    pairingCode: device.pairingCode,
+                    force: false
+                )
+            }
+        }
     }
 
     private var metaLine: String {
@@ -324,85 +377,108 @@ public struct ConnectView: View {
 
             Divider().overlay(p.border)
 
-            // Collapsible Advanced Stream Options
-            VStack(alignment: .leading, spacing: 14) {
-                Button {
-                    store.advancedOptionsOpen.toggle()
-                } label: {
-                    HStack {
-                        Text(s.advancedOptions)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(store.advancedOptionsOpen ? p.ink : p.muted)
-                        Image(systemName: store.advancedOptionsOpen ? "chevron.up" : "chevron.down")
-                            .font(.system(size: 11))
-                            .foregroundStyle(p.subtle)
-                        Spacer()
-                        if !store.advancedOptionsOpen {
-                            Text("\(store.defaultResolution.label(s)) · \(store.defaultCodec.label) · \(store.defaultHdrEnabled ? "HDR" : "SDR")")
-                                .font(.system(size: 11.5))
-                                .foregroundStyle(p.subtle)
-                        }
-                    }
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+            AdvancedStreamOptionsSection(store: store, palette: p)
+        }
+        .frame(maxWidth: 520, alignment: .leading)
+    }
+}
 
-                if store.advancedOptionsOpen {
-                    labeledField(s.displayResolution, p: p) {
-                        Picker("", selection: $store.defaultResolution) {
-                            ForEach(ViewerResolutionOption.allCases) { opt in
-                                Text(opt.label(s)).tag(opt)
-                            }
-                        }
-                        .labelsHidden()
-                        .frame(maxWidth: 260, alignment: .leading)
-                        Text(s.displayResolutionHint)
+public struct AdvancedStreamOptionsSection: View {
+    @Bindable public var store: AppStore
+    public let palette: AppPalette
+
+    private var s: L10nStrings { store.strings }
+
+    public var body: some View {
+        let p = palette
+        VStack(alignment: .leading, spacing: 14) {
+            Button {
+                store.advancedOptionsOpen.toggle()
+            } label: {
+                HStack {
+                    Text(s.advancedOptions)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(store.advancedOptionsOpen ? p.ink : p.muted)
+                    Image(systemName: store.advancedOptionsOpen ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11))
+                        .foregroundStyle(p.subtle)
+                    Spacer()
+                    if !store.advancedOptionsOpen {
+                        Text("\(store.defaultResolution.label(s)) · \(store.defaultCodec.label) · \(store.defaultHdrEnabled ? "HDR" : "SDR")")
                             .font(.system(size: 11.5))
                             .foregroundStyle(p.subtle)
                     }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
 
-                    labeledField(s.codec, p: p) {
-                        Picker("", selection: $store.defaultCodec) {
-                            ForEach(CodecPreference.allCases) { codec in
-                                Text(codec == .auto ? s.optAuto : codec.label).tag(codec)
+            if store.advancedOptionsOpen {
+                labeledField(s.displayResolution, p: p) {
+                    Picker("", selection: $store.defaultResolution) {
+                        ForEach(ViewerResolutionOption.allCases) { opt in
+                            Text(opt.label(s)).tag(opt)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(maxWidth: 260, alignment: .leading)
+                    Text(s.displayResolutionHint)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(p.subtle)
+                }
+
+                labeledField(s.codec, p: p) {
+                    Picker("", selection: $store.defaultCodec) {
+                        ForEach(CodecPreference.allCases) { codec in
+                            Text(codec == .auto ? s.optAuto : codec.label).tag(codec)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+
+                labeledField(s.dynamicRange, p: p) {
+                    Picker("", selection: $store.defaultHdrEnabled) {
+                        Text(s.optSdr).tag(false)
+                        Text(s.optHdr10Bit).tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                }
+
+                labeledField(s.frameRate, p: p) {
+                    let fpsChoices: [(String, Int?)] = [(s.optAuto, nil), ("60", 60), ("120", 120), ("144", 144), ("240", 240), ("360", 360)]
+                    HStack(spacing: 4) {
+                        ForEach(fpsChoices, id: \.0) { label, val in
+                            segmentedPill(label, selected: store.defaultMaxFps == val, p: p) {
+                                store.defaultMaxFps = val
                             }
                         }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
                     }
+                }
 
-                    labeledField(s.dynamicRange, p: p) {
-                        Picker("", selection: $store.defaultHdrEnabled) {
-                            Text(s.optSdr).tag(false)
-                            Text(s.optHdr10Bit).tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                    }
-
-                    labeledField(s.frameRate, p: p) {
-                        let fpsChoices: [(String, Int?)] = [(s.optAuto, nil), ("60", 60), ("120", 120), ("144", 144), ("240", 240), ("360", 360)]
-                        HStack(spacing: 4) {
-                            ForEach(fpsChoices, id: \.0) { label, val in
-                                segmentedPill(label, selected: store.defaultMaxFps == val, p: p) {
-                                    store.defaultMaxFps = val
-                                }
+                labeledField(s.bitrate, p: p) {
+                    let bitrateChoices: [(String, Int?)] = [(s.optAuto, nil), ("15M", 15), ("30M", 30), ("50M", 50), ("80M", 80), ("120M", 120)]
+                    HStack(spacing: 4) {
+                        ForEach(bitrateChoices, id: \.0) { label, val in
+                            segmentedPill(label, selected: store.defaultBitrateMbps == val, p: p) {
+                                store.defaultBitrateMbps = val
                             }
                         }
                     }
+                }
 
-                    labeledField(s.framePacing, p: p) {
-                        Picker("", selection: $store.defaultFramePacing) {
-                            Text(s.lowLatency).tag(FramePacingMode.lowestLatency)
-                            Text(s.balanced).tag(FramePacingMode.balanced)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
+                labeledField(s.framePacing, p: p) {
+                    Picker("", selection: $store.defaultFramePacing) {
+                        Text(s.lowLatency).tag(FramePacingMode.lowestLatency)
+                        Text(s.balanced).tag(FramePacingMode.balanced)
                     }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
                 }
             }
         }
-        .frame(maxWidth: 520, alignment: .leading)
     }
 }
 

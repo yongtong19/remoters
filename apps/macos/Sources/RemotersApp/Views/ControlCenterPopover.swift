@@ -428,6 +428,8 @@ public struct ControlCenterPopover: View {
                         }
                     }
                     .padding(.vertical, 3)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
             }
@@ -459,6 +461,7 @@ public struct ControlCenterPopover: View {
                                 RoundedRectangle(cornerRadius: 5)
                                     .fill(selected ? p.hudBadgeActiveBg : p.hudBadgeBg)
                             )
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
                 }

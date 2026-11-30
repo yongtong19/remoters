@@ -1,3 +1,4 @@
+import AppKit
 import CoreMedia
 import CoreVideo
 import CRemotersDesktop
@@ -221,6 +222,24 @@ struct RemotersAppTests {
         #expect(store.user?.label == "Fixture User")
         #expect(store.authServerUrl == "https://tower.example.invalid")
         #expect(store.localDeviceId == "dev-local-fixture")
+
+        // Verify disk preview cache loading matches GPUI sanitized key scheme
+        #expect(AppStore.sanitizePreviewKey("198.51.100.14:47821") == "198.51.100.14_47821")
+        let previewsDir = tmpDir.appendingPathComponent("previews")
+        try FileManager.default.createDirectory(at: previewsDir, withIntermediateDirectories: true)
+        let img = NSImage(size: NSSize(width: 16, height: 12))
+        img.lockFocus()
+        NSColor.systemBlue.setFill()
+        NSRect(x: 0, y: 0, width: 16, height: 12).fill()
+        img.unlockFocus()
+        if let tiff = img.tiffRepresentation,
+           let rep = NSBitmapImageRep(data: tiff),
+           let pngData = rep.representation(using: .png, properties: [:]) {
+            try pngData.write(to: previewsDir.appendingPathComponent("198.51.100.14_47821_MASK.png"))
+        }
+        let loaded = store.loadCachedPreviewFromDisk(key: "dev-studio", hostAddress: "198.51.100.14:47821")
+        #expect(loaded != nil)
+        #expect(store.previewImage(forDeviceId: "dev-studio", hostAddress: "198.51.100.14:47821") != nil)
     }
 
     @Test("All fixture scenes use RFC 5737 addresses and masked pairing codes")

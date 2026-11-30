@@ -58,6 +58,15 @@ public final class AppStore {
     public var updatePopoverOpen: Bool = false
     public var statusBanner: (message: String, isError: Bool)? = nil
 
+    // Device Preview Thumbnails (shared disk cache + live /api/preview refresh)
+    public var configDirPath: String = ""
+    public var devicePreviews: [String: NSImage] = [:]
+    public var previewLoadingKeys: Set<String> = []
+    @ObservationIgnored private var previewUpdatedAt: [String: Date] = [:]
+    @ObservationIgnored private var previewLastAttempt: [String: Date] = [:]
+
+    public var isLiveMode: Bool { isLiveBootstrapped }
+
     @ObservationIgnored nonisolated(unsafe) private var wakeHandlerId: UUID?
     @ObservationIgnored private var pollTimer: Timer?
     @ObservationIgnored private var pollTickCount: Int = 0
@@ -723,10 +732,196 @@ public final class AppStore {
         FixtureFactory.apply(scene: scene, to: self)
     }
 
+    // MARK: - Device Preview Cache & Live Refresh
+
+    public nonisolated static func sanitizePreviewKey(_ key: String) -> String {
+        let mapped = String(key.map { ch in
+            (ch.isASCII && (ch.isLetter || ch.isNumber)) || ch == "-" || ch == "_" || ch == "." ? ch : "_"
+        })
+        return mapped.isEmpty ? "device" : mapped
+    }
+
+    private var previewsDirectoryURL: URL {
+        let base: URL
+        if !configDirPath.isEmpty {
+            base = URL(fileURLWithPath: configDirPath, isDirectory: true)
+        } else if let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            base = appSupport.appendingPathComponent("remoters", isDirectory: true)
+        } else {
+            base = URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
+                .appendingPathComponent("Library/Application Support/remoters", isDirectory: true)
+        }
+        return base.appendingPathComponent("previews", isDirectory: true)
+    }
+
+    public func previewImage(forDeviceId deviceId: String, hostAddress: String?) -> NSImage? {
+        if let img = devicePreviews[deviceId] {
+            return img
+        }
+        if let hostAddress, !hostAddress.isEmpty, let img = devicePreviews[hostAddress] {
+            return img
+        }
+        return nil
+    }
+
+    @discardableResult
+    public func loadCachedPreviewFromDisk(key: String, hostAddress: String? = nil) -> NSImage? {
+        if let existing = devicePreviews[key] {
+            return existing
+        }
+        let dir = previewsDirectoryURL
+        let fm = FileManager.default
+        var candidateURLs: [URL] = [
+            dir.appendingPathComponent("\(Self.sanitizePreviewKey(key)).png"),
+        ]
+        if let addr = hostAddress?.trimmingCharacters(in: .whitespacesAndNewlines), !addr.isEmpty {
+            let safeAddr = Self.sanitizePreviewKey(addr)
+            candidateURLs.append(dir.appendingPathComponent("\(safeAddr).png"))
+            if let files = try? fm.contentsOfDirectory(
+                at: dir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: [.skipsHiddenFiles]
+            ) {
+                let prefix = "\(safeAddr)_"
+                let matching = files
+                    .filter { $0.lastPathComponent.hasPrefix(prefix) && $0.pathExtension.lowercased() == "png" }
+                    .sorted { a, b in
+                        let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+                        return da > db
+                    }
+                candidateURLs.append(contentsOf: matching)
+            }
+        }
+        for url in candidateURLs {
+            if let data = try? Data(contentsOf: url), let img = NSImage(data: data) {
+                devicePreviews[key] = img
+                if let addr = hostAddress, !addr.isEmpty {
+                    devicePreviews[addr] = img
+                }
+                return img
+            }
+        }
+        return nil
+    }
+
+    public func ensurePreview(
+        key: String,
+        hostAddress: String?,
+        pairingCode: String?,
+        force: Bool = false
+    ) {
+        _ = loadCachedPreviewFromDisk(key: key, hostAddress: hostAddress)
+
+        guard let rawAddr = hostAddress?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawAddr.isEmpty,
+              let code = pairingCode?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !code.isEmpty,
+              !code.contains("•"),
+              let url = Self.previewEndpointURL(fromHostAddress: rawAddr) else {
+            return
+        }
+
+        if previewLoadingKeys.contains(key) {
+            return
+        }
+        let now = Date()
+        if !force {
+            if let updated = previewUpdatedAt[key], now.timeIntervalSince(updated) < 20.0 {
+                return
+            }
+            if let attempt = previewLastAttempt[key], now.timeIntervalSince(attempt) < 5.0 {
+                return
+            }
+        }
+
+        previewLoadingKeys.insert(key)
+        previewLastAttempt[key] = now
+        let previewsDir = previewsDirectoryURL
+        let weakSelf = WeakStoreRef(self)
+
+        Task.detached(priority: .utility) {
+            let pngData = await Self.fetchHostPreviewPNG(url: url, pairingCode: code)
+            await MainActor.run {
+                guard let store = weakSelf.value else { return }
+                store.previewLoadingKeys.remove(key)
+                guard let pngData, let img = NSImage(data: pngData) else { return }
+                store.devicePreviews[key] = img
+                store.devicePreviews[rawAddr] = img
+                store.previewUpdatedAt[key] = Date()
+                Self.savePreviewBytes(pngData, key: key, hostAddress: rawAddr, dir: previewsDir)
+            }
+        }
+    }
+
+    private nonisolated static func previewEndpointURL(fromHostAddress rawAddr: String) -> URL? {
+        guard let colonIdx = rawAddr.lastIndex(of: ":") else { return nil }
+        let host = String(rawAddr[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let portStr = String(rawAddr[rawAddr.index(after: colonIdx)...])
+        guard !host.isEmpty, let quicPort = UInt16(portStr), quicPort < UInt16.max else {
+            return nil
+        }
+        var comps = URLComponents()
+        comps.scheme = "http"
+        comps.host = host
+        comps.port = Int(quicPort) + 1
+        comps.path = "/api/preview"
+        return comps.url
+    }
+
+    private nonisolated static func fetchHostPreviewPNG(url: URL, pairingCode: String) async -> Data? {
+        guard let body = try? JSONSerialization.data(withJSONObject: ["code": pairingCode]) else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+        req.timeoutInterval = 3.5
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 3.5
+        cfg.timeoutIntervalForResource = 3.5
+        let session = URLSession(configuration: cfg)
+        defer { session.finishTasksAndInvalidate() }
+
+        guard let (data, resp) = try? await session.data(for: req),
+              let httpResp = resp as? HTTPURLResponse,
+              httpResp.statusCode == 200,
+              !data.isEmpty,
+              data.count <= 8 * 1024 * 1024 else {
+            return nil
+        }
+        return data
+    }
+
+    private nonisolated static func savePreviewBytes(_ data: Data, key: String, hostAddress: String, dir: URL) {
+        let fm = FileManager.default
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        for targetKey in [key, hostAddress] where !targetKey.isEmpty {
+            let dest = dir.appendingPathComponent("\(sanitizePreviewKey(targetKey)).png")
+            let tmp = dir.appendingPathComponent("\(sanitizePreviewKey(targetKey)).png.tmp.\(ProcessInfo.processInfo.processIdentifier)")
+            do {
+                try data.write(to: tmp, options: .atomic)
+                try? fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+                if fm.fileExists(atPath: dest.path) {
+                    _ = try? fm.replaceItemAt(dest, withItemAt: tmp)
+                } else {
+                    try fm.moveItem(at: tmp, to: dest)
+                }
+            } catch {
+                try? fm.removeItem(at: tmp)
+            }
+        }
+    }
+
     // MARK: - Live JSON Sync Helpers
 
     private func loadSettingsFromEngine() {
         guard let json = bridge.getSettingsJSON(), let dict = parseJSONDict(json) else { return }
+        if let dir = dict["config_dir"] as? String, !dir.isEmpty {
+            configDirPath = dir
+        }
         if let loc = dict["locale"] as? String {
             locale = AppLocale.parse(loc)
         }

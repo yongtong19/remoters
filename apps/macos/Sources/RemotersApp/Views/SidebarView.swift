@@ -124,10 +124,12 @@ public struct SidebarView: View {
                                     }
                                     .padding(.horizontal, 10)
                                     .padding(.vertical, 6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
                                     .background(
                                         RoundedRectangle(cornerRadius: 7, style: .continuous)
                                             .fill(selected ? p.surfaceActive : Color.clear)
                                     )
+                                    .contentShape(Rectangle())
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -223,11 +225,13 @@ public struct SidebarView: View {
                             Image(systemName: "person.crop.circle")
                             Text(s.signIn)
                                 .font(.system(size: 12.5, weight: .medium))
+                            Spacer()
                         }
                         .foregroundStyle(p.ink)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    Spacer()
                 }
             }
             .padding(.horizontal, 12)
@@ -277,6 +281,7 @@ public struct SidebarView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(selected ? p.surfaceActive : Color.clear)
@@ -285,6 +290,7 @@ public struct SidebarView: View {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .stroke(selected ? p.border : Color.clear, lineWidth: 1)
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
@@ -323,10 +329,12 @@ public struct SidebarView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6.5)
+            .frame(maxWidth: .infinity, alignment: .leading)
             .background(
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(selected ? p.surfaceActive : Color.clear)
             )
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
     }
