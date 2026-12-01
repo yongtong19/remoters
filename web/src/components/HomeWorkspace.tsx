@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AccountUser,
   DeviceRecord,
@@ -9,6 +9,14 @@ import {
   sendDeviceCommand,
 } from '../api';
 import { StringKey } from '../i18n';
+import {
+  PairingQrPayload,
+  copyQrDataUrlToClipboard,
+  decodeQrFromImageSource,
+  encodePairingUri,
+  parsePairingUri,
+  renderPairingQrDataUrl,
+} from '../qr';
 import {
   CodecChoice,
   ResolutionPreset,
@@ -23,6 +31,7 @@ import {
   GuestInvitesModal,
   WolModal,
 } from './DeviceModals';
+import { QrScannerModal } from './QrScannerModal';
 
 export type HomeSection = 'devices' | 'connect' | 'audit' | 'account' | 'device-detail';
 
@@ -202,6 +211,13 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
   const [cmdBusy, setCmdBusy] = useState<string | null>(null);
   const [cmdNotice, setCmdNotice] = useState<{ text: string; isError: boolean } | null>(null);
   const [liveSnapshots, setLiveSnapshots] = useState<Record<string, HostControlSnapshot>>({});
+  const [qrScannerOpen, setQrScannerOpen] = useState(false);
+  const [qrBusy, setQrBusy] = useState(false);
+  const [showPairingQr, setShowPairingQr] = useState(true);
+  const [pairingQrDataUrl, setPairingQrDataUrl] = useState('');
+  const [copiedQr, setCopiedQr] = useState(false);
+  const qrFileInputRef = useRef<HTMLInputElement | null>(null);
+  const connectPanelRef = useRef<HTMLDivElement | null>(null);
 
   const signedIn = serverMode && !!user;
   const selectedDevice =
@@ -209,14 +225,40 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
       ? devices.find((d) => d.device_id === selectedDeviceId) || null
       : null;
 
+  const selectedSharingAddr = (selectedDevice?.host_address || '').trim();
+  const selectedSharingCode = (selectedDevice?.pairing_code || '').trim();
+  const hasSelectedSharingQr = Boolean(
+    selectedDevice?.sharing && selectedSharingAddr && selectedSharingCode
+  );
+
   useEffect(() => {
     setCopiedAddr(false);
     setCopiedIroh(false);
+    setCopiedQr(false);
     setCmdNotice(null);
     setActiveModal(null);
     setConfirmRemoveDevice(null);
     setConfirmDisconnectPeerDevice(null);
   }, [selectedDeviceId]);
+
+  useEffect(() => {
+    setCopiedQr(false);
+    if (!hasSelectedSharingQr) {
+      setPairingQrDataUrl('');
+      return;
+    }
+    let cancelled = false;
+    void renderPairingQrDataUrl(selectedSharingAddr, selectedSharingCode)
+      .then((url) => {
+        if (!cancelled) setPairingQrDataUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setPairingQrDataUrl('');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [hasSelectedSharingQr, selectedSharingAddr, selectedSharingCode]);
 
   const filteredDevices = useMemo(() => {
     if (statusFilter === 'online') return devices.filter((d) => d.online);
@@ -498,12 +540,176 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     </div>
   );
 
+  const applyDecodedPairingPayload = useCallback(
+    (payload: PairingQrPayload) => {
+      const patch: Partial<ConnectFormState> = {
+        code: payload.code,
+        notice:
+          serverMode && payload.address ? t('qrDecodedNotice') : t('qrDecodedCodeOnlyNotice'),
+        noticeIsError: false,
+      };
+      if (serverMode && payload.address) {
+        patch.address = payload.address;
+      }
+      onUpdateConnectForm(patch);
+    },
+    [onUpdateConnectForm, serverMode, t]
+  );
+
+  const decodeAndApplyQrBlob = useCallback(
+    async (blob: Blob) => {
+      setQrBusy(true);
+      try {
+        const decoded = await decodeQrFromImageSource(blob);
+        if (!decoded) {
+          onUpdateConnectForm({ notice: t('errQrNotFound'), noticeIsError: true });
+          return;
+        }
+        const parsed = parsePairingUri(decoded);
+        if (!parsed) {
+          onUpdateConnectForm({ notice: t('errQrInvalid'), noticeIsError: true });
+          return;
+        }
+        applyDecodedPairingPayload(parsed);
+      } catch {
+        onUpdateConnectForm({ notice: t('errQrImageRead'), noticeIsError: true });
+      } finally {
+        setQrBusy(false);
+      }
+    },
+    [applyDecodedPairingPayload, onUpdateConnectForm, t]
+  );
+
+  const handleClipboardDataPaste = useCallback(
+    (data: DataTransfer | null, preventDefault: () => void) => {
+      if (!data) return;
+      const items = Array.from(data.items || []);
+      for (const item of items) {
+        if (item.kind === 'file' && item.type.startsWith('image/')) {
+          const file = item.getAsFile();
+          if (file) {
+            preventDefault();
+            void decodeAndApplyQrBlob(file);
+            return;
+          }
+        }
+      }
+      const files = Array.from(data.files || []);
+      const imgFile = files.find((f) => f.type.startsWith('image/'));
+      if (imgFile) {
+        preventDefault();
+        void decodeAndApplyQrBlob(imgFile);
+        return;
+      }
+      const text = data.getData('text/plain') || '';
+      const parsed = parsePairingUri(text);
+      if (parsed) {
+        preventDefault();
+        applyDecodedPairingPayload(parsed);
+      }
+    },
+    [applyDecodedPairingPayload, decodeAndApplyQrBlob]
+  );
+
+  useEffect(() => {
+    if (section !== 'connect' || qrScannerOpen) return;
+    const onWindowPaste = (e: ClipboardEvent) => {
+      if (e.defaultPrevented) return;
+      const target = e.target as Node | null;
+      if (target && connectPanelRef.current?.contains(target)) return;
+      handleClipboardDataPaste(e.clipboardData, () => e.preventDefault());
+    };
+    window.addEventListener('paste', onWindowPaste);
+    return () => window.removeEventListener('paste', onWindowPaste);
+  }, [section, qrScannerOpen, handleClipboardDataPaste]);
+
   const handlePasteCode = async () => {
     try {
       const text = await navigator.clipboard.readText();
+      const parsed = parsePairingUri(text || '');
+      if (parsed) {
+        applyDecodedPairingPayload(parsed);
+        return;
+      }
       onUpdateConnectForm({ code: (text || '').trim(), notice: '', noticeIsError: false });
     } catch {
       onUpdateConnectForm({ notice: t('errClipboardDenied'), noticeIsError: true });
+    }
+  };
+
+  const handlePasteQr = async () => {
+    if (!navigator.clipboard) {
+      onUpdateConnectForm({ notice: t('errClipboardDenied'), noticeIsError: true });
+      return;
+    }
+
+    if (typeof navigator.clipboard.read === 'function') {
+      try {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const imgType = item.types.find((type) => type.startsWith('image/'));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            await decodeAndApplyQrBlob(blob);
+            return;
+          }
+        }
+        for (const item of items) {
+          if (item.types.includes('text/plain')) {
+            const blob = await item.getType('text/plain');
+            const text = await blob.text();
+            const parsed = parsePairingUri(text);
+            if (parsed) {
+              applyDecodedPairingPayload(parsed);
+            } else if (text.trim()) {
+              onUpdateConnectForm({ notice: t('errQrInvalid'), noticeIsError: true });
+            } else {
+              onUpdateConnectForm({ notice: t('errQrNotFound'), noticeIsError: true });
+            }
+            return;
+          }
+        }
+        onUpdateConnectForm({ notice: t('errQrNotFound'), noticeIsError: true });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'NotAllowedError') {
+          onUpdateConnectForm({ notice: t('errClipboardDenied'), noticeIsError: true });
+          return;
+        }
+        // Fall through to readText() when clipboard.read() is unsupported
+      }
+    }
+
+    try {
+      const text = await navigator.clipboard.readText();
+      const parsed = parsePairingUri(text || '');
+      if (parsed) {
+        applyDecodedPairingPayload(parsed);
+      } else if ((text || '').trim()) {
+        onUpdateConnectForm({ notice: t('errQrInvalid'), noticeIsError: true });
+      } else {
+        onUpdateConnectForm({ notice: t('errQrNotFound'), noticeIsError: true });
+      }
+    } catch {
+      onUpdateConnectForm({ notice: t('errClipboardDenied'), noticeIsError: true });
+    }
+  };
+
+  const handleUploadQrFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    await decodeAndApplyQrBlob(file);
+  };
+
+  const handleCopyPairingQr = async (addr: string, code: string) => {
+    if (!pairingQrDataUrl) return;
+    try {
+      await copyQrDataUrlToClipboard(pairingQrDataUrl, encodePairingUri(addr, code));
+      setCopiedQr(true);
+      window.setTimeout(() => setCopiedQr(false), 1500);
+    } catch {
+      setCmdNotice({ text: t('errClipboardDenied'), isError: true });
     }
   };
 
@@ -994,6 +1200,64 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
             {disabledReason && <div className="notice muted">{disabledReason}</div>}
             {devicesError && <div className="notice error">{devicesError}</div>}
 
+            {hasSelectedSharingQr && (
+              <div className="pairing-qr-card">
+                <div className="pairing-qr-head">
+                  <div className="pairing-qr-head-text">
+                    <span className="section-mini-head">{t('pairingQrTitle')}</span>
+                    <span className="field-hint">{t('pairingQrHint')}</span>
+                  </div>
+                  <div className="pairing-qr-head-actions">
+                    {showPairingQr && pairingQrDataUrl && (
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        onClick={() =>
+                          void handleCopyPairingQr(selectedSharingAddr, selectedSharingCode)
+                        }
+                      >
+                        {copiedQr ? t('qrCopied') : t('copyQr')}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      aria-expanded={showPairingQr}
+                      onClick={() => setShowPairingQr((v) => !v)}
+                    >
+                      {showPairingQr ? t('hideQr') : t('showQr')}
+                    </button>
+                  </div>
+                </div>
+                {showPairingQr && pairingQrDataUrl && (
+                  <div className="pairing-qr-body">
+                    <div className="pairing-qr-wrap">
+                      <img
+                        className="pairing-qr-img"
+                        src={pairingQrDataUrl}
+                        alt={t('pairingQrTitle')}
+                      />
+                    </div>
+                    <div className="pairing-qr-meta">
+                      <div className="pairing-qr-kv">
+                        <span className="field-label">{t('hostAddress')}</span>
+                        <span className="mono pairing-qr-value">{selectedSharingAddr}</span>
+                      </div>
+                      <div className="pairing-qr-kv">
+                        <span className="field-label">{t('pairingCode')}</span>
+                        <span className="mono pairing-qr-value">{selectedSharingCode}</span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+                {!owned && cmdNotice && (
+                  <div className={`notice ${cmdNotice.isError ? 'error' : ''}`}>
+                    {cmdNotice.text}
+                  </div>
+                )}
+              </div>
+            )}
+
             {owned && (
               <div className="control-panel">
                 <div className="section-mini-head">{t('remoteControls')}</div>
@@ -1142,7 +1406,11 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
     // Connect panel (Minimalist card-free form)
     return (
       <div className="calm-stage">
-        <div className="calm-block">
+        <div
+          ref={connectPanelRef}
+          className="calm-block"
+          onPaste={(e) => handleClipboardDataPaste(e.clipboardData, () => e.preventDefault())}
+        >
           <div className="calm-head">
             <h1 className="calm-title">{t('titleConnectToDevice')}</h1>
           </div>
@@ -1202,6 +1470,44 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
                   {t('paste')}
                 </button>
               </div>
+            </div>
+
+            <div className="field">
+              <span className="field-label">{t('qrSectionLabel')}</span>
+              <div className="qr-action-row">
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={qrBusy}
+                  onClick={() => void handlePasteQr()}
+                >
+                  {t('qrPasteBtn')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={qrBusy}
+                  onClick={() => qrFileInputRef.current?.click()}
+                >
+                  {t('qrUploadBtn')}
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={qrBusy}
+                  onClick={() => setQrScannerOpen(true)}
+                >
+                  {t('qrScanBtn')}
+                </button>
+                <input
+                  ref={qrFileInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="sr-only-file-input"
+                  onChange={(e) => void handleUploadQrFile(e)}
+                />
+              </div>
+              <div className="field-hint">{t('qrPasteHint')}</div>
             </div>
 
             {renderAdvancedOptions('connect')}
@@ -1439,6 +1745,17 @@ export const HomeWorkspace: React.FC<HomeWorkspaceProps> = ({
             setWolTargetDevice(null);
           }}
           onSent={(msg) => setCmdNotice({ text: msg, isError: false })}
+        />
+      )}
+
+      {qrScannerOpen && (
+        <QrScannerModal
+          t={t}
+          onClose={() => setQrScannerOpen(false)}
+          onDecoded={(payload) => {
+            setQrScannerOpen(false);
+            applyDecodedPairingPayload(payload);
+          }}
         />
       )}
 
