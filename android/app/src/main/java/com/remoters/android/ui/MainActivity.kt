@@ -94,7 +94,34 @@ private fun HomeTab.labelText(): String = when (this) {
     HomeTab.Account -> stringResource(R.string.tab_account)
 }
 
+private data class DeepLinkPairingFill(
+    val address: String,
+    val code: String,
+    val seq: Long
+)
+
 class MainActivity : ComponentActivity() {
+    private var deepLinkSeq = 0L
+    private var pendingDeepLinkState by mutableStateOf<DeepLinkPairingFill?>(null)
+
+    private fun extractDeepLinkFields(intent: Intent?): DeepLinkPairingFields? {
+        val dataString = intent?.dataString
+        extractDeepLinkPairingFields(dataString)?.let { return it }
+        val uri = intent?.data ?: return null
+        if (!uri.scheme.equals("remoters", ignoreCase = true)) return null
+        val host = uri.host.orEmpty()
+        if (!host.equals("connect", ignoreCase = true) && !host.equals("pair", ignoreCase = true)) {
+            return null
+        }
+        val rawAddr = uri.getQueryParameter("address")?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: uri.getQueryParameter("addr")?.trim().orEmpty()
+        val addr = if (rawAddr.isNotEmpty()) normalizePairingEndpoint(rawAddr) else ""
+        val code = uri.getQueryParameter("code")?.trim().orEmpty()
+        if (addr.isEmpty() && code.isEmpty()) return null
+        return DeepLinkPairingFields(address = addr, code = code)
+    }
+
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLocaleManager.wrapContext(newBase))
     }
@@ -107,8 +134,14 @@ class MainActivity : ComponentActivity() {
         AppLocaleManager.resolveLocale(this)
         AppThemeManager.resolveTheme(this)
         AppUpdateController.checkSilentlyOnce(BuildConfig.VERSION_NAME)
-        val deepLinkAddress = intent?.data?.getQueryParameter("address").orEmpty()
-        val deepLinkCode = intent?.data?.getQueryParameter("code").orEmpty()
+        val initialDeepLink = extractDeepLinkFields(intent)
+        if (initialDeepLink != null) {
+            pendingDeepLinkState = DeepLinkPairingFill(
+                address = initialDeepLink.address,
+                code = initialDeepLink.code,
+                seq = ++deepLinkSeq
+            )
+        }
 
         setContent {
             val currentLocale by AppLocaleManager.currentLocale.collectAsState()
@@ -144,8 +177,9 @@ class MainActivity : ComponentActivity() {
                                 apkFile = apkFile
                             )
                         },
-                        initialAddress = deepLinkAddress,
-                        initialCode = deepLinkCode,
+                        initialAddress = initialDeepLink?.address.orEmpty(),
+                        initialCode = initialDeepLink?.code.orEmpty(),
+                        deepLinkFill = pendingDeepLinkState,
                         onOpenSession = { sessionId ->
                             val intent = Intent(this@MainActivity, SessionActivity::class.java).apply {
                                 putExtra(SessionActivity.EXTRA_SESSION_ID, sessionId)
@@ -156,6 +190,17 @@ class MainActivity : ComponentActivity() {
                 }
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val fields = extractDeepLinkFields(intent) ?: return
+        pendingDeepLinkState = DeepLinkPairingFill(
+            address = fields.address,
+            code = fields.code,
+            seq = ++deepLinkSeq
+        )
     }
 
     override fun onResume() {
@@ -196,6 +241,7 @@ private fun RemotersMainScreen(
     onInstallReady: (AppUpdateRelease, File) -> Unit,
     initialAddress: String = "",
     initialCode: String = "",
+    deepLinkFill: DeepLinkPairingFill? = null,
     onOpenSession: (sessionId: String) -> Unit
 ) {
     val colors = LocalRemotersColors.current
@@ -213,7 +259,7 @@ private fun RemotersMainScreen(
     var confirmFooterSignOut by remember { mutableStateOf(false) }
     var selectedTab by remember {
         mutableStateOf(
-            if (initialAddress.isBlank() && accountSession.token.isNotBlank()) {
+            if (initialAddress.isBlank() && initialCode.isBlank() && accountSession.token.isNotBlank()) {
                 HomeTab.Devices
             } else {
                 HomeTab.Connect
@@ -233,6 +279,22 @@ private fun RemotersMainScreen(
     var bitrateMbps by remember { mutableIntStateOf(0) } // 0=Auto, 25, 50, 80, 100
     var framePacingMode by remember { mutableStateOf(VideoDecoder.FramePacingMode.LOWEST_LATENCY) }
     var connectError by remember { mutableStateOf<String?>(null) }
+    var connectNotice by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(deepLinkFill?.seq) {
+        val fill = deepLinkFill ?: return@LaunchedEffect
+        if (fill.address.isNotBlank()) {
+            address = fill.address
+        }
+        if (fill.code.isNotBlank()) {
+            pairingCode = fill.code
+        }
+        selectedHostTitle = ""
+        connectError = null
+        connectNotice = null
+        connectNotice = context.getString(R.string.qr_deeplink_filled_notice)
+        selectedTab = HomeTab.Connect
+    }
 
     var devices by remember { mutableStateOf<List<AccountDevice>>(emptyList()) }
     var devicesLoading by remember { mutableStateOf(false) }
@@ -265,6 +327,7 @@ private fun RemotersMainScreen(
             return
         }
         connectError = null
+        connectNotice = null
         if (normalizedAddr.isNotBlank()) {
             prefs.saveLastAddress(normalizedAddr)
         }
@@ -378,6 +441,7 @@ private fun RemotersMainScreen(
                     },
                     onAddConnection = {
                         connectError = null
+                        connectNotice = null
                         selectedTab = HomeTab.Connect
                     },
                     onSelectSession = { session ->
@@ -431,9 +495,14 @@ private fun RemotersMainScreen(
                         address = it
                         selectedHostTitle = ""
                         connectError = null
+                        connectNotice = null
                     },
                     pairingCode = pairingCode,
-                    onCodeChange = { pairingCode = it; connectError = null },
+                    onCodeChange = {
+                        pairingCode = it
+                        connectError = null
+                        connectNotice = null
+                    },
                     nativeDisplaySize = nativeDisplaySize,
                     resolutionChoice = resolutionChoice,
                     onResolutionChange = { choice ->
@@ -451,6 +520,14 @@ private fun RemotersMainScreen(
                     framePacingMode = framePacingMode,
                     onFramePacingChange = { framePacingMode = it },
                     error = connectError,
+                    notice = connectNotice,
+                    onQrDecoded = { scannedAddress, scannedCode ->
+                        address = scannedAddress
+                        pairingCode = scannedCode
+                        selectedHostTitle = ""
+                        connectError = null
+                        connectNotice = context.getString(R.string.qr_filled_notice)
+                    },
                     onConnect = { launchWithPreferences(address, pairingCode, selectedHostTitle) }
                 )
 
@@ -506,6 +583,7 @@ private fun RemotersMainScreen(
                             address = hostAddr
                             selectedHostTitle = device.name
                             selectedTab = HomeTab.Connect
+                            connectNotice = null
                             connectError = context.getString(R.string.err_device_missing_address_or_code)
                         }
                     },
@@ -538,6 +616,8 @@ private fun RemotersMainScreen(
                     onSelectNearbyHost = { host ->
                         address = host.address
                         selectedHostTitle = host.hostName
+                        connectNotice = null
+                        connectError = null
                         selectedTab = HomeTab.Connect
                     }
                 )

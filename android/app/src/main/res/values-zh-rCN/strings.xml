@@ -316,4 +316,17 @@
     <string name="cd_customize_shortcuts">自定义快捷组合键</string>
     <string name="quick_shortcuts_customize_label">快捷键：</string>
     <string name="action_reset">重置</string>
+
+    <!-- Pairing QR Scanner & Deep Links -->
+    <string name="action_scan_qr">扫码连接</string>
+    <string name="qr_scanner_title">扫描配对二维码</string>
+    <string name="qr_scanner_hint">将相机对准主机的配对二维码，或从相册选择二维码图片。</string>
+    <string name="qr_pick_from_gallery">从相册选择</string>
+    <string name="qr_camera_permission_needed">扫描二维码需要相机权限，您也可以直接从相册选择图片。</string>
+    <string name="action_grant_camera">允许相机权限</string>
+    <string name="qr_no_camera_available">当前设备没有可用相机，请从相册选择二维码图片。</string>
+    <string name="qr_decoding_image">正在解析二维码图片…</string>
+    <string name="qr_filled_notice">已从二维码自动填入主机地址和配对码，请核对后点击连接。</string>
+    <string name="qr_deeplink_filled_notice">已从链接自动填入主机地址和配对码，请核对后点击连接。</string>
+    <string name="err_qr_read_image">无法读取所选图片。</string>
 </resources>

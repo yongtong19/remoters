@@ -316,4 +316,17 @@
     <string name="cd_customize_shortcuts">Customize quick shortcuts</string>
     <string name="quick_shortcuts_customize_label">Shortcuts:</string>
     <string name="action_reset">Reset</string>
+
+    <!-- Pairing QR Scanner & Deep Links -->
+    <string name="action_scan_qr">Scan QR</string>
+    <string name="qr_scanner_title">Scan Pairing QR</string>
+    <string name="qr_scanner_hint">Point your camera at a host pairing QR code, or pick an image from your gallery.</string>
+    <string name="qr_pick_from_gallery">Pick from Gallery</string>
+    <string name="qr_camera_permission_needed">Camera permission is required to scan QR codes. You can still pick an image from your gallery.</string>
+    <string name="action_grant_camera">Allow Camera</string>
+    <string name="qr_no_camera_available">No camera available on this device. Pick a QR image from your gallery instead.</string>
+    <string name="qr_decoding_image">Decoding QR image…</string>
+    <string name="qr_filled_notice">Host address and pairing code filled from QR. Review and tap Connect.</string>
+    <string name="qr_deeplink_filled_notice">Host address and pairing code filled from link. Review and tap Connect.</string>
+    <string name="err_qr_read_image">Could not read the selected image.</string>
 </resources>

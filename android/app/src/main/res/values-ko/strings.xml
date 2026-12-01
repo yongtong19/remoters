@@ -316,4 +316,17 @@
     <string name="cd_customize_shortcuts">빠른 단축키 사용자 지정</string>
     <string name="quick_shortcuts_customize_label">단축키:</string>
     <string name="action_reset">초기화</string>
+
+    <!-- Pairing QR Scanner & Deep Links -->
+    <string name="action_scan_qr">QR 스캔</string>
+    <string name="qr_scanner_title">페어링 QR 스캔</string>
+    <string name="qr_scanner_hint">호스트의 페어링 QR 코드에 카메라를 비추거나 갤러리에서 이미지를 선택하세요.</string>
+    <string name="qr_pick_from_gallery">갤러리에서 선택</string>
+    <string name="qr_camera_permission_needed">QR 코드를 스캔하려면 카메라 권한이 필요합니다. 갤러리에서 이미지를 선택할 수도 있습니다.</string>
+    <string name="action_grant_camera">카메라 허용</string>
+    <string name="qr_no_camera_available">사용 가능한 카메라가 없습니다. 갤러리에서 QR 이미지를 선택하세요.</string>
+    <string name="qr_decoding_image">QR 이미지 디코딩 중…</string>
+    <string name="qr_filled_notice">QR 코드에서 호스트 주소와 페어링 코드를 입력했습니다. 확인 후 연결을 탭하세요.</string>
+    <string name="qr_deeplink_filled_notice">링크에서 호스트 주소와 페어링 코드를 입력했습니다. 확인 후 연결을 탭하세요.</string>
+    <string name="err_qr_read_image">선택한 이미지를 읽을 수 없습니다.</string>
 </resources>

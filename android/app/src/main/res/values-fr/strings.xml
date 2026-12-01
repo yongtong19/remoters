@@ -316,4 +316,17 @@
     <string name="cd_customize_shortcuts">Personnaliser les raccourcis rapides</string>
     <string name="quick_shortcuts_customize_label">Raccourcis :</string>
     <string name="action_reset">Réinitialiser</string>
+
+    <!-- Pairing QR Scanner & Deep Links -->
+    <string name="action_scan_qr">Scanner QR</string>
+    <string name="qr_scanner_title">Scanner le QR d\'appairage</string>
+    <string name="qr_scanner_hint">Pointez votre caméra vers le QR code de l\'hôte ou choisissez une image dans votre galerie.</string>
+    <string name="qr_pick_from_gallery">Choisir dans la galerie</string>
+    <string name="qr_camera_permission_needed">L\'autorisation caméra est requise pour scanner les QR codes. Vous pouvez aussi choisir une image dans la galerie.</string>
+    <string name="action_grant_camera">Autoriser la caméra</string>
+    <string name="qr_no_camera_available">Aucune caméra disponible sur cet appareil. Choisissez une image QR dans votre galerie.</string>
+    <string name="qr_decoding_image">Décodage de l\'image QR…</string>
+    <string name="qr_filled_notice">Adresse et code remplis depuis le QR code. Vérifiez puis appuyez sur Connecter.</string>
+    <string name="qr_deeplink_filled_notice">Adresse et code remplis depuis le lien. Vérifiez puis appuyez sur Connecter.</string>
+    <string name="err_qr_read_image">Impossible de lire l\'image sélectionnée.</string>
 </resources>

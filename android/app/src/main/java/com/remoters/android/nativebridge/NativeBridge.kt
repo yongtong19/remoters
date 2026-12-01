@@ -164,6 +164,8 @@ object NativeBridge {
     ): String
 
     external fun discoverNearby(timeoutMs: Int): String
+    external fun decodePairingQrLuma(luma: ByteArray, width: Int, height: Int): String
+    external fun parsePairingUri(raw: String): String
 
     external fun sessionStart(
         address: String,

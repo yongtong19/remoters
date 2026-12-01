@@ -316,4 +316,17 @@
     <string name="cd_customize_shortcuts">Personalizar atajos rápidos</string>
     <string name="quick_shortcuts_customize_label">Atajos:</string>
     <string name="action_reset">Restablecer</string>
+
+    <!-- Pairing QR Scanner & Deep Links -->
+    <string name="action_scan_qr">Escanear QR</string>
+    <string name="qr_scanner_title">Escanear QR de enlace</string>
+    <string name="qr_scanner_hint">Apunta la cámara al código QR del host o elige una imagen de tu galería.</string>
+    <string name="qr_pick_from_gallery">Elegir de la galería</string>
+    <string name="qr_camera_permission_needed">Se requiere permiso de cámara para escanear códigos QR. También puedes elegir una imagen de tu galería.</string>
+    <string name="action_grant_camera">Permitir cámara</string>
+    <string name="qr_no_camera_available">No hay ninguna cámara disponible en este dispositivo. Elige una imagen QR de tu galería.</string>
+    <string name="qr_decoding_image">Decodificando imagen QR…</string>
+    <string name="qr_filled_notice">Dirección y código rellenados desde el QR. Revísalos y pulsa Conectar.</string>
+    <string name="qr_deeplink_filled_notice">Dirección y código rellenados desde el enlace. Revísalos y pulsa Conectar.</string>
+    <string name="err_qr_read_image">No se pudo leer la imagen seleccionada.</string>
 </resources>

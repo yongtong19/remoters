@@ -191,6 +191,11 @@ data class NearbyHost(
     val viewOnly: Boolean
 )
 
+data class PairingQrPayload(
+    val address: String,
+    val code: String
+)
+
 data class StreamStats(
     val width: Int = 0,
     val height: Int = 0,
@@ -847,5 +852,19 @@ object JsonParsers {
                 relayed = obj.optBoolean("relayed", false)
             )
         }.getOrNull()
+    }
+
+    fun parsePairingQrResult(raw: String): Result<PairingQrPayload> {
+        return runCatching {
+            val obj = JSONObject(raw)
+            if (!obj.optBoolean("ok", false)) {
+                error(obj.optNonBlankString("error") ?: "Failed to decode pairing QR code.")
+            }
+            val address = obj.optNonBlankString("address")
+                ?: error("Decoded pairing payload is missing address.")
+            val code = obj.optNonBlankString("code")
+                ?: error("Decoded pairing payload is missing pairing code.")
+            PairingQrPayload(address = address, code = code)
+        }
     }
 }

@@ -316,4 +316,17 @@
     <string name="cd_customize_shortcuts">クイックショートカットをカスタマイズ</string>
     <string name="quick_shortcuts_customize_label">ショートカット:</string>
     <string name="action_reset">リセット</string>
+
+    <!-- Pairing QR Scanner & Deep Links -->
+    <string name="action_scan_qr">QRスキャン</string>
+    <string name="qr_scanner_title">ペアリングQRをスキャン</string>
+    <string name="qr_scanner_hint">ホストのペアリングQRコードにカメラを向けるか、ギャラリーから画像を選択してください。</string>
+    <string name="qr_pick_from_gallery">ギャラリーから選択</string>
+    <string name="qr_camera_permission_needed">QRコードのスキャンにはカメラ権限が必要です。ギャラリーから画像を選択することもできます。</string>
+    <string name="action_grant_camera">カメラを許可</string>
+    <string name="qr_no_camera_available">利用可能なカメラが見つかりません。ギャラリーからQR画像を選択してください。</string>
+    <string name="qr_decoding_image">QR画像を解析中…</string>
+    <string name="qr_filled_notice">QRコードからホストアドレスとペアリングコードを入力しました。確認して「接続」をタップしてください。</string>
+    <string name="qr_deeplink_filled_notice">リンクからホストアドレスとペアリングコードを入力しました。確認して「接続」をタップしてください。</string>
+    <string name="err_qr_read_image">選択した画像を読み込めませんでした。</string>
 </resources>
