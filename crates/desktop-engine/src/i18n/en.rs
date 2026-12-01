@@ -369,4 +369,17 @@ pub(super) const STRINGS: Strings = Strings {
     quality_and_display: "Quality & display",
     instant_replay: "Instant replay",
     static_full_color: "Static full-color",
+
+    // Pairing QR code generation & scanning
+    pairing_qr: "Pairing QR code",
+    pairing_qr_hint: "Scan or paste this QR code to fill the host address and pairing code.",
+    copy_qr_code: "Copy QR",
+    qr_code_copied: "QR code copied.",
+    paste_qr_code: "Paste QR",
+    upload_qr_image: "Upload QR image",
+    qr_drop_hint: "Or drop a QR image here to auto-fill address and code.",
+    qr_filled_notice: "Host address and pairing code filled from QR.",
+    err_qr_no_clipboard_image: "No QR image or pairing URI found in clipboard.",
+    err_qr_not_found: "No QR code found in the image.",
+    err_qr_invalid_payload: "QR code does not contain a valid Remote.rs pairing payload.",
 };

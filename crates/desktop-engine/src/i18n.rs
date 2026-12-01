@@ -478,6 +478,19 @@ pub struct Strings {
     pub quality_and_display: &'static str,
     pub instant_replay: &'static str,
     pub static_full_color: &'static str,
+
+    // Pairing QR code generation & scanning
+    pub pairing_qr: &'static str,
+    pub pairing_qr_hint: &'static str,
+    pub copy_qr_code: &'static str,
+    pub qr_code_copied: &'static str,
+    pub paste_qr_code: &'static str,
+    pub upload_qr_image: &'static str,
+    pub qr_drop_hint: &'static str,
+    pub qr_filled_notice: &'static str,
+    pub err_qr_no_clipboard_image: &'static str,
+    pub err_qr_not_found: &'static str,
+    pub err_qr_invalid_payload: &'static str,
 }
 
 pub fn locale() -> Locale {
@@ -1572,6 +1585,17 @@ mod tests {
             quality_and_display,
             instant_replay,
             static_full_color,
+            pairing_qr,
+            pairing_qr_hint,
+            copy_qr_code,
+            qr_code_copied,
+            paste_qr_code,
+            upload_qr_image,
+            qr_drop_hint,
+            qr_filled_notice,
+            err_qr_no_clipboard_image,
+            err_qr_not_found,
+            err_qr_invalid_payload,
         } = *s;
 
         vec![
@@ -1913,6 +1937,17 @@ mod tests {
             quality_and_display,
             instant_replay,
             static_full_color,
+            pairing_qr,
+            pairing_qr_hint,
+            copy_qr_code,
+            qr_code_copied,
+            paste_qr_code,
+            upload_qr_image,
+            qr_drop_hint,
+            qr_filled_notice,
+            err_qr_no_clipboard_image,
+            err_qr_not_found,
+            err_qr_invalid_payload,
         ]
     }
 
@@ -2224,6 +2259,17 @@ mod tests {
                 assert!(!tr().coherence_mode.is_empty());
                 assert!(!super::fmt_coherence_windows_active(1).is_empty());
                 assert!(!super::fmt_coherence_windows_active(3).is_empty());
+                assert!(!tr().pairing_qr.is_empty());
+                assert!(!tr().pairing_qr_hint.is_empty());
+                assert!(!tr().copy_qr_code.is_empty());
+                assert!(!tr().qr_code_copied.is_empty());
+                assert!(!tr().paste_qr_code.is_empty());
+                assert!(!tr().upload_qr_image.is_empty());
+                assert!(!tr().qr_drop_hint.is_empty());
+                assert!(!tr().qr_filled_notice.is_empty());
+                assert!(!tr().err_qr_no_clipboard_image.is_empty());
+                assert!(!tr().err_qr_not_found.is_empty());
+                assert!(!tr().err_qr_invalid_payload.is_empty());
             });
         }
     }

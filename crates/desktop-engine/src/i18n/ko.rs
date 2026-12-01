@@ -369,4 +369,17 @@ pub(super) const STRINGS: Strings = Strings {
     quality_and_display: "화질 및 표시",
     instant_replay: "리플레이",
     static_full_color: "정적 풀컬러",
+
+    // Pairing QR code generation & scanning
+    pairing_qr: "페어링 QR 코드",
+    pairing_qr_hint: "이 QR 코드를 스캔하거나 붙여넣어 호스트 주소와 페어링 코드를 입력하세요.",
+    copy_qr_code: "QR 복사",
+    qr_code_copied: "QR 코드를 복사했습니다.",
+    paste_qr_code: "QR 붙여넣기",
+    upload_qr_image: "QR 이미지 업로드",
+    qr_drop_hint: "또는 QR 이미지를 여기에 놓아 주소와 코드를 자동으로 입력하세요.",
+    qr_filled_notice: "QR 코드에서 호스트 주소와 페어링 코드를 입력했습니다.",
+    err_qr_no_clipboard_image: "클립보드에 QR 이미지나 페어링 URI가 없습니다.",
+    err_qr_not_found: "이미지에서 QR 코드를 찾지 못했습니다.",
+    err_qr_invalid_payload: "QR 코드에 유효한 Remote.rs 페어링 정보가 없습니다.",
 };

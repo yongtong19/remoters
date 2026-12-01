@@ -369,4 +369,17 @@ pub(super) const STRINGS: Strings = Strings {
     quality_and_display: "画質と表示",
     instant_replay: "リプレイ",
     static_full_color: "静止フルカラー",
+
+    // Pairing QR code generation & scanning
+    pairing_qr: "ペアリング QR コード",
+    pairing_qr_hint: "この QR コードを読み取るか貼り付けて、アドレスとペアリングコードを入力します。",
+    copy_qr_code: "QR をコピー",
+    qr_code_copied: "QR コードをコピーしました。",
+    paste_qr_code: "QR を貼り付け",
+    upload_qr_image: "QR 画像を選択",
+    qr_drop_hint: "または QR 画像をここにドロップして自動入力します。",
+    qr_filled_notice: "QR コードからホストアドレスとペアリングコードを入力しました。",
+    err_qr_no_clipboard_image: "クリップボードに QR 画像またはペアリング URI がありません。",
+    err_qr_not_found: "画像内に QR コードが見つかりませんでした。",
+    err_qr_invalid_payload: "QR コードに有効な Remote.rs ペアリング情報が含まれていません。",
 };

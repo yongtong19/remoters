@@ -32,6 +32,7 @@ pub mod pacing;
 pub mod platform;
 pub mod preview_capture;
 pub mod privacy;
+pub mod qr;
 pub mod replay;
 pub mod replay_dvr;
 pub mod settings;

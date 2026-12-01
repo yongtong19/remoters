@@ -1,5 +1,6 @@
 pub mod discovery;
 pub mod nat_relay;
+pub mod pairing_qr;
 pub(crate) mod signaling;
 
 use std::{

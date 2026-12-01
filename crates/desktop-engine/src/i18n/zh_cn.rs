@@ -369,4 +369,17 @@ pub(super) const STRINGS: Strings = Strings {
     quality_and_display: "画质与显示",
     instant_replay: "即时回放",
     static_full_color: "静态全彩",
+
+    // Pairing QR code generation & scanning
+    pairing_qr: "配对二维码",
+    pairing_qr_hint: "扫描或粘贴此二维码即可自动填入主机地址和配对码。",
+    copy_qr_code: "复制二维码",
+    qr_code_copied: "已复制二维码。",
+    paste_qr_code: "粘贴二维码",
+    upload_qr_image: "上传二维码图片",
+    qr_drop_hint: "也可以将二维码图片拖放到此处以自动填入地址和配对码。",
+    qr_filled_notice: "已从二维码填入主机地址和配对码。",
+    err_qr_no_clipboard_image: "剪贴板中未找到二维码图片或配对链接。",
+    err_qr_not_found: "未在图片中检测到二维码。",
+    err_qr_invalid_payload: "二维码未包含有效的 Remote.rs 配对信息。",
 };

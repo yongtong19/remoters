@@ -369,4 +369,17 @@ pub(super) const STRINGS: Strings = Strings {
     quality_and_display: "Calidad y pantalla",
     instant_replay: "Repetición",
     static_full_color: "Color completo",
+
+    // Pairing QR code generation & scanning
+    pairing_qr: "Código QR de emparejamiento",
+    pairing_qr_hint: "Escanea o pega este QR para rellenar la dirección y el código.",
+    copy_qr_code: "Copiar QR",
+    qr_code_copied: "Código QR copiado.",
+    paste_qr_code: "Pegar QR",
+    upload_qr_image: "Subir imagen QR",
+    qr_drop_hint: "O suelta aquí una imagen QR para rellenar dirección y código.",
+    qr_filled_notice: "Dirección y código rellenados desde el QR.",
+    err_qr_no_clipboard_image: "No hay imagen QR ni enlace de emparejamiento en el portapapeles.",
+    err_qr_not_found: "No se encontró ningún código QR en la imagen.",
+    err_qr_invalid_payload: "El código QR no contiene datos de emparejamiento válidos de Remote.rs.",
 };

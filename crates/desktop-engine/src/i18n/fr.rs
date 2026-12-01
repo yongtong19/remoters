@@ -369,4 +369,17 @@ pub(super) const STRINGS: Strings = Strings {
     quality_and_display: "Qualité et affichage",
     instant_replay: "Replay instantané",
     static_full_color: "Couleur statique",
+
+    // Pairing QR code generation & scanning
+    pairing_qr: "QR code d’appairage",
+    pairing_qr_hint: "Scannez ou collez ce QR code pour préremplir l’adresse et le code.",
+    copy_qr_code: "Copier le QR",
+    qr_code_copied: "QR code copié.",
+    paste_qr_code: "Coller le QR",
+    upload_qr_image: "Importer une image QR",
+    qr_drop_hint: "Ou déposez une image QR ici pour remplir l’adresse et le code.",
+    qr_filled_notice: "Adresse et code d’appairage remplis depuis le QR code.",
+    err_qr_no_clipboard_image: "Aucune image QR ni lien d’appairage dans le presse-papiers.",
+    err_qr_not_found: "Aucun QR code détecté dans l’image.",
+    err_qr_invalid_payload: "Le QR code ne contient pas d’informations d’appairage Remote.rs valides.",
 };

@@ -1,6 +1,7 @@
 mod account;
 mod input;
 mod jni_bridge;
+mod qr;
 mod session;
 mod types;
 
@@ -37,6 +38,10 @@ pub use account::{
 pub use input::{
     build_stream_preference, clamp_point, codec_label, codec_to_int, is_keyframe, map_bitrate_mbps,
     map_gamepad_input, map_key_input, map_pointer_button, map_scroll_input,
+};
+pub use qr::{
+    Java_com_remoters_android_nativebridge_NativeBridge_decodePairingQrLuma,
+    Java_com_remoters_android_nativebridge_NativeBridge_parsePairingUri,
 };
 pub use session::{
     Java_com_remoters_android_nativebridge_NativeBridge_sessionReleaseAll,
