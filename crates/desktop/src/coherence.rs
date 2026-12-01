@@ -512,7 +512,7 @@ mod tests {
     fn apply_snapshot_never_overrides_authoritative_host_bounds_and_tracks_deltas() {
         let mut client = CoherenceClientState::new("Studio".into(), true, RemoteHostOs::Macos);
         let mut w1 = sample_win(10, None, 100, false, CoherenceWindowState::Normal);
-        assert!(client.apply_snapshot(1, 1920, 1080, vec![w1.clone()]));
+        assert!(client.apply_snapshot(1, 1920, 1080, None, None, vec![w1.clone()]));
         {
             let mut guard = client.shared.lock().unwrap_or_else(|e| e.into_inner());
             guard
@@ -524,7 +524,7 @@ mod tests {
         w1.bounds.x = 240;
         w1.bounds.y = 180;
         w1.bounds.width = 1024;
-        assert!(client.apply_snapshot(2, 1920, 1080, vec![w1]));
+        assert!(client.apply_snapshot(2, 1920, 1080, None, None, vec![w1]));
         let guard = client.shared.lock().unwrap_or_else(|e| e.into_inner());
         let stored = guard.windows.get(&10).unwrap();
         assert_eq!(stored.bounds.x, 240);

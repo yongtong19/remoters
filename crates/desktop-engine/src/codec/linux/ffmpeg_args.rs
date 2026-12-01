@@ -521,9 +521,7 @@ pub fn probe_av1_encoder() -> bool {
 pub fn probe_av1_decoder() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
     *SUPPORTED.get_or_init(|| {
-        super::cuvid_decoder::probe_direct_cuvid(Codec::Av1)
-            || super::vaapi_decode::probe_vaapi_decode(Codec::Av1)
-            || probe_cuvid_codec(Codec::Av1)
+        probe_cuvid_codec(Codec::Av1)
             || ffmpeg_lists_codec("-decoders", "libdav1d")
             || ffmpeg_lists_codec("-decoders", "av1")
     })
@@ -543,12 +541,8 @@ pub fn probe_hevc_encoder() -> bool {
 #[cfg(target_os = "linux")]
 pub fn probe_hevc_decoder() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        super::cuvid_decoder::probe_direct_cuvid(Codec::Hevc)
-            || super::vaapi_decode::probe_vaapi_decode(Codec::Hevc)
-            || probe_cuvid_codec(Codec::Hevc)
-            || ffmpeg_lists_codec("-decoders", "hevc")
-    })
+    *SUPPORTED
+        .get_or_init(|| probe_cuvid_codec(Codec::Hevc) || ffmpeg_lists_codec("-decoders", "hevc"))
 }
 
 #[cfg(target_os = "linux")]

@@ -159,6 +159,45 @@ impl LinuxVideoSurface {
     }
 }
 
+/// Converts a GPUI-free [`remoters_desktop_engine::platform::LinuxVideoSurface`] (packed BGRA8)
+/// into a cached [`gpui::RenderImage`] keyed by the underlying buffer identity and dimensions.
+#[cfg(target_os = "linux")]
+pub fn render_image_for_surface(
+    surface: &remoters_desktop_engine::platform::LinuxVideoSurface,
+    width: u32,
+    height: u32,
+) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    use std::{cell::RefCell, sync::Arc};
+
+    thread_local! {
+        static CACHED: RefCell<Option<(usize, u32, u32, Arc<gpui::RenderImage>)>> =
+            const { RefCell::new(None) };
+    }
+
+    let key = Arc::as_ptr(&surface.0) as usize;
+    CACHED.with(|cell| {
+        if let Some((cached_key, cached_w, cached_h, ref image)) = *cell.borrow()
+            && cached_key == key
+            && cached_w == width
+            && cached_h == height
+        {
+            return Some(Arc::clone(image));
+        }
+        let expected = usize::try_from(width)
+            .ok()?
+            .checked_mul(usize::try_from(height).ok()?)?
+            .checked_mul(4)?;
+        if surface.0.len() < expected {
+            return None;
+        }
+        let buffer = image::RgbaImage::from_raw(width, height, surface.0[..expected].to_vec())?;
+        let frame = image::Frame::new(buffer);
+        let image = Arc::new(gpui::RenderImage::new(smallvec::smallvec![frame]));
+        *cell.borrow_mut() = Some((key, width, height, Arc::clone(&image)));
+        Some(image)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

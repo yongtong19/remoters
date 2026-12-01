@@ -436,7 +436,7 @@ jobs:
         with:
           shared-key: "macos-xcode27-release"
       - name: Run tests
-        run: cargo test --release --workspace --locked
+        run: cargo test --release --workspace --exclude remoters-windows-shell --locked
       - name: Build desktop app
         run: cargo build --release --locked -p remoters
       - name: Package .dmg

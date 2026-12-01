@@ -53,7 +53,7 @@ APP_VERSION="$(awk '
   /^\[/ { in_pkg = 0 }
   in_pkg && $1 == "version" { gsub(/"/, "", $3); print $3; exit }
 ' "${REPO_ROOT}/Cargo.toml")"
-APP_VERSION="${APP_VERSION:-0.4.1}"
+APP_VERSION="${APP_VERSION:-0.4.2}"
 
 STAGING_BUNDLE="${APP_BUNDLE}.tmp.$$"
 trap 'rm -rf "${STAGING_BUNDLE}"' EXIT

@@ -446,6 +446,8 @@ impl Desktop {
             .then(|| viewer.static_overlay.active_image())
             .flatten();
         let dimensions = (frame.width as f32, frame.height as f32);
+        #[cfg(target_os = "linux")]
+        let frame_dims = (frame.width, frame.height);
         let capture_bounds = self.screen_bounds.clone();
         let show_fallback_custom_cursor = viewer.controlling
             && viewer.menu_drag.is_none()
@@ -528,26 +530,20 @@ impl Desktop {
                                 }
                                 #[cfg(target_os = "linux")]
                                 {
-                                    match surface {
-                                        crate::platform::linux_video_layer::LinuxVideoSurface::Gpu(
-                                            gpu_surface,
-                                        ) => {
-                                            window.paint_surface(
-                                                Bounds::new(origin, fitted),
-                                                gpu_surface,
-                                            );
-                                        }
-                                        crate::platform::linux_video_layer::LinuxVideoSurface::Software(
+                                    if let Some(image) =
+                                        crate::platform::linux_video_layer::render_image_for_surface(
+                                            &surface,
+                                            frame_dims.0,
+                                            frame_dims.1,
+                                        )
+                                    {
+                                        let _ = window.paint_image(
+                                            Bounds::new(origin, fitted),
+                                            gpui::Corners::default(),
                                             image,
-                                        ) => {
-                                            let _ = window.paint_image(
-                                                Bounds::new(origin, fitted),
-                                                gpui::Corners::default(),
-                                                image,
-                                                0,
-                                                false,
-                                            );
-                                        }
+                                            0,
+                                            false,
+                                        );
                                     }
                                 }
                             }
@@ -845,9 +841,13 @@ pub(super) fn sync_linux_video_atlas(viewer: Option<&crate::Viewer>, window: &mu
         static ACTIVE_IMAGE: RefCell<Option<Arc<gpui::RenderImage>>> = const { RefCell::new(None) };
     }
 
-    let current = viewer
-        .and_then(|v| v.display_frame())
-        .and_then(|frame| frame.surface.software_image().cloned());
+    let current = viewer.and_then(|v| v.display_frame()).and_then(|frame| {
+        crate::platform::linux_video_layer::render_image_for_surface(
+            &frame.surface,
+            frame.width,
+            frame.height,
+        )
+    });
 
     ACTIVE_IMAGE.with(|cell| {
         let mut slot = cell.borrow_mut();

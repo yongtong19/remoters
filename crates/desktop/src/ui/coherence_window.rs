@@ -287,23 +287,18 @@ impl Render for CoherenceWindowView {
                         }
                         #[cfg(target_os = "linux")]
                         {
-                            match surface {
-                                crate::platform::linux_video_layer::LinuxVideoSurface::Gpu(
-                                    gpu_surface,
-                                ) => {
-                                    window.paint_surface(draw_bounds, gpu_surface);
-                                }
-                                crate::platform::linux_video_layer::LinuxVideoSurface::Software(
+                            if let Some(image) =
+                                crate::platform::linux_video_layer::render_image_for_surface(
+                                    &surface, frame_w, frame_h,
+                                )
+                            {
+                                let _ = window.paint_image(
+                                    draw_bounds,
+                                    gpui::Corners::default(),
                                     image,
-                                ) => {
-                                    let _ = window.paint_image(
-                                        draw_bounds,
-                                        gpui::Corners::default(),
-                                        image,
-                                        0,
-                                        false,
-                                    );
-                                }
+                                    0,
+                                    false,
+                                );
                             }
                         }
                     },
