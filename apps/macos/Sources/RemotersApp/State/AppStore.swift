@@ -2,6 +2,7 @@ import AppKit
 import CRemotersDesktop
 import Foundation
 import Observation
+import UniformTypeIdentifiers
 
 @MainActor
 @Observable
@@ -849,6 +850,154 @@ public final class AppStore {
                 statusBanner = (err.localizedDescription, true)
             } else {
                 syncHostFromEngine()
+            }
+        }
+    }
+
+    public func rotateSharingPairingCode() {
+        if !isLiveBootstrapped {
+            let suffix = String(format: "%04X", Int.random(in: 0x1000...0xFFFF))
+            share.invitationCode = "FXTR-MASK-\(suffix)"
+            return
+        }
+        bridge.rotatePairingCode()
+        syncHostFromEngine()
+    }
+
+    // MARK: - Pairing QR Code
+
+    public static let supportedQrImageTypes: [UTType] = [.png, .jpeg, .webP, .bmp]
+
+    private static func isSupportedQrImageURL(_ url: URL) -> Bool {
+        guard url.isFileURL else { return false }
+        let ext = url.pathExtension.lowercased()
+        if ["png", "jpg", "jpeg", "webp", "bmp", "tiff", "tif", "heic"].contains(ext) {
+            return true
+        }
+        if let type = try? url.resourceValues(forKeys: [.contentTypeKey]).contentType {
+            return type.conforms(to: .image)
+        }
+        return false
+    }
+
+    public func copyPairingQrToClipboard(to pasteboard: NSPasteboard = .general) {
+        guard let pngData = PairingQrCodec.generateQrPngData(
+            address: share.invitationAddress,
+            code: share.invitationCode,
+            scale: 10
+        ) else {
+            statusBanner = (strings.qrDecodeInvalidUriError, true)
+            return
+        }
+        pasteboard.clearContents()
+        pasteboard.setData(pngData, forType: .png)
+        statusBanner = (strings.qrCopied, false)
+    }
+
+    public func applyDecodedPairingQr(_ result: Result<(address: String, code: String), PairingQrError>) {
+        // CRITICAL UX RULE: ONLY fill connectAddress / connectCode and show feedback; NEVER auto-connect.
+        switch result {
+        case .success(let parsed):
+            connectAddress = parsed.address
+            connectCode = parsed.code
+            statusBanner = (strings.qrFilledFeedback, false)
+        case .failure(let err):
+            let message: String
+            switch err {
+            case .noQrCodeFound:
+                message = strings.qrDecodeNotFoundError
+            case .invalidUri:
+                message = strings.qrDecodeInvalidUriError
+            case .invalidImage:
+                message = strings.qrDecodeInvalidImageError
+            }
+            statusBanner = (message, true)
+        }
+    }
+
+    public func importPairingQr(from url: URL) {
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer {
+            if accessed {
+                url.stopAccessingSecurityScopedResource()
+            }
+        }
+        guard let data = try? Data(contentsOf: url) else {
+            applyDecodedPairingQr(.failure(.invalidImage))
+            return
+        }
+        applyDecodedPairingQr(PairingQrCodec.decodeQrData(data))
+    }
+
+    public func importPairingQr(data: Data) {
+        applyDecodedPairingQr(PairingQrCodec.decodeQrData(data))
+    }
+
+    public func importPairingQr(image: NSImage) {
+        applyDecodedPairingQr(PairingQrCodec.decodeQrImage(image))
+    }
+
+    public func pastePairingQrFromClipboard(from pasteboard: NSPasteboard = .general) {
+        let fileOptions: [NSPasteboard.ReadingOptionKey: Any] = [.urlReadingFileURLsOnly: true]
+        let fileUrls = (pasteboard.readObjects(forClasses: [NSURL.self], options: fileOptions) as? [URL]) ?? []
+
+        // Check image file URLs first (Finder puts an icon TIFF alongside file URLs).
+        if let imageFileUrl = fileUrls.first(where: { Self.isSupportedQrImageURL($0) }) {
+            importPairingQr(from: imageFileUrl)
+            return
+        }
+
+        // Check raw image data on pasteboard.
+        let imageTypes: [NSPasteboard.PasteboardType] = [
+            .png,
+            NSPasteboard.PasteboardType("public.jpeg"),
+            NSPasteboard.PasteboardType("org.webmproject.webp"),
+            NSPasteboard.PasteboardType("com.microsoft.bmp"),
+            .tiff,
+        ]
+        for type in imageTypes {
+            if let data = pasteboard.data(forType: type), !data.isEmpty {
+                applyDecodedPairingQr(PairingQrCodec.decodeQrData(data))
+                return
+            }
+        }
+        if let nsImage = NSImage(pasteboard: pasteboard) {
+            applyDecodedPairingQr(PairingQrCodec.decodeQrImage(nsImage))
+            return
+        }
+
+        // Check remoters:// URI text on pasteboard.
+        if let text = pasteboard.string(forType: .string) {
+            let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let parsed = PairingQrCodec.parseUri(trimmed) {
+                applyDecodedPairingQr(.success(parsed))
+                return
+            }
+            if trimmed.lowercased().hasPrefix("remoters://") {
+                applyDecodedPairingQr(.failure(.invalidUri))
+                return
+            }
+        }
+
+        // Fallback: try any file URL on the pasteboard as image bytes.
+        if let fallbackUrl = fileUrls.first {
+            importPairingQr(from: fallbackUrl)
+            return
+        }
+
+        statusBanner = (strings.qrPasteEmptyError, true)
+    }
+
+    public func uploadPairingQrImageWithPanel() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = Self.supportedQrImageTypes
+        panel.begin { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor [weak self] in
+                self?.importPairingQr(from: url)
             }
         }
     }

@@ -97,16 +97,16 @@ final class RemotersAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
 
-        if let scene = launchOptions.uiFixture {
-            store.applyFixture(scene: scene)
-        } else {
-            store.bootstrapLiveEngine()
-        }
         if let theme = launchOptions.theme {
             store.setTheme(theme)
         }
         if let locale = launchOptions.locale {
             store.setLocale(locale)
+        }
+        if let scene = launchOptions.uiFixture {
+            store.applyFixture(scene: scene)
+        } else {
+            store.bootstrapLiveEngine()
         }
 
         if launchOptions.screenshotOut == nil {

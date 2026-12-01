@@ -1,4 +1,6 @@
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - Device Detail View
 
@@ -335,6 +337,8 @@ public struct ConnectView: View {
     public let palette: AppPalette
     public var selectedNearbyAddress: String? = nil
 
+    @State private var isQrDropTargeted = false
+
     private var s: L10nStrings { store.strings }
 
     public var body: some View {
@@ -382,6 +386,60 @@ public struct ConnectView: View {
                         .background(p.inputBg, in: RoundedRectangle(cornerRadius: 7, style: .continuous))
                         .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
                 }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "qrcode.viewfinder")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(isQrDropTargeted ? p.accent : p.muted)
+
+                        Button {
+                            store.pastePairingQrFromClipboard()
+                        } label: {
+                            Label(s.pasteQr, systemImage: "doc.on.clipboard")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.ink)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(p.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(p.border, lineWidth: 1))
+                        }
+                        .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
+
+                        Button {
+                            store.uploadPairingQrImageWithPanel()
+                        } label: {
+                            Label(s.uploadQrImage, systemImage: "photo.badge.plus")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(p.ink)
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(p.surface, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(p.border, lineWidth: 1))
+                        }
+                        .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
+
+                        Spacer()
+                    }
+
+                    Text(s.qrDropHint)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(isQrDropTargeted ? p.accent : p.subtle)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(isQrDropTargeted ? p.accent.opacity(0.08) : p.inputBg)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .stroke(
+                            isQrDropTargeted ? p.accent : p.border,
+                            style: StrokeStyle(lineWidth: isQrDropTargeted ? 1.5 : 1, dash: isQrDropTargeted ? [5, 3] : [])
+                        )
+                )
             }
 
             HStack(spacing: 10) {
@@ -426,6 +484,57 @@ public struct ConnectView: View {
             AdvancedStreamOptionsSection(store: store, palette: p)
         }
         .frame(maxWidth: 520, alignment: .leading)
+        .contentShape(Rectangle())
+        .onDrop(of: [.fileURL, .image], isTargeted: $isQrDropTargeted) { providers in
+            handleDroppedQrProviders(providers)
+        }
+    }
+
+    private func handleDroppedQrProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard let provider = providers.first(where: {
+            $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+                || $0.hasItemConformingToTypeIdentifier(UTType.image.identifier)
+        }) else {
+            return false
+        }
+
+        let storeRef = store
+        if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                let resolvedUrl: URL? = if let url = item as? URL {
+                    url
+                } else if let data = item as? Data {
+                    URL(dataRepresentation: data, relativeTo: nil)
+                } else if let nsUrl = item as? NSURL {
+                    nsUrl as URL
+                } else {
+                    nil
+                }
+                Task { @MainActor in
+                    if let resolvedUrl {
+                        storeRef.importPairingQr(from: resolvedUrl)
+                    } else {
+                        storeRef.applyDecodedPairingQr(.failure(.invalidImage))
+                    }
+                }
+            }
+            return true
+        }
+
+        if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+            provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
+                Task { @MainActor in
+                    if let data, !data.isEmpty {
+                        storeRef.importPairingQr(data: data)
+                    } else {
+                        storeRef.applyDecodedPairingQr(.failure(.invalidImage))
+                    }
+                }
+            }
+            return true
+        }
+
+        return false
     }
 }
 
@@ -558,6 +667,12 @@ public struct ShareView: View {
             }
 
             if store.share.isSharing {
+                let qrImage = PairingQrCodec.generateQrImage(
+                    address: store.share.invitationAddress,
+                    code: store.share.invitationCode,
+                    scale: 10
+                )
+
                 // Active Invitation Card
                 VStack(alignment: .leading, spacing: 12) {
                     HStack {
@@ -571,75 +686,126 @@ public struct ShareView: View {
                         tagBadge(s.discoverableOnLan, p: p)
                     }
 
-                    HStack(spacing: 12) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(s.hostAddress).font(.system(size: 11)).foregroundStyle(p.subtle)
-                            Text(store.share.invitationAddress)
-                                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(p.ink)
+                    HStack(alignment: .top, spacing: 14) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            HStack(spacing: 12) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(s.hostAddress).font(.system(size: 11)).foregroundStyle(p.subtle)
+                                    Text(store.share.invitationAddress)
+                                        .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(p.ink)
+                                }
+                                Spacer()
+                                Button {
+                                    store.copyToClipboard(store.share.invitationAddress, feedback: s.addressCopied)
+                                } label: {
+                                    Label(s.copy, systemImage: "doc.on.doc")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                        .padding(.horizontal, 10)
+                                        .frame(height: 28)
+                                        .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
+                                }
+                                .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
+                            }
+
+                            Divider().overlay(p.border)
+
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 3) {
+                                    Text(s.pairingCode).font(.system(size: 11)).foregroundStyle(p.subtle)
+                                    Text(store.share.revealCode ? store.share.invitationCode : "••••-••••-••••")
+                                        .font(.system(size: 14, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(p.ink)
+                                }
+                                Spacer()
+                                Button {
+                                    store.share.revealCode.toggle()
+                                } label: {
+                                    Text(store.share.revealCode ? s.hide : s.show)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(p.muted)
+                                        .padding(.horizontal, 8)
+                                        .frame(height: 28)
+                                }
+                                .buttonStyle(.hoverGhost(shape: .roundedRect(6)))
+
+                                Button {
+                                    store.rotateSharingPairingCode()
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(p.muted)
+                                        .frame(width: 28, height: 28)
+                                        .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
+                                }
+                                .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
+                                .help(s.rotatePairingCode)
+
+                                Button {
+                                    store.copyToClipboard(store.share.invitationCode, feedback: s.pairingCodeCopied)
+                                } label: {
+                                    Text(s.copy)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                        .padding(.horizontal, 10)
+                                        .frame(height: 28)
+                                        .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
+                                }
+                                .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
+                            }
+
+                            HStack {
+                                Button {
+                                    store.toggleShare()
+                                } label: {
+                                    Text(s.stopSharing)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(p.danger)
+                                        .padding(.horizontal, 12)
+                                        .frame(height: 30)
+                                        .background(p.dangerBg, in: RoundedRectangle(cornerRadius: 7))
+                                        .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.dangerBorder, lineWidth: 1))
+                                }
+                                .buttonStyle(.hoverDanger(shape: .roundedRect(7)))
+                                Spacer()
+                            }
                         }
-                        Spacer()
-                        Button {
-                            store.copyToClipboard(store.share.invitationAddress, feedback: s.addressCopied)
-                        } label: {
-                            Label(s.copy, systemImage: "doc.on.doc")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(p.ink)
-                                .padding(.horizontal, 10)
-                                .frame(height: 28)
-                                .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
+
+                        if let qrImage {
+                            VStack(spacing: 8) {
+                                Image(nsImage: qrImage)
+                                    .interpolation(.none)
+                                    .resizable()
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .frame(width: 120, height: 120)
+                                    .padding(4)
+                                    .background(Color.white, in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                            .stroke(p.border, lineWidth: 1)
+                                    )
+                                    .accessibilityLabel(s.pairingQrTitle)
+
+                                Button {
+                                    store.copyPairingQrToClipboard()
+                                } label: {
+                                    Label(s.copyQr, systemImage: "qrcode")
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .foregroundStyle(p.ink)
+                                        .frame(width: 128, height: 28)
+                                        .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
+                                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(p.border, lineWidth: 1))
+                                }
+                                .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
+                            }
                         }
-                        .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
                     }
 
-                    Divider().overlay(p.border)
-
-                    HStack(spacing: 10) {
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(s.pairingCode).font(.system(size: 11)).foregroundStyle(p.subtle)
-                            Text(store.share.revealCode ? store.share.invitationCode : "••••-••••-••••")
-                                .font(.system(size: 14, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(p.ink)
-                        }
-                        Spacer()
-                        Button {
-                            store.share.revealCode.toggle()
-                        } label: {
-                            Text(store.share.revealCode ? s.hide : s.show)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(p.muted)
-                                .padding(.horizontal, 8)
-                                .frame(height: 28)
-                        }
-                        .buttonStyle(.hoverGhost(shape: .roundedRect(6)))
-
-                        Button {
-                            store.copyToClipboard(store.share.invitationCode, feedback: s.pairingCodeCopied)
-                        } label: {
-                            Text(s.copy)
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(p.ink)
-                                .padding(.horizontal, 10)
-                                .frame(height: 28)
-                                .background(p.surface, in: RoundedRectangle(cornerRadius: 6))
-                        }
-                        .buttonStyle(.hoverSurface(shape: .roundedRect(6)))
-                    }
-
-                    HStack {
-                        Button {
-                            store.toggleShare()
-                        } label: {
-                            Text(s.stopSharing)
-                                .font(.system(size: 12.5, weight: .semibold))
-                                .foregroundStyle(p.danger)
-                                .padding(.horizontal, 12)
-                                .frame(height: 30)
-                                .background(p.dangerBg, in: RoundedRectangle(cornerRadius: 7))
-                                .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.dangerBorder, lineWidth: 1))
-                        }
-                        .buttonStyle(.hoverDanger(shape: .roundedRect(7)))
-                        Spacer()
+                    if qrImage != nil {
+                        Text(s.pairingQrHint)
+                            .font(.system(size: 11))
+                            .foregroundStyle(p.subtle)
                     }
                 }
                 .padding(14)
@@ -763,7 +929,7 @@ public struct ShareView: View {
             .background(p.inputBg, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).stroke(p.border, lineWidth: 1))
         }
-        .frame(maxWidth: 500, alignment: .leading)
+        .frame(maxWidth: 540, alignment: .leading)
     }
 }
 

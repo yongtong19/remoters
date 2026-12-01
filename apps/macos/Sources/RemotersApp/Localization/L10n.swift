@@ -103,6 +103,20 @@ public struct L10nStrings: Sendable {
     public let addressCopied: String
     public let pairingCodeCopied: String
 
+    // Pairing QR
+    public let pairingQrTitle: String
+    public let pairingQrHint: String
+    public let copyQr: String
+    public let qrCopied: String
+    public let pasteQr: String
+    public let uploadQrImage: String
+    public let qrDropHint: String
+    public let qrFilledFeedback: String
+    public let qrPasteEmptyError: String
+    public let qrDecodeNotFoundError: String
+    public let qrDecodeInvalidUriError: String
+    public let qrDecodeInvalidImageError: String
+
     // Share & service
     public let localOrVpnIp: String
     public let port: String
@@ -395,6 +409,18 @@ public struct L10nStrings: Sendable {
         copyAddress: "Copy address",
         addressCopied: "Address copied.",
         pairingCodeCopied: "Pairing code copied.",
+        pairingQrTitle: "Pairing QR Code",
+        pairingQrHint: "Scan or copy this QR code to fill the host address and pairing code.",
+        copyQr: "Copy QR",
+        qrCopied: "Pairing QR code copied.",
+        pasteQr: "Paste QR",
+        uploadQrImage: "Upload QR Image",
+        qrDropHint: "Drop a pairing QR image here, or paste / upload to auto-fill connection details.",
+        qrFilledFeedback: "Connection details filled from QR code. Review and click Connect.",
+        qrPasteEmptyError: "No QR image or remoters:// pairing link found in clipboard.",
+        qrDecodeNotFoundError: "No QR code was detected in that image.",
+        qrDecodeInvalidUriError: "QR code is not a valid Remote.rs pairing link.",
+        qrDecodeInvalidImageError: "Could not read that image.",
         localOrVpnIp: "Local or VPN IPv4 address",
         port: "Port",
         display: "Display",
@@ -636,6 +662,18 @@ public struct L10nStrings: Sendable {
         copyAddress: "复制地址",
         addressCopied: "已复制地址。",
         pairingCodeCopied: "已复制配对码。",
+        pairingQrTitle: "配对二维码",
+        pairingQrHint: "扫码或复制此二维码图片，可自动填入主机地址和配对码。",
+        copyQr: "复制二维码",
+        qrCopied: "已复制配对二维码。",
+        pasteQr: "粘贴二维码",
+        uploadQrImage: "上传二维码图片",
+        qrDropHint: "将配对二维码图片拖放到此处，或粘贴/上传以自动填入连接信息。",
+        qrFilledFeedback: "已从二维码填入连接信息，请核对后点击连接。",
+        qrPasteEmptyError: "剪贴板中未找到二维码图片或 remoters:// 配对链接。",
+        qrDecodeNotFoundError: "未能从该图片中识别出二维码。",
+        qrDecodeInvalidUriError: "该二维码不是有效的 Remote.rs 配对链接。",
+        qrDecodeInvalidImageError: "无法读取该图片。",
         localOrVpnIp: "本地或 VPN IPv4 地址",
         port: "端口",
         display: "显示器",

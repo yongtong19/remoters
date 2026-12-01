@@ -247,6 +247,7 @@ public enum FixtureFactory {
 
         store.sessions = []
         store.pendingApprovals = []
+        store.statusBanner = nil
         store.updatePopoverOpen = false
 
         switch scene {
@@ -258,11 +259,18 @@ public enum FixtureFactory {
             store.activeTab = .home
             store.homeSection = .connect
             store.advancedOptionsOpen = true
+            store.statusBanner = (store.strings.qrFilledFeedback, false)
 
         case "share":
             store.activeTab = .home
             store.homeSection = .share
             store.share.isSharing = true
+            store.share.invitationAddress = "198.51.100.14:47821"
+            store.share.invitationCode = "FXTR-MASK-9410"
+            store.share.selectedIp = "198.51.100.14"
+            if !store.share.availableIps.contains("198.51.100.14") {
+                store.share.availableIps.insert("198.51.100.14", at: 0)
+            }
             store.share.connectedViewers = 1
 
         case "kvm-sidecar":
