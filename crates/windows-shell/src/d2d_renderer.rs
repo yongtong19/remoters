@@ -1019,7 +1019,7 @@ impl D2DRenderer {
         }
 
         self.draw_text(
-            "v0.4.3 · Pure Rust Win32 + DComp",
+            "v0.4.4 · Pure Rust Win32 + DComp",
             rect(
                 pad + 8.0,
                 self.height_dip - 34.0,
