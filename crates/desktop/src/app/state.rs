@@ -400,6 +400,9 @@ pub(crate) struct Desktop {
     pub(crate) kvm_topology: remoters_core::KvmTopology,
     pub(crate) kvm_selected_edge: Option<remoters_core::ScreenEdge>,
     pub(crate) soft_kvm: crate::soft_kvm::SoftKvmRuntime,
+    pub(crate) share_qr_cache: Option<super::qr::ShareQrCache>,
+    pub(crate) fixture_share_invite: Option<super::qr::FixtureShareInvite>,
+    pub(crate) main_window_handle: Option<gpui::AnyWindowHandle>,
     #[cfg(target_os = "macos")]
     pub(crate) native_video_layer: Option<platform::macos_video_layer::MacosVideoLayer>,
     #[cfg(target_os = "windows")]
@@ -878,6 +881,20 @@ impl Desktop {
             .detach();
         }
 
+        let paste_handle = cx.weak_entity();
+        cx.intercept_keystrokes(move |event, window, cx| {
+            let handled = paste_handle
+                .update(cx, |desktop, cx| {
+                    desktop.handle_connect_paste_keystroke(&event.keystroke, window, cx)
+                })
+                .unwrap_or(false);
+            if handled {
+                window.prevent_default();
+                cx.stop_propagation();
+            }
+        })
+        .detach();
+
         let mut desktop = Self {
             role: if startup.share {
                 Role::Share
@@ -948,6 +965,9 @@ impl Desktop {
             kvm_topology: crate::soft_kvm::load_topology(),
             kvm_selected_edge: None,
             soft_kvm: crate::soft_kvm::SoftKvmRuntime::new(),
+            share_qr_cache: None,
+            fixture_share_invite: None,
+            main_window_handle: Some(window.window_handle()),
             #[cfg(any(target_os = "macos", target_os = "windows"))]
             native_video_layer,
             #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -1358,6 +1378,37 @@ impl Desktop {
                 self.kvm_topology = topo;
                 self.kvm_selected_edge = None;
             }
+            "share-qr" => {
+                self.role = Role::Share;
+                self.account.selection = crate::account_ui::AccountSelection::None;
+                self.active_tab = ActiveTab::Home;
+                self.reveal = false;
+                self.fixture_share_invite = Some(super::qr::FixtureShareInvite {
+                    address: "198.51.100.14:47821".to_owned(),
+                    code: "0000FixturePairingCode000000000000000000000000000000000000000000000000000001"
+                        .to_owned(),
+                    display_summary: "Main Display · 2560 × 1440".to_owned(),
+                    active_format: Some((2560, 1440, 60)),
+                    discoverable_on_lan: true,
+                    view_only: false,
+                });
+            }
+            "connect-qr-filled" => {
+                self.role = Role::Connect;
+                self.account.selection = crate::account_ui::AccountSelection::None;
+                self.active_tab = ActiveTab::Home;
+                self.address.update(cx, |input, cx| {
+                    input.set_value("198.51.100.14:47821", window, cx);
+                });
+                self.code.update(cx, |input, cx| {
+                    input.set_value(
+                        "0000FixturePairingCode000000000000000000000000000000000000000000000000000001",
+                        window,
+                        cx,
+                    );
+                });
+                self.status = Some((i18n::tr().qr_filled_notice.into(), false));
+            }
             _ => {}
         }
     }
@@ -1367,10 +1418,11 @@ impl Desktop {
     }
 
     pub(crate) fn is_sharing_active(&self) -> bool {
-        resolve_effective_sharing_active(
-            self.sharing.is_some(),
-            self.service_ipc.as_ref().map(|s| &s.snapshot),
-        )
+        self.fixture_share_invite.is_some()
+            || resolve_effective_sharing_active(
+                self.sharing.is_some(),
+                self.service_ipc.as_ref().map(|s| &s.snapshot),
+            )
     }
 
     pub(crate) fn should_allow_window_close(&self) -> bool {

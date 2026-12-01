@@ -1,4 +1,6 @@
-use gpui::{ClipboardItem, Context, Div, FontWeight, div, prelude::*, px, rgb};
+use gpui::{
+    Bounds, ClipboardItem, Context, Div, FontWeight, canvas, div, point, prelude::*, px, rgb, size,
+};
 use gpui_component::{
     Disableable, IconName, Sizable,
     button::{Button, ButtonVariants},
@@ -17,7 +19,7 @@ use crate::{
 };
 
 use super::{
-    theme::{Palette, refresh_icon},
+    theme::{Palette, qr_code_icon, refresh_icon},
     widgets::{field, muted, segmented_control},
 };
 
@@ -390,7 +392,9 @@ impl Desktop {
         let s = i18n::tr();
         let cmd_busy = self.service_cmd_busy;
 
-        if let Some(ipc) = self.service_ipc.as_ref().filter(|ipc| ipc.snapshot.sharing) {
+        if self.fixture_share_invite.is_none()
+            && let Some(ipc) = self.service_ipc.as_ref().filter(|ipc| ipc.snapshot.sharing)
+        {
             let snap = &ipc.snapshot;
             let address = resolve_service_display_endpoint(snap);
             let raw_code = snap.pairing_code.as_deref().unwrap_or("");
@@ -619,6 +623,7 @@ impl Desktop {
                                 ),
                         ),
                 ))
+                .children(self.share_qr_card(p, cx))
                 .child(
                     div()
                         .flex()
@@ -697,23 +702,53 @@ impl Desktop {
             return div().w_full().flex().flex_col().child(form);
         }
 
-        let sharing = self.sharing.as_ref().expect("active sharing panel");
-        let address = sharing.host.address.to_string();
-        let code = format_pairing_code(&sharing.host.code, self.reveal);
-        let peer_count = sharing.peers.len();
+        let (
+            address,
+            raw_code,
+            peers,
+            controller,
+            display_summary,
+            active_format,
+            discoverable_on_lan,
+            effective_view_only,
+        ) = if let Some(fixture) = self.fixture_share_invite.as_ref() {
+            (
+                fixture.address.clone(),
+                fixture.code.as_str(),
+                [].as_slice(),
+                None,
+                fixture.display_summary.clone(),
+                fixture.active_format,
+                fixture.discoverable_on_lan,
+                fixture.view_only,
+            )
+        } else {
+            let sharing = self.sharing.as_ref().expect("active sharing panel");
+            (
+                sharing.host.address.to_string(),
+                sharing.host.code.as_str(),
+                sharing.peers.as_slice(),
+                sharing.controller,
+                sharing.display_summary.clone(),
+                sharing.active_format,
+                sharing._beacon.is_some(),
+                self.view_only,
+            )
+        };
+        let code = format_pairing_code(raw_code, self.reveal);
+        let peer_count = peers.len();
         let connected = peer_count > 0;
         let status_text = if connected {
             i18n::fmt_connected_devices(peer_count)
         } else {
             s.waiting_for_guest.to_string()
         };
-        let peer_rows: Vec<Div> = sharing
-            .peers
+        let peer_rows: Vec<Div> = peers
             .iter()
             .enumerate()
             .map(|(index, peer)| {
                 let ip = peer.ip().to_string();
-                let label = if sharing.controller == Some(*peer)
+                let label = if controller == Some(*peer)
                     && self.host_control_mode == HostControlMode::SingleController
                 {
                     format!("{ip} ★")
@@ -755,14 +790,14 @@ impl Desktop {
             (s.control_single, HostControlMode::SingleController),
         ];
 
-        let mut meta_parts = vec![sharing.display_summary.clone()];
-        if let Some((w, h, fps)) = sharing.active_format {
+        let mut meta_parts = vec![display_summary];
+        if let Some((w, h, fps)) = active_format {
             meta_parts.push(format!("{w}×{h} @ {fps} Hz"));
         }
         if let Some(label) = self.privacy_screen_status_label() {
             meta_parts.push(label.to_string());
         }
-        if sharing._beacon.is_some() {
+        if discoverable_on_lan {
             meta_parts.push(s.discoverable_on_lan.to_string());
         }
 
@@ -882,6 +917,7 @@ impl Desktop {
                                 ),
                         ),
                 ))
+                .children(self.share_qr_card(p, cx))
                 .child(
                     div()
                         .flex()
@@ -897,7 +933,7 @@ impl Desktop {
                         )
                         .child(muted(s.privacy_screen_hint, p).ml(px(23.))),
                 )
-                .when(!self.view_only, |form| {
+                .when(!effective_view_only, |form| {
                     form.child(field(
                         s.multi_control_mode,
                         div().w_full().flex().items_start().child(segmented_control(
@@ -925,7 +961,7 @@ impl Desktop {
                         .justify_between()
                         .gap_3()
                         .child(muted(
-                            if self.view_only {
+                            if effective_view_only {
                                 s.view_only_access
                             } else if self.host_control_mode == HostControlMode::SingleController {
                                 s.single_controller_access
@@ -955,10 +991,111 @@ impl Desktop {
         div().w_full().flex().flex_col().child(form)
     }
 
+    fn share_qr_card(&self, p: Palette, cx: &mut Context<Self>) -> Option<Div> {
+        let cache = self.share_qr_cache.as_ref()?;
+        let s = i18n::tr();
+        let image = cache.image.clone();
+        let img_w = cache.width.max(1) as f32;
+        let img_h = cache.height.max(1) as f32;
+
+        Some(
+            div()
+                .p(px(12.))
+                .rounded(px(8.))
+                .bg(rgb(p.input_bg))
+                .border_1()
+                .border_color(rgb(p.border))
+                .flex()
+                .items_center()
+                .gap(px(14.))
+                .child(
+                    div()
+                        .size(px(136.))
+                        .flex_none()
+                        .p(px(6.))
+                        .rounded(px(8.))
+                        .bg(rgb(0xFFFFFF))
+                        .border_1()
+                        .border_color(rgb(p.border))
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    let scale = (f32::from(bounds.size.width) / img_w)
+                                        .min(f32::from(bounds.size.height) / img_h);
+                                    if scale > 0.0 {
+                                        let fitted = size(px(img_w * scale), px(img_h * scale));
+                                        let origin = bounds.origin
+                                            + point(
+                                                (bounds.size.width - fitted.width) / 2.0,
+                                                (bounds.size.height - fitted.height) / 2.0,
+                                            );
+                                        let _ = window.paint_image(
+                                            Bounds::new(origin, fitted),
+                                            gpui::Corners::default(),
+                                            image,
+                                            0,
+                                            false,
+                                        );
+                                    }
+                                },
+                            )
+                            .size_full(),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(
+                                    qr_code_icon()
+                                        .size(px(14.))
+                                        .flex_none()
+                                        .text_color(rgb(p.ink)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(p.ink))
+                                        .child(s.pairing_qr),
+                                ),
+                        )
+                        .child(muted(s.pairing_qr_hint, p))
+                        .child(
+                            div().pt(px(2.)).flex().items_center().child(
+                                Button::new("copy-pairing-qr")
+                                    .small()
+                                    .h(px(28.))
+                                    .px(px(10.))
+                                    .icon(IconName::Copy)
+                                    .label(s.copy_qr_code)
+                                    .on_click(cx.listener(|desktop, _, _, cx| {
+                                        desktop.copy_share_qr(cx);
+                                    })),
+                            ),
+                        ),
+                ),
+        )
+    }
+
     fn copy_invite(&mut self, pairing: bool, cx: &mut Context<Self>) {
         let s = i18n::tr();
-        let copy_pair = if let Some(ipc) = self.service_ipc.as_ref().filter(|i| i.snapshot.sharing)
-        {
+        let copy_pair = if let Some(fixture) = self.fixture_share_invite.as_ref() {
+            if pairing {
+                Some((fixture.code.clone(), s.pairing_code_copied))
+            } else {
+                Some((fixture.address.clone(), s.address_copied))
+            }
+        } else if let Some(ipc) = self.service_ipc.as_ref().filter(|i| i.snapshot.sharing) {
             if pairing {
                 ipc.snapshot
                     .pairing_code

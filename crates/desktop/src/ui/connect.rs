@@ -1,4 +1,7 @@
-use gpui::{ClipboardItem, Context, Div, FontWeight, SharedString, div, prelude::*, px, rgb};
+use gpui::{
+    ClipboardItem, Context, Div, FontWeight, SharedString, Stateful, div, prelude::*, px, rgb,
+    rgba,
+};
 use gpui_component::{
     Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
@@ -11,8 +14,8 @@ use crate::{Desktop, i18n, platform::display::ViewerResolution};
 
 use super::{
     theme::{
-        Palette, bitrate_options, codec_options, dynamic_range_options, fps_options,
-        frame_pacing_options, os_icon,
+        Palette, bitrate_options, clipboard_paste_icon, codec_options, dynamic_range_options,
+        fps_options, frame_pacing_options, os_icon, qr_code_icon, upload_icon,
     },
     widgets::{
         PreviewCardProps, field, muted, quality_control_row, screen_preview_card, segmented_control,
@@ -20,7 +23,12 @@ use super::{
 };
 
 impl Desktop {
-    pub(super) fn connect_panel(&self, narrow: bool, p: Palette, cx: &mut Context<Self>) -> Div {
+    pub(super) fn connect_panel(
+        &self,
+        narrow: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
         let s = i18n::tr();
         let selected_address = self.address.read(cx).value().trim().to_string();
         let entered_code = self.code.read(cx).value().trim().to_string();
@@ -172,7 +180,59 @@ impl Desktop {
                             .w_full()
                             .bg(rgb(p.input_bg)),
                         p,
-                    )),
+                    ))
+                    .child(
+                        div()
+                            .id("connect-qr-drop-zone")
+                            .w_full()
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .bg(rgb(p.input_bg))
+                            .border_1()
+                            .border_color(rgb(p.border))
+                            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                                style.border_color(rgb(p.cta_bg)).bg(rgb(p.surface))
+                            })
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(
+                                        qr_code_icon()
+                                            .size(px(15.))
+                                            .flex_none()
+                                            .text_color(rgb(p.muted)),
+                                    )
+                                    .child(
+                                        Button::new("connect-paste-qr")
+                                            .small()
+                                            .h(px(28.))
+                                            .px(px(10.))
+                                            .icon(clipboard_paste_icon())
+                                            .label(s.paste_qr_code)
+                                            .on_click(cx.listener(|desktop, _, window, cx| {
+                                                desktop.paste_qr_from_clipboard(window, cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("connect-upload-qr")
+                                            .small()
+                                            .h(px(28.))
+                                            .px(px(10.))
+                                            .icon(upload_icon())
+                                            .label(s.upload_qr_image)
+                                            .on_click(cx.listener(|desktop, _, window, cx| {
+                                                desktop.upload_qr_image(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(muted(s.qr_drop_hint, p)),
+                    ),
             )
             .children(self.notice(p))
             .child(
@@ -225,7 +285,22 @@ impl Desktop {
                     .child(self.advanced_stream_options("connect", p, cx)),
             );
 
-        div().w_full().flex().flex_col().child(form)
+        div()
+            .id("connect-panel")
+            .w_full()
+            .min_h_full()
+            .rounded(px(10.))
+            .border_2()
+            .border_color(rgba(0x00000000))
+            .drag_over::<gpui::ExternalPaths>(move |style, _, _, _| {
+                style.border_color(rgb(p.cta_bg))
+            })
+            .on_drop(cx.listener(|desktop, paths: &gpui::ExternalPaths, window, cx| {
+                desktop.drop_qr_files(paths, window, cx);
+            }))
+            .flex()
+            .flex_col()
+            .child(form)
     }
 
     pub(crate) fn advanced_stream_options(

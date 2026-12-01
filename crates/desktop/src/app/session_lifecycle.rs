@@ -1767,6 +1767,12 @@ impl Desktop {
     }
 
     pub(crate) fn stop_sharing(&mut self, cx: &mut Context<Self>) {
+        if self.fixture_share_invite.take().is_some() {
+            self.reveal = false;
+            self.status = Some((i18n::tr().sharing_stopped.into(), false));
+            cx.notify();
+            return;
+        }
         if self.service_ipc.is_some() {
             self.reveal = false;
             self.last_clipboard_hash = None;

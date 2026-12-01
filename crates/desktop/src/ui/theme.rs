@@ -347,6 +347,15 @@ pub const PAUSE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24
 pub const FOLDER_OPEN_ICON_PATH: &str = "icons/folder-open.svg";
 pub const FOLDER_OPEN_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></svg>"#;
 
+pub const QR_CODE_ICON_PATH: &str = "icons/qr-code.svg";
+pub const QR_CODE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="5" height="5" x="3" y="3" rx="1"/><rect width="5" height="5" x="16" y="3" rx="1"/><rect width="5" height="5" x="3" y="16" rx="1"/><path d="M21 16h-3a2 2 0 0 0-2 2v3"/><path d="M21 21v.01"/><path d="M12 7v3a2 2 0 0 1-2 2H7"/><path d="M3 12h.01"/><path d="M12 3h.01"/><path d="M12 16v.01"/><path d="M16 12h1"/><path d="M21 12v.01"/><path d="M12 21v-1"/></svg>"#;
+
+pub const UPLOAD_ICON_PATH: &str = "icons/upload.svg";
+pub const UPLOAD_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>"#;
+
+pub const CLIPBOARD_PASTE_ICON_PATH: &str = "icons/clipboard-paste.svg";
+pub const CLIPBOARD_PASTE_SVG: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M15 2H9a1 1 0 0 0-1 1v2c0 .6.4 1 1 1h6c.6 0 1-.4 1-1V3c0-.6-.4-1-1-1Z"/><path d="M8 4H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2M16 4h2a2 2 0 0 1 2 2v2M11 14h10"/><path d="m17 10 4 4-4 4"/></svg>"#;
+
 pub const CUSTOM_ICONS: &[(&str, &str)] = &[
     (REFRESH_ICON_PATH, REFRESH_CW_SVG),
     (BRAND_DUAL_SCREEN_PATH, BRAND_DUAL_SCREEN_SVG),
@@ -367,6 +376,9 @@ pub const CUSTOM_ICONS: &[(&str, &str)] = &[
     (PLAY_ICON_PATH, PLAY_SVG),
     (PAUSE_ICON_PATH, PAUSE_SVG),
     (FOLDER_OPEN_ICON_PATH, FOLDER_OPEN_SVG),
+    (QR_CODE_ICON_PATH, QR_CODE_SVG),
+    (UPLOAD_ICON_PATH, UPLOAD_SVG),
+    (CLIPBOARD_PASTE_ICON_PATH, CLIPBOARD_PASTE_SVG),
 ];
 
 pub fn refresh_icon() -> Icon {
@@ -399,6 +411,18 @@ pub fn pause_icon() -> Icon {
 
 pub fn folder_open_icon() -> Icon {
     Icon::empty().path(FOLDER_OPEN_ICON_PATH)
+}
+
+pub fn qr_code_icon() -> Icon {
+    Icon::empty().path(QR_CODE_ICON_PATH)
+}
+
+pub fn upload_icon() -> Icon {
+    Icon::empty().path(UPLOAD_ICON_PATH)
+}
+
+pub fn clipboard_paste_icon() -> Icon {
+    Icon::empty().path(CLIPBOARD_PASTE_ICON_PATH)
 }
 
 pub fn mic_icon() -> Icon {

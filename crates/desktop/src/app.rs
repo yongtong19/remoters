@@ -2,6 +2,7 @@ mod cli;
 mod clipboard;
 mod discovery;
 mod input;
+mod qr;
 mod session_lifecycle;
 mod state;
 pub(crate) mod updater;

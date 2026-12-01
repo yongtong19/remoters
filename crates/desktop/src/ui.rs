@@ -40,6 +40,7 @@ impl Render for Desktop {
         session::sync_linux_video_atlas(self.active_viewer(), window);
         self.sync_native_video_layer(window, cx);
         self.sync_window_input_mode(window);
+        self.sync_share_qr_cache(window);
         let p = theme::palette(window);
         let fullscreen = window.is_fullscreen();
         let active_session = self.active_session();
@@ -86,13 +87,13 @@ impl Render for Desktop {
 
         let padding = if narrow { 20. } else { 32. };
         let content = if self.account.is_active_workspace() {
-            self.render_account_workspace(narrow, p, cx)
+            self.render_account_workspace(narrow, p, cx).into_any_element()
         } else {
             match (self.role, self.is_sharing_active()) {
-                (Role::Connect, _) => self.connect_panel(narrow, p, cx),
-                (Role::Share, true) => self.invitation(narrow, p, cx),
-                (Role::Share, false) => self.share_panel(narrow, p, cx),
-                (Role::KvmSidecar, _) => self.kvm_sidecar_panel(narrow, p, cx),
+                (Role::Connect, _) => self.connect_panel(narrow, p, cx).into_any_element(),
+                (Role::Share, true) => self.invitation(narrow, p, cx).into_any_element(),
+                (Role::Share, false) => self.share_panel(narrow, p, cx).into_any_element(),
+                (Role::KvmSidecar, _) => self.kvm_sidecar_panel(narrow, p, cx).into_any_element(),
             }
         };
 
