@@ -1616,22 +1616,41 @@ fn resolve_display_target(source: DisplaySource) -> Result<(HostDisplayTarget, S
                     label,
                 ));
             }
-            let monitor = display::open_existing(source)?;
-            let format = codec::desktop_format(&monitor, false)?;
-            let display_id = monitor.id()?;
-            let label = match source {
-                DisplaySource::Primary => {
-                    i18n::fmt_main_display_size(u32::from(format.width), u32::from(format.height))
+            match display::open_existing(source).and_then(|monitor| {
+                let format = codec::desktop_format(&monitor, false)?;
+                let display_id = monitor.id()?;
+                Ok((monitor, format, display_id))
+            }) {
+                Ok((monitor, format, display_id)) => {
+                    let label = match source {
+                        DisplaySource::Primary => i18n::fmt_main_display_size(
+                            u32::from(format.width),
+                            u32::from(format.height),
+                        ),
+                        DisplaySource::Existing(_) => format!(
+                            "{} · {} × {}",
+                            monitor.name().unwrap_or_else(|_| t.display.into()),
+                            format.width,
+                            format.height
+                        ),
+                        DisplaySource::Virtual => unreachable!(),
+                    };
+                    Ok((HostDisplayTarget::Fixed { display_id, format }, label))
                 }
-                DisplaySource::Existing(_) => format!(
-                    "{} · {} × {}",
-                    monitor.name().unwrap_or_else(|_| t.display.into()),
-                    format.width,
-                    format.height
-                ),
-                DisplaySource::Virtual => unreachable!(),
-            };
-            Ok((HostDisplayTarget::Fixed { display_id, format }, label))
+                Err(error)
+                    if matches!(source, DisplaySource::Primary)
+                        && display::virtual_display_supported().is_ok() =>
+                {
+                    eprintln!(
+                        "Primary display unavailable ({error:#}); falling back to virtual display."
+                    );
+                    Ok((
+                        HostDisplayTarget::Virtual(VirtualResolution::Adaptive),
+                        t.virtual_display_match_viewer.to_string(),
+                    ))
+                }
+                Err(error) => Err(error),
+            }
         }
         DisplaySource::Virtual => {
             display::virtual_display_supported()?;

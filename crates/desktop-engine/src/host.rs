@@ -493,23 +493,43 @@ fn resolve_display_target(display: Option<&str>) -> Result<(HostDisplayTarget, S
             "Virtual Display".to_owned(),
         )),
         other => {
-            let monitor = if let Some(id_str) = other.filter(|s| !s.is_empty() && *s != "primary")
-                && let Ok(id) = id_str.parse::<u32>()
-            {
-                crate::platform::display::monitor_by_id(id)
-                    .or_else(|_| crate::platform::primary_monitor())?
-            } else {
-                crate::platform::primary_monitor()?
+            let requested = other.filter(|s| !s.is_empty() && *s != "primary");
+            let is_primary_target = requested.is_none();
+            let resolve_fixed = || -> Result<(HostDisplayTarget, String)> {
+                let monitor = if let Some(id_str) = requested
+                    && let Ok(id) = id_str.parse::<u32>()
+                {
+                    crate::platform::display::monitor_by_id(id)
+                        .or_else(|_| crate::platform::primary_monitor())?
+                } else {
+                    crate::platform::primary_monitor()?
+                };
+                let display_id = monitor.id()?;
+                let format = codec::desktop_format(&monitor, false)?;
+                let label = format!(
+                    "{} · {} × {}",
+                    monitor.name().unwrap_or_else(|_| "Primary".to_owned()),
+                    format.width,
+                    format.height
+                );
+                Ok((HostDisplayTarget::Fixed { display_id, format }, label))
             };
-            let display_id = monitor.id()?;
-            let format = codec::desktop_format(&monitor, false)?;
-            let label = format!(
-                "{} · {} × {}",
-                monitor.name().unwrap_or_else(|_| "Primary".to_owned()),
-                format.width,
-                format.height
-            );
-            Ok((HostDisplayTarget::Fixed { display_id, format }, label))
+            match resolve_fixed() {
+                Ok(resolved) => Ok(resolved),
+                Err(error)
+                    if is_primary_target
+                        && crate::platform::display::virtual_display_supported().is_ok() =>
+                {
+                    eprintln!(
+                        "Primary display unavailable ({error:#}); falling back to virtual display."
+                    );
+                    Ok((
+                        HostDisplayTarget::Virtual(VirtualResolution::Adaptive),
+                        "Virtual Display".to_owned(),
+                    ))
+                }
+                Err(error) => Err(error),
+            }
         }
     }
 }

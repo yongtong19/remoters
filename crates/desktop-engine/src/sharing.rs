@@ -3140,6 +3140,118 @@ struct PreparedBroadcastMedia {
     audio_rx: std::sync::mpsc::Receiver<Vec<i16>>,
 }
 
+fn should_fallback_fixed_to_virtual(
+    target: HostDisplayTarget,
+    has_virtual_display: bool,
+    virtual_supported: bool,
+) -> bool {
+    matches!(target, HostDisplayTarget::Fixed { .. })
+        && !has_virtual_display
+        && virtual_supported
+}
+
+fn classify_media_start_rejection(
+    error: &anyhow::Error,
+    virtual_fallback_tried: bool,
+) -> &'static [u8] {
+    let msg = format!("{error:#}").to_ascii_lowercase();
+    const CAPTURE_PATTERNS: &[&str] = &[
+        "graphicscaptureitem",
+        "windows graphics capture",
+        "wgc frame pool",
+        "wgc staging texture",
+        "desktop duplication",
+        "dxgi output",
+        "shared capture texture",
+        "error_device_not_connected",
+        "device_not_connected",
+        "selected display is no longer connected",
+        "no primary display",
+        "screencapture",
+        "screen recording",
+        "scstream",
+        "cgdisplay",
+        "pipewire",
+        "wayland",
+    ];
+    if CAPTURE_PATTERNS.iter().any(|pat| msg.contains(pat)) {
+        if virtual_fallback_tried {
+            b"display capture unavailable"
+        } else {
+            b"display capture unavailable (switch host to virtual display)"
+        }
+    } else {
+        b"encoder unavailable"
+    }
+}
+
+async fn create_virtual_capture_source(
+    resolution: VirtualResolution,
+    pref: StreamPreference,
+    requested_codec: Codec,
+    requested_hdr: bool,
+) -> std::result::Result<
+    (Format, CaptureSource, display::VirtualDisplay),
+    (anyhow::Error, &'static [u8]),
+> {
+    let mut spec = match resolution {
+        VirtualResolution::Adaptive => pref
+            .display
+            .map(VirtualSpec::from_preference)
+            .unwrap_or(VirtualSpec::DEFAULT_FALLBACK),
+        VirtualResolution::Fixed(spec) => {
+            VirtualSpec::sanitized(spec.width, spec.height, spec.fps)
+                .map_err(|err| (err, b"invalid display format".as_slice()))?
+        }
+    };
+    if let Some(cap) = pref.max_fps {
+        spec.fps = spec
+            .fps
+            .min(u32::from(cap.clamp(30, remoters_core::video::MAX_FPS)));
+    }
+    let format = codec::virtual_format_with_hdr(
+        spec.width,
+        spec.height,
+        spec.fps as u16,
+        requested_codec,
+        requested_hdr,
+    )
+    .map_err(|err| (err, b"invalid display format".as_slice()))?;
+    let created = tokio::task::spawn_blocking(move || {
+        let (monitor, virtual_display) = display::create_virtual(spec)?;
+        Ok::<_, anyhow::Error>((monitor.id()?, virtual_display))
+    })
+    .await;
+    let (monitor, virtual_display) = match created {
+        Ok(Ok((id, virtual_display))) => match display::monitor_by_id(id) {
+            Ok(monitor) => (monitor, virtual_display),
+            Err(error) => {
+                return Err((error, b"virtual display unavailable"));
+            }
+        },
+        Ok(Err(error)) => {
+            return Err((error, b"virtual display unavailable"));
+        }
+        Err(error) => {
+            return Err((error.into(), b"virtual display failed"));
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let format = codec::desktop_format_with_hdr(
+        &monitor,
+        false,
+        requested_codec,
+        Some(resolve_virtual_stream_fps(
+            spec.fps,
+            spec.fps as u16,
+            pref.max_fps,
+        )),
+        requested_hdr,
+    )
+    .unwrap_or(format);
+    Ok((format, CaptureSource::Monitor(monitor), virtual_display))
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(unused_mut, unused_variables))]
 async fn prepare_broadcast_media(
     pref: StreamPreference,
@@ -3151,7 +3263,7 @@ async fn prepare_broadcast_media(
 ) -> std::result::Result<PreparedBroadcastMedia, (anyhow::Error, &'static [u8])> {
     let requested_codec = codec::resolve_host_codec(pref.codec, pref.supported_codecs);
     let requested_hdr = codec::resolve_hdr_enabled(requested_codec, pref.hdr);
-    let (format, mut capture_source, virtual_display) = {
+    let (format, mut capture_source, mut virtual_display) = {
         #[cfg(target_os = "linux")]
         let wayland_mode = crate::platform::wayland_portal::is_wayland_session();
         #[cfg(not(target_os = "linux"))]
@@ -3278,101 +3390,73 @@ async fn prepare_broadcast_media(
         } else {
             match target {
                 HostDisplayTarget::Fixed { display_id, format } => {
-                    let monitor = display::monitor_by_id(display_id)
-                        .map_err(|err| (err, b"display unavailable".as_slice()))?;
-                    // Re-query the live monitor mode so dual-mode displays (e.g. 4K160 <-> 1080p320)
-                    // switch resolution and refresh rate automatically without restarting the host.
-                    let format = match codec::desktop_format_with_hdr(
-                        &monitor,
-                        false,
-                        requested_codec,
-                        pref.max_fps,
-                        requested_hdr,
-                    ) {
-                        Ok(live_format) => live_format,
-                        Err(_) => {
-                            let fps = match pref.max_fps {
-                                Some(cap) => format
-                                    .frames_per_second
-                                    .min(cap.clamp(30, remoters_core::video::MAX_FPS)),
-                                None => format.frames_per_second,
+                    match display::monitor_by_id(display_id) {
+                        Ok(monitor) => {
+                            // Re-query the live monitor mode so dual-mode displays (e.g. 4K160 <-> 1080p320)
+                            // switch resolution and refresh rate automatically without restarting the host.
+                            let format = match codec::desktop_format_with_hdr(
+                                &monitor,
+                                false,
+                                requested_codec,
+                                pref.max_fps,
+                                requested_hdr,
+                            ) {
+                                Ok(live_format) => live_format,
+                                Err(_) => {
+                                    let fps = match pref.max_fps {
+                                        Some(cap) => format
+                                            .frames_per_second
+                                            .min(cap.clamp(30, remoters_core::video::MAX_FPS)),
+                                        None => format.frames_per_second,
+                                    };
+                                    let fallback = Format {
+                                        codec: requested_codec,
+                                        width: format.width,
+                                        height: format.height,
+                                        frames_per_second: fps,
+                                        hdr: requested_hdr,
+                                    };
+                                    fallback
+                                        .validate()
+                                        .map_err(|err| (err, b"invalid display format".as_slice()))?;
+                                    fallback
+                                }
                             };
-                            let fallback = Format {
-                                codec: requested_codec,
-                                width: format.width,
-                                height: format.height,
-                                frames_per_second: fps,
-                                hdr: requested_hdr,
-                            };
-                            fallback
-                                .validate()
-                                .map_err(|err| (err, b"invalid display format".as_slice()))?;
-                            fallback
+                            (format, CaptureSource::Monitor(monitor), None)
                         }
-                    };
-                    (format, CaptureSource::Monitor(monitor), None)
+                        Err(err)
+                            if should_fallback_fixed_to_virtual(
+                                target,
+                                false,
+                                display::virtual_display_supported().is_ok(),
+                            ) =>
+                        {
+                            eprintln!(
+                                "Fixed display unavailable ({err:#}); falling back to adaptive virtual display."
+                            );
+                            let (virt_format, virt_source, virt_display) =
+                                create_virtual_capture_source(
+                                    VirtualResolution::Adaptive,
+                                    pref,
+                                    requested_codec,
+                                    requested_hdr,
+                                )
+                                .await?;
+                            (virt_format, virt_source, Some(virt_display))
+                        }
+                        Err(err) => return Err((err, b"display unavailable".as_slice())),
+                    }
                 }
                 HostDisplayTarget::Virtual(resolution) => {
-                    let mut spec = match resolution {
-                        VirtualResolution::Adaptive => pref
-                            .display
-                            .map(VirtualSpec::from_preference)
-                            .unwrap_or(VirtualSpec::DEFAULT_FALLBACK),
-                        VirtualResolution::Fixed(spec) => {
-                            VirtualSpec::sanitized(spec.width, spec.height, spec.fps)
-                                .map_err(|err| (err, b"invalid display format".as_slice()))?
-                        }
-                    };
-                    if let Some(cap) = pref.max_fps {
-                        spec.fps = spec
-                            .fps
-                            .min(u32::from(cap.clamp(30, remoters_core::video::MAX_FPS)));
-                    }
-                    let format = codec::virtual_format_with_hdr(
-                        spec.width,
-                        spec.height,
-                        spec.fps as u16,
-                        requested_codec,
-                        requested_hdr,
-                    )
-                    .map_err(|err| (err, b"invalid display format".as_slice()))?;
-                    let created = tokio::task::spawn_blocking(move || {
-                        let (monitor, virtual_display) = display::create_virtual(spec)?;
-                        Ok::<_, anyhow::Error>((monitor.id()?, virtual_display))
-                    })
-                    .await;
-                    let (monitor, virtual_display) = match created {
-                        Ok(Ok((id, virtual_display))) => match display::monitor_by_id(id) {
-                            Ok(monitor) => (monitor, virtual_display),
-                            Err(error) => {
-                                return Err((error, b"virtual display unavailable"));
-                            }
-                        },
-                        Ok(Err(error)) => {
-                            return Err((error, b"virtual display unavailable"));
-                        }
-                        Err(error) => {
-                            return Err((error.into(), b"virtual display failed"));
-                        }
-                    };
-                    #[cfg(target_os = "linux")]
-                    let format = codec::desktop_format_with_hdr(
-                        &monitor,
-                        false,
-                        requested_codec,
-                        Some(resolve_virtual_stream_fps(
-                            spec.fps,
-                            spec.fps as u16,
-                            pref.max_fps,
-                        )),
-                        requested_hdr,
-                    )
-                    .unwrap_or(format);
-                    (
-                        format,
-                        CaptureSource::Monitor(monitor),
-                        Some(virtual_display),
-                    )
+                    let (virt_format, virt_source, virt_display) =
+                        create_virtual_capture_source(
+                            resolution,
+                            pref,
+                            requested_codec,
+                            requested_hdr,
+                        )
+                        .await?;
+                    (virt_format, virt_source, Some(virt_display))
                 }
             }
         }
@@ -3404,16 +3488,31 @@ async fn prepare_broadcast_media(
                     {
                         Ok(fresh) => fresh,
                         Err(open_err) => {
+                            let reason = classify_media_start_rejection(
+                                &open_err,
+                                virtual_display.is_some(),
+                            );
                             drop(virtual_display);
-                            return Err((open_err, b"encoder unavailable".as_slice()));
+                            return Err((open_err, reason));
                         }
                     };
                 let arc = Arc::new(fresh);
                 *wayland_portal = Some(arc.clone());
                 capture_source = CaptureSource::Wayland(arc);
-                match try_start_encoder(&capture_source, format, pref) {
-                    Ok(pair) => pair,
+                return match try_start_encoder(&capture_source, format, pref) {
+                    Ok((format, encoder)) => Ok(PreparedBroadcastMedia {
+                        format,
+                        stream_pref: pref,
+                        initial_bitrate_mbps: pref.target_bitrate_mbps,
+                        capture_source,
+                        virtual_display,
+                        encoder,
+                    }),
                     Err(retry_err) => {
+                        let reason = classify_media_start_rejection(
+                            &retry_err,
+                            virtual_display.is_some(),
+                        );
                         drop(capture_source);
                         if let Some(failed_portal) = wayland_portal.take() {
                             failed_portal.shutdown().await;
@@ -3422,15 +3521,61 @@ async fn prepare_broadcast_media(
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                         drop(virtual_display);
-                        return Err((retry_err, b"encoder unavailable".as_slice()));
+                        Err((retry_err, reason))
+                    }
+                };
+            }
+
+            if should_fallback_fixed_to_virtual(
+                target,
+                virtual_display.is_some(),
+                display::virtual_display_supported().is_ok(),
+            ) {
+                eprintln!(
+                    "Fixed display capture/encoder unavailable ({first_error:#}); falling back to adaptive virtual display."
+                );
+                drop(capture_source);
+                match create_virtual_capture_source(
+                    VirtualResolution::Adaptive,
+                    pref,
+                    requested_codec,
+                    requested_hdr,
+                )
+                .await
+                {
+                    Ok((virt_format, virt_source, virt_display)) => {
+                        match try_start_encoder(
+                            &virt_source,
+                            virt_format,
+                            pref,
+                            #[cfg(target_os = "macos")]
+                            &audio_tx,
+                        ) {
+                            Ok(pair) => {
+                                capture_source = virt_source;
+                                virtual_display = Some(virt_display);
+                                pair
+                            }
+                            Err(retry_err) => {
+                                let reason = classify_media_start_rejection(&retry_err, true);
+                                drop(virt_source);
+                                drop(virt_display);
+                                return Err((retry_err, reason));
+                            }
+                        }
+                    }
+                    Err((virt_err, _)) => {
+                        eprintln!(
+                            "Virtual display fallback failed ({virt_err:#}); rejecting with original error."
+                        );
+                        let reason = classify_media_start_rejection(&first_error, true);
+                        return Err((first_error, reason));
                     }
                 }
             } else {
-                return Err((first_error, b"encoder unavailable"));
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                return Err((first_error, b"encoder unavailable"));
+                let reason =
+                    classify_media_start_rejection(&first_error, virtual_display.is_some());
+                return Err((first_error, reason));
             }
         }
     };
@@ -4925,5 +5070,72 @@ mod tests {
             .submit_offer(make_req(&valid_code), peer_addr)
             .unwrap_err();
         assert_eq!(err.status, 503);
+    }
+
+    #[test]
+    fn classify_media_start_rejection_distinguishes_capture_from_encoder_errors() {
+        use super::classify_media_start_rejection;
+
+        let capture_errors = [
+            anyhow::anyhow!("Could not create GraphicsCaptureItem for monitor."),
+            anyhow::anyhow!("Could not initialize DXGI Desktop Duplication."),
+            anyhow::anyhow!("Could not find DXGI output for the selected monitor."),
+            anyhow::anyhow!("The selected display is no longer connected."),
+            anyhow::anyhow!("No primary display was found."),
+            anyhow::anyhow!("ScreenCaptureKit stream could not start."),
+            anyhow::anyhow!("Could not create GraphicsCaptureItem for monitor.")
+                .context("Windows desktop capture or encoding failed."),
+        ];
+        for err in &capture_errors {
+            assert_eq!(
+                classify_media_start_rejection(err, false),
+                b"display capture unavailable (switch host to virtual display)"
+            );
+            assert_eq!(
+                classify_media_start_rejection(err, true),
+                b"display capture unavailable"
+            );
+        }
+
+        let encoder_errors = [
+            anyhow::anyhow!("Installed NVIDIA NVENC driver API 11.0 is older than required 12.0."),
+            anyhow::anyhow!("Could not start the Windows hardware encoder.")
+                .context("Windows desktop capture or encoding failed."),
+        ];
+        for err in &encoder_errors {
+            assert_eq!(
+                classify_media_start_rejection(err, false),
+                b"encoder unavailable"
+            );
+            assert_eq!(
+                classify_media_start_rejection(err, true),
+                b"encoder unavailable"
+            );
+        }
+    }
+
+    #[test]
+    fn should_fallback_fixed_target_to_virtual_checks_target_and_support() {
+        use remoters_core::video::{Codec, Format};
+
+        use super::{HostDisplayTarget, should_fallback_fixed_to_virtual};
+        use crate::platform::display::VirtualResolution;
+
+        let fixed = HostDisplayTarget::Fixed {
+            display_id: 1,
+            format: Format {
+                codec: Codec::H264,
+                width: 1920,
+                height: 1080,
+                frames_per_second: 60,
+                hdr: false,
+            },
+        };
+        assert!(should_fallback_fixed_to_virtual(fixed, false, true));
+        assert!(!should_fallback_fixed_to_virtual(fixed, true, true));
+        assert!(!should_fallback_fixed_to_virtual(fixed, false, false));
+
+        let virt = HostDisplayTarget::Virtual(VirtualResolution::Adaptive);
+        assert!(!should_fallback_fixed_to_virtual(virt, false, true));
     }
 }
