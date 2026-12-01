@@ -151,9 +151,9 @@ public enum FixtureFactory {
         store.connectAddress = "198.51.100.14:47821"
         store.connectCode = "FXTR-MASK-0001"
         store.updatePhase = .available(
-            version: "0.4.2",
+            version: "0.4.3",
             notes: "• Native macOS SwiftUI + AVSampleBufferDisplayLayer shell\n• Zero-drop 120Hz/144Hz video during window drag & resize\n• Multi-window Coherence Mode, Instant Replay DVR & Soft KVM",
-            assetName: "Remote.rs-0.4.2-macos-arm64.dmg",
+            assetName: "Remote.rs-0.4.3-macos-arm64.dmg",
             sizeBytes: 24_900_000
         )
 
