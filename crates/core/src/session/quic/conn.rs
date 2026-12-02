@@ -17,6 +17,7 @@ use crate::network::nat_relay::TransportPath;
 pub(super) const CLOSE_NORMAL_CODE: u32 = 0;
 pub(super) const CLOSE_REJECTED_CODE: u32 = 1;
 pub(super) const FRAME_EXPIRED_CODE: u32 = 2;
+pub(super) const CLOSE_RENEGOTIATE_CODE: u32 = 3;
 
 pub(super) enum QuicEndpoint {
     Direct(quinn::Endpoint),

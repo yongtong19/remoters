@@ -858,6 +858,7 @@ fn run_rewind_decode_loop(
                 let pkt = &snapshot.video[idx];
                 let rf = ReceivedFrame {
                     codec: pkt.codec,
+                    hdr: false,
                     rtp_timestamp: pkt.pts_us.saturating_mul(9) / 100,
                     host_latency_us: 0,
                     rfi_recovery: false,
@@ -927,6 +928,7 @@ fn run_rewind_decode_loop(
             let pkt = &snapshot.video[next_idx];
             let rf = ReceivedFrame {
                 codec: pkt.codec,
+                hdr: false,
                 rtp_timestamp: pkt.pts_us.saturating_mul(9) / 100,
                 host_latency_us: 0,
                 rfi_recovery: false,
@@ -992,6 +994,7 @@ mod tests {
 
         let kf = ReceivedFrame {
             codec: Codec::H264,
+            hdr: false,
             rtp_timestamp: 90_000,
             host_latency_us: 0,
             rfi_recovery: false,
@@ -999,6 +1002,7 @@ mod tests {
         };
         let pf = ReceivedFrame {
             codec: Codec::H264,
+            hdr: false,
             rtp_timestamp: 91_500,
             host_latency_us: 0,
             rfi_recovery: false,
@@ -1037,6 +1041,7 @@ mod tests {
 
         let kf = ReceivedFrame {
             codec: Codec::H264,
+            hdr: false,
             rtp_timestamp: 90_000,
             host_latency_us: 0,
             rfi_recovery: false,

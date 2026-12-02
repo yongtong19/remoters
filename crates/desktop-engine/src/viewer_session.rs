@@ -1558,7 +1558,9 @@ async fn run(
                 let stream_start = Instant::now();
                 let last_attempted_codec = std::cell::Cell::new(None::<Codec>);
                 let decoded_any_for_codec = std::cell::Cell::new(None::<Codec>);
+                let active_format = std::cell::Cell::new(format);
                 let publish_decoded = |codec: Codec,
+                                       hdr: bool,
                                        decoded: VideoFrame,
                                        received_at: Instant,
                                        decode_queue_wait: Duration,
@@ -1566,6 +1568,13 @@ async fn run(
                                        encoded_bytes: usize,
                                        elapsed: Duration| {
                     decoded_any_for_codec.set(Some(codec));
+                    let mut current_format = active_format.get();
+                    if current_format.codec != codec || current_format.hdr != hdr {
+                        current_format.codec = codec;
+                        current_format.hdr = hdr;
+                        active_format.set(current_format);
+                        decode_telemetry.set_format(current_format);
+                    }
                     decode_telemetry.record_decode(elapsed);
                     if let (Ok(w), Ok(h)) =
                         (u16::try_from(decoded.width), u16::try_from(decoded.height))
@@ -1621,6 +1630,7 @@ async fn run(
                 #[cfg(target_os = "macos")]
                 struct InFlightDecode {
                     codec: Codec,
+                    hdr: bool,
                     received_at: Instant,
                     decode_queue_wait: Duration,
                     submitted_at: Instant,
@@ -1656,6 +1666,7 @@ async fn run(
                         let elapsed = now.saturating_duration_since(meta.submitted_at);
                         publish_decoded(
                             meta.codec,
+                            meta.hdr,
                             decoded,
                             meta.received_at,
                             meta.decode_queue_wait,
@@ -1707,6 +1718,7 @@ async fn run(
                                     active_codec = Some(frame.codec);
                                     publish_decoded(
                                         frame.codec,
+                                        frame.hdr,
                                         decoded,
                                         received_at,
                                         decode_queue_wait,
@@ -1722,6 +1734,7 @@ async fn run(
                                 decoder.submit_async(&frame)?;
                                 in_flight.push_back(InFlightDecode {
                                     codec: frame.codec,
+                                    hdr: frame.hdr,
                                     received_at,
                                     decode_queue_wait,
                                     submitted_at: started,
@@ -1738,6 +1751,7 @@ async fn run(
                                         let elapsed = meta.submitted_at.elapsed();
                                         publish_decoded(
                                             meta.codec,
+                                            meta.hdr,
                                             decoded,
                                             meta.received_at,
                                             meta.decode_queue_wait,
@@ -1760,6 +1774,7 @@ async fn run(
                             if let Some(decoded) = decoded {
                                 publish_decoded(
                                     frame.codec,
+                                    frame.hdr,
                                     decoded,
                                     received_at,
                                     decode_queue_wait,

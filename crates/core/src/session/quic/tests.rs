@@ -4066,3 +4066,102 @@ async fn quic_input_only_zero_video_session_mode() -> Result<()> {
     })
     .await?
 }
+#[test]
+fn frame_latency_meta_roundtrips_codec_and_hdr_with_rfi_isolation() {
+    use super::protocol::{
+        RFI_STREAM_LATENCY_FLAG, decode_frame_latency_meta, encode_frame_latency_meta,
+    };
+
+    for codec in [Codec::H264, Codec::Hevc, Codec::Av1] {
+        for hdr in [false, true] {
+            let word = encode_frame_latency_meta(12_345, codec, hdr, true);
+            assert_eq!(word & RFI_STREAM_LATENCY_FLAG, 0);
+            let (lat, dec_codec, dec_hdr) =
+                decode_frame_latency_meta(word, Codec::H264, false);
+            assert_eq!((lat, dec_codec, dec_hdr), (12_345, codec, hdr));
+        }
+    }
+
+    // Legacy peers (`tag_format = false`) leave bits 28..30 zero and inherit defaults.
+    let legacy = encode_frame_latency_meta(9_876, Codec::Hevc, true, false);
+    assert_eq!(legacy, 9_876);
+    assert_eq!(
+        decode_frame_latency_meta(legacy, Codec::Hevc, true),
+        (9_876, Codec::Hevc, true)
+    );
+}
+
+#[tokio::test]
+async fn quic_dynamic_format_switch_hevc_hdr_to_h264_sdr_without_disconnect() -> Result<()> {
+    timeout(Duration::from_secs(10), async {
+        let initial_format = Format {
+            codec: Codec::Hevc,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: true,
+        };
+        let host = SessionHost::bind(
+            std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, 0),
+            initial_format,
+            false,
+        )?;
+        let addr = host.address()?;
+        let pairing = Pairing::parse(&host.pairing_code())?;
+
+        let (mut host_session, mut viewer) = tokio::try_join!(
+            host.accept(),
+            ViewerSession::connect_with_stream_preference(
+                addr,
+                pairing,
+                StreamPreference {
+                    codec: CodecPreference::Auto,
+                    hdr: true,
+                    supported_codecs: CODEC_BIT_H264 | CODEC_BIT_HEVC,
+                    ..StreamPreference::default()
+                },
+            )
+        )?;
+        assert_eq!(viewer.format(), initial_format);
+
+        // Minimal HEVC IDR (VPS/SPS/PPS/IDR_W_RADL).
+        let hevc_idr: Vec<u8> = [
+            0, 0, 0, 1, 0x40, 0x01, 0, 0, 0, 1, 0x42, 0x01, 0, 0, 0, 1, 0x44, 0x01, 0, 0, 0, 1,
+            0x26, 0x01, 0x80, 0x80,
+        ]
+        .to_vec();
+        let unit0 = AccessUnit::from_annex_b(Codec::Hevc, 0, hevc_idr.into())?
+            .with_rtp_timestamp(1_500)
+            .with_host_latency_us(1_111);
+        assert!(host_session.send(&unit0).await?);
+        let got0 = viewer.recv().await?.expect("expected initial HEVC HDR frame");
+        assert_eq!(got0.codec, Codec::Hevc);
+        assert!(got0.hdr);
+        assert_eq!(got0.host_latency_us, 1_111);
+
+        // Downgrade live session to H.264 SDR in-place (must return true for CAP_DYNAMIC_FORMAT viewer).
+        let downgraded = Format {
+            codec: Codec::H264,
+            hdr: false,
+            ..initial_format
+        };
+        assert!(host_session.set_format(downgraded));
+
+        let h264_idr = synthetic_h264_frame(true, 1024, 7);
+        let unit1 = AccessUnit::from_annex_b(Codec::H264, 1, h264_idr.into())?
+            .with_rtp_timestamp(3_000)
+            .with_host_latency_us(2_222);
+        assert!(host_session.send(&unit1).await?);
+        let got1 = viewer
+            .recv()
+            .await?
+            .expect("expected downgraded H.264 SDR frame without disconnect");
+        assert_eq!(got1.codec, Codec::H264);
+        assert!(!got1.hdr);
+        assert_eq!(got1.host_latency_us, 2_222);
+
+        viewer.disconnect().await;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await?
+}

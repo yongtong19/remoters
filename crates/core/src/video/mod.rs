@@ -127,6 +127,7 @@ impl AccessUnit {
 /// video clock and have a session-specific origin.
 pub struct ReceivedFrame {
     pub codec: Codec,
+    pub hdr: bool,
     pub rtp_timestamp: u64,
     pub host_latency_us: u32,
     pub rfi_recovery: bool,

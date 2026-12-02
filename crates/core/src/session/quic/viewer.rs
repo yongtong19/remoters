@@ -33,8 +33,9 @@ use super::{
     protocol::{
         BITRATE_REQUEST, CAP_AUX_LZ4, DisplayPreference, FRAME_HEADER, FecFeedbackReport,
         HANDSHAKE_CAPS_MAGIC, HELLO_SIZE, INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST,
-        LOCAL_AUX_CAPABILITIES, RFI_STREAM_LATENCY_FLAG, StreamPreference, encode_bitrate_mbps,
-        encode_delay_feedback, encode_fec_feedback, encode_rfi_request, parse_format_with_mode,
+        LOCAL_AUX_CAPABILITIES, RFI_STREAM_LATENCY_FLAG, StreamPreference,
+        decode_frame_latency_meta, encode_bitrate_mbps, encode_delay_feedback, encode_fec_feedback,
+        encode_rfi_request, parse_format_with_mode,
     },
     transport::{
         ALPN, CLOSE_NORMAL, CONNECT_TIMEOUT, FRAME_EXPIRED, FRAME_TIMEOUT, MAX_VIDEO_STREAMS,
@@ -413,6 +414,7 @@ impl ViewerSession {
             let worker = tokio::spawn(read_video(
                 connection.clone(),
                 format.codec,
+                format.hdr,
                 udp_video,
                 supports_rfi,
                 output,
@@ -689,6 +691,8 @@ impl Drop for ViewerSession {
 }
 
 struct Picture {
+    codec: Codec,
+    hdr: bool,
     sequence: u64,
     timestamp: u64,
     host_latency_us: u32,
@@ -789,7 +793,11 @@ async fn recv_optional_udp(
     }
 }
 
-async fn picture(mut stream: QuicRecvStream) -> Result<Option<Picture>> {
+async fn picture(
+    mut stream: QuicRecvStream,
+    default_codec: Codec,
+    default_hdr: bool,
+) -> Result<Option<Picture>> {
     let bytes = match timeout(
         FRAME_TIMEOUT,
         stream.read_to_end(MAX_ACCESS_UNIT + FRAME_HEADER),
@@ -812,9 +820,12 @@ async fn picture(mut stream: QuicRecvStream) -> Result<Option<Picture>> {
     let timestamp = u64::from_be_bytes(bytes[8..16].try_into()?);
     let raw_latency = u32::from_be_bytes(bytes[16..20].try_into()?);
     let rfi_recovery = (raw_latency & RFI_STREAM_LATENCY_FLAG) != 0;
-    let host_latency_us = raw_latency & !RFI_STREAM_LATENCY_FLAG;
+    let (host_latency_us, codec, hdr) =
+        decode_frame_latency_meta(raw_latency & !RFI_STREAM_LATENCY_FLAG, default_codec, default_hdr);
     let bytes = bytes[FRAME_HEADER..].to_vec();
     Ok(Some(Picture {
+        codec,
+        hdr,
         sequence,
         timestamp,
         host_latency_us,
@@ -863,6 +874,8 @@ fn handle_udp_packet(
     synchronized: &mut bool,
     last_delivered_seq: Option<u64>,
     supports_rfi: bool,
+    default_codec: Codec,
+    default_hdr: bool,
     delay_cc: &mut DelayGradientEstimator,
     feedback: &mpsc::Sender<ViewerFeedback>,
     last_request: &mut Option<Instant>,
@@ -886,10 +899,14 @@ fn handle_udp_packet(
     if let PushOutcome::Completed(frame) = outcome
         && previous.is_none_or(|last| frame.sequence > last)
     {
+        let (host_latency_us, codec, hdr) =
+            decode_frame_latency_meta(frame.host_latency_us, default_codec, default_hdr);
         pending.entry(frame.sequence).or_insert(Picture {
+            codec,
+            hdr,
             sequence: frame.sequence,
             timestamp: frame.timestamp,
-            host_latency_us: frame.host_latency_us,
+            host_latency_us,
             rfi_recovery: frame.rfi_recovery || rfi_flag,
             bytes: frame.bytes,
         });
@@ -910,15 +927,19 @@ fn handle_udp_packet(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn read_video(
     connection: QuicConnection,
-    codec: Codec,
+    default_codec: Codec,
+    default_hdr: bool,
     mut udp_video: Option<ViewerUdpVideoChannel>,
     supports_rfi: bool,
     output: mpsc::Sender<ReceivedFrame>,
     feedback: mpsc::Sender<ViewerFeedback>,
     telemetry: Arc<ViewerTransportTelemetry>,
 ) -> Result<()> {
+    let mut active_codec = default_codec;
+    let mut active_hdr = default_hdr;
     let mut readers = JoinSet::new();
     let mut fec = FecReassembler::default();
     let mut delay_cc = DelayGradientEstimator::new();
@@ -967,6 +988,8 @@ async fn read_video(
                         &mut synchronized,
                         last_delivered_seq,
                         supports_rfi,
+                        default_codec,
+                        default_hdr,
                         &mut delay_cc,
                         &feedback,
                         &mut last_request,
@@ -986,6 +1009,8 @@ async fn read_video(
                                     &mut synchronized,
                                     last_delivered_seq,
                                     supports_rfi,
+                                    default_codec,
+                                    default_hdr,
                                     &mut delay_cc,
                                     &feedback,
                                     &mut last_request,
@@ -1016,10 +1041,17 @@ async fn read_video(
                     if let PushOutcome::Completed(frame) = outcome
                         && previous.is_none_or(|last| frame.sequence > last)
                     {
+                        let (host_latency_us, codec, hdr) = decode_frame_latency_meta(
+                            frame.host_latency_us,
+                            default_codec,
+                            default_hdr,
+                        );
                         pending.entry(frame.sequence).or_insert(Picture {
+                            codec,
+                            hdr,
                             sequence: frame.sequence,
                             timestamp: frame.timestamp,
-                            host_latency_us: frame.host_latency_us,
+                            host_latency_us,
                             rfi_recovery: frame.rfi_recovery,
                             bytes: frame.bytes,
                         });
@@ -1044,7 +1076,7 @@ async fn read_video(
                 Err(error) => return Err(error.into()),
             },
             stream = connection.accept_uni(), if readers.len() < MAX_VIDEO_STREAMS as usize => match stream {
-                Ok(stream) => { readers.spawn(picture(stream)); }
+                Ok(stream) => { readers.spawn(picture(stream, default_codec, default_hdr)); }
                 Err(error) if normal_close(&error) => return Ok(()),
                 Err(error) => return Err(error.into()),
             },
@@ -1072,9 +1104,11 @@ async fn read_video(
             _ = wait => {},
         }
         while let Some((&sequence, first)) = pending.first_key_value() {
-            let starts_chain = inspect(codec, &first.bytes)?;
-            let rfi_resync = first.rfi_recovery && last_delivered_seq.is_some();
-            let contiguous = previous.and_then(|last| last.checked_add(1)) == Some(sequence);
+            let starts_chain = inspect(first.codec, &first.bytes)?;
+            let format_changed = first.codec != active_codec || first.hdr != active_hdr;
+            let rfi_resync = !format_changed && first.rfi_recovery && last_delivered_seq.is_some();
+            let contiguous =
+                !format_changed && previous.and_then(|last| last.checked_add(1)) == Some(sequence);
             if !contiguous
                 && !starts_chain
                 && !rfi_resync
@@ -1089,10 +1123,15 @@ async fn read_video(
             missing_since = None;
             previous = Some(sequence);
             fec.advance_delivered(sequence);
-            if (synchronized && contiguous) || starts_chain || rfi_resync {
+            if if format_changed {
+                starts_chain
+            } else {
+                (synchronized && contiguous) || starts_chain || rfi_resync
+            } {
                 if output
                     .try_send(ReceivedFrame {
-                        codec,
+                        codec: picture.codec,
+                        hdr: picture.hdr,
                         rtp_timestamp: picture.timestamp,
                         host_latency_us: picture.host_latency_us,
                         rfi_recovery: picture.rfi_recovery,
@@ -1100,6 +1139,8 @@ async fn read_video(
                     })
                     .is_ok()
                 {
+                    active_codec = picture.codec;
+                    active_hdr = picture.hdr;
                     synchronized = true;
                     last_delivered_seq = Some(sequence);
                     rfi_pending_since = None;

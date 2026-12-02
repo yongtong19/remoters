@@ -1435,6 +1435,7 @@ fn run_amf_nv12_encode_decode_roundtrip(codec: Codec, require_decode: bool) {
     for (rtp_ts, packet) in encoded_packets {
         let frame = ReceivedFrame {
             codec,
+            hdr: false,
             rtp_timestamp: rtp_ts,
             host_latency_us: 0,
             rfi_recovery: false,

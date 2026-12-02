@@ -159,6 +159,7 @@ impl VideoOutput {
             .frames
             .try_send(ReceivedFrame {
                 codec,
+                hdr: false,
                 rtp_timestamp,
                 host_latency_us: 0,
                 rfi_recovery: false,

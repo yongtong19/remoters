@@ -941,9 +941,10 @@ impl Decoder {
     }
 
     pub fn decode(&mut self, frame: &ReceivedFrame) -> Result<Option<VideoFrame>> {
-        if self.codec != Some(frame.codec) {
+        if self.codec != Some(frame.codec) || self.hdr != frame.hdr {
             self.inner = None;
             self.codec = None;
+            self.hdr = frame.hdr;
             self.inner = Some(NativeDecoder::new(
                 self.device.clone(),
                 frame.codec,

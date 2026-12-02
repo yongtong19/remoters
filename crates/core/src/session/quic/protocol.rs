@@ -19,6 +19,14 @@ pub(super) const RFI_REQUEST: u8 = 5;
 pub(super) const RFI_REQUEST_SIZE: usize = 16;
 /// Bit 31 of the uni-stream `host_latency_us` header word marks an RFI recovery frame.
 pub(super) const RFI_STREAM_LATENCY_FLAG: u32 = 1 << 31;
+/// Bits 29..30 of `host_latency_us` carry an optional codec tag for dynamic format switches:
+/// `0 = inherit negotiated codec`, `1 = H264`, `2 = HEVC`, `3 = AV1`.
+const FRAME_META_CODEC_SHIFT: u32 = 29;
+const FRAME_META_CODEC_MASK: u32 = 0b11 << FRAME_META_CODEC_SHIFT;
+/// Bit 28 of `host_latency_us` carries the frame HDR flag when codec tag != 0.
+const FRAME_META_HDR_FLAG: u32 = 1 << 28;
+/// Lower 28 bits (0..=268_435_455 us, ~268 s) hold actual host capture-to-send latency.
+const FRAME_LATENCY_VALUE_MASK: u32 = (1 << 28) - 1;
 const MIN_FPS_CAP: u16 = 30;
 const MAX_FPS_CAP: u16 = MAX_FPS;
 const MIN_BITRATE_MBPS: u16 = 5;
@@ -47,8 +55,46 @@ pub(super) const HANDSHAKE_CAPS_SIZE: usize = 9;
 /// Capability flag: peer supports adaptive LZ4 auxiliary streams (`AUX_CLIPBOARD_LZ4 = 14`,
 /// `AUX_FILE_BATCH_LZ4 = 15`).
 pub const CAP_AUX_LZ4: u64 = 1 << 0;
+// Bit 1 (`1 << 1`) is reserved for `CAP_AUX_AGENT` on 0.5+.
+/// Capability flag: peer supports seamless mid-session codec/HDR switches tagged in frame metadata.
+pub const CAP_DYNAMIC_FORMAT: u64 = 1 << 2;
 /// Capability mask advertised by this build.
-pub(super) const LOCAL_AUX_CAPABILITIES: u64 = CAP_AUX_LZ4;
+pub(super) const LOCAL_AUX_CAPABILITIES: u64 = CAP_AUX_LZ4 | CAP_DYNAMIC_FORMAT;
+
+pub(super) fn encode_frame_latency_meta(
+    host_latency_us: u32,
+    codec: Codec,
+    hdr: bool,
+    tag_format: bool,
+) -> u32 {
+    let latency = host_latency_us.min(FRAME_LATENCY_VALUE_MASK);
+    if !tag_format {
+        return latency;
+    }
+    let codec_bits = match codec {
+        Codec::H264 => 1u32,
+        Codec::Hevc => 2u32,
+        Codec::Av1 => 3u32,
+    } << FRAME_META_CODEC_SHIFT;
+    let hdr_bit = if hdr { FRAME_META_HDR_FLAG } else { 0 };
+    latency | codec_bits | hdr_bit
+}
+
+pub(super) fn decode_frame_latency_meta(
+    raw: u32,
+    default_codec: Codec,
+    default_hdr: bool,
+) -> (u32, Codec, bool) {
+    let latency_us = raw & FRAME_LATENCY_VALUE_MASK;
+    let codec = match (raw & FRAME_META_CODEC_MASK) >> FRAME_META_CODEC_SHIFT {
+        1 => Codec::H264,
+        2 => Codec::Hevc,
+        3 => Codec::Av1,
+        _ => return (latency_us, default_codec, default_hdr),
+    };
+    let hdr = (raw & FRAME_META_HDR_FLAG) != 0;
+    (latency_us, codec, hdr)
+}
 
 pub(super) fn encode_handshake_caps(caps: u64) -> [u8; HANDSHAKE_CAPS_SIZE] {
     let mut out = [0u8; HANDSHAKE_CAPS_SIZE];

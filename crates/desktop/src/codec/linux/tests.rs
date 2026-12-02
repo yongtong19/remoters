@@ -555,6 +555,7 @@ fn linux_zero_copy_nvdec_decodes_and_renders_h264_hevc_and_av1_on_gpu() {
                 .expect("NVENC frame encode should succeed");
             let rf = ReceivedFrame {
                 codec,
+                hdr: false,
                 rtp_timestamp: seq * 1500,
                 host_latency_us: 0,
                 rfi_recovery: false,
@@ -635,6 +636,7 @@ fn linux_zero_copy_nvdec_decodes_and_renders_h264_hevc_and_av1_on_gpu() {
                 if let Some(frame) = dec
                     .decode(&ReceivedFrame {
                         codec: Codec::H264,
+                        hdr: false,
                         rtp_timestamp: seq * 1500,
                         host_latency_us: 0,
                         rfi_recovery: false,
@@ -667,6 +669,7 @@ fn linux_zero_copy_nvdec_decodes_and_renders_h264_hevc_and_av1_on_gpu() {
                 if let Some(frame) = dec
                     .decode(&ReceivedFrame {
                         codec: Codec::H264,
+                        hdr: false,
                         rtp_timestamp: seq * 1500,
                         host_latency_us: 0,
                         rfi_recovery: false,
@@ -732,6 +735,7 @@ fn linux_decoder_falls_back_to_ffmpeg_when_gpu_context_is_absent() {
         if let Some(frame) = dec
             .decode(&ReceivedFrame {
                 codec: Codec::H264,
+                hdr: false,
                 rtp_timestamp: seq * 1500,
                 host_latency_us: 0,
                 rfi_recovery: false,

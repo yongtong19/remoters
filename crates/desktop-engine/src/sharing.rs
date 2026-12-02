@@ -448,7 +448,8 @@ impl Host {
 
                     let mut active: Option<ActiveBroadcast> = None;
                     let mut next_peer_id: u64 = 1;
-                    let (attached_tx, mut attached_rx) = mpsc::channel::<PeerAttached>(16);
+                    let (attached_tx, mut attached_rx) =
+                        mpsc::channel::<ConcurrentAttachOutcome>(16);
                     // Run `host.accept_pending()` on its own task so 60fps video sends inside
                     // `tokio::select!` never cancel an in-flight QUIC/TLS handshake mid-flight.
                     let (pending_tx, mut pending_rx) =
@@ -579,8 +580,70 @@ impl Host {
                                             }
                                             let pref = pending.stream_preference();
                                             if !viewer_supports_active_format(broadcast.format, pref) {
-                                                pending.reject(b"active stream format unsupported");
-                                                continue;
+                                                let existing_caps: Vec<(u8, bool, bool)> = broadcast
+                                                    .peers
+                                                    .values()
+                                                    .map(|p| {
+                                                        (
+                                                            p.supported_codecs,
+                                                            p.hdr_allowed,
+                                                            p.is_webrtc,
+                                                        )
+                                                    })
+                                                    .collect();
+                                                let downgraded = resolve_common_downgraded_format(
+                                                    broadcast.format,
+                                                    &existing_caps,
+                                                    pref,
+                                                    codec::host_supported_codec_mask(),
+                                                );
+                                                let mut ok = false;
+                                                if let Some((target_format, common_codecs)) =
+                                                    downgraded
+                                                {
+                                                    match broadcast
+                                                        .downgrade_format_for_peer(
+                                                            target_format,
+                                                            common_codecs,
+                                                            #[cfg(target_os = "linux")]
+                                                            wayland_portal.as_ref(),
+                                                        )
+                                                        .await
+                                                    {
+                                                        Ok(actual) => {
+                                                            ok = viewer_supports_active_format(
+                                                                actual, pref,
+                                                            );
+                                                        }
+                                                        Err(err) => {
+                                                            eprintln!(
+                                                                "Could not auto-downgrade active stream format for incoming peer: {err:#}"
+                                                            );
+                                                            if broadcast.media.is_none() {
+                                                                pending.reject(
+                                                                    b"active stream format unsupported",
+                                                                );
+                                                                teardown_broadcast(
+                                                                    &mut active,
+                                                                    #[cfg(target_os = "linux")]
+                                                                    &mut wayland_portal,
+                                                                )
+                                                                .await;
+                                                                emit_empty_peers(&event);
+                                                                event(HostEvent::Finished(Err(
+                                                                    err,
+                                                                )));
+                                                                continue;
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if !ok {
+                                                    pending.reject(
+                                                        b"active stream format unsupported",
+                                                    );
+                                                    continue;
+                                                }
                                             }
                                             let mode = HostControlMode::from_u8(
                                                 worker_control_mode.load(Ordering::Acquire),
@@ -599,8 +662,11 @@ impl Host {
                                             if becomes_controller {
                                                 broadcast.set_controller_id(Some(peer_id));
                                             }
+                                            broadcast.pending_attaches.insert(peer_id);
                                             let format = broadcast.format;
                                             let supports_rfi = broadcast.supports_rfi();
+                                            let peer_supported_codecs = pref.supported_codecs;
+                                            let peer_hdr_allowed = pref.hdr;
                                             let tx = attached_tx.clone();
                                             tokio::spawn(async move {
                                                 let addr = pending.peer_address();
@@ -620,18 +686,31 @@ impl Host {
                                                 {
                                                     Ok(session) => {
                                                         let _ = tx
-                                                            .send(PeerAttached {
-                                                                peer_id,
-                                                                addr,
-                                                                can_control,
-                                                                session: PeerSession::Quic(session),
-                                                            })
+                                                            .send(ConcurrentAttachOutcome::Attached(
+                                                                PeerAttached {
+                                                                    peer_id,
+                                                                    addr,
+                                                                    can_control,
+                                                                    supported_codecs:
+                                                                        peer_supported_codecs,
+                                                                    hdr_allowed: peer_hdr_allowed,
+                                                                    is_webrtc: false,
+                                                                    session: PeerSession::Quic(
+                                                                        session,
+                                                                    ),
+                                                                },
+                                                            ))
                                                             .await;
                                                     }
                                                     Err(error) => {
                                                         eprintln!(
                                                             "Failed to start concurrent viewer {addr}: {error:#}"
                                                         );
+                                                        let _ = tx
+                                                            .send(ConcurrentAttachOutcome::Failed(
+                                                                peer_id,
+                                                            ))
+                                                            .await;
                                                     }
                                                 }
                                             });
@@ -664,9 +743,38 @@ impl Host {
                                         }
                                     }
                                 }
-                                Some(attached) = attached_rx.recv() => {
-                                    broadcast.add_peer(attached);
-                                    broadcast.emit_peers(&event);
+                                Some(outcome) = attached_rx.recv() => {
+                                    match outcome {
+                                        ConcurrentAttachOutcome::Attached(attached) => {
+                                            broadcast.pending_attaches.remove(&attached.peer_id);
+                                            if broadcast.controller_id.is_none()
+                                                && attached.can_control
+                                            {
+                                                broadcast.set_controller_id(Some(attached.peer_id));
+                                            }
+                                            broadcast.add_peer(attached);
+                                            broadcast.emit_peers(&event);
+                                        }
+                                        ConcurrentAttachOutcome::Failed(failed_peer_id) => {
+                                            broadcast.pending_attaches.remove(&failed_peer_id);
+                                            if broadcast.controller_id == Some(failed_peer_id) {
+                                                broadcast.set_controller_id(None);
+                                            }
+                                            if broadcast.peers.is_empty()
+                                                && broadcast.pending_attaches.is_empty()
+                                            {
+                                                teardown_broadcast(
+                                                    &mut active,
+                                                    #[cfg(target_os = "linux")]
+                                                    &mut wayland_portal,
+                                                )
+                                                .await;
+                                                emit_empty_peers(&event);
+                                                event(HostEvent::Finished(Ok(())));
+                                                while attached_rx.try_recv().is_ok() {}
+                                            }
+                                        }
+                                    }
                                 }
                                 // Prioritize encoded video fanout ahead of inbound peer input events
                                 // so high-rate mouse-drag bursts never delay `encoder.units` or trigger
@@ -919,7 +1027,9 @@ impl Host {
                                             if was_controller {
                                                 let _ = broadcast.apply_remote_input(Input::Release);
                                             }
-                                            if remaining == 0 {
+                                            if remaining == 0
+                                                && broadcast.pending_attaches.is_empty()
+                                            {
                                                 teardown_broadcast(
                                                     &mut active,
                                                     #[cfg(target_os = "linux")]
@@ -929,6 +1039,9 @@ impl Host {
                                                 emit_empty_peers(&event);
                                                 event(HostEvent::Finished(result));
                                                 while attached_rx.try_recv().is_ok() {}
+                                            } else if remaining == 0 {
+                                                // A downgraded replacement/joining viewer is still completing its handshake.
+                                                broadcast.emit_peers(&event);
                                             } else {
                                                 if let Some(outcome) = sidecar_teardown {
                                                     if broadcast
@@ -1199,6 +1312,9 @@ async fn handle_active_webrtc_offer(
                 peer_id,
                 addr,
                 can_control,
+                supported_codecs: codec_bit(broadcast.format.codec),
+                hdr_allowed: false,
+                is_webrtc: true,
                 session: PeerSession::WebRtc(session),
             });
             broadcast.emit_peers(event);
@@ -1304,10 +1420,23 @@ enum PeerSession {
     WebRtc(WebRtcHostSession),
 }
 
+enum PeerVideoMessage {
+    Frame(AccessUnit),
+    FormatChanged(Format),
+}
+
+enum ConcurrentAttachOutcome {
+    Attached(PeerAttached),
+    Failed(u64),
+}
+
 struct PeerAttached {
     peer_id: u64,
     addr: SocketAddr,
     can_control: bool,
+    supported_codecs: u8,
+    hdr_allowed: bool,
+    is_webrtc: bool,
     session: PeerSession,
 }
 
@@ -1667,8 +1796,11 @@ struct PeerHandle {
     addr: SocketAddr,
     can_control: bool,
     control_revoked_notified: bool,
+    supported_codecs: u8,
+    hdr_allowed: bool,
+    is_webrtc: bool,
     aux: PeerAux,
-    video_tx: mpsc::Sender<AccessUnit>,
+    video_tx: mpsc::Sender<PeerVideoMessage>,
     video_task: TokioJoinHandle<()>,
     input_task: TokioJoinHandle<()>,
     mic_task: Option<TokioJoinHandle<()>>,
@@ -1729,11 +1861,11 @@ struct ActiveBroadcast {
     peer_events_rx: mpsc::Receiver<PeerEvent>,
     peer_order: Vec<u64>,
     peers: HashMap<u64, PeerHandle>,
+    pending_attaches: HashSet<u64>,
     controller_id: Option<u64>,
     abr: AbrController,
     abr_tick: Interval,
     pacer_bitrate_tx: watch::Sender<u64>,
-    format_tx: watch::Sender<Format>,
     keyframes: KeyframeCoalescer,
     latest_max_rtt: Duration,
     stats: HostStats,
@@ -2112,9 +2244,12 @@ impl ActiveBroadcast {
             peer_id,
             addr,
             can_control,
+            supported_codecs,
+            hdr_allowed,
+            is_webrtc,
             session,
         } = attached;
-        let (video_tx, mut video_rx) = mpsc::channel::<AccessUnit>(PEER_VIDEO_QUEUE_CAPACITY);
+        let (video_tx, mut video_rx) = mpsc::channel::<PeerVideoMessage>(PEER_VIDEO_QUEUE_CAPACITY);
         let close_tx = self.peer_events_tx.clone();
         let input_tx = self.peer_events_tx.clone();
         let transport_drops = Arc::new(AtomicU64::new(0));
@@ -2144,10 +2279,8 @@ impl ActiveBroadcast {
                     })
                 });
                 let mut bitrate_rx = self.pacer_bitrate_tx.subscribe();
-                let mut format_rx = self.format_tx.subscribe();
                 let initial_pacer_bps = *bitrate_rx.borrow_and_update();
                 video.set_target_bitrate_bps(initial_pacer_bps);
-                let _ = *format_rx.borrow_and_update();
                 let initial_snapshot = sample_quic_transport(&video);
                 let transport_abr =
                     PeerTransportAbrState::from_initial(initial_snapshot, Instant::now());
@@ -2164,7 +2297,6 @@ impl ActiveBroadcast {
                         tick
                     });
                     let mut bitrate_watch_open = true;
-                    let mut format_watch_open = true;
                     loop {
                         tokio::select! {
                             biased;
@@ -2179,31 +2311,29 @@ impl ActiveBroadcast {
                                     }
                                 }
                             }
-                            changed = format_rx.changed(), if format_watch_open => {
-                                match changed {
-                                    Ok(()) => {
-                                        let next_format = *format_rx.borrow_and_update();
-                                        video.set_format(next_format);
-                                    }
-                                    Err(_) => {
-                                        format_watch_open = false;
-                                    }
-                                }
-                            }
-                            maybe_unit = video_rx.recv() => {
-                                let Some(unit) = maybe_unit else {
+                            maybe_msg = video_rx.recv() => {
+                                let Some(msg) = maybe_msg else {
                                     break;
                                 };
-                                forward_rfi_recovery(&video, peer_id, &recovery_tx);
-                                match video.send(&unit).await {
-                                    Ok(_) => {}
-                                    Err(error) => {
-                                        outcome = Err(error);
-                                        break;
+                                match msg {
+                                    PeerVideoMessage::Frame(unit) => {
+                                        forward_rfi_recovery(&video, peer_id, &recovery_tx);
+                                        match video.send(&unit).await {
+                                            Ok(_) => {}
+                                            Err(error) => {
+                                                outcome = Err(error);
+                                                break;
+                                            }
+                                        }
+                                        forward_rfi_recovery(&video, peer_id, &recovery_tx);
+                                        let _ = stats_tx.send(Some(sample_quic_transport(&video)));
+                                    }
+                                    PeerVideoMessage::FormatChanged(next_format) => {
+                                        if !video.set_format(next_format) {
+                                            break;
+                                        }
                                     }
                                 }
-                                forward_rfi_recovery(&video, peer_id, &recovery_tx);
-                                let _ = stats_tx.send(Some(sample_quic_transport(&video)));
                             }
                             _ = tick_optional(&mut rfi_tick), if rfi_tick.is_some() => {
                                 forward_rfi_recovery(&video, peer_id, &recovery_tx);
@@ -2248,16 +2378,19 @@ impl ActiveBroadcast {
                 let (mut video, mut inputs) = session.split();
                 let video_task = tokio::spawn(async move {
                     let mut outcome = Ok(());
-                    while let Some(unit) = video_rx.recv().await {
-                        match video.send(&unit).await {
-                            Ok(true) => {}
-                            Ok(false) => {
-                                video_drops.fetch_add(1, Ordering::Relaxed);
-                            }
-                            Err(error) => {
-                                outcome = Err(error);
-                                break;
-                            }
+                    while let Some(msg) = video_rx.recv().await {
+                        match msg {
+                            PeerVideoMessage::Frame(unit) => match video.send(&unit).await {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    video_drops.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(error) => {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            },
+                            PeerVideoMessage::FormatChanged(_) => {}
                         }
                     }
                     let _ = close_tx.send(PeerEvent::Closed(peer_id, outcome)).await;
@@ -2298,6 +2431,9 @@ impl ActiveBroadcast {
                 addr,
                 can_control,
                 control_revoked_notified: false,
+                supported_codecs,
+                hdr_allowed,
+                is_webrtc,
                 aux,
                 video_tx,
                 video_task,
@@ -2562,7 +2698,6 @@ impl ActiveBroadcast {
                     self.sequence_offset = last.saturating_add(1);
                 }
                 self.format = next_format;
-                let _ = self.format_tx.send(next_format);
                 self.active_display_id = target_id.clone();
 
                 let manual_mbps = self.abr.manual_override_mbps();
@@ -2590,6 +2725,9 @@ impl ActiveBroadcast {
 
                 for peer in self.peers.values_mut() {
                     peer.awaiting_keyframe = true;
+                    let _ = peer
+                        .video_tx
+                        .try_send(PeerVideoMessage::FormatChanged(next_format));
                 }
                 self.trigger_immediate_idr(Instant::now(), "display_switch");
                 crate::debug::record_event(
@@ -2603,6 +2741,193 @@ impl ActiveBroadcast {
                 self.emit_peers(event);
             }
         }
+    }
+
+    async fn downgrade_format_for_peer(
+        &mut self,
+        target: Format,
+        common_codecs: u8,
+        #[cfg(target_os = "linux")] wayland_portal: Option<
+            &Arc<crate::platform::wayland_portal::WaylandPortalSession>,
+        >,
+    ) -> Result<Format> {
+        let old_format = self.format;
+        if old_format.codec == target.codec && old_format.hdr == target.hdr {
+            return Ok(old_format);
+        }
+
+        #[cfg(target_os = "linux")]
+        let (capture_source, captured_display_id) = if self.active_display_id == "wayland-primary" {
+            let portal = wayland_portal
+                .cloned()
+                .context("Missing active Wayland portal session for format downgrade.")?;
+            (CaptureSource::Wayland(portal), None)
+        } else {
+            let monitor_id = display::parse_display_id(&self.active_display_id)
+                .context("Invalid active display id for format downgrade.")?;
+            let monitor = display::monitor_by_id(monitor_id)?;
+            (CaptureSource::Monitor(monitor), Some(monitor_id))
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (capture_source, captured_display_id) = {
+            let monitor_id = display::parse_display_id(&self.active_display_id)
+                .context("Invalid active display id for format downgrade.")?;
+            let monitor = display::monitor_by_id(monitor_id)?;
+            (CaptureSource::Monitor(monitor), Some(monitor_id))
+        };
+
+        let manual_mbps = self.abr.manual_override_mbps();
+        let mut target_pref = self.stream_pref;
+        target_pref.hdr = target.hdr;
+        target_pref.supported_codecs = common_codecs;
+        target_pref.target_bitrate_mbps = manual_mbps;
+
+        let old_media = self
+            .media
+            .take()
+            .context("Broadcast media is not active for format downgrade.")?;
+        let embedded_cursor = old_media.encoder.cursor_control().is_embedded();
+        let BroadcastMedia {
+            encoder: old_encoder,
+            monitor_bounds,
+            input_worker,
+            virtual_gamepads,
+            cursor_watcher,
+            static_overlay,
+            _audio_capture: old_audio_capture,
+        } = old_media;
+        // Release existing capture/encoder resources (notably DXGI Desktop Duplication on Windows)
+        // before opening a downgraded encoder for the same display.
+        drop(old_encoder);
+
+        #[cfg(target_os = "macos")]
+        let (audio_tx, audio_rx) = std::sync::mpsc::sync_channel::<Vec<i16>>(8);
+
+        let started = try_start_encoder(
+            &capture_source,
+            target,
+            target_pref,
+            #[cfg(target_os = "macos")]
+            &audio_tx,
+        );
+        let (actual_format, new_encoder) = match started {
+            Ok(pair) => pair,
+            Err(error) => {
+                // Best-effort restore of previous encoder so an error doesn't strand existing peers.
+                #[cfg(target_os = "macos")]
+                let (restore_audio_tx, restore_audio_rx) =
+                    std::sync::mpsc::sync_channel::<Vec<i16>>(8);
+                let mut restore_pref = self.stream_pref;
+                restore_pref.target_bitrate_mbps = manual_mbps;
+                if let Ok((_, restored_encoder)) = try_start_encoder(
+                    &capture_source,
+                    old_format,
+                    restore_pref,
+                    #[cfg(target_os = "macos")]
+                    &restore_audio_tx,
+                ) {
+                    restored_encoder
+                        .cursor_control()
+                        .set_embedded(embedded_cursor);
+                    codec::attach_coherence_atlas(&restored_encoder, Arc::clone(&self.coherence_atlas));
+                    #[cfg(target_os = "macos")]
+                    let restored_audio = {
+                        drop(old_audio_capture);
+                        let audio_peers = self.aux_peers.clone();
+                        let audio_sink: AudioSink = Arc::new(move |frame| {
+                            let senders = audio_peers
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                .clone();
+                            for aux in senders {
+                                aux.send_audio(frame.clone());
+                            }
+                        });
+                        HostAudioCapture::start_macos(audio_sink, restore_audio_rx)
+                    };
+                    #[cfg(not(target_os = "macos"))]
+                    let restored_audio = old_audio_capture;
+                    self.media = Some(BroadcastMedia {
+                        encoder: restored_encoder,
+                        monitor_bounds,
+                        input_worker,
+                        virtual_gamepads,
+                        cursor_watcher,
+                        static_overlay,
+                        _audio_capture: restored_audio,
+                    });
+                }
+                return Err(error);
+            }
+        };
+
+        new_encoder.cursor_control().set_embedded(embedded_cursor);
+        self.coherence_atlas.reset_published();
+        codec::attach_coherence_atlas(&new_encoder, Arc::clone(&self.coherence_atlas));
+        static_overlay.update_target(captured_display_id, actual_format);
+
+        #[cfg(target_os = "macos")]
+        let audio_capture = {
+            drop(old_audio_capture);
+            let audio_peers = self.aux_peers.clone();
+            let audio_sink: AudioSink = Arc::new(move |frame| {
+                let senders = audio_peers
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                for aux in senders {
+                    aux.send_audio(frame.clone());
+                }
+            });
+            HostAudioCapture::start_macos(audio_sink, audio_rx)
+        };
+        #[cfg(not(target_os = "macos"))]
+        let audio_capture = old_audio_capture;
+
+        self.media = Some(BroadcastMedia {
+            encoder: new_encoder,
+            monitor_bounds,
+            input_worker,
+            virtual_gamepads,
+            cursor_watcher,
+            static_overlay,
+            _audio_capture: audio_capture,
+        });
+
+        if let Some(last) = self.last_sequence {
+            self.sequence_offset = last.saturating_add(1);
+        }
+        self.format = actual_format;
+        self.abr = AbrController::new(actual_format, manual_mbps, Instant::now());
+        self.apply_target_bitrate(self.abr.applied_bps());
+        crate::debug::set_host_broadcast_started(
+            actual_format,
+            self.abr.applied_bps(),
+            self.abr.ceiling_bps(),
+            self.abr.floor_bps(),
+            manual_mbps,
+        );
+
+        let mut peer_txs = Vec::with_capacity(self.peers.len());
+        for peer in self.peers.values_mut() {
+            peer.awaiting_keyframe = true;
+            peer_txs.push(peer.video_tx.clone());
+        }
+        for tx in peer_txs {
+            let msg = PeerVideoMessage::FormatChanged(actual_format);
+            if let Err(mpsc::error::TrySendError::Full(msg)) = tx.try_send(msg) {
+                let _ = tokio::time::timeout(Duration::from_millis(50), tx.send(msg)).await;
+            }
+        }
+        self.trigger_immediate_idr(Instant::now(), "format_downgrade");
+        crate::debug::record_event(
+            "format_downgrade",
+            format!(
+                "from={:?}(hdr={}) to={:?}(hdr={})",
+                old_format.codec, old_format.hdr, actual_format.codec, actual_format.hdr
+            ),
+        );
+        Ok(actual_format)
     }
 
     fn send_peer_kvm(&self, peer_id: u64, message: remoters_core::KvmControlMessage) {
@@ -2825,7 +3150,7 @@ impl ActiveBroadcast {
             if peer.awaiting_keyframe && !is_keyframe {
                 continue;
             }
-            if peer.video_tx.try_send(unit.clone()).is_ok() {
+            if peer.video_tx.try_send(PeerVideoMessage::Frame(unit.clone())).is_ok() {
                 sent_count += 1;
                 if is_keyframe {
                     peer.awaiting_keyframe = false;
@@ -3700,7 +4025,6 @@ fn finalize_broadcast(
     let abr = AbrController::new(format, initial_bitrate_mbps, Instant::now());
     encoder.bitrate_control().set_bps(Some(abr.applied_bps()));
     let (pacer_bitrate_tx, _) = watch::channel(u64::from(abr.applied_bps()));
-    let (format_tx, _) = watch::channel(format);
     crate::debug::set_host_broadcast_started(
         format,
         abr.applied_bps(),
@@ -3752,19 +4076,28 @@ fn finalize_broadcast(
         peer_events_rx,
         peer_order: Vec::new(),
         peers: HashMap::new(),
+        pending_attaches: HashSet::new(),
         controller_id,
         abr,
         abr_tick,
         pacer_bitrate_tx,
-        format_tx,
         keyframes: KeyframeCoalescer::default(),
         latest_max_rtt: Duration::ZERO,
         stats: HostStats::new(),
+    };
+    let is_webrtc = matches!(session, PeerSession::WebRtc(_));
+    let (supported_codecs, hdr_allowed) = if is_webrtc {
+        (codec_bit(format.codec), false)
+    } else {
+        (stream_pref.supported_codecs, stream_pref.hdr)
     };
     broadcast.add_peer(PeerAttached {
         peer_id,
         addr,
         can_control,
+        supported_codecs,
+        hdr_allowed,
+        is_webrtc,
         session,
     });
     Ok(broadcast)
@@ -3974,6 +4307,22 @@ fn encoder_candidates(
     candidates
 }
 
+const fn codec_bit(codec: Codec) -> u8 {
+    match codec {
+        Codec::H264 => CODEC_BIT_H264,
+        Codec::Hevc => CODEC_BIT_HEVC,
+        Codec::Av1 => CODEC_BIT_AV1,
+    }
+}
+
+const fn effective_codec_mask(raw_mask: u8) -> u8 {
+    if raw_mask == 0 {
+        CODEC_BIT_H264 | CODEC_BIT_HEVC | CODEC_BIT_AV1
+    } else {
+        raw_mask | CODEC_BIT_H264
+    }
+}
+
 pub(crate) fn viewer_supports_active_format(active: Format, pref: StreamPreference) -> bool {
     if active.hdr && !pref.hdr {
         return false;
@@ -3982,12 +4331,53 @@ pub(crate) fn viewer_supports_active_format(active: Format, pref: StreamPreferen
         return true;
     }
     let effective_mask = pref.supported_codecs | CODEC_BIT_H264;
-    let active_bit = match active.codec {
-        Codec::H264 => CODEC_BIT_H264,
-        Codec::Hevc => CODEC_BIT_HEVC,
-        Codec::Av1 => CODEC_BIT_AV1,
-    };
+    let active_bit = codec_bit(active.codec);
     (effective_mask & active_bit) != 0
+}
+
+/// Computes the highest-quality common broadcast format compatible with all connected
+/// peers plus an incoming peer. Returns `Some((target_format, common_codec_mask))`,
+/// or `None` if an active WebRTC peer would require an unsupported mid-session codec change.
+pub(crate) fn resolve_common_downgraded_format(
+    active: Format,
+    existing_peers: &[(u8, bool, bool)],
+    incoming: StreamPreference,
+    host_supported_mask: u8,
+) -> Option<(Format, u8)> {
+    let mut common_codecs =
+        (host_supported_mask | CODEC_BIT_H264) & effective_codec_mask(incoming.supported_codecs);
+    let mut common_hdr = active.hdr && incoming.hdr;
+    for &(peer_codecs, peer_hdr, _) in existing_peers {
+        common_codecs &= effective_codec_mask(peer_codecs);
+        common_hdr &= peer_hdr;
+    }
+    let next_codec = if (common_codecs & codec_bit(active.codec)) != 0 {
+        active.codec
+    } else if (common_codecs & CODEC_BIT_AV1) != 0 {
+        Codec::Av1
+    } else if (common_codecs & CODEC_BIT_HEVC) != 0 {
+        Codec::Hevc
+    } else {
+        Codec::H264
+    };
+    if next_codec != active.codec
+        && existing_peers
+            .iter()
+            .any(|&(_, _, is_webrtc)| is_webrtc)
+    {
+        return None;
+    }
+    if next_codec == Codec::H264 {
+        common_hdr = false;
+    }
+    Some((
+        Format {
+            codec: next_codec,
+            hdr: common_hdr,
+            ..active
+        },
+        common_codecs,
+    ))
 }
 
 pub(crate) fn resolve_new_peer_access(
@@ -4170,8 +4560,9 @@ mod tests {
     };
 
     use super::{
-        HostControlMode, allows_peer_input, resolve_new_peer_access, resolve_virtual_stream_fps,
-        sync_privacy_guard, viewer_supports_active_format,
+        HostControlMode, allows_peer_input, resolve_common_downgraded_format,
+        resolve_new_peer_access, resolve_virtual_stream_fps, sync_privacy_guard,
+        viewer_supports_active_format,
     };
     use crate::privacy::{PrivacyScreenGuard, PrivacyTarget};
 
@@ -4405,6 +4796,88 @@ mod tests {
                 ..StreamPreference::default()
             }
         ));
+    }
+
+    #[test]
+    fn common_format_downgrade_handles_heterogeneous_peers_and_webrtc() {
+        let hevc_sdr = Format {
+            codec: Codec::Hevc,
+            width: 1920,
+            height: 1080,
+            frames_per_second: 60,
+            hdr: false,
+        };
+        let hevc_hdr = Format {
+            hdr: true,
+            ..hevc_sdr
+        };
+        let av1_sdr = Format {
+            codec: Codec::Av1,
+            ..hevc_sdr
+        };
+        let all_codecs = CODEC_BIT_H264 | CODEC_BIT_HEVC | CODEC_BIT_AV1;
+
+        // Mac (HEVC SDR) + Windows peer missing HEVC (H264|AV1) -> downgrades to H264 SDR.
+        let (target, mask) = resolve_common_downgraded_format(
+            hevc_sdr,
+            &[(CODEC_BIT_H264 | CODEC_BIT_HEVC, false, false)],
+            StreamPreference {
+                supported_codecs: CODEC_BIT_H264 | CODEC_BIT_AV1,
+                hdr: false,
+                ..StreamPreference::default()
+            },
+            all_codecs,
+        )
+        .expect("should downgrade to H264 SDR");
+        assert_eq!(target.codec, Codec::H264);
+        assert!(!target.hdr);
+        assert_eq!(mask, CODEC_BIT_H264);
+
+        // AV1 peer + HEVC-only peer -> downgrades to HEVC SDR.
+        let (target, mask) = resolve_common_downgraded_format(
+            av1_sdr,
+            &[(all_codecs, false, false)],
+            StreamPreference {
+                supported_codecs: CODEC_BIT_H264 | CODEC_BIT_HEVC,
+                hdr: false,
+                ..StreamPreference::default()
+            },
+            all_codecs,
+        )
+        .expect("should downgrade AV1 to HEVC SDR");
+        assert_eq!(target.codec, Codec::Hevc);
+        assert!(!target.hdr);
+        assert_eq!(mask, CODEC_BIT_H264 | CODEC_BIT_HEVC);
+
+        // Mac (HEVC HDR) + Win SDR viewer (supports HEVC, hdr=false) -> keeps HEVC, drops HDR.
+        let (target, _) = resolve_common_downgraded_format(
+            hevc_hdr,
+            &[(CODEC_BIT_H264 | CODEC_BIT_HEVC, true, false)],
+            StreamPreference {
+                supported_codecs: CODEC_BIT_H264 | CODEC_BIT_HEVC,
+                hdr: false,
+                ..StreamPreference::default()
+            },
+            all_codecs,
+        )
+        .expect("should strip HDR while keeping HEVC");
+        assert_eq!(target.codec, Codec::Hevc);
+        assert!(!target.hdr);
+
+        // Active WebRTC peer cannot change codec mid-session.
+        assert!(
+            resolve_common_downgraded_format(
+                hevc_sdr,
+                &[(CODEC_BIT_H264 | CODEC_BIT_HEVC, false, true)],
+                StreamPreference {
+                    supported_codecs: CODEC_BIT_H264,
+                    hdr: false,
+                    ..StreamPreference::default()
+                },
+                all_codecs,
+            )
+            .is_none()
+        );
     }
 
     #[test]

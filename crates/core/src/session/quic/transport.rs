@@ -45,6 +45,7 @@ pub(super) const UDP_SOCKET_BUFFER_SIZES: [usize; 3] =
 pub(super) const CLOSE_NORMAL: u32 = super::conn::CLOSE_NORMAL_CODE;
 pub(super) const CLOSE_REJECTED: u32 = super::conn::CLOSE_REJECTED_CODE;
 pub(super) const FRAME_EXPIRED: u32 = super::conn::FRAME_EXPIRED_CODE;
+pub(super) const CLOSE_RENEGOTIATE: u32 = super::conn::CLOSE_RENEGOTIATE_CODE;
 
 pub(super) use crate::session::udp_video::{
     MAX_PACING_TARGET_BPS, MIN_PACING_TARGET_BPS, PacketPacer,

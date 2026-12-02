@@ -36,19 +36,20 @@ use super::{
         QuicWriteError,
     },
     protocol::{
-        BITRATE_REQUEST, CAP_AUX_LZ4, DELAY_FEEDBACK, DELAY_FEEDBACK_SIZE, DisplayPreference,
-        FEC_FEEDBACK, FEC_FEEDBACK_SIZE, FRAME_HEADER, HELLO_SIZE, INPUT_ONLY_PLACEHOLDER_FORMAT,
-        INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST, LOCAL_AUX_CAPABILITIES, RFI_REQUEST,
-        RFI_REQUEST_SIZE, RFI_STREAM_LATENCY_FLAG, RecoveryRequest, StreamPreference,
-        decode_bitrate_mbps, decode_delay_feedback, decode_fec_feedback, decode_rfi_request,
+        BITRATE_REQUEST, CAP_AUX_LZ4, CAP_DYNAMIC_FORMAT, DELAY_FEEDBACK, DELAY_FEEDBACK_SIZE,
+        DisplayPreference, FEC_FEEDBACK, FEC_FEEDBACK_SIZE, FRAME_HEADER, HELLO_SIZE,
+        INPUT_ONLY_PLACEHOLDER_FORMAT, INPUT_REQUEST, INPUT_SIZE, KEYFRAME_REQUEST,
+        LOCAL_AUX_CAPABILITIES, RFI_REQUEST, RFI_REQUEST_SIZE, RFI_STREAM_LATENCY_FLAG,
+        RecoveryRequest, StreamPreference, decode_bitrate_mbps, decode_delay_feedback,
+        decode_fec_feedback, decode_rfi_request, encode_frame_latency_meta,
         encode_handshake_caps, format_packet_with_mode,
     },
     transport::{
-        ALPN, CLOSE_NORMAL, CLOSE_REJECTED, CONNECT_TIMEOUT, DATAGRAM_SEND_BUFFER_SIZE,
-        FRAME_EXPIRED, MAX_PACING_TARGET_BPS, MIN_PACING_TARGET_BPS, MinRttTracker, PacketPacer,
-        TransportStats, VIDEO_WRITE_TIMEOUT, datagram_backlog_limit_bytes,
-        default_target_bitrate_bps, endpoint, iroh_transport, normal_close, normal_read_close,
-        transport,
+        ALPN, CLOSE_NORMAL, CLOSE_REJECTED, CLOSE_RENEGOTIATE, CONNECT_TIMEOUT,
+        DATAGRAM_SEND_BUFFER_SIZE, FRAME_EXPIRED, MAX_PACING_TARGET_BPS, MIN_PACING_TARGET_BPS,
+        MinRttTracker, PacketPacer, TransportStats, VIDEO_WRITE_TIMEOUT,
+        datagram_backlog_limit_bytes, default_target_bitrate_bps, endpoint, iroh_transport,
+        normal_close, normal_read_close, transport,
     },
 };
 use crate::{
@@ -1167,8 +1168,21 @@ impl HostVideoSender {
             .store(clamped, Ordering::Relaxed);
     }
 
-    pub fn set_format(&mut self, format: Format) {
+    pub fn supports_dynamic_format(&self) -> bool {
+        (self.peer_aux_caps.load(Ordering::Acquire) & CAP_DYNAMIC_FORMAT) != 0
+    }
+
+    /// Updates the active stream format. Returns `true` if streaming can continue in-place
+    /// (`false` when a codec/HDR change forced a legacy peer to close for renegotiation).
+    pub fn set_format(&mut self, format: Format) -> bool {
+        let format_changed = self.format.codec != format.codec || self.format.hdr != format.hdr;
         self.format = format;
+        if format_changed && !self.supports_dynamic_format() {
+            self.connection
+                .close(CLOSE_RENEGOTIATE, b"stream format renegotiation");
+            return false;
+        }
+        true
     }
 
     #[cfg(windows)]
@@ -1271,7 +1285,12 @@ impl HostVideoSender {
         let timestamp = unit.rtp_timestamp().unwrap_or_else(|| {
             unit.sequence.saturating_mul(90_000) / u64::from(self.format.frames_per_second)
         });
-        let host_latency_us = unit.host_latency_us();
+        let host_latency_us = encode_frame_latency_meta(
+            unit.host_latency_us(),
+            self.format.codec,
+            self.format.hdr,
+            self.supports_dynamic_format(),
+        );
         let rfi_recovery = unit.is_rfi_recovery();
 
         // Primary independent data plane: encrypted raw UDP video channel (bypasses QUIC's
@@ -1670,6 +1689,11 @@ impl HostSession {
 
     pub fn quic_video_datagrams_sent(&self) -> u64 {
         self.video.quic_video_datagrams_sent()
+    }
+
+    #[cfg(test)]
+    pub fn set_format(&mut self, format: Format) -> bool {
+        self.video.set_format(format)
     }
 
     pub async fn next_input(&mut self) -> Result<Option<HostInput>> {

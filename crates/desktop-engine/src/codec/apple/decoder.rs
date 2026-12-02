@@ -633,6 +633,7 @@ pub struct Decoder {
     // outstanding zero-copy CMBlockBuffers before the pool drops.
     session: Option<DecodeSession>,
     codec: Option<Codec>,
+    hdr: bool,
     format: Option<Format>,
     parameters: Vec<Vec<u8>>,
     av1c: Vec<u8>,
@@ -643,6 +644,7 @@ impl Decoder {
     /// Creates a decoder pre-configured with negotiated stream format metadata (dimensions + HDR).
     pub fn with_format(format: Format) -> Self {
         Self {
+            hdr: format.hdr,
             format: Some(format),
             ..Self::default()
         }
@@ -742,10 +744,11 @@ impl Decoder {
             .iter()
             .copied()
             .collect::<Option<Vec<_>>>();
-        let hdr = self.format.is_some_and(|fmt| fmt.hdr) && frame.codec == Codec::Hevc;
+        let hdr = frame.hdr && frame.codec == Codec::Hevc;
         if keyframe
             && let Some(complete) = complete
             && (self.codec != Some(frame.codec)
+                || self.hdr != hdr
                 || !self
                     .parameters
                     .iter()
@@ -755,6 +758,7 @@ impl Decoder {
             let next = complete.into_iter().map(<[u8]>::to_vec).collect::<Vec<_>>();
             self.session = Some(DecodeSession::new(frame.codec, &next, hdr)?);
             self.codec = Some(frame.codec);
+            self.hdr = hdr;
             self.parameters = next;
             self.av1c.clear();
         }
@@ -771,7 +775,7 @@ impl Decoder {
             let seq = obu::extract_sequence_header(&frame.bytes)
                 .context("AV1 keyframe is missing a sequence header OBU.")?;
             let av1c = obu::build_av1c(seq)?;
-            if self.codec != Some(Codec::Av1) || self.av1c != av1c {
+            if self.codec != Some(Codec::Av1) || self.hdr != frame.hdr || self.av1c != av1c {
                 let format = self
                     .format
                     .context("AV1 decoding requires stream format metadata.")?;
@@ -779,9 +783,10 @@ impl Decoder {
                     &av1c,
                     format.width,
                     format.height,
-                    format.hdr,
+                    frame.hdr,
                 )?);
                 self.codec = Some(Codec::Av1);
+                self.hdr = frame.hdr;
                 self.av1c = av1c;
                 self.parameters.clear();
             }
