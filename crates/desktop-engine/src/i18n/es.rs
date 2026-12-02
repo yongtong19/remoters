@@ -229,6 +229,8 @@ pub(super) const STRINGS: Strings = Strings {
     peer_disconnected: "Visor desconectado.",
 
     // 2FA login & shared devices
+    invite_code: "Código de invitación",
+    invite_code_placeholder: "Opcional salvo registro por invitación",
     totp_code: "Código de verificación (2FA)",
     totp_code_placeholder: "Código de 6 dígitos",
     totp_required_hint: "Introduce el código de 6 dígitos de tu aplicación de autenticación.",

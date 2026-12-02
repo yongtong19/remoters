@@ -94,6 +94,7 @@ public struct SessionView: View {
                                 controlling: tab.controlling,
                                 swapCmdCtrl: store.swapCmdCtrlForNonMac,
                                 remoteCursor: tab.remoteCursor,
+                                onBeforePasteShortcut: { store.flushLocalClipboardForPaste(sessionId: tab.id) },
                                 onLocalHotkey: { handleHotkey($0) }
                             )
                         } else {
@@ -246,10 +247,10 @@ public struct SessionView: View {
                         palette: p,
                         strings: s,
                         onSendAnyway: {
-                            store.updateActiveSession { $0.largeClipboardPrompt = nil }
+                            store.confirmLargeClipboardSend(sessionId: tab.id)
                         },
                         onDismiss: {
-                            store.updateActiveSession { $0.largeClipboardPrompt = nil }
+                            store.dismissLargeClipboardPrompt(sessionId: tab.id)
                         }
                     )
                 }

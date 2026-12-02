@@ -218,6 +218,17 @@ impl Desktop {
                             ),
                         p,
                     ))
+                    .when(is_register, |form| {
+                        form.child(field(
+                            s.invite_code,
+                            Input::new(&self.account.invite_code)
+                                .h(px(30.))
+                                .text_size(px(13.))
+                                .w_full()
+                                .bg(rgb(p.input_bg)),
+                            p,
+                        ))
+                    })
                     .when(show_totp, |form| {
                         form.child(
                             div()

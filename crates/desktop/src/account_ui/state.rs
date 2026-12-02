@@ -68,6 +68,7 @@ pub struct AccountState {
     pub password: Entity<InputState>,
     pub totp_code: Entity<InputState>,
     pub display_name: Entity<InputState>,
+    pub invite_code: Entity<InputState>,
 }
 
 impl AccountState {
@@ -108,6 +109,8 @@ impl AccountState {
             cx.new(|cx| InputState::new(window, cx).placeholder(s.totp_code_placeholder));
         let display_name =
             cx.new(|cx| InputState::new(window, cx).placeholder(s.display_name_placeholder));
+        let invite_code =
+            cx.new(|cx| InputState::new(window, cx).placeholder(s.invite_code_placeholder));
 
         Self {
             runtime,
@@ -130,6 +133,7 @@ impl AccountState {
             password,
             totp_code,
             display_name,
+            invite_code,
         }
     }
 
@@ -206,6 +210,8 @@ impl AccountState {
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     self.totp_code
                         .update(cx, |input, cx| input.set_value("", window, cx));
+                    self.invite_code
+                        .update(cx, |input, cx| input.set_value("", window, cx));
                     self.server_url
                         .update(cx, |input, cx| input.set_value(server_url, window, cx));
                     if matches!(self.selection, AccountSelection::Auth) {
@@ -222,6 +228,8 @@ impl AccountState {
                     self.auth_error = None;
                     self.totp_state.reset();
                     self.totp_code
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    self.invite_code
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     if matches!(self.selection, AccountSelection::Device(_)) {
                         self.selection = AccountSelection::None;
@@ -371,8 +379,10 @@ impl AccountState {
                 self.auth_busy = true;
                 let raw_display = self.display_name.read(cx).value().trim().to_owned();
                 let display_name = (!raw_display.is_empty()).then_some(raw_display);
+                let raw_invite = self.invite_code.read(cx).value().trim().to_owned();
+                let invite_code = (!raw_invite.is_empty()).then_some(raw_invite);
                 self.runtime
-                    .register(server_url, username, password, display_name);
+                    .register(server_url, username, password, display_name, invite_code);
             }
         }
         cx.notify();

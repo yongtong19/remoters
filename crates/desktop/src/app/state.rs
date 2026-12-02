@@ -871,6 +871,7 @@ impl Desktop {
             &account.username,
             &account.display_name,
             &account.password,
+            &account.invite_code,
             &account.totp_code,
         ] {
             cx.subscribe_in(input, window, |desktop, _, event: &InputEvent, _, cx| {
@@ -1408,6 +1409,24 @@ impl Desktop {
                     );
                 });
                 self.status = Some((i18n::tr().qr_filled_notice.into(), false));
+            }
+            "auth-register" => {
+                self.active_tab = ActiveTab::Home;
+                self.account.user = None;
+                self.account.devices.clear();
+                self.account.devices_loaded = false;
+                self.account.selection = crate::account_ui::AccountSelection::Auth;
+                self.account.auth_mode = crate::account_ui::AuthMode::Register;
+                self.account.auth_error = None;
+                self.account.server_url.update(cx, |input, cx| {
+                    input.set_value("https://tower.example.invalid", window, cx);
+                });
+                self.account.username.update(cx, |input, cx| {
+                    input.set_value("alex", window, cx);
+                });
+                self.account.display_name.update(cx, |input, cx| {
+                    input.set_value("Alex Chen", window, cx);
+                });
             }
             _ => {}
         }
@@ -2129,6 +2148,9 @@ impl Desktop {
         });
         self.account.totp_code.update(cx, |input, cx| {
             input.set_placeholder(s.totp_code_placeholder, window, cx);
+        });
+        self.account.invite_code.update(cx, |input, cx| {
+            input.set_placeholder(s.invite_code_placeholder, window, cx);
         });
         self.refresh_displays(window, cx);
         self.refresh_resolution_choices(window, cx);

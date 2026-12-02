@@ -194,6 +194,7 @@ public final class RemoteKeyboardForwarder {
         hostOs: HostOS,
         swapCmdCtrl: Bool,
         canSend: Bool,
+        onBeforePasteShortcut: (() -> Void)? = nil,
         onLocalHotkey: ((LocalSessionHotkey) -> Void)?
     ) -> Bool {
         if let hotkey = RemoteKeyMapper.detectLocalHotkey(keyCode: event.keyCode, modifiers: event.modifierFlags) {
@@ -206,6 +207,9 @@ public final class RemoteKeyboardForwarder {
         }
         guard canSend, !mods.intersection([.command, .control, .option]).isEmpty else {
             return false
+        }
+        if event.keyCode == 9 && (mods.contains(.command) || mods.contains(.control)) {
+            onBeforePasteShortcut?()
         }
         syncModifiers(event.modifierFlags, bridge: bridge, sessionId: sessionId, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl)
         if let vk = RemoteKeyMapper.mapMacKeyCodeToVK(event.keyCode, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl) {
@@ -229,6 +233,7 @@ public final class RemoteKeyboardForwarder {
         hostOs: HostOS,
         swapCmdCtrl: Bool,
         canSend: Bool,
+        onBeforePasteShortcut: (() -> Void)? = nil,
         onLocalHotkey: ((LocalSessionHotkey) -> Void)?
     ) {
         if let hotkey = RemoteKeyMapper.detectLocalHotkey(keyCode: event.keyCode, modifiers: event.modifierFlags) {
@@ -264,6 +269,9 @@ public final class RemoteKeyboardForwarder {
         }
 
         if let vk = RemoteKeyMapper.mapMacKeyCodeToVK(event.keyCode, hostOs: hostOs, swapCmdCtrl: swapCmdCtrl) {
+            if event.keyCode == 9 && (shortcutMods.contains(.command) || shortcutMods.contains(.control)) {
+                onBeforePasteShortcut?()
+            }
             if event.modifierFlags.contains(.command) {
                 if platformChordKeys.contains(vk) {
                     bridge?.sendKey(sessionId: sessionId, vkCode: vk, down: false)
@@ -592,6 +600,7 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
         }
     }
     public var onLocalHotkey: ((LocalSessionHotkey) -> Void)?
+    public var onBeforePasteShortcut: (() -> Void)?
 
     private let keyForwarder = RemoteKeyboardForwarder()
     private var trackingAreaRef: NSTrackingArea?
@@ -780,6 +789,7 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
             hostOs: hostOs,
             swapCmdCtrl: swapCmdCtrl,
             canSend: canControl && controlling,
+            onBeforePasteShortcut: onBeforePasteShortcut,
             onLocalHotkey: onLocalHotkey
         )
     }
@@ -793,6 +803,7 @@ public final class RemoteInputNSView: NSView, @preconcurrency NSTextInputClient 
             hostOs: hostOs,
             swapCmdCtrl: swapCmdCtrl,
             canSend: canControl && controlling,
+            onBeforePasteShortcut: onBeforePasteShortcut,
             onLocalHotkey: onLocalHotkey
         )
     }
@@ -886,6 +897,7 @@ public struct RemoteInputRepresentable: NSViewRepresentable {
     public let controlling: Bool
     public let swapCmdCtrl: Bool
     public var remoteCursor: RemoteCursorPayload = .arrow
+    public var onBeforePasteShortcut: (() -> Void)? = nil
     public let onLocalHotkey: (LocalSessionHotkey) -> Void
 
     public func makeNSView(context: Context) -> RemoteInputNSView {
@@ -906,6 +918,7 @@ public struct RemoteInputRepresentable: NSViewRepresentable {
         nsView.controlling = controlling
         nsView.swapCmdCtrl = swapCmdCtrl
         nsView.remoteCursor = remoteCursor
+        nsView.onBeforePasteShortcut = onBeforePasteShortcut
         nsView.onLocalHotkey = onLocalHotkey
     }
 }

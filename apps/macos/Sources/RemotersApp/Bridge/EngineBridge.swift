@@ -367,6 +367,33 @@ public final class EngineBridge: @unchecked Sendable {
         _ = withEngine { remoters_session_send_release_all($0, sessionId) }
     }
 
+    public func sendClipboardText(sessionId: UInt64, text: String) {
+        guard !text.isEmpty else { return }
+        _ = withEngine { ptr in
+            text.withCString { utf8 in
+                remoters_session_send_clipboard_text(ptr, sessionId, utf8)
+            }
+        }
+    }
+
+    public func sendClipboardImage(sessionId: UInt64, format: UInt8, data: Data) {
+        guard !data.isEmpty else { return }
+        _ = withEngine { ptr in
+            data.withUnsafeBytes { (raw) -> RemotersStatus in
+                guard let base = raw.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+                    return RemotersStatus(REMOTERS_OK)
+                }
+                return remoters_session_send_clipboard_image(
+                    ptr,
+                    sessionId,
+                    RemotersClipboardImageFormat(format),
+                    base,
+                    data.count
+                )
+            }
+        }
+    }
+
     public func sendFiles(
         sessionId: UInt64,
         paths: [String],

@@ -306,6 +306,16 @@ public enum FixtureFactory {
             store.activeTab = .home
             store.homeSection = .settings
 
+        case "auth-register":
+            store.user = nil
+            store.activeTab = .home
+            store.homeSection = .auth
+            store.authRegisterMode = true
+            store.authServerUrl = "https://tower.example.invalid"
+            store.authUsername = "alex"
+            store.authDisplayName = "Alex Chen"
+            store.authInviteCode = ""
+
         case "update-popover":
             store.activeTab = .home
             store.homeSection = .device("dev-studio-01")

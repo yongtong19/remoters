@@ -229,6 +229,8 @@ pub(super) const STRINGS: Strings = Strings {
     peer_disconnected: "ビューアーを切断しました。",
 
     // 2FA login & shared devices
+    invite_code: "招待コード",
+    invite_code_placeholder: "招待制サーバー以外は任意",
     totp_code: "確認コード (2FA)",
     totp_code_placeholder: "6 桁のコード",
     totp_required_hint: "認証アプリの 6 桁の確認コードを入力してください。",

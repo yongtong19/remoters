@@ -476,13 +476,14 @@ impl AccountRuntime {
         username: String,
         password: String,
         display_name: Option<String>,
+        invite_code: Option<String>,
     ) {
         let _ = self.commands.send(AccountCommand::Register {
             server_url,
             username,
             password,
             display_name,
-            invite_code: None,
+            invite_code: invite_code.filter(|s| !s.trim().is_empty()),
         });
     }
 

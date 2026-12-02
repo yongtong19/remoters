@@ -978,6 +978,11 @@ public struct AuthView: View {
                     .background(p.inputBg, in: RoundedRectangle(cornerRadius: 7))
                     .overlay(RoundedRectangle(cornerRadius: 7).stroke(p.border, lineWidth: 1))
             }
+            if store.authRegisterMode {
+                labeledField(s.inviteCode, p: p) {
+                    styledTextField(s.inviteCodePlaceholder, text: $store.authInviteCode, mono: true, p: p)
+                }
+            }
             if !store.authRegisterMode {
                 labeledField(s.totpCode, p: p) {
                     styledTextField(s.totpPlaceholder, text: $store.authTotpCode, mono: true, p: p)

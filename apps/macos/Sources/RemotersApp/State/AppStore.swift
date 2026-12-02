@@ -60,6 +60,7 @@ public final class AppStore {
     public var authServerUrl: String = ""
     public var authUsername: String = ""
     public var authDisplayName: String = ""
+    public var authInviteCode: String = ""
     public var authPassword: String = ""
     public var authTotpCode: String = ""
     public var authShowPassword: Bool = false
@@ -86,7 +87,10 @@ public final class AppStore {
 
     @ObservationIgnored nonisolated(unsafe) private var wakeHandlerId: UUID?
     @ObservationIgnored private var pollTimer: Timer?
+    @ObservationIgnored private var clipboardTimer: Timer?
     @ObservationIgnored private var pollTickCount: Int = 0
+    @ObservationIgnored internal let clipboardSync: ClipboardSyncManager
+    @ObservationIgnored private var pendingLargeClipboardPaths: [UInt64: [String]] = [:]
     @ObservationIgnored private var isLiveBootstrapped: Bool = false
     private var eventDrainScheduled = false
     private var nextLocalSessionId: UInt64 = 100
@@ -120,8 +124,12 @@ public final class AppStore {
         sessions.first { $0.id == sessionId }
     }
 
-    public init(bridge: EngineBridge = EngineBridge()) {
+    public init(
+        bridge: EngineBridge = EngineBridge(),
+        clipboardSync: ClipboardSyncManager? = nil
+    ) {
         self.bridge = bridge
+        self.clipboardSync = clipboardSync ?? ClipboardSyncManager()
         let weakSelf = WeakStoreRef(self)
         self.wakeHandlerId = bridge.addWakeHandler {
             // Schedule non-video UI event drain on MainActor in .common runloop modes
@@ -169,11 +177,22 @@ public final class AppStore {
         }
         RunLoop.main.add(timer, forMode: .common)
         self.pollTimer = timer
+
+        clipboardTimer?.invalidate()
+        let clipTimer = Timer(timeInterval: 0.25, repeats: true) { _ in
+            Task { @MainActor in
+                weakSelf.value?.syncLocalClipboardIfNeeded()
+            }
+        }
+        RunLoop.main.add(clipTimer, forMode: .common)
+        self.clipboardTimer = clipTimer
     }
 
     public func stopLiveTimers() {
         pollTimer?.invalidate()
         pollTimer = nil
+        clipboardTimer?.invalidate()
+        clipboardTimer = nil
     }
 
     private func onPollTick() {
@@ -214,7 +233,7 @@ public final class AppStore {
         }
     }
 
-    private func handleEngineEvent(_ event: EngineEventPacket) {
+    internal func handleEngineEvent(_ event: EngineEventPacket) {
         // Video frames (REMOTERS_EVENT_SESSION_VIDEO_FRAME_READY / REWIND_FRAME_READY)
         // are handled directly by OffMainVideoPresenter on GCD so SwiftUI never diffs on frames.
         if event.kind == UInt32(REMOTERS_EVENT_SESSION_VIDEO_FRAME_READY)
@@ -237,6 +256,7 @@ public final class AppStore {
             authNeedsTotp = false
             authPassword = ""
             authTotpCode = ""
+            authInviteCode = ""
             syncAccountFromEngine()
             bridge.refreshDevices()
             if homeSection == .auth {
@@ -341,6 +361,34 @@ public final class AppStore {
             if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }),
                let enabled = dict?["enabled"] as? Bool {
                 sessions[idx].micEnabled = enabled
+            }
+        case UInt32(REMOTERS_EVENT_SESSION_CLIPBOARD_RECEIVED):
+            guard let dict,
+                  sessions.contains(where: { $0.id == event.sessionId && $0.canControl }),
+                  let kind = dict["kind"] as? String else { break }
+            switch kind {
+            case "text":
+                if let text = dict["text"] as? String, !text.isEmpty {
+                    clipboardSync.writeRemoteText(text)
+                }
+            case "image":
+                if let formatNum = (dict["format"] as? NSNumber)?.uint8Value,
+                   let dataB64 = dict["data_b64"] as? String,
+                   let imageData = Data(base64Encoded: dataB64),
+                   !imageData.isEmpty {
+                    clipboardSync.writeRemoteImage(format: formatNum, data: imageData)
+                }
+            default:
+                break
+            }
+        case UInt32(REMOTERS_EVENT_SESSION_CLIPBOARD_FILES):
+            guard let json = event.payloadJSON,
+                  let data = json.data(using: .utf8),
+                  let rawList = (try? JSONSerialization.jsonObject(with: data)) as? [String],
+                  sessions.contains(where: { $0.id == event.sessionId && $0.canControl }) else { break }
+            let paths = rawList.filter { !$0.isEmpty }
+            if !paths.isEmpty {
+                clipboardSync.writeRemoteFiles(paths)
             }
         case UInt32(REMOTERS_EVENT_SESSION_TRANSFER_PROGRESS):
             if let idx = sessions.firstIndex(where: { $0.id == event.sessionId }), let dict,
@@ -454,6 +502,63 @@ public final class AppStore {
         statusBanner = (feedback, false)
     }
 
+    private func targetClipboardSessionId(preferredSessionId: UInt64? = nil) -> UInt64? {
+        if let preferredSessionId,
+           let preferred = sessions.first(where: {
+               $0.id == preferredSessionId && $0.status == .live && $0.canControl && $0.controlling && !$0.syntheticBackdrop
+           }) {
+            return preferred.id
+        }
+        if let active = activeSession,
+           active.status == .live,
+           active.canControl,
+           active.controlling,
+           !active.syntheticBackdrop {
+            return active.id
+        }
+        return sessions.first(where: {
+            $0.status == .live && $0.canControl && $0.controlling && !$0.syntheticBackdrop
+        })?.id
+    }
+
+    public func syncLocalClipboardIfNeeded(preferredSessionId: UInt64? = nil) {
+        guard let sessionId = targetClipboardSessionId(preferredSessionId: preferredSessionId) else {
+            return
+        }
+        guard let payload = clipboardSync.pollLocalChange() else { return }
+        switch payload {
+        case .text(let text):
+            bridge.sendClipboardText(sessionId: sessionId, text: text)
+        case .image(let format, let data):
+            bridge.sendClipboardImage(sessionId: sessionId, format: format, data: data)
+        case .files(let paths):
+            pendingLargeClipboardPaths.removeValue(forKey: sessionId)
+            updateSession(sessionId) { $0.largeClipboardPrompt = nil }
+            bridge.sendFiles(sessionId: sessionId, paths: paths, isClipboard: true)
+        case .largeFiles(let paths, let count, let totalBytes):
+            pendingLargeClipboardPaths[sessionId] = paths
+            updateSession(sessionId) {
+                $0.largeClipboardPrompt = LargeClipboardPrompt(fileCount: count, totalBytes: totalBytes)
+            }
+        }
+    }
+
+    public func flushLocalClipboardForPaste(sessionId: UInt64) {
+        syncLocalClipboardIfNeeded(preferredSessionId: sessionId)
+    }
+
+    public func confirmLargeClipboardSend(sessionId: UInt64) {
+        let paths = pendingLargeClipboardPaths.removeValue(forKey: sessionId) ?? []
+        updateSession(sessionId) { $0.largeClipboardPrompt = nil }
+        guard !paths.isEmpty else { return }
+        bridge.sendFiles(sessionId: sessionId, paths: paths, isClipboard: true)
+    }
+
+    public func dismissLargeClipboardPrompt(sessionId: UInt64) {
+        pendingLargeClipboardPaths.removeValue(forKey: sessionId)
+        updateSession(sessionId) { $0.largeClipboardPrompt = nil }
+    }
+
     public func refreshDevicesAndDiscovery() {
         bridge.refreshDiscovery()
         if user != nil {
@@ -473,13 +578,14 @@ public final class AppStore {
         }
         authError = nil
         authBusy = true
+        let trimmedInvite = authInviteCode.trimmingCharacters(in: .whitespacesAndNewlines)
         let res: Result<Void, EngineCallError> = if authRegisterMode {
             bridge.register(
                 serverUrl: server,
                 username: username,
                 password: password,
                 displayName: authDisplayName.trimmingCharacters(in: .whitespacesAndNewlines),
-                inviteCode: nil
+                inviteCode: trimmedInvite.isEmpty ? nil : trimmedInvite
             )
         } else {
             bridge.signIn(

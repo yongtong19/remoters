@@ -229,6 +229,8 @@ pub(super) const STRINGS: Strings = Strings {
     peer_disconnected: "已断开该访客连接。",
 
     // 2FA login & shared devices
+    invite_code: "邀请码",
+    invite_code_placeholder: "选填（仅邀注册模式必填）",
     totp_code: "两步验证码 (2FA)",
     totp_code_placeholder: "6 位验证码",
     totp_required_hint: "请输入身份验证器应用中的 6 位动态验证码。",

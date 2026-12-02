@@ -229,6 +229,8 @@ pub(super) const STRINGS: Strings = Strings {
     peer_disconnected: "뷰어 연결을 해제했습니다.",
 
     // 2FA login & shared devices
+    invite_code: "초대 코드",
+    invite_code_placeholder: "초대 전용 서버가 아니면 선택 입력",
     totp_code: "인증 코드 (2FA)",
     totp_code_placeholder: "6자리 코드",
     totp_required_hint: "인증 앱의 6자리 확인 코드를 입력하세요.",

@@ -506,14 +506,11 @@ impl ViewerSessionSlot {
                         );
                     }
                     ClipboardData::Image { format, bytes } => {
+                        let payload = clipboard_image_event_payload(format, &bytes);
                         self.events.emit_json(
                             EngineEventKind::SessionClipboardReceived,
                             self.session_id,
-                            &serde_json::json!({
-                                "kind": "image",
-                                "format": format as u8,
-                                "byte_len": bytes.len(),
-                            }),
+                            &payload,
                         );
                     }
                 },
@@ -1745,6 +1742,15 @@ fn encode_base64(bytes: &[u8]) -> String {
     out
 }
 
+fn clipboard_image_event_payload(format: ClipboardImageFormat, bytes: &[u8]) -> serde_json::Value {
+    serde_json::json!({
+        "kind": "image",
+        "format": format as u8,
+        "byte_len": bytes.len(),
+        "data_b64": encode_base64(bytes),
+    })
+}
+
 pub fn cursor_shape_name(shape: CursorShape) -> &'static str {
     match shape {
         CursorShape::Arrow => "arrow",
@@ -2139,5 +2145,17 @@ mod tests {
             custom_json["custom_rgba_base64"],
             super::encode_base64(&rgba)
         );
+    }
+
+    #[test]
+    fn clipboard_image_event_payload_includes_base64_and_byte_len() {
+        use remoters_core::session::ClipboardImageFormat;
+
+        let png_bytes = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
+        let payload = super::clipboard_image_event_payload(ClipboardImageFormat::Png, &png_bytes);
+        assert_eq!(payload["kind"], "image");
+        assert_eq!(payload["format"], ClipboardImageFormat::Png as u8);
+        assert_eq!(payload["byte_len"], png_bytes.len());
+        assert_eq!(payload["data_b64"], super::encode_base64(&png_bytes));
     }
 }

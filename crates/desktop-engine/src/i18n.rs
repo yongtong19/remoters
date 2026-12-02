@@ -336,6 +336,8 @@ pub struct Strings {
     pub peer_disconnected: &'static str,
 
     // 2FA login & shared devices
+    pub invite_code: &'static str,
+    pub invite_code_placeholder: &'static str,
     pub totp_code: &'static str,
     pub totp_code_placeholder: &'static str,
     pub totp_required_hint: &'static str,
@@ -1456,6 +1458,8 @@ mod tests {
             rotate_pairing_code,
             pairing_code_rotated,
             peer_disconnected,
+            invite_code,
+            invite_code_placeholder,
             totp_code,
             totp_code_placeholder,
             totp_required_hint,
@@ -1808,6 +1812,8 @@ mod tests {
             rotate_pairing_code,
             pairing_code_rotated,
             peer_disconnected,
+            invite_code,
+            invite_code_placeholder,
             totp_code,
             totp_code_placeholder,
             totp_required_hint,

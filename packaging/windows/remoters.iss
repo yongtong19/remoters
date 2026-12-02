@@ -132,14 +132,63 @@ Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=
 [UninstallDelete]
 Type: dirifempty; Name: "{app}"
 
-#if HaveSudoVda
 [Code]
+var
+  ServiceWasRunning: Boolean;
+
+function IsRemotersServiceRunning: Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := Exec(
+    ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+    '-NoProfile -Command "if ((Get-Service -Name ''RemotersService'' -ErrorAction SilentlyContinue).Status -eq ''Running'') { exit 0 } else { exit 1 }"',
+    '', SW_HIDE, ewWaitUntilTerminated, ResultCode
+  ) and (ResultCode = 0);
+end;
+
+procedure StopRemotersProcesses;
+var
+  ResultCode: Integer;
+begin
+  if IsAdminInstallMode then begin
+    Exec(ExpandConstant('{sys}\sc.exe'), 'stop RemotersService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+    Exec(
+      ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -Command "$s = Get-Service -Name ''RemotersService'' -ErrorAction SilentlyContinue; if ($s -and $s.Status -ne ''Stopped'') { $s.WaitForStatus(''Stopped'', [TimeSpan]::FromSeconds(8)) }"',
+      '', SW_HIDE, ewWaitUntilTerminated, ResultCode
+    );
+  end;
+  Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /IM {#AppExeName}', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Sleep(300);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  ServiceWasRunning := IsAdminInstallMode and IsRemotersServiceRunning;
+  StopRemotersProcesses;
+  Result := '';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResultCode: Integer;
+begin
+  if (CurStep = ssPostInstall) and ServiceWasRunning and IsAdminInstallMode then begin
+    Exec(ExpandConstant('{sys}\sc.exe'), 'start RemotersService', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+#if HaveSudoVda
 var
   ResultCode: Integer;
   ScriptPath: string;
+#endif
 begin
   if CurUninstallStep = usUninstall then begin
+    StopRemotersProcesses;
+#if HaveSudoVda
     ScriptPath := ExpandConstant('{app}\drivers\sudovda\Install-SudoVDA.ps1');
     if IsAdminInstallMode and (not UninstallSilent) and FileExists(ScriptPath) then begin
       if MsgBox('Do you also want to remove the SudoVDA virtual display driver?' #13#10 '(Choose No if another app such as Apollo uses it.)', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then begin
@@ -148,6 +197,6 @@ begin
           '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
       end;
     end;
+#endif
   end;
 end;
-#endif

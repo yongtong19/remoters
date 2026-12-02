@@ -157,6 +157,8 @@ public struct L10nStrings: Sendable {
     public let username: String
     public let displayName: String
     public let password: String
+    public let inviteCode: String
+    public let inviteCodePlaceholder: String
     public let totpCode: String
     public let totpPlaceholder: String
     public let sharedBadge: String
@@ -458,6 +460,8 @@ public struct L10nStrings: Sendable {
         username: "Username",
         displayName: "Display name",
         password: "Password",
+        inviteCode: "Invite code",
+        inviteCodePlaceholder: "Optional unless invite-only",
         totpCode: "Verification code (2FA)",
         totpPlaceholder: "6-digit code",
         sharedBadge: "Shared",
@@ -711,6 +715,8 @@ public struct L10nStrings: Sendable {
         username: "用户名",
         displayName: "显示名称",
         password: "密码",
+        inviteCode: "邀请码",
+        inviteCodePlaceholder: "选填（仅邀注册模式必填）",
         totpCode: "两步验证码 (2FA)",
         totpPlaceholder: "6 位验证码",
         sharedBadge: "共享",
