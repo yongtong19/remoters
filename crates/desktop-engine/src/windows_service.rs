@@ -1474,9 +1474,6 @@ mod win32_runtime {
 
     fn migrate_user_account_json(user_config_dir: Option<&Path>, support_dir: &Path) {
         let target = support_dir.join("account.json");
-        if target.exists() {
-            return;
-        }
         let candidate = user_config_dir
             .map(|dir| dir.join("account.json"))
             .or_else(|| {
@@ -1484,8 +1481,21 @@ mod win32_runtime {
                     .map(PathBuf::from)
                     .map(|base| base.join("remoters").join("account.json"))
             });
-        if let Some(src) = candidate
-            && src.is_file()
+        let Some(src) = candidate.filter(|p| p.is_file()) else {
+            return;
+        };
+        let existing = crate::host_service::load_existing_account_storage(&target);
+        if let Some(user_account) = crate::host_service::load_existing_account_storage(&src) {
+            if let Some(merged) = crate::host_service::merge_migrated_account_storage(
+                existing.as_ref(),
+                &user_account,
+            ) && let Ok(bytes) = serde_json::to_vec_pretty(&merged)
+            {
+                let _ = write_file_atomic(&target, &bytes);
+            }
+            return;
+        }
+        if !target.exists()
             && let Ok(bytes) = fs::read(&src)
         {
             let _ = write_file_atomic(&target, &bytes);

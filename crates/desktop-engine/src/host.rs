@@ -6,6 +6,7 @@ use std::{
 use anyhow::{Context, Result, bail};
 use remoters_core::{
     DEFAULT_PORT,
+    account::AccountStorage,
     network::discovery::{DiscoveryBeacon, HostAdvertisement, local_hostname, random_instance_id},
 };
 use serde::{Deserialize, Serialize};
@@ -87,10 +88,13 @@ struct ActiveHost {
     config: HostStartConfig,
 }
 
+type AccountSyncProvider = Arc<dyn Fn(&HostServiceSnapshot) -> Option<AccountStorage> + Send + Sync>;
+
 pub struct HostController {
     state: Arc<Mutex<HostStateDto>>,
     active: Arc<Mutex<Option<ActiveHost>>>,
     service_snapshot: Arc<Mutex<Option<HostServiceSnapshot>>>,
+    account_sync_provider: Arc<Mutex<Option<AccountSyncProvider>>>,
     events: Arc<EventBus>,
     runtime: Handle,
 }
@@ -104,9 +108,31 @@ impl HostController {
             })),
             active: Arc::new(Mutex::new(None)),
             service_snapshot: Arc::new(Mutex::new(None)),
+            account_sync_provider: Arc::new(Mutex::new(None)),
             events,
             runtime,
         }
+    }
+
+    pub(crate) fn set_account_sync_provider(&self, provider: AccountSyncProvider) {
+        *self
+            .account_sync_provider
+            .lock()
+            .unwrap_or_else(|p| p.into_inner()) = Some(provider);
+    }
+
+    pub(crate) fn sync_account_to_service(&self, storage: AccountStorage) {
+        let snap_slot = Arc::clone(&self.service_snapshot);
+        let events = Arc::clone(&self.events);
+        self.runtime.spawn_blocking(move || {
+            let Some((client, _)) = HostServiceClient::connect_available() else {
+                return;
+            };
+            if let Ok(snapshot) = client.sync_account(storage) {
+                *snap_slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(snapshot.clone());
+                events.emit_json(EngineEventKind::ServiceSnapshotUpdated, 0, &snapshot);
+            }
+        });
     }
 
     pub fn state_dto(&self) -> HostStateDto {
@@ -345,11 +371,22 @@ impl HostController {
     pub fn poll_service_status(&self) {
         let state = Arc::clone(&self.state);
         let snap_slot = Arc::clone(&self.service_snapshot);
+        let sync_provider_slot = Arc::clone(&self.account_sync_provider);
         let events = Arc::clone(&self.events);
         self.runtime.spawn_blocking(move || {
             let platform_status = query_platform_service_status();
             match HostServiceClient::connect_available() {
-                Some((_client, snapshot)) => {
+                Some((client, mut snapshot)) => {
+                    let provider = sync_provider_slot
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if let Some(provider) = provider
+                        && let Some(storage) = provider(&snapshot)
+                        && let Ok(updated) = client.sync_account(storage)
+                    {
+                        snapshot = updated;
+                    }
                     {
                         let mut s = state.lock().unwrap_or_else(|p| p.into_inner());
                         s.service_installed = true;

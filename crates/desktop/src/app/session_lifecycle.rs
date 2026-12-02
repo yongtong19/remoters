@@ -28,8 +28,9 @@ use crate::{
     account_ui::{AccountSelection, parse_device_connect_target},
     clipboard, codec,
     host_service::{
-        HostServiceClient, HostServiceSnapshot, IpcEndpoint, ServiceActionResult, ServiceConfig,
-        ServicePlatformStatus, control_mode_str,
+        HostServiceClient, HostServiceSnapshot, IpcEndpoint, SERVICE_ACCOUNT_SYNC_COOLDOWN,
+        ServiceActionResult, ServiceConfig, ServicePlatformStatus, account_sync_fingerprint,
+        control_mode_str, service_needs_account_sync,
     },
     i18n, metrics,
     platform::{
@@ -2023,11 +2024,13 @@ impl Desktop {
         cx.notify();
     }
 
-    pub(crate) fn reload_service_account(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn sync_service_account(&mut self, cx: &mut Context<Self>) {
         if self.service_ipc.is_none() {
             return;
         }
-        self.spawn_service_ipc_command(cx, move |client| match client.reload_account() {
+        let storage = self.account.runtime.storage_snapshot();
+        self.last_service_account_sync = Some((account_sync_fingerprint(&storage), Instant::now()));
+        self.spawn_service_ipc_command(cx, move |client| match client.sync_account(storage) {
             Ok(snapshot) => (Some(snapshot), None, false),
             Err(_) => (None, None, true),
         });
@@ -3592,7 +3595,7 @@ impl Desktop {
                     if signed_in_now != self.last_account_signed_in {
                         self.last_account_signed_in = signed_in_now;
                         if self.is_ipc_managed() {
-                            self.reload_service_account(cx);
+                            self.sync_service_account(cx);
                         }
                     }
                     if let Some(sharing) = self.sharing.as_ref()
@@ -3678,6 +3681,20 @@ impl Desktop {
                     }
                     if newly_connected {
                         sync_account = true;
+                    }
+                    if let Some(ipc) = self.service_ipc.as_ref() {
+                        let gui_storage = self.account.runtime.storage_snapshot();
+                        if service_needs_account_sync(&ipc.snapshot, &gui_storage) {
+                            let fp = account_sync_fingerprint(&gui_storage);
+                            let in_cooldown = self.last_service_account_sync.as_ref().is_some_and(
+                                |(prev_fp, prev_at)| {
+                                    prev_fp == &fp && prev_at.elapsed() < SERVICE_ACCOUNT_SYNC_COOLDOWN
+                                },
+                            );
+                            if !in_cooldown {
+                                self.sync_service_account(cx);
+                            }
+                        }
                     }
                 }
                 None => {
@@ -4196,6 +4213,12 @@ mod tests {
                         guard.config = config;
                         ServiceResponse::ok_snapshot(guard.clone())
                     }
+                    ServiceRequest::SyncAccount { storage } => {
+                        guard.account_logged_in = storage.session.is_some();
+                        guard.account_user = storage.session.map(|s| s.user.username);
+                        guard.account_server = Some(storage.server_url);
+                        ServiceResponse::ok_snapshot(guard.clone())
+                    }
                     _ => ServiceResponse::ok_snapshot(guard.clone()),
                 }
             }),
@@ -4237,6 +4260,31 @@ mod tests {
             .expect("start share");
         assert!(snap.sharing);
         assert_eq!(snap.pairing_code.as_deref(), Some("CODE-3333"));
+
+        let snap = client
+            .sync_account(remoters_core::account::AccountStorage {
+                server_url: "https://sync.example.invalid:2083".into(),
+                device_id: "gui-dev".into(),
+                session: Some(remoters_core::account::AuthSession {
+                    token: "tok-sync".into(),
+                    user: remoters_core::account::AccountUser {
+                        id: "u1".into(),
+                        username: "ytliu".into(),
+                        display_name: None,
+                        role: "admin".into(),
+                        totp_enabled: false,
+                        created_at_unix_ms: 1_700_000_000_000,
+                    },
+                    expires_at_unix_ms: Some(1_900_000_000_000),
+                }),
+            })
+            .expect("sync account");
+        assert!(snap.account_logged_in);
+        assert_eq!(snap.account_user.as_deref(), Some("ytliu"));
+        assert_eq!(
+            snap.account_server.as_deref(),
+            Some("https://sync.example.invalid:2083")
+        );
 
         server.stop();
         let _ = std::fs::remove_file(&sock_path);

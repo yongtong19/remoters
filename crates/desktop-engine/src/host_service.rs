@@ -14,6 +14,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use remoters_core::account::{AccountStorage, DEFAULT_SERVER_URL};
 use serde::{Deserialize, Serialize};
 
 use crate::{headless::HeadlessConfig, platform::display::DisplaySource, sharing::HostControlMode};
@@ -717,6 +718,9 @@ pub enum ServiceRequest {
         restart_if_sharing: bool,
     },
     ReloadAccount,
+    SyncAccount {
+        storage: AccountStorage,
+    },
     RespondApproval {
         request_id: String,
         approved: bool,
@@ -789,6 +793,91 @@ impl ServiceResponse {
             snapshot,
         }
     }
+}
+
+pub const SERVICE_ACCOUNT_SYNC_COOLDOWN: Duration = Duration::from_secs(30);
+
+fn normalize_server_url_for_sync(url: &str) -> &str {
+    url.trim().trim_end_matches('/')
+}
+
+pub fn account_sync_fingerprint(storage: &AccountStorage) -> String {
+    let server = normalize_server_url_for_sync(&storage.server_url);
+    match storage.session.as_ref() {
+        Some(session) => format!("{server}|{}|{}", session.user.username, session.token),
+        None => format!("{server}|signed_out"),
+    }
+}
+
+pub fn load_existing_account_storage(path: &Path) -> Option<AccountStorage> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn apply_synced_account_storage(
+    existing: Option<&AccountStorage>,
+    mut incoming: AccountStorage,
+) -> AccountStorage {
+    if let Some(existing) = existing {
+        if !existing.device_id.trim().is_empty() {
+            incoming.device_id = existing.device_id.clone();
+        }
+        if incoming.server_url.trim().is_empty() && !existing.server_url.trim().is_empty() {
+            incoming.server_url = existing.server_url.clone();
+        }
+    }
+    if incoming.device_id.trim().is_empty() {
+        incoming.device_id = AccountStorage::generate_device_id()
+            .unwrap_or_else(|_| format!("desktop-{}", std::process::id()));
+    }
+    if incoming.server_url.trim().is_empty() {
+        incoming.server_url = DEFAULT_SERVER_URL.to_owned();
+    }
+    incoming
+}
+
+pub fn merge_migrated_account_storage(
+    existing: Option<&AccountStorage>,
+    user: &AccountStorage,
+) -> Option<AccountStorage> {
+    let Some(target) = existing else {
+        return Some(user.clone());
+    };
+    let user_session = user.session.as_ref()?;
+    let needs_update = target.session.is_none()
+        || normalize_server_url_for_sync(&target.server_url)
+            != normalize_server_url_for_sync(&user.server_url)
+        || target
+            .session
+            .as_ref()
+            .is_none_or(|s| s.token != user_session.token);
+    if needs_update {
+        Some(apply_synced_account_storage(Some(target), user.clone()))
+    } else {
+        None
+    }
+}
+
+pub fn service_needs_account_sync(
+    snapshot: &HostServiceSnapshot,
+    gui_storage: &AccountStorage,
+) -> bool {
+    let Some(session) = gui_storage.session.as_ref() else {
+        return false;
+    };
+    if !snapshot.account_logged_in {
+        return true;
+    }
+    if snapshot.account_user.as_deref() != Some(session.user.username.as_str()) {
+        return true;
+    }
+    let gui_server = normalize_server_url_for_sync(&gui_storage.server_url);
+    let svc_server = snapshot
+        .account_server
+        .as_deref()
+        .map(normalize_server_url_for_sync)
+        .unwrap_or("");
+    !gui_server.is_empty() && svc_server != gui_server
 }
 
 pub fn encode_json_line<T: Serialize>(value: &T) -> Result<Vec<u8>> {
@@ -1199,6 +1288,14 @@ impl HostServiceClient {
 
     pub fn reload_account(&self) -> Result<HostServiceSnapshot> {
         self.expect_snapshot(ServiceRequest::ReloadAccount)
+    }
+
+    pub fn sync_account(&self, storage: AccountStorage) -> Result<HostServiceSnapshot> {
+        match self.expect_snapshot(ServiceRequest::SyncAccount { storage }) {
+            Ok(snapshot) => Ok(snapshot),
+            Err(err) if err.to_string().contains("Invalid IPC request") => self.reload_account(),
+            Err(err) => Err(err),
+        }
     }
 
     pub fn respond_approval(
@@ -2556,5 +2653,102 @@ mod tests {
 
         server.stop();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sync_account_roundtrips_merges_and_detects_drift() {
+        use remoters_core::account::{AccountStorage, AccountUser, AuthSession};
+
+        use super::{
+            HostServiceSnapshot, apply_synced_account_storage, merge_migrated_account_storage,
+            service_needs_account_sync,
+        };
+
+        let make_session = |username: &str, token: &str| AuthSession {
+            token: token.to_owned(),
+            user: AccountUser {
+                id: format!("usr-{username}"),
+                username: username.to_owned(),
+                display_name: None,
+                role: "admin".to_owned(),
+                totp_enabled: false,
+                created_at_unix_ms: 1_700_000_000_000,
+            },
+            expires_at_unix_ms: Some(1_800_000_000_000),
+        };
+
+        let incoming = AccountStorage {
+            server_url: "https://example.invalid:2083/".to_owned(),
+            device_id: "gui-device-1".to_owned(),
+            session: Some(make_session("alice", "tok-new")),
+        };
+        let encoded = encode_json_line(&ServiceRequestEnvelope {
+            version: PROTOCOL_VERSION,
+            request: ServiceRequest::SyncAccount {
+                storage: incoming.clone(),
+            },
+        })
+        .unwrap();
+        let decoded = decode_request_line(std::str::from_utf8(&encoded).unwrap()).unwrap();
+        assert_eq!(
+            decoded.request,
+            ServiceRequest::SyncAccount {
+                storage: incoming.clone()
+            }
+        );
+
+        // Existing service device_id is preserved across SyncAccount merges.
+        let existing_empty = AccountStorage {
+            server_url: "https://old.invalid".to_owned(),
+            device_id: "service-device-mac-mini".to_owned(),
+            session: None,
+        };
+        let merged = apply_synced_account_storage(Some(&existing_empty), incoming.clone());
+        assert_eq!(merged.device_id, "service-device-mac-mini");
+        assert_eq!(merged.server_url, "https://example.invalid:2083/");
+        assert_eq!(
+            merged.session.as_ref().map(|s| s.token.as_str()),
+            Some("tok-new")
+        );
+
+        // Installer migration preserves device_id and upgrades stale/missing session,
+        // while never overwriting a signed-in service with a signed-out user file.
+        let signed_out_user = AccountStorage {
+            server_url: "https://example.invalid:2083".to_owned(),
+            device_id: "gui-device-1".to_owned(),
+            session: None,
+        };
+        assert!(merge_migrated_account_storage(None, &signed_out_user).is_some());
+        let signed_in_service = AccountStorage {
+            server_url: "https://example.invalid:2083".to_owned(),
+            device_id: "service-device-mac-mini".to_owned(),
+            session: Some(make_session("alice", "tok-old")),
+        };
+        assert!(merge_migrated_account_storage(Some(&signed_in_service), &signed_out_user).is_none());
+        let upgraded =
+            merge_migrated_account_storage(Some(&signed_in_service), &incoming).unwrap();
+        assert_eq!(upgraded.device_id, "service-device-mac-mini");
+        assert_eq!(
+            upgraded.session.as_ref().map(|s| s.token.as_str()),
+            Some("tok-new")
+        );
+        assert!(merge_migrated_account_storage(Some(&upgraded), &incoming).is_none());
+
+        // Passive snapshot drift detection catches logged-out service, wrong user, and server mismatch.
+        let mut snap = HostServiceSnapshot::default();
+        assert!(!service_needs_account_sync(&snap, &signed_out_user));
+        assert!(service_needs_account_sync(&snap, &incoming));
+
+        snap.account_logged_in = true;
+        snap.account_user = Some("alice".to_owned());
+        snap.account_server = Some("https://example.invalid:2083".to_owned());
+        assert!(!service_needs_account_sync(&snap, &incoming));
+
+        snap.account_user = Some("bob".to_owned());
+        assert!(service_needs_account_sync(&snap, &incoming));
+
+        snap.account_user = Some("alice".to_owned());
+        snap.account_server = Some("https://other.invalid".to_owned());
+        assert!(service_needs_account_sync(&snap, &incoming));
     }
 }

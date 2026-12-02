@@ -928,10 +928,19 @@ impl AccountStorage {
             )
         })?;
         #[cfg(unix)]
-        {
+        let file_mode: u32 = {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
+            let shared_service_dir = fs::metadata(parent).ok().is_some_and(|meta| {
+                let mode = meta.permissions().mode() & 0o777;
+                (mode & 0o020) != 0 && (mode & 0o007) == 0
+            });
+            if shared_service_dir {
+                0o660
+            } else {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                0o600
+            }
+        };
 
         let payload =
             serde_json::to_vec_pretty(self).context("Could not serialize account storage.")?;
@@ -948,7 +957,7 @@ impl AccountStorage {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+                options.mode(file_mode);
             }
             let mut file = options.open(&temp_path).with_context(|| {
                 format!(
@@ -961,7 +970,7 @@ impl AccountStorage {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&temp_path, fs::Permissions::from_mode(0o600))?;
+                fs::set_permissions(&temp_path, fs::Permissions::from_mode(file_mode))?;
             }
             fs::rename(&temp_path, path).with_context(|| {
                 format!("Could not replace account storage file {}.", path.display())
@@ -969,7 +978,7 @@ impl AccountStorage {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+                fs::set_permissions(path, fs::Permissions::from_mode(file_mode))?;
             }
             Ok(())
         })();
@@ -1993,6 +2002,36 @@ mod tests {
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn account_storage_preserves_group_rw_in_shared_service_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = PathBuf::from(format!(
+            "{}/remoters-shared-account-test-{}-{}",
+            std::env::temp_dir().display(),
+            std::process::id(),
+            super::TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o770)).unwrap();
+
+        let path = dir.join("account.json");
+        let storage = AccountStorage {
+            server_url: super::DEFAULT_SERVER_URL.to_owned(),
+            device_id: "shared-dev-1".to_owned(),
+            session: None,
+        };
+        storage.save_to(&path).unwrap();
+
+        let dir_mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o770);
+        assert_eq!(file_mode, 0o660);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

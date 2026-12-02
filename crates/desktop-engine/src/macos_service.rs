@@ -282,7 +282,10 @@ mod unix_runtime {
         IpcEndpoint, PROTOCOL_VERSION, RegisteredAgentView, ServiceConfig, ServiceRequest,
         ServiceResponse, control_mode_str, select_active_agent,
     };
-    use crate::host_service::{HostServiceServer, IpcServerOptions};
+    use crate::host_service::{
+        HostServiceServer, IpcServerOptions, apply_synced_account_storage,
+        load_existing_account_storage,
+    };
 
     const POLL_INTERVAL: Duration = Duration::from_millis(350);
     const STOP_WAIT_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -741,6 +744,36 @@ mod unix_runtime {
 
                 let fallback = daemon_fallback_snapshot(config_path, ipc_endpoint_label);
                 let resp = match request {
+                    ServiceRequest::SyncAccount { storage } => {
+                        let support_dir = config_path
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .unwrap_or_else(|| Path::new(super::SERVICE_SUPPORT_DIR));
+                        let account_path = support_dir.join("account.json");
+                        let existing = load_existing_account_storage(&account_path);
+                        let merged = apply_synced_account_storage(existing.as_ref(), storage);
+                        match merged.save_to(&account_path) {
+                            Ok(()) => {
+                                if !merged.server_url.trim().is_empty() {
+                                    let mut cfg = ServiceConfig::load_or_default(config_path);
+                                    if cfg.account_server.as_deref()
+                                        != Some(merged.server_url.as_str())
+                                    {
+                                        cfg.account_server = Some(merged.server_url);
+                                        let _ = cfg.save_to(config_path);
+                                    }
+                                }
+                                ServiceResponse::ok_snapshot(daemon_fallback_snapshot(
+                                    config_path,
+                                    ipc_endpoint_label,
+                                ))
+                            }
+                            Err(err) => ServiceResponse::err(
+                                format!("Could not save service account storage: {err:#}"),
+                                Some(daemon_fallback_snapshot(config_path, ipc_endpoint_label)),
+                            ),
+                        }
+                    }
                     ServiceRequest::GetSnapshot
                     | ServiceRequest::StopShare
                     | ServiceRequest::UpdateConfig { .. }
@@ -1298,7 +1331,17 @@ pub fn run_macos_install_service(startup: &crate::cli::StartupOptions) -> Result
 
     let target_account_json = support_dir.join("account.json");
     let user_account_json = target_home.join("Library/Application Support/remoters/account.json");
-    if !target_account_json.exists() && user_account_json.is_file() {
+    let existing_account = crate::host_service::load_existing_account_storage(&target_account_json);
+    let user_account = crate::host_service::load_existing_account_storage(&user_account_json);
+    if let Some(user_account) = user_account
+        && let Some(merged) = crate::host_service::merge_migrated_account_storage(
+            existing_account.as_ref(),
+            &user_account,
+        )
+    {
+        let raw = serde_json::to_vec_pretty(&merged)?;
+        write_file_atomic_mode(&target_account_json, &raw, "root:staff", 0o660)?;
+    } else if !target_account_json.exists() && user_account_json.is_file() {
         let raw = fs::read(&user_account_json).with_context(|| {
             format!(
                 "Could not migrate user account file {}",
@@ -1562,6 +1605,7 @@ pub fn uninstall_service_with_admin_prompt() -> ServiceActionResult {
 mod tests {
     #[cfg(unix)]
     use super::AgentHello;
+
     use super::{
         AgentSessionKind, ConsoleSessionView, RegisteredAgentView, ServiceConfig,
         applescript_string_literal, parse_bind_spec, render_agent_plist, render_daemon_plist,

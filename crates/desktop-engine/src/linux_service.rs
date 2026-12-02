@@ -642,9 +642,6 @@ mod linux_runtime {
         owner: Option<&str>,
     ) {
         let target_account = target_config_dir.join("account.json");
-        if target_account.exists() {
-            return;
-        }
         let Some(home) = user_home else {
             return;
         };
@@ -652,8 +649,27 @@ mod linux_runtime {
         if !src_account.is_file() {
             return;
         }
-        if let Ok(bytes) = fs::read(&src_account)
-            && write_file_atomic_mode(&target_account, &bytes, 0o600).is_ok()
+        let bytes = match crate::host_service::load_existing_account_storage(&src_account) {
+            Some(user_account) => {
+                let existing = crate::host_service::load_existing_account_storage(&target_account);
+                let Some(merged) = crate::host_service::merge_migrated_account_storage(
+                    existing.as_ref(),
+                    &user_account,
+                ) else {
+                    return;
+                };
+                match serde_json::to_vec_pretty(&merged) {
+                    Ok(bytes) => bytes,
+                    Err(_) => return,
+                }
+            }
+            None if !target_account.exists() => match fs::read(&src_account) {
+                Ok(bytes) => bytes,
+                Err(_) => return,
+            },
+            None => return,
+        };
+        if write_file_atomic_mode(&target_account, &bytes, 0o600).is_ok()
             && let Some(owner) = owner
         {
             let target_str = target_account.to_string_lossy().into_owned();

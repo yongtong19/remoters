@@ -16,8 +16,8 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use remoters_core::{
     DEFAULT_PORT,
     account::{
-        HostControlSnapshot, HostWebRtcAnswer, RecordAuditEventRequest, RelayInfoResponse,
-        ServerToHostCommand,
+        AccountStorage, HostControlSnapshot, HostWebRtcAnswer, RecordAuditEventRequest,
+        RelayInfoResponse, ServerToHostCommand,
     },
     network::{
         discovery::{
@@ -43,8 +43,9 @@ use crate::{
     host_service::{
         DEFAULT_HOST_APPROVAL_TIMEOUT, HostServiceHandler, HostServiceServer, HostServiceSnapshot,
         IpcEndpoint, PROTOCOL_VERSION, PeerSessionInfo, PendingApprovalRegistry, ServiceConfig,
-        ServiceRequest, ServiceResponse, control_mode_str, default_user_ipc_endpoint,
-        parse_control_mode, resolve_server_ipc_endpoint,
+        ServiceRequest, ServiceResponse, apply_synced_account_storage, control_mode_str,
+        default_user_ipc_endpoint, load_existing_account_storage, parse_control_mode,
+        resolve_server_ipc_endpoint,
     },
     i18n,
     platform::{
@@ -1222,6 +1223,59 @@ impl HeadlessServiceController {
                 drop(old_account);
                 resp
             }
+            ServiceRequest::SyncAccount { storage } => {
+                let account_path = match guard
+                    .config
+                    .config_dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(dir) => PathBuf::from(dir).join("account.json"),
+                    None => match AccountStorage::default_path() {
+                        Ok(path) => path,
+                        Err(err) => {
+                            return ServiceResponse::err(
+                                format!("Could not resolve service account path: {err:#}"),
+                                Some(build_snapshot(&guard, &self.pending_approvals)),
+                            );
+                        }
+                    },
+                };
+                let existing = load_existing_account_storage(&account_path);
+                let merged = apply_synced_account_storage(existing.as_ref(), storage);
+                if let Err(err) = merged.save_to(&account_path) {
+                    return ServiceResponse::err(
+                        format!("Could not save service account storage: {err:#}"),
+                        Some(build_snapshot(&guard, &self.pending_approvals)),
+                    );
+                }
+                if !merged.server_url.trim().is_empty()
+                    && guard.config.account_server.as_deref() != Some(merged.server_url.as_str())
+                {
+                    guard.config.account_server = Some(merged.server_url.clone());
+                    persist_config_best_effort(&guard.config, guard.config_path.as_deref());
+                }
+                let sharing_snap = guard
+                    .active
+                    .as_ref()
+                    .map(ActiveHostSlot::local_sharing_snapshot)
+                    .unwrap_or_else(idle_service_sharing_snapshot);
+                let account_server = guard.config.account_server.clone();
+                let control_handler: Arc<dyn HostControlHandler> =
+                    Arc::new(WeakControllerControlHandler(self_weak.clone()));
+                let old_account = guard.account.replace(AccountHolder::start(
+                    account_server,
+                    sharing_snap,
+                    Some(control_handler),
+                    self_weak,
+                ));
+                let resp =
+                    ServiceResponse::ok_snapshot(build_snapshot(&guard, &self.pending_approvals));
+                drop(guard);
+                drop(old_account);
+                resp
+            }
             ServiceRequest::RespondApproval {
                 request_id,
                 approved,
@@ -2269,5 +2323,118 @@ mod tests {
             assert!(snap.iroh_endpoint_id.is_none());
             assert!(snap.iroh_relay_url.is_none());
         }
+    }
+
+    #[test]
+    fn headless_controller_sync_account_updates_storage_preserves_device_id_and_updates_snapshot() {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _env_guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_env = std::env::var_os(remoters_core::account::CONFIG_DIR_ENV);
+        struct EnvRestore(Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(val) => {
+                            std::env::set_var(remoters_core::account::CONFIG_DIR_ENV, val);
+                        }
+                        None => std::env::remove_var(remoters_core::account::CONFIG_DIR_ENV),
+                    }
+                }
+            }
+        }
+        let _restore = EnvRestore(prev_env);
+
+        let dir = format!(
+            "/tmp/remoters-headless-sync-account-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let dir_path = std::path::PathBuf::from(&dir);
+        std::fs::create_dir_all(&dir_path).unwrap();
+        unsafe {
+            std::env::set_var(remoters_core::account::CONFIG_DIR_ENV, &dir_path);
+        }
+
+        let initial_account = remoters_core::account::AccountStorage {
+            server_url: "https://old.invalid:8787".to_owned(),
+            device_id: "service-host-device-id".to_owned(),
+            session: None,
+        };
+        let account_path = dir_path.join("account.json");
+        initial_account.save_to(&account_path).unwrap();
+
+        let cfg_path = dir_path.join("service.json");
+        let cfg = ServiceConfig {
+            account_server: Some("https://old.invalid:8787".to_owned()),
+            config_dir: Some(dir.clone()),
+            ..ServiceConfig::default()
+        };
+        cfg.save_to(&cfg_path).unwrap();
+
+        let ctrl = std::sync::Arc::new_cyclic(|weak| super::HeadlessServiceController {
+            inner: std::sync::Mutex::new(super::ManagedHostInner {
+                config: cfg,
+                config_path: Some(cfg_path.clone()),
+                ipc_endpoint: "test".to_owned(),
+                active: None,
+                account: None,
+                last_error: None,
+                self_weak: weak.clone(),
+            }),
+            pending_approvals: std::sync::Arc::new(
+                crate::host_service::PendingApprovalRegistry::default(),
+            ),
+            approval_timeout: std::time::Duration::from_secs(5),
+            shutdown_requested: std::sync::atomic::AtomicBool::new(false),
+        });
+
+        let synced_storage = remoters_core::account::AccountStorage {
+            server_url: "https://new.invalid:2083".to_owned(),
+            device_id: "viewer-gui-device-id".to_owned(),
+            session: Some(remoters_core::account::AuthSession {
+                token: "sync-token-123".to_owned(),
+                user: remoters_core::account::AccountUser {
+                    id: "usr-sync".to_owned(),
+                    username: "ytliu".to_owned(),
+                    display_name: None,
+                    role: "admin".to_owned(),
+                    totp_enabled: false,
+                    created_at_unix_ms: 1_700_000_000_000,
+                },
+                expires_at_unix_ms: Some(1_900_000_000_000),
+            }),
+        };
+
+        let resp = ctrl.handle_request(crate::host_service::ServiceRequest::SyncAccount {
+            storage: synced_storage,
+        });
+        assert!(resp.ok, "unexpected error: {:?}", resp.error);
+        let snap = resp.snapshot.expect("expected snapshot");
+        assert!(snap.account_logged_in);
+        assert_eq!(snap.account_user.as_deref(), Some("ytliu"));
+        assert_eq!(
+            snap.account_server.as_deref(),
+            Some("https://new.invalid:2083")
+        );
+
+        let persisted = remoters_core::account::AccountStorage::load_from(&account_path).unwrap();
+        assert_eq!(persisted.device_id, "service-host-device-id");
+        assert_eq!(persisted.server_url, "https://new.invalid:2083");
+        assert_eq!(
+            persisted.session.as_ref().map(|s| s.token.as_str()),
+            Some("sync-token-123")
+        );
+
+        let updated_cfg = ServiceConfig::load_from(&cfg_path).unwrap();
+        assert_eq!(
+            updated_cfg.account_server.as_deref(),
+            Some("https://new.invalid:2083")
+        );
+
+        drop(ctrl);
+        let _ = std::fs::remove_dir_all(&dir_path);
     }
 }

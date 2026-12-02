@@ -317,6 +317,7 @@ pub struct AccountRuntime {
     device_id: String,
     initial_server_url: String,
     initial_user: Option<AccountUser>,
+    storage_snapshot: Arc<Mutex<AccountStorage>>,
     pub events: Receiver<AccountEvent>,
     commands: mpsc::UnboundedSender<AccountCommand>,
     sharing_state: Arc<Mutex<LocalSharingSnapshot>>,
@@ -369,6 +370,8 @@ impl AccountRuntime {
             .session
             .as_ref()
             .map(|session| (storage.server_url.clone(), session.token.clone()));
+        let storage_snapshot = Arc::new(Mutex::new(storage.clone()));
+        let worker_storage_snapshot = storage_snapshot.clone();
 
         let (events_tx, events) = channel();
         let (commands_tx, commands_rx) = mpsc::unbounded_channel();
@@ -390,6 +393,7 @@ impl AccountRuntime {
                 };
                 runtime.block_on(run_account_loop(
                     storage,
+                    worker_storage_snapshot,
                     worker_sharing,
                     worker_creds,
                     worker_relay_info,
@@ -409,6 +413,7 @@ impl AccountRuntime {
             device_id,
             initial_server_url,
             initial_user,
+            storage_snapshot,
             events,
             commands: commands_tx,
             sharing_state,
@@ -429,6 +434,13 @@ impl AccountRuntime {
 
     pub fn initial_user(&self) -> Option<&AccountUser> {
         self.initial_user.as_ref()
+    }
+
+    pub fn storage_snapshot(&self) -> AccountStorage {
+        self.storage_snapshot
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub fn auth_credentials(&self) -> Option<(String, String)> {
@@ -547,9 +559,13 @@ fn current_control_credentials(
 fn sync_shared_credentials(
     storage: &AccountStorage,
     suppress_control_ws: bool,
+    storage_snapshot: &Arc<Mutex<AccountStorage>>,
     auth_credentials: &Arc<Mutex<Option<(String, String)>>>,
     ws_creds_tx: &watch::Sender<Option<ControlCredentials>>,
 ) {
+    *storage_snapshot
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = storage.clone();
     let pair = storage
         .session
         .as_ref()
@@ -566,6 +582,7 @@ fn sync_shared_credentials(
 #[allow(clippy::too_many_arguments)]
 async fn run_account_loop(
     mut storage: AccountStorage,
+    storage_snapshot: Arc<Mutex<AccountStorage>>,
     sharing_state: Arc<Mutex<LocalSharingSnapshot>>,
     auth_credentials: Arc<Mutex<Option<(String, String)>>>,
     relay_info: Arc<Mutex<RelayInfoResponse>>,
@@ -602,6 +619,7 @@ async fn run_account_loop(
     if storage.session.is_some() {
         sync_heartbeat_and_devices(
             &mut storage,
+            &storage_snapshot,
             &sharing_state,
             &auth_credentials,
             &ws_creds_tx,
@@ -621,6 +639,7 @@ async fn run_account_loop(
                 handle_command(
                     command,
                     &mut storage,
+                    &storage_snapshot,
                     &sharing_state,
                     &auth_credentials,
                     &ws_creds_tx,
@@ -634,6 +653,7 @@ async fn run_account_loop(
             _ = heartbeat_tick.tick(), if storage.session.is_some() => {
                 send_heartbeat(
                     &mut storage,
+                    &storage_snapshot,
                     &sharing_state,
                     &auth_credentials,
                     &ws_creds_tx,
@@ -646,6 +666,7 @@ async fn run_account_loop(
             _ = refresh_tick.tick(), if storage.session.is_some() => {
                 refresh_devices(
                     &mut storage,
+                    &storage_snapshot,
                     &sharing_state,
                     &auth_credentials,
                     &ws_creds_tx,
@@ -668,6 +689,7 @@ async fn run_account_loop(
 async fn handle_command(
     command: AccountCommand,
     storage: &mut AccountStorage,
+    storage_snapshot: &Arc<Mutex<AccountStorage>>,
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
     auth_credentials: &Arc<Mutex<Option<(String, String)>>>,
     ws_creds_tx: &watch::Sender<Option<ControlCredentials>>,
@@ -685,6 +707,7 @@ async fn handle_command(
         } => {
             authenticate(
                 storage,
+                storage_snapshot,
                 sharing_state,
                 auth_credentials,
                 ws_creds_tx,
@@ -710,6 +733,7 @@ async fn handle_command(
         } => {
             authenticate(
                 storage,
+                storage_snapshot,
                 sharing_state,
                 auth_credentials,
                 ws_creds_tx,
@@ -740,6 +764,7 @@ async fn handle_command(
             sync_shared_credentials(
                 storage,
                 snapshot_sharing(sharing_state).suppress_heartbeat,
+                storage_snapshot,
                 auth_credentials,
                 ws_creds_tx,
             );
@@ -756,6 +781,7 @@ async fn handle_command(
             if storage.session.is_some() {
                 refresh_devices(
                     storage,
+                    storage_snapshot,
                     sharing_state,
                     auth_credentials,
                     ws_creds_tx,
@@ -783,6 +809,7 @@ async fn handle_command(
                     emit(events_tx, wake, AccountEvent::DeviceRemoved(device_id));
                     refresh_devices(
                         storage,
+                        storage_snapshot,
                         sharing_state,
                         auth_credentials,
                         ws_creds_tx,
@@ -794,7 +821,14 @@ async fn handle_command(
                 }
                 Err(error) => {
                     if is_unauthorized_error(&error) {
-                        expire_session(storage, auth_credentials, ws_creds_tx, events_tx, wake);
+                        expire_session(
+                            storage,
+                            storage_snapshot,
+                            auth_credentials,
+                            ws_creds_tx,
+                            events_tx,
+                            wake,
+                        );
                     } else {
                         emit(
                             events_tx,
@@ -809,12 +843,14 @@ async fn handle_command(
             sync_shared_credentials(
                 storage,
                 snapshot_sharing(sharing_state).suppress_heartbeat,
+                storage_snapshot,
                 auth_credentials,
                 ws_creds_tx,
             );
             if storage.session.is_some() {
                 sync_heartbeat_and_devices(
                     storage,
+                    storage_snapshot,
                     sharing_state,
                     auth_credentials,
                     ws_creds_tx,
@@ -859,6 +895,7 @@ enum AuthRequest {
 #[allow(clippy::too_many_arguments)]
 async fn authenticate(
     storage: &mut AccountStorage,
+    storage_snapshot: &Arc<Mutex<AccountStorage>>,
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
     auth_credentials: &Arc<Mutex<Option<(String, String)>>>,
     ws_creds_tx: &watch::Sender<Option<ControlCredentials>>,
@@ -931,6 +968,7 @@ async fn authenticate(
             sync_shared_credentials(
                 storage,
                 snapshot_sharing(sharing_state).suppress_heartbeat,
+                storage_snapshot,
                 auth_credentials,
                 ws_creds_tx,
             );
@@ -945,6 +983,7 @@ async fn authenticate(
             );
             sync_heartbeat_and_devices(
                 storage,
+                storage_snapshot,
                 sharing_state,
                 auth_credentials,
                 ws_creds_tx,
@@ -978,6 +1017,7 @@ async fn authenticate(
 #[allow(clippy::too_many_arguments)]
 async fn sync_heartbeat_and_devices(
     storage: &mut AccountStorage,
+    storage_snapshot: &Arc<Mutex<AccountStorage>>,
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
     auth_credentials: &Arc<Mutex<Option<(String, String)>>>,
     ws_creds_tx: &watch::Sender<Option<ControlCredentials>>,
@@ -1024,6 +1064,9 @@ async fn sync_heartbeat_and_devices(
                 {
                     session.user = user.clone();
                     let _ = storage.save();
+                    *storage_snapshot
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) = storage.clone();
                 }
                 emit(
                     events_tx,
@@ -1035,7 +1078,14 @@ async fn sync_heartbeat_and_devices(
                 );
             }
             Err(error) if is_unauthorized_error(&error) => {
-                expire_session(storage, auth_credentials, ws_creds_tx, events_tx, wake);
+                expire_session(
+                    storage,
+                    storage_snapshot,
+                    auth_credentials,
+                    ws_creds_tx,
+                    events_tx,
+                    wake,
+                );
                 return;
             }
             Err(_) => {}
@@ -1050,7 +1100,14 @@ async fn sync_heartbeat_and_devices(
                 emit(events_tx, wake, AccountEvent::DevicesUpdated(devices));
             }
             Err(error) if is_unauthorized_error(&error) => {
-                expire_session(storage, auth_credentials, ws_creds_tx, events_tx, wake);
+                expire_session(
+                    storage,
+                    storage_snapshot,
+                    auth_credentials,
+                    ws_creds_tx,
+                    events_tx,
+                    wake,
+                );
                 return;
             }
             Err(error) => {
@@ -1066,7 +1123,14 @@ async fn sync_heartbeat_and_devices(
             if let Err(error) = client.heartbeat(&token, &heartbeat).await
                 && is_unauthorized_error(&error)
             {
-                expire_session(storage, auth_credentials, ws_creds_tx, events_tx, wake);
+                expire_session(
+                    storage,
+                    storage_snapshot,
+                    auth_credentials,
+                    ws_creds_tx,
+                    events_tx,
+                    wake,
+                );
             }
         }
         return;
@@ -1077,7 +1141,14 @@ async fn sync_heartbeat_and_devices(
         if let Err(error) = client.heartbeat(&token, &heartbeat).await
             && is_unauthorized_error(&error)
         {
-            expire_session(storage, auth_credentials, ws_creds_tx, events_tx, wake);
+            expire_session(
+                storage,
+                storage_snapshot,
+                auth_credentials,
+                ws_creds_tx,
+                events_tx,
+                wake,
+            );
             return;
         }
     }
@@ -1088,7 +1159,14 @@ async fn sync_heartbeat_and_devices(
             emit(events_tx, wake, AccountEvent::DevicesUpdated(devices));
         }
         Err(error) if is_unauthorized_error(&error) => {
-            expire_session(storage, auth_credentials, ws_creds_tx, events_tx, wake);
+            expire_session(
+                storage,
+                storage_snapshot,
+                auth_credentials,
+                ws_creds_tx,
+                events_tx,
+                wake,
+            );
         }
         Err(error) => {
             emit(
@@ -1102,6 +1180,7 @@ async fn sync_heartbeat_and_devices(
 
 async fn send_heartbeat(
     storage: &mut AccountStorage,
+    storage_snapshot: &Arc<Mutex<AccountStorage>>,
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
     auth_credentials: &Arc<Mutex<Option<(String, String)>>>,
     ws_creds_tx: &watch::Sender<Option<ControlCredentials>>,
@@ -1123,12 +1202,20 @@ async fn send_heartbeat(
     if let Err(error) = client.heartbeat(&token, &heartbeat).await
         && is_unauthorized_error(&error)
     {
-        expire_session(storage, auth_credentials, ws_creds_tx, events_tx, wake);
+        expire_session(
+            storage,
+            storage_snapshot,
+            auth_credentials,
+            ws_creds_tx,
+            events_tx,
+            wake,
+        );
     }
 }
 
 async fn refresh_devices(
     storage: &mut AccountStorage,
+    storage_snapshot: &Arc<Mutex<AccountStorage>>,
     sharing_state: &Arc<Mutex<LocalSharingSnapshot>>,
     auth_credentials: &Arc<Mutex<Option<(String, String)>>>,
     ws_creds_tx: &watch::Sender<Option<ControlCredentials>>,
@@ -1149,7 +1236,14 @@ async fn refresh_devices(
             emit(events_tx, wake, AccountEvent::DevicesUpdated(devices));
         }
         Err(error) if is_unauthorized_error(&error) => {
-            expire_session(storage, auth_credentials, ws_creds_tx, events_tx, wake);
+            expire_session(
+                storage,
+                storage_snapshot,
+                auth_credentials,
+                ws_creds_tx,
+                events_tx,
+                wake,
+            );
         }
         Err(error) => {
             emit(
@@ -1170,6 +1264,7 @@ fn snapshot_sharing(sharing_state: &Arc<Mutex<LocalSharingSnapshot>>) -> LocalSh
 
 fn expire_session(
     storage: &mut AccountStorage,
+    storage_snapshot: &Arc<Mutex<AccountStorage>>,
     auth_credentials: &Arc<Mutex<Option<(String, String)>>>,
     ws_creds_tx: &watch::Sender<Option<ControlCredentials>>,
     events_tx: &Sender<AccountEvent>,
@@ -1177,7 +1272,13 @@ fn expire_session(
 ) {
     storage.clear_session();
     let _ = storage.save();
-    sync_shared_credentials(storage, false, auth_credentials, ws_creds_tx);
+    sync_shared_credentials(
+        storage,
+        false,
+        storage_snapshot,
+        auth_credentials,
+        ws_creds_tx,
+    );
     emit(
         events_tx,
         wake,

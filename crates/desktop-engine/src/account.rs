@@ -4,6 +4,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::Instant,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -22,6 +23,9 @@ use tokio::runtime::Handle;
 use crate::{
     events::{EngineEventKind, EventBus},
     host::HostController,
+    host_service::{
+        SERVICE_ACCOUNT_SYNC_COOLDOWN, account_sync_fingerprint, service_needs_account_sync,
+    },
 };
 
 #[derive(Clone, Debug, Serialize)]
@@ -144,6 +148,13 @@ struct AccountInner {
     storage: AccountStorage,
     devices: Vec<DeviceRecord>,
     relay_info: RelayInfoResponse,
+    last_service_sync: Option<(String, Instant)>,
+}
+
+fn mark_service_sync_attempt(inner: &mut AccountInner) -> AccountStorage {
+    let fp = account_sync_fingerprint(&inner.storage);
+    inner.last_service_sync = Some((fp, Instant::now()));
+    inner.storage.clone()
 }
 
 pub struct AccountService {
@@ -177,13 +188,31 @@ impl AccountService {
         {
             storage.server_url = url.to_owned();
         }
+        let inner = Arc::new(Mutex::new(AccountInner {
+            storage_path,
+            storage,
+            devices: Vec::new(),
+            relay_info: RelayInfoResponse::default(),
+            last_service_sync: None,
+        }));
+        let sync_inner = Arc::clone(&inner);
+        host.set_account_sync_provider(Arc::new(move |snapshot| {
+            let mut guard = sync_inner.lock().unwrap_or_else(|p| p.into_inner());
+            if !service_needs_account_sync(snapshot, &guard.storage) {
+                return None;
+            }
+            let fp = account_sync_fingerprint(&guard.storage);
+            if let Some((prev_fp, prev_at)) = guard.last_service_sync.as_ref()
+                && prev_fp == &fp
+                && prev_at.elapsed() < SERVICE_ACCOUNT_SYNC_COOLDOWN
+            {
+                return None;
+            }
+            guard.last_service_sync = Some((fp, Instant::now()));
+            Some(guard.storage.clone())
+        }));
         Self {
-            inner: Arc::new(Mutex::new(AccountInner {
-                storage_path,
-                storage,
-                devices: Vec::new(),
-                relay_info: RelayInfoResponse::default(),
-            })),
+            inner,
             events,
             host,
             runtime,
@@ -223,6 +252,7 @@ impl AccountService {
         }
         let inner = Arc::clone(&self.inner);
         let events = Arc::clone(&self.events);
+        let host = Arc::clone(&self.host);
         self.runtime.spawn(async move {
             events.emit_json(
                 EngineEventKind::AccountAuthBusy,
@@ -254,12 +284,14 @@ impl AccountService {
             match client.login_with_options(&req).await {
                 Ok(session) => {
                     let user = session.user.clone();
-                    {
+                    let synced_storage = {
                         let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
                         guard.storage.server_url = server_url.clone();
                         guard.storage.session = Some(session);
                         let _ = guard.storage.save_to(&guard.storage_path);
-                    }
+                        mark_service_sync_attempt(&mut guard)
+                    };
+                    host.sync_account_to_service(synced_storage);
                     events.emit_json(
                         EngineEventKind::AccountSignedIn,
                         0,
@@ -310,6 +342,7 @@ impl AccountService {
         }
         let inner = Arc::clone(&self.inner);
         let events = Arc::clone(&self.events);
+        let host = Arc::clone(&self.host);
         self.runtime.spawn(async move {
             events.emit_json(
                 EngineEventKind::AccountAuthBusy,
@@ -342,12 +375,14 @@ impl AccountService {
             match client.register_with_options(&req).await {
                 Ok(session) => {
                     let user = session.user.clone();
-                    {
+                    let synced_storage = {
                         let mut guard = inner.lock().unwrap_or_else(|p| p.into_inner());
                         guard.storage.server_url = server_url.clone();
                         guard.storage.session = Some(session);
                         let _ = guard.storage.save_to(&guard.storage_path);
-                    }
+                        mark_service_sync_attempt(&mut guard)
+                    };
+                    host.sync_account_to_service(synced_storage);
                     events.emit_json(
                         EngineEventKind::AccountSignedIn,
                         0,
@@ -375,7 +410,7 @@ impl AccountService {
     }
 
     pub fn sign_out(&self) {
-        let creds = {
+        let (creds, synced_storage) = {
             let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             let prev = guard
                 .storage
@@ -385,8 +420,10 @@ impl AccountService {
             guard.storage.clear_session();
             guard.devices.clear();
             let _ = guard.storage.save_to(&guard.storage_path);
-            prev
+            let synced_storage = mark_service_sync_attempt(&mut guard);
+            (prev, synced_storage)
         };
+        self.host.sync_account_to_service(synced_storage);
         let events = Arc::clone(&self.events);
         self.runtime.spawn(async move {
             if let Some((url, token)) = creds
