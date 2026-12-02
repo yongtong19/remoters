@@ -21,8 +21,8 @@ use remoters_core::{
         nat_relay::{IrohConnectConfig, format_error_chain_dedup},
     },
     session::{
-        AuxSender, ClipboardData, CursorUpdate, DisplayPreference, FileTransferPurpose,
-        SessionAuxiliary, StaticFrameBatch, StreamPreference, ViewerSession,
+        AuxSender, ClipboardData, CodecPreference, CursorUpdate, DisplayPreference,
+        FileTransferPurpose, SessionAuxiliary, StaticFrameBatch, StreamPreference, ViewerSession,
     },
     video::{Codec, ReceivedFrame, nal_units, obu},
 };
@@ -1129,6 +1129,7 @@ impl Connection {
     ) -> Result<Self> {
         stream_preference.supported_codecs = codec::viewer_supported_codec_mask();
         stream_preference.hdr = stream_preference.hdr && codec::supports_hdr_decode();
+        let codec_preference = stream_preference.codec;
         let (sink, mut commands) = command_channel();
         let gamepad_sink = sink.clone();
         let (events, receiver) = channel();
@@ -1205,6 +1206,7 @@ impl Connection {
                                     worker_frame_pacing,
                                     worker_replay_dvr,
                                     direct_frame_sink,
+                                    codec_preference,
                                     #[cfg(target_os = "windows")]
                                     device,
                                 ) => result,
@@ -1466,6 +1468,16 @@ impl Drop for ViewerDebugClearGuard {
     }
 }
 
+fn should_disable_codec_on_decode_error(
+    preference: CodecPreference,
+    active_codec: Codec,
+    decoded_any_frame_for_codec: bool,
+) -> bool {
+    preference == CodecPreference::Auto
+        && active_codec != Codec::H264
+        && !decoded_any_frame_for_codec
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run(
     peer_address: SocketAddrV4,
@@ -1482,6 +1494,7 @@ async fn run(
     frame_pacing: Arc<AtomicU8>,
     replay_dvr: Arc<crate::replay_dvr::ReplayDvr>,
     direct_frame_sink: Option<DirectFrameSink>,
+    codec_preference: CodecPreference,
     #[cfg(target_os = "windows")] device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
 ) -> Result<()> {
     let format = session.format();
@@ -1543,12 +1556,16 @@ async fn run(
                 let mut decoder = Decoder::with_format(format);
 
                 let stream_start = Instant::now();
-                let publish_decoded = |decoded: VideoFrame,
+                let last_attempted_codec = std::cell::Cell::new(None::<Codec>);
+                let decoded_any_for_codec = std::cell::Cell::new(None::<Codec>);
+                let publish_decoded = |codec: Codec,
+                                       decoded: VideoFrame,
                                        received_at: Instant,
                                        decode_queue_wait: Duration,
                                        host_latency_us: u32,
                                        encoded_bytes: usize,
                                        elapsed: Duration| {
+                    decoded_any_for_codec.set(Some(codec));
                     decode_telemetry.record_decode(elapsed);
                     if let (Ok(w), Ok(h)) =
                         (u16::try_from(decoded.width), u16::try_from(decoded.height))
@@ -1603,6 +1620,7 @@ async fn run(
 
                 #[cfg(target_os = "macos")]
                 struct InFlightDecode {
+                    codec: Codec,
                     received_at: Instant,
                     decode_queue_wait: Duration,
                     submitted_at: Instant,
@@ -1637,6 +1655,7 @@ async fn run(
                         };
                         let elapsed = now.saturating_duration_since(meta.submitted_at);
                         publish_decoded(
+                            meta.codec,
                             decoded,
                             meta.received_at,
                             meta.decode_queue_wait,
@@ -1649,42 +1668,98 @@ async fn run(
                     Ok(())
                 };
 
-                while let Some(((frame, received_at), flushed)) =
-                    decoder_queue.pop_blocking(&decode_pacing)
-                {
-                    if flushed > 0 {
-                        decode_telemetry.record_decode_queue_drop(flushed as u64);
-                        decode_stats.lock().unwrap().record_drop(flushed as u64);
-                    }
-                    #[cfg(target_os = "macos")]
-                    if !in_flight.is_empty()
-                        && (active_codec != Some(frame.codec)
-                            || may_reset_vt_session(frame.codec, &frame.bytes))
+                let outcome: Result<()> = (|| {
+                    while let Some(((frame, received_at), flushed)) =
+                        decoder_queue.pop_blocking(&decode_pacing)
                     {
-                        flush_in_flight(&mut decoder, &mut in_flight)?;
-                    }
-                    let host_latency_us = frame.host_latency_us;
-                    let encoded_bytes = frame.bytes.len();
-                    let started = Instant::now();
-                    let decode_queue_wait = started.saturating_duration_since(received_at);
+                        last_attempted_codec.set(Some(frame.codec));
+                        if flushed > 0 {
+                            decode_telemetry.record_decode_queue_drop(flushed as u64);
+                            decode_stats.lock().unwrap().record_drop(flushed as u64);
+                        }
+                        #[cfg(target_os = "macos")]
+                        if !in_flight.is_empty()
+                            && (active_codec != Some(frame.codec)
+                                || may_reset_vt_session(frame.codec, &frame.bytes))
+                        {
+                            flush_in_flight(&mut decoder, &mut in_flight)?;
+                        }
+                        let host_latency_us = frame.host_latency_us;
+                        let encoded_bytes = frame.bytes.len();
+                        let started = Instant::now();
+                        let decode_queue_wait = started.saturating_duration_since(received_at);
 
-                    #[cfg(target_os = "macos")]
-                    {
-                        if !has_picture_payload(frame.codec, &frame.bytes) {
-                            let elapsed = started.elapsed();
-                            decode_telemetry.record_decode(elapsed);
-                            decode_stats.lock().unwrap().record_decode(elapsed, false);
-                            if !in_flight.is_empty() && decoder_queue.is_empty() {
-                                flush_in_flight(&mut decoder, &mut in_flight)?;
+                        #[cfg(target_os = "macos")]
+                        {
+                            if !has_picture_payload(frame.codec, &frame.bytes) {
+                                let elapsed = started.elapsed();
+                                decode_telemetry.record_decode(elapsed);
+                                decode_stats.lock().unwrap().record_decode(elapsed, false);
+                                if !in_flight.is_empty() && decoder_queue.is_empty() {
+                                    flush_in_flight(&mut decoder, &mut in_flight)?;
+                                }
+                            } else if active_codec != Some(frame.codec)
+                                || (in_flight.is_empty() && decoder_queue.is_empty())
+                            {
+                                let decoded = decoder.decode(&frame)?;
+                                let elapsed = started.elapsed();
+                                if let Some(decoded) = decoded {
+                                    active_codec = Some(frame.codec);
+                                    publish_decoded(
+                                        frame.codec,
+                                        decoded,
+                                        received_at,
+                                        decode_queue_wait,
+                                        host_latency_us,
+                                        encoded_bytes,
+                                        elapsed,
+                                    );
+                                } else {
+                                    decode_telemetry.record_decode(elapsed);
+                                    decode_stats.lock().unwrap().record_decode(elapsed, false);
+                                }
+                            } else {
+                                decoder.submit_async(&frame)?;
+                                in_flight.push_back(InFlightDecode {
+                                    codec: frame.codec,
+                                    received_at,
+                                    decode_queue_wait,
+                                    submitted_at: started,
+                                    host_latency_us,
+                                    encoded_bytes,
+                                });
+                                if decoder_queue.is_empty() {
+                                    flush_in_flight(&mut decoder, &mut in_flight)?;
+                                } else {
+                                    while let Some(decoded) = decoder.try_recv_decoded()? {
+                                        let Some(meta) = in_flight.pop_front() else {
+                                            break;
+                                        };
+                                        let elapsed = meta.submitted_at.elapsed();
+                                        publish_decoded(
+                                            meta.codec,
+                                            decoded,
+                                            meta.received_at,
+                                            meta.decode_queue_wait,
+                                            meta.host_latency_us,
+                                            meta.encoded_bytes,
+                                            elapsed,
+                                        );
+                                    }
+                                    if in_flight.len() >= MACOS_MAX_ASYNC_IN_FLIGHT {
+                                        flush_in_flight(&mut decoder, &mut in_flight)?;
+                                    }
+                                }
                             }
-                        } else if active_codec != Some(frame.codec)
-                            || (in_flight.is_empty() && decoder_queue.is_empty())
+                        }
+
+                        #[cfg(not(target_os = "macos"))]
                         {
                             let decoded = decoder.decode(&frame)?;
                             let elapsed = started.elapsed();
                             if let Some(decoded) = decoded {
-                                active_codec = Some(frame.codec);
                                 publish_decoded(
+                                    frame.codec,
                                     decoded,
                                     received_at,
                                     decode_queue_wait,
@@ -1696,63 +1771,28 @@ async fn run(
                                 decode_telemetry.record_decode(elapsed);
                                 decode_stats.lock().unwrap().record_decode(elapsed, false);
                             }
-                        } else {
-                            decoder.submit_async(&frame)?;
-                            in_flight.push_back(InFlightDecode {
-                                received_at,
-                                decode_queue_wait,
-                                submitted_at: started,
-                                host_latency_us,
-                                encoded_bytes,
-                            });
-                            if decoder_queue.is_empty() {
-                                flush_in_flight(&mut decoder, &mut in_flight)?;
-                            } else {
-                                while let Some(decoded) = decoder.try_recv_decoded()? {
-                                    let Some(meta) = in_flight.pop_front() else {
-                                        break;
-                                    };
-                                    let elapsed = meta.submitted_at.elapsed();
-                                    publish_decoded(
-                                        decoded,
-                                        meta.received_at,
-                                        meta.decode_queue_wait,
-                                        meta.host_latency_us,
-                                        meta.encoded_bytes,
-                                        elapsed,
-                                    );
-                                }
-                                if in_flight.len() >= MACOS_MAX_ASYNC_IN_FLIGHT {
-                                    flush_in_flight(&mut decoder, &mut in_flight)?;
-                                }
-                            }
                         }
                     }
-
-                    #[cfg(not(target_os = "macos"))]
-                    {
-                        let decoded = decoder.decode(&frame)?;
-                        let elapsed = started.elapsed();
-                        if let Some(decoded) = decoded {
-                            publish_decoded(
-                                decoded,
-                                received_at,
-                                decode_queue_wait,
-                                host_latency_us,
-                                encoded_bytes,
-                                elapsed,
-                            );
-                        } else {
-                            decode_telemetry.record_decode(elapsed);
-                            decode_stats.lock().unwrap().record_decode(elapsed, false);
-                        }
+                    #[cfg(target_os = "macos")]
+                    if !in_flight.is_empty() {
+                        let _ = flush_in_flight(&mut decoder, &mut in_flight);
                     }
+                    Ok(())
+                })();
+                if let Err(ref err) = outcome
+                    && let Some(failed_codec) = last_attempted_codec.get()
+                    && should_disable_codec_on_decode_error(
+                        codec_preference,
+                        failed_codec,
+                        decoded_any_for_codec.get() == Some(failed_codec),
+                    )
+                    && codec::mark_viewer_decode_codec_unsupported(failed_codec)
+                {
+                    eprintln!(
+                        "Viewer {failed_codec:?} decoder failed before first frame ({err:#}); disabling {failed_codec:?} for future Auto negotiations"
+                    );
                 }
-                #[cfg(target_os = "macos")]
-                if !in_flight.is_empty() {
-                    let _ = flush_in_flight(&mut decoder, &mut in_flight);
-                }
-                Ok(())
+                outcome
             })?;
 
     let mut stats_tick = tokio::time::interval(Duration::from_millis(250));
@@ -3711,6 +3751,42 @@ mod tests {
                 code: 0xA2,
                 down: false
             })
+        ));
+    }
+
+    #[test]
+    fn should_disable_codec_only_for_auto_non_h264_before_first_frame() {
+        use remoters_core::session::CodecPreference;
+
+        assert!(super::should_disable_codec_on_decode_error(
+            CodecPreference::Auto,
+            Codec::Av1,
+            false
+        ));
+        assert!(super::should_disable_codec_on_decode_error(
+            CodecPreference::Auto,
+            Codec::Hevc,
+            false
+        ));
+        assert!(!super::should_disable_codec_on_decode_error(
+            CodecPreference::Auto,
+            Codec::H264,
+            false
+        ));
+        assert!(!super::should_disable_codec_on_decode_error(
+            CodecPreference::Auto,
+            Codec::Av1,
+            true
+        ));
+        assert!(!super::should_disable_codec_on_decode_error(
+            CodecPreference::Av1,
+            Codec::Av1,
+            false
+        ));
+        assert!(!super::should_disable_codec_on_decode_error(
+            CodecPreference::Hevc,
+            Codec::Hevc,
+            false
         ));
     }
 }

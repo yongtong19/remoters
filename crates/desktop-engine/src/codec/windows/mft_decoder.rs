@@ -22,18 +22,17 @@ use windows::Win32::{
         Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC},
     },
     Media::MediaFoundation::{
-        CMSH264DecoderMFT, IMF2DBuffer, IMFDXGIBuffer, IMFMediaBuffer, IMFSample, IMFShutdown,
-        IMFTransform, MF_E_INVALIDMEDIATYPE, MF_E_NOTACCEPTING, MF_E_TRANSFORM_NEED_MORE_INPUT,
-        MF_E_TRANSFORM_STREAM_CHANGE, MF_E_UNSUPPORTED_D3D_TYPE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE,
-        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC_UNLOCK,
-        MFCreateAlignedMemoryBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-        MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ASYNCMFT,
-        MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-        MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-        MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-        MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-        MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264,
-        MFVideoFormat_HEVC, MFVideoFormat_NV12,
+        CMSH264DecoderMFT, IMF2DBuffer, IMFDXGIBuffer, IMFMediaBuffer, IMFMediaType, IMFSample,
+        IMFShutdown, IMFTransform, MF_E_INVALIDMEDIATYPE, MF_E_NOTACCEPTING,
+        MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_UNSUPPORTED_D3D_TYPE,
+        MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
+        MF_TRANSFORM_ASYNC, MFCreateAlignedMemoryBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
+        MFCreateSample, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+        MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+        MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+        MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+        MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
     },
     System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
 };
@@ -44,7 +43,7 @@ use crate::platform::VideoFrame;
 use super::common::{
     BT709_FULL_RANGE, DXGI_CS_RGB_FULL_G22_NONE_P709, DXGI_CS_YCBCR_STUDIO_G2084_LEFT_P2020,
     DXGI_FORMAT_P010, MF_VIDEO_FORMAT_AV1, MF_VIDEO_FORMAT_P010, VideoDevice, enumerate_mfts,
-    unpack_u64,
+    pack_u64, unpack_u64,
 };
 
 const OUTPUT_RING_SIZE: usize = 4;
@@ -121,26 +120,59 @@ fn select_decoder_output_type(
             nv12_type = Some(output);
         }
     }
-    let (chosen, chosen_subtype) = if prefer_p010 {
-        match (p010_type, nv12_type) {
-            (Some(out), _) => (out, MF_VIDEO_FORMAT_P010),
-            (None, Some(out)) => (out, MFVideoFormat_NV12),
-            (None, None) => anyhow::bail!("Windows video decoder offers no P010 or NV12 output."),
-        }
+    let candidates = if prefer_p010 {
+        [
+            (p010_type, MF_VIDEO_FORMAT_P010),
+            (nv12_type, MFVideoFormat_NV12),
+        ]
     } else {
-        match (nv12_type, p010_type) {
-            (Some(out), _) => (out, MFVideoFormat_NV12),
-            (None, Some(out)) => (out, MF_VIDEO_FORMAT_P010),
-            (None, None) => anyhow::bail!("Windows video decoder offers no NV12 or P010 output."),
-        }
+        [
+            (nv12_type, MFVideoFormat_NV12),
+            (p010_type, MF_VIDEO_FORMAT_P010),
+        ]
     };
-    unsafe { transform.SetOutputType(0, &chosen, 0) }?;
-    let mut frame_width = 0;
-    let mut frame_height = 0;
-    if let Ok(size) = unsafe { chosen.GetUINT64(&MF_MT_FRAME_SIZE) } {
-        (frame_width, frame_height) = unpack_u64(size);
+    let mut last_error: Option<windows_core::Error> = None;
+    for (maybe_type, candidate_subtype) in candidates {
+        let Some(chosen) = maybe_type else {
+            continue;
+        };
+        match unsafe { transform.SetOutputType(0, &chosen, 0) } {
+            Ok(()) => {
+                let mut frame_width = 0;
+                let mut frame_height = 0;
+                if let Ok(size) = unsafe { chosen.GetUINT64(&MF_MT_FRAME_SIZE) } {
+                    (frame_width, frame_height) = unpack_u64(size);
+                }
+                return Ok((frame_width, frame_height, candidate_subtype));
+            }
+            Err(err) => {
+                last_error = Some(err);
+            }
+        }
     }
-    Ok((frame_width, frame_height, chosen_subtype))
+    if let Some(err) = last_error {
+        return Err(err.into());
+    }
+    if prefer_p010 {
+        anyhow::bail!("Windows video decoder offers no P010 or NV12 output.");
+    } else {
+        anyhow::bail!("Windows video decoder offers no NV12 or P010 output.");
+    }
+}
+
+fn build_decoder_input_type(subtype: &GUID, frame_size: Option<(u32, u32)>) -> Result<IMFMediaType> {
+    let input = unsafe { MFCreateMediaType() }?;
+    unsafe {
+        input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
+        input.SetGUID(&MF_MT_SUBTYPE, subtype)?;
+        if let Some((w, h)) = frame_size
+            && w > 0
+            && h > 0
+        {
+            input.SetUINT64(&MF_MT_FRAME_SIZE, pack_u64(w, h))?;
+        }
+    }
+    Ok(input)
 }
 
 fn configure_decoder_transform(
@@ -149,10 +181,13 @@ fn configure_decoder_transform(
     subtype: &GUID,
     require_d3d11: bool,
     prefer_p010: bool,
+    initial_size: Option<(u32, u32)>,
 ) -> Result<(IMFTransform, u32, u32, GUID)> {
     let attributes =
         unsafe { transform.GetAttributes() }.context("Could not query decoder attributes.")?;
-    let _ = unsafe { attributes.SetUINT32(&MF_TRANSFORM_ASYNC_UNLOCK, 1) };
+    if unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0 {
+        anyhow::bail!("Asynchronous Windows video decoder MFT is not supported.");
+    }
     let aware = unsafe { attributes.GetUINT32(&MF_SA_D3D11_AWARE) }.unwrap_or(0);
     if aware == 0 {
         if require_d3d11 {
@@ -165,15 +200,31 @@ fn configure_decoder_transform(
         }?;
     }
 
-    let input = unsafe { MFCreateMediaType() }?;
-    unsafe {
-        input.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        input.SetGUID(&MF_MT_SUBTYPE, subtype)?;
-        transform.SetInputType(0, &input, 0)?;
+    let (input_size, used_placeholder_size) = match initial_size {
+        Some((w, h)) if w > 0 && h > 0 => (Some((w, h)), false),
+        _ if *subtype != MFVideoFormat_H264 => (Some((1920, 1080)), true),
+        _ => (None, false),
+    };
+
+    let negotiate = |size: Option<(u32, u32)>| -> Result<(u32, u32, GUID)> {
+        let input = build_decoder_input_type(subtype, size)?;
+        unsafe { transform.SetInputType(0, &input, 0) }?;
+        select_decoder_output_type(&transform, prefer_p010)
+    };
+
+    let (mut frame_width, mut frame_height, output_subtype) = match negotiate(input_size) {
+        Ok(res) => res,
+        Err(first_err) if input_size.is_some() => match negotiate(None) {
+            Ok(res) => res,
+            Err(_) => return Err(first_err),
+        },
+        Err(first_err) => return Err(first_err),
+    };
+    if used_placeholder_size {
+        frame_width = 0;
+        frame_height = 0;
     }
 
-    let (frame_width, frame_height, output_subtype) =
-        select_decoder_output_type(&transform, prefer_p010)?;
     unsafe {
         transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
@@ -184,7 +235,9 @@ fn configure_decoder_transform(
 fn open_mft_decoder(
     gpu: &VideoDevice,
     subtype: GUID,
+    require_d3d11: bool,
     prefer_p010: bool,
+    initial_size: Option<(u32, u32)>,
     codec_label: &str,
 ) -> Result<(IMFTransform, u32, u32, GUID)> {
     let input_info = MFT_REGISTER_TYPE_INFO {
@@ -193,9 +246,7 @@ fn open_mft_decoder(
     };
     let flag_sets = [
         MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
         MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
-        MFT_ENUM_FLAG_SYNCMFT | MFT_ENUM_FLAG_ASYNCMFT | MFT_ENUM_FLAG_SORTANDFILTER,
     ];
     let mut last_error: Option<anyhow::Error> = None;
     for flags in flag_sets {
@@ -209,7 +260,14 @@ fn open_mft_decoder(
                 let _ = unsafe { activation.ShutdownObject() };
                 continue;
             };
-            match configure_decoder_transform(gpu, transform, &subtype, false, prefer_p010) {
+            match configure_decoder_transform(
+                gpu,
+                transform,
+                &subtype,
+                require_d3d11,
+                prefer_p010,
+                initial_size,
+            ) {
                 Ok(configured) => return Ok(configured),
                 Err(err) => {
                     let _ = unsafe { activation.ShutdownObject() };
@@ -222,8 +280,43 @@ fn open_mft_decoder(
         .unwrap_or_else(|| anyhow!("No Windows {codec_label} video decoder MFT is available.")))
 }
 
+pub(super) fn probe_decoder_support(codec: Codec) -> bool {
+    let (subtype, label) = match codec {
+        Codec::H264 => return true,
+        Codec::Hevc => (MFVideoFormat_HEVC, "HEVC"),
+        Codec::Av1 => (MF_VIDEO_FORMAT_AV1, "AV1"),
+    };
+    std::thread::spawn(move || {
+        let Ok(gpu) = VideoDevice::new(None) else {
+            return false;
+        };
+        let Ok((transform, _, _, _)) =
+            open_mft_decoder(&gpu, subtype, true, false, Some((1920, 1080)), label)
+        else {
+            return false;
+        };
+        unsafe {
+            let _ = transform.ProcessMessage(MFT_MESSAGE_NOTIFY_END_OF_STREAM, 0);
+            let _ = transform.ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+            if let Ok(shutdown) = transform.cast::<IMFShutdown>() {
+                let _ = shutdown.Shutdown();
+            }
+        }
+        drop(transform);
+        drop(gpu);
+        true
+    })
+    .join()
+    .unwrap_or(false)
+}
+
 impl NativeDecoder {
-    fn new(device: ID3D11Device, codec: Codec, hdr: bool) -> Result<Self> {
+    fn new(
+        device: ID3D11Device,
+        codec: Codec,
+        hdr: bool,
+        initial_size: Option<(u32, u32)>,
+    ) -> Result<Self> {
         let gpu = VideoDevice::new(Some(device))?;
         let prefer_p010 = hdr && matches!(codec, Codec::Hevc | Codec::Av1);
         let (transform, frame_width, frame_height, output_subtype) = match codec {
@@ -231,10 +324,31 @@ impl NativeDecoder {
                 let transform: IMFTransform =
                     unsafe { CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }
                         .context("Could not create Windows H.264 hardware decoder MFT.")?;
-                configure_decoder_transform(&gpu, transform, &MFVideoFormat_H264, true, false)?
+                configure_decoder_transform(
+                    &gpu,
+                    transform,
+                    &MFVideoFormat_H264,
+                    true,
+                    false,
+                    initial_size,
+                )?
             }
-            Codec::Hevc => open_mft_decoder(&gpu, MFVideoFormat_HEVC, prefer_p010, "HEVC")?,
-            Codec::Av1 => open_mft_decoder(&gpu, MF_VIDEO_FORMAT_AV1, prefer_p010, "AV1")?,
+            Codec::Hevc => open_mft_decoder(
+                &gpu,
+                MFVideoFormat_HEVC,
+                false,
+                prefer_p010,
+                initial_size,
+                "HEVC",
+            )?,
+            Codec::Av1 => open_mft_decoder(
+                &gpu,
+                MF_VIDEO_FORMAT_AV1,
+                false,
+                prefer_p010,
+                initial_size,
+                "AV1",
+            )?,
         };
 
         Ok(Self {
@@ -689,6 +803,7 @@ pub struct Decoder {
     device: ID3D11Device,
     codec: Option<Codec>,
     hdr: bool,
+    initial_size: Option<(u32, u32)>,
     inner: Option<NativeDecoder>,
 }
 
@@ -699,16 +814,20 @@ impl Decoder {
             device,
             codec: None,
             hdr: false,
+            initial_size: None,
             inner: None,
         }
     }
 
     #[allow(dead_code)]
     pub fn with_format(device: ID3D11Device, format: Format) -> Self {
+        let initial_size = (format.width > 0 && format.height > 0)
+            .then_some((u32::from(format.width), u32::from(format.height)));
         Self {
             device,
             codec: None,
             hdr: format.hdr,
+            initial_size,
             inner: None,
         }
     }
@@ -721,6 +840,7 @@ impl Decoder {
                 self.device.clone(),
                 frame.codec,
                 self.hdr,
+                self.initial_size,
             )?);
             self.codec = Some(frame.codec);
         }

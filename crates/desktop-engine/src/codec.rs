@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -866,8 +866,29 @@ pub fn host_supported_codec_mask() -> u8 {
     codec_mask_from_flags(supports_av1_encode(), supports_hevc_encode())
 }
 
+static RUNTIME_DISABLED_VIEWER_DECODE_CODECS: AtomicU8 = AtomicU8::new(0);
+
+/// Records that the local viewer decoder failed before producing a frame for `codec`,
+/// so subsequent `CodecPreference::Auto` attempts skip it and fall back cleanly.
+/// Returns `true` if this call newly disabled `codec`.
+pub fn mark_viewer_decode_codec_unsupported(codec: Codec) -> bool {
+    let bit = match codec {
+        Codec::H264 => return false,
+        Codec::Hevc => CODEC_BIT_HEVC,
+        Codec::Av1 => CODEC_BIT_AV1,
+    };
+    let prev = RUNTIME_DISABLED_VIEWER_DECODE_CODECS.fetch_or(bit, Ordering::AcqRel);
+    (prev & bit) == 0
+}
+
 pub fn viewer_supported_codec_mask() -> u8 {
-    codec_mask_from_flags(supports_av1_decode(), supports_hevc_decode())
+    let probed = codec_mask_from_flags(supports_av1_decode(), supports_hevc_decode());
+    let disabled = RUNTIME_DISABLED_VIEWER_DECODE_CODECS.load(Ordering::Acquire);
+    apply_runtime_decode_disable_mask(probed, disabled)
+}
+
+const fn apply_runtime_decode_disable_mask(mask: u8, disabled: u8) -> u8 {
+    (mask & !disabled) | CODEC_BIT_H264
 }
 
 const fn codec_mask_from_flags(av1: bool, hevc: bool) -> u8 {
@@ -2245,5 +2266,38 @@ mod tests {
             );
         }
         assert_eq!(abr.applied_bps(), 80_000_000);
+    }
+
+    #[test]
+    fn runtime_decode_disable_mask_falls_back_from_av1_to_hevc_then_h264() {
+        let all_supported = super::codec_mask_from_flags(true, true);
+        let host_all = all_supported;
+        assert_eq!(
+            super::negotiate_codec(super::CodecPreference::Auto, all_supported, host_all),
+            Codec::Av1
+        );
+
+        let no_av1 = super::apply_runtime_decode_disable_mask(all_supported, super::CODEC_BIT_AV1);
+        assert_eq!(
+            super::negotiate_codec(super::CodecPreference::Auto, no_av1, host_all),
+            Codec::Hevc
+        );
+
+        let only_h264 = super::apply_runtime_decode_disable_mask(
+            all_supported,
+            super::CODEC_BIT_AV1 | super::CODEC_BIT_HEVC,
+        );
+        assert_eq!(only_h264, super::CODEC_BIT_H264);
+        assert_eq!(
+            super::negotiate_codec(super::CodecPreference::Auto, only_h264, host_all),
+            Codec::H264
+        );
+
+        // H.264 can never be masked out even if its bit were passed in `disabled`.
+        assert_eq!(
+            super::apply_runtime_decode_disable_mask(all_supported, super::CODEC_BIT_H264)
+                & super::CODEC_BIT_H264,
+            super::CODEC_BIT_H264
+        );
     }
 }

@@ -38,9 +38,8 @@ use windows::Win32::{
     Media::MediaFoundation::{
         IMFActivate, IMFDXGIDeviceManager, MF_VERSION, MFCreateDXGIDeviceManager,
         MFMediaType_Video, MFSTARTUP_LITE, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
-        MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
-        MFVideoFormat_HEVC,
+        MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_HARDWARE,
+        MFT_ENUM_FLAG_SORTANDFILTER, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_HEVC,
     },
     System::{
         Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree, CoUninitialize},
@@ -847,16 +846,7 @@ pub fn supports_av1_hardware_encoder() -> bool {
 
 pub fn supports_av1_hardware_decoder() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        probe_hardware_mft(
-            MF_VIDEO_FORMAT_AV1,
-            false,
-            MFT_ENUM_FLAG_HARDWARE
-                | MFT_ENUM_FLAG_SYNCMFT
-                | MFT_ENUM_FLAG_ASYNCMFT
-                | MFT_ENUM_FLAG_SORTANDFILTER,
-        )
-    })
+    *SUPPORTED.get_or_init(|| super::mft_decoder::probe_decoder_support(Codec::Av1))
 }
 
 pub fn supports_hevc_hardware_encoder() -> bool {
@@ -874,11 +864,5 @@ pub fn supports_hevc_hardware_encoder() -> bool {
 
 pub fn supports_hevc_hardware_decoder() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        probe_hardware_mft(
-            MFVideoFormat_HEVC,
-            false,
-            MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER,
-        )
-    })
+    *SUPPORTED.get_or_init(|| super::mft_decoder::probe_decoder_support(Codec::Hevc))
 }
