@@ -443,7 +443,11 @@ impl Desktop {
         let native_video = self.is_native_video_visible();
         let surface = (!native_video).then(|| frame.surface.clone());
         let static_overlay_image = (viewer.static_full_color_enabled && viewer.rewind.is_none())
-            .then(|| viewer.static_overlay.active_image())
+            .then(|| {
+                viewer
+                    .static_overlay
+                    .active_image_for_frame(frame.width, frame.height)
+            })
             .flatten();
         let dimensions = (frame.width as f32, frame.height as f32);
         #[cfg(target_os = "linux")]

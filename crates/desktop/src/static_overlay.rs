@@ -41,8 +41,20 @@ impl StaticOverlayState {
         self.buffer.as_ref().map_or(0, |buf| buf.bgra.capacity())
     }
 
+    #[cfg(test)]
     pub fn active_image(&self) -> Option<Arc<gpui::RenderImage>> {
         self.buffer.as_ref().map(|buf| buf.image.clone())
+    }
+
+    pub fn active_image_for_frame(
+        &self,
+        frame_width: u32,
+        frame_height: u32,
+    ) -> Option<Arc<gpui::RenderImage>> {
+        self.buffer.as_ref().and_then(|buf| {
+            (u32::from(buf.width) == frame_width && u32::from(buf.height) == frame_height)
+                .then(|| buf.image.clone())
+        })
     }
 
     #[cfg(test)]
@@ -400,5 +412,22 @@ mod tests {
         assert!(!parse_env_enabled(Some("false")));
         assert!(!parse_env_enabled(Some("OFF")));
         assert!(!parse_env_enabled(Some("no")));
+    }
+
+    #[test]
+    fn active_image_for_frame_rejects_mismatched_dimensions() {
+        let mut overlay = StaticOverlayState::new();
+        let mut detector = StaticFrameDetector::default();
+        let t0 = Instant::now();
+        let frame = make_solid_rgba(128, 64, 12, 34, 56);
+        assert!(detector.observe_rgba(128, 64, &frame, t0).is_none());
+        let batch = detector
+            .observe_rgba(128, 64, &frame, t0 + Duration::from_millis(160))
+            .unwrap();
+        let (applied, _) = overlay.apply_batch(&batch, 1).unwrap();
+        assert!(applied);
+        assert!(overlay.active_image().is_some());
+        assert!(overlay.active_image_for_frame(128, 64).is_some());
+        assert!(overlay.active_image_for_frame(128, 72).is_none());
     }
 }

@@ -891,6 +891,53 @@ const fn apply_runtime_decode_disable_mask(mask: u8, disabled: u8) -> u8 {
     (mask & !disabled) | CODEC_BIT_H264
 }
 
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct VideoCropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn resolve_decoded_crop_rect(
+    coded_width: u32,
+    coded_height: u32,
+    aperture: Option<VideoCropRect>,
+    expected_size: Option<(u32, u32)>,
+) -> VideoCropRect {
+    if let Some(crop) = aperture
+        && crop.width > 0
+        && crop.height > 0
+        && crop.x.saturating_add(crop.width) <= coded_width
+        && crop.y.saturating_add(crop.height) <= coded_height
+    {
+        return crop;
+    }
+    if let Some((exp_w, exp_h)) = expected_size
+        && exp_w > 0
+        && exp_h > 0
+        && exp_w <= coded_width
+        && exp_h <= coded_height
+        && (coded_width - exp_w) < 16
+        && (coded_height - exp_h) < 16
+    {
+        return VideoCropRect {
+            x: 0,
+            y: 0,
+            width: exp_w,
+            height: exp_h,
+        };
+    }
+    VideoCropRect {
+        x: 0,
+        y: 0,
+        width: coded_width,
+        height: coded_height,
+    }
+}
+
 const fn codec_mask_from_flags(av1: bool, hevc: bool) -> u8 {
     CODEC_BIT_H264 | if hevc { CODEC_BIT_HEVC } else { 0 } | if av1 { CODEC_BIT_AV1 } else { 0 }
 }
@@ -2298,6 +2345,84 @@ mod tests {
             super::apply_runtime_decode_disable_mask(all_supported, super::CODEC_BIT_H264)
                 & super::CODEC_BIT_H264,
             super::CODEC_BIT_H264
+        );
+    }
+
+    #[test]
+    fn decoded_crop_rect_handles_aperture_macroblock_padding_and_resolutions() {
+        use super::{VideoCropRect, resolve_decoded_crop_rect};
+
+        // Explicit MFT display aperture (1920x1080 inside 1920x1088 macroblock buffer).
+        assert_eq!(
+            resolve_decoded_crop_rect(
+                1920,
+                1088,
+                Some(VideoCropRect {
+                    x: 0,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                }),
+                None,
+            ),
+            VideoCropRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        );
+
+        // No aperture reported, but coded height is 8px macroblock padding above negotiated height.
+        assert_eq!(
+            resolve_decoded_crop_rect(1920, 1088, None, Some((1920, 1080))),
+            VideoCropRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }
+        );
+
+        // Real resolution switch to 1280x720 or 2560x1440 must not falsely crop to old 1920x1080.
+        assert_eq!(
+            resolve_decoded_crop_rect(1280, 720, None, Some((1920, 1080))),
+            VideoCropRect {
+                x: 0,
+                y: 0,
+                width: 1280,
+                height: 720,
+            }
+        );
+        assert_eq!(
+            resolve_decoded_crop_rect(2560, 1440, None, Some((1920, 1080))),
+            VideoCropRect {
+                x: 0,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            }
+        );
+
+        // Out-of-bounds aperture is safely ignored and falls back to coded bounds.
+        assert_eq!(
+            resolve_decoded_crop_rect(
+                1920,
+                1080,
+                Some(VideoCropRect {
+                    x: 16,
+                    y: 0,
+                    width: 1920,
+                    height: 1080,
+                }),
+                None,
+            ),
+            VideoCropRect {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }
         );
     }
 }

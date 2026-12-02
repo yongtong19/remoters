@@ -3093,7 +3093,12 @@ impl Desktop {
                         }
                     }
                     viewer::Event::StaticFrame(batch) => {
+                        let dims_match = tab.viewer.frame.as_ref().is_none_or(|f| {
+                            f.width == u32::from(batch.frame_width)
+                                && f.height == u32::from(batch.frame_height)
+                        });
                         if tab.viewer.static_full_color_enabled
+                            && dims_match
                             && let Ok((applied, old_overlay)) = tab
                                 .viewer
                                 .static_overlay

@@ -25,20 +25,25 @@ use windows::Win32::{
         CMSH264DecoderMFT, IMF2DBuffer, IMFDXGIBuffer, IMFMediaBuffer, IMFMediaType, IMFSample,
         IMFShutdown, IMFTransform, MF_E_INVALIDMEDIATYPE, MF_E_NOTACCEPTING,
         MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_E_UNSUPPORTED_D3D_TYPE,
-        MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE,
-        MF_TRANSFORM_ASYNC, MFCreateAlignedMemoryBuffer, MFCreateMediaType, MFCreateMemoryBuffer,
-        MFCreateSample, MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE,
+        MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_GEOMETRIC_APERTURE, MF_MT_MAJOR_TYPE,
+        MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_SA_D3D11_AWARE, MF_TRANSFORM_ASYNC,
+        MFCreateAlignedMemoryBuffer, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+        MFMediaType_Video, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_HARDWARE,
         MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
         MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
         MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
         MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-        MFT_REGISTER_TYPE_INFO, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+        MFT_REGISTER_TYPE_INFO, MFVideoArea, MFVideoFormat_H264, MFVideoFormat_HEVC,
+        MFVideoFormat_NV12,
     },
     System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance},
 };
 use windows_core::{GUID, Interface};
 
-use crate::platform::VideoFrame;
+use crate::{
+    codec::{VideoCropRect, resolve_decoded_crop_rect},
+    platform::VideoFrame,
+};
 
 use super::common::{
     BT709_FULL_RANGE, DXGI_CS_RGB_FULL_G22_NONE_P709, DXGI_CS_YCBCR_STUDIO_G2084_LEFT_P2020,
@@ -76,6 +81,10 @@ struct NativeDecoder {
     input_is_p010: bool,
     frame_width: u32,
     frame_height: u32,
+    display_crop: Option<VideoCropRect>,
+    expected_size: Option<(u32, u32)>,
+    input_width: u32,
+    input_height: u32,
     target_width: u32,
     target_height: u32,
 }
@@ -101,10 +110,36 @@ impl Drop for NativeDecoder {
     }
 }
 
+fn read_media_type_aperture(media: &IMFMediaType) -> Option<VideoCropRect> {
+    for key in [&MF_MT_MINIMUM_DISPLAY_APERTURE, &MF_MT_GEOMETRIC_APERTURE] {
+        let mut bytes = [0u8; std::mem::size_of::<MFVideoArea>()];
+        let mut blob_size = 0u32;
+        if unsafe { media.GetBlob(key, &mut bytes, Some(&mut blob_size)) }.is_ok()
+            && blob_size as usize == bytes.len()
+        {
+            // SAFETY: `bytes` has the exact byte size of `MFVideoArea` and was fully populated by `GetBlob`.
+            let area: MFVideoArea = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
+            if area.OffsetX.value >= 0
+                && area.OffsetY.value >= 0
+                && area.Area.cx > 0
+                && area.Area.cy > 0
+            {
+                return Some(VideoCropRect {
+                    x: area.OffsetX.value as u32,
+                    y: area.OffsetY.value as u32,
+                    width: area.Area.cx as u32,
+                    height: area.Area.cy as u32,
+                });
+            }
+        }
+    }
+    None
+}
+
 fn select_decoder_output_type(
     transform: &IMFTransform,
     prefer_p010: bool,
-) -> Result<(u32, u32, GUID)> {
+) -> Result<(u32, u32, Option<VideoCropRect>, GUID)> {
     let mut nv12_type = None;
     let mut p010_type = None;
     for index in 0u32.. {
@@ -143,7 +178,8 @@ fn select_decoder_output_type(
                 if let Ok(size) = unsafe { chosen.GetUINT64(&MF_MT_FRAME_SIZE) } {
                     (frame_width, frame_height) = unpack_u64(size);
                 }
-                return Ok((frame_width, frame_height, candidate_subtype));
+                let display_crop = read_media_type_aperture(&chosen);
+                return Ok((frame_width, frame_height, display_crop, candidate_subtype));
             }
             Err(err) => {
                 last_error = Some(err);
@@ -182,7 +218,7 @@ fn configure_decoder_transform(
     require_d3d11: bool,
     prefer_p010: bool,
     initial_size: Option<(u32, u32)>,
-) -> Result<(IMFTransform, u32, u32, GUID)> {
+) -> Result<(IMFTransform, u32, u32, Option<VideoCropRect>, GUID)> {
     let attributes =
         unsafe { transform.GetAttributes() }.context("Could not query decoder attributes.")?;
     if unsafe { attributes.GetUINT32(&MF_TRANSFORM_ASYNC) }.unwrap_or(0) != 0 {
@@ -206,30 +242,39 @@ fn configure_decoder_transform(
         _ => (None, false),
     };
 
-    let negotiate = |size: Option<(u32, u32)>| -> Result<(u32, u32, GUID)> {
-        let input = build_decoder_input_type(subtype, size)?;
-        unsafe { transform.SetInputType(0, &input, 0) }?;
-        select_decoder_output_type(&transform, prefer_p010)
-    };
+    let negotiate =
+        |size: Option<(u32, u32)>| -> Result<(u32, u32, Option<VideoCropRect>, GUID)> {
+            let input = build_decoder_input_type(subtype, size)?;
+            unsafe { transform.SetInputType(0, &input, 0) }?;
+            select_decoder_output_type(&transform, prefer_p010)
+        };
 
-    let (mut frame_width, mut frame_height, output_subtype) = match negotiate(input_size) {
-        Ok(res) => res,
-        Err(first_err) if input_size.is_some() => match negotiate(None) {
+    let (mut frame_width, mut frame_height, mut display_crop, output_subtype) =
+        match negotiate(input_size) {
             Ok(res) => res,
-            Err(_) => return Err(first_err),
-        },
-        Err(first_err) => return Err(first_err),
-    };
+            Err(first_err) if input_size.is_some() => match negotiate(None) {
+                Ok(res) => res,
+                Err(_) => return Err(first_err),
+            },
+            Err(first_err) => return Err(first_err),
+        };
     if used_placeholder_size {
         frame_width = 0;
         frame_height = 0;
+        display_crop = None;
     }
 
     unsafe {
         transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
         transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
     }
-    Ok((transform, frame_width, frame_height, output_subtype))
+    Ok((
+        transform,
+        frame_width,
+        frame_height,
+        display_crop,
+        output_subtype,
+    ))
 }
 
 fn open_mft_decoder(
@@ -239,7 +284,7 @@ fn open_mft_decoder(
     prefer_p010: bool,
     initial_size: Option<(u32, u32)>,
     codec_label: &str,
-) -> Result<(IMFTransform, u32, u32, GUID)> {
+) -> Result<(IMFTransform, u32, u32, Option<VideoCropRect>, GUID)> {
     let input_info = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
         guidSubtype: subtype,
@@ -290,7 +335,7 @@ pub(super) fn probe_decoder_support(codec: Codec) -> bool {
         let Ok(gpu) = VideoDevice::new(None) else {
             return false;
         };
-        let Ok((transform, _, _, _)) =
+        let Ok((transform, _, _, _, _)) =
             open_mft_decoder(&gpu, subtype, true, false, Some((1920, 1080)), label)
         else {
             return false;
@@ -319,7 +364,7 @@ impl NativeDecoder {
     ) -> Result<Self> {
         let gpu = VideoDevice::new(Some(device))?;
         let prefer_p010 = hdr && matches!(codec, Codec::Hevc | Codec::Av1);
-        let (transform, frame_width, frame_height, output_subtype) = match codec {
+        let (transform, frame_width, frame_height, display_crop, output_subtype) = match codec {
             Codec::H264 => {
                 let transform: IMFTransform =
                     unsafe { CoCreateInstance(&CMSH264DecoderMFT, None, CLSCTX_INPROC_SERVER) }
@@ -366,6 +411,10 @@ impl NativeDecoder {
             input_is_p010: false,
             frame_width,
             frame_height,
+            display_crop,
+            expected_size: initial_size,
+            input_width: 0,
+            input_height: 0,
             target_width: 0,
             target_height: 0,
         })
@@ -374,9 +423,17 @@ impl NativeDecoder {
     fn set_output(&mut self) -> Result<()> {
         // Release cached input views tied to the previous MFT output surface pool.
         self.input_views.clear();
-        let (w, h, subtype) = select_decoder_output_type(&self.transform, self.hdr)?;
+        let (w, h, crop, subtype) = select_decoder_output_type(&self.transform, self.hdr)?;
+        if let Some((exp_w, exp_h)) = self.expected_size
+            && w > 0
+            && h > 0
+            && (w.abs_diff(exp_w) >= 16 || h.abs_diff(exp_h) >= 16)
+        {
+            self.expected_size = None;
+        }
         self.frame_width = w;
         self.frame_height = h;
+        self.display_crop = crop;
         self.output_subtype = subtype;
         Ok(())
     }
@@ -448,10 +505,19 @@ impl NativeDecoder {
         Ok(latest)
     }
 
-    fn ensure_processor(&mut self, width: u32, height: u32, is_p010: bool) -> Result<()> {
+    fn ensure_processor(
+        &mut self,
+        input_width: u32,
+        input_height: u32,
+        output_width: u32,
+        output_height: u32,
+        is_p010: bool,
+    ) -> Result<()> {
         if self.processor.is_some()
-            && self.target_width == width
-            && self.target_height == height
+            && self.input_width == input_width
+            && self.input_height == input_height
+            && self.target_width == output_width
+            && self.target_height == output_height
             && self.input_is_p010 == is_p010
         {
             return Ok(());
@@ -463,10 +529,10 @@ impl NativeDecoder {
         self.enumerator = None;
         let content = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
             InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
-            InputWidth: width,
-            InputHeight: height,
-            OutputWidth: width,
-            OutputHeight: height,
+            InputWidth: input_width,
+            InputHeight: input_height,
+            OutputWidth: output_width,
+            OutputHeight: output_height,
             Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
             ..Default::default()
         };
@@ -474,8 +540,10 @@ impl NativeDecoder {
         let processor = unsafe { self.gpu.video.CreateVideoProcessor(&enumerator, 0) }?;
         self.enumerator = Some(enumerator);
         self.processor = Some(processor);
-        self.target_width = width;
-        self.target_height = height;
+        self.input_width = input_width;
+        self.input_height = input_height;
+        self.target_width = output_width;
+        self.target_height = output_height;
         self.input_is_p010 = is_p010;
         Ok(())
     }
@@ -663,7 +731,7 @@ impl NativeDecoder {
 
     fn present(&mut self, sample: &IMFSample) -> Result<VideoFrame> {
         let buffer = unsafe { sample.GetBufferByIndex(0) }?;
-        let (picture, subresource, mip_levels, width, height, is_p010) =
+        let (picture, subresource, mip_levels, tex_w, tex_h, coded_w, coded_h, is_p010) =
             if let Ok(gpu_buffer) = buffer.cast::<IMFDXGIBuffer>() {
                 let mut picture: Option<ID3D11Texture2D> = None;
                 unsafe {
@@ -676,23 +744,36 @@ impl NativeDecoder {
                 let subresource = unsafe { gpu_buffer.GetSubresourceIndex() }?;
                 let mut layout = D3D11_TEXTURE2D_DESC::default();
                 unsafe { picture.GetDesc(&mut layout) };
-                let width = if self.frame_width != 0 {
+                if self.display_crop.is_none()
+                    && let Ok(media) = unsafe { self.transform.GetOutputCurrentType(0) }
+                {
+                    if let Some(crop) = read_media_type_aperture(&media) {
+                        self.display_crop = Some(crop);
+                    }
+                    if (self.frame_width == 0 || self.frame_height == 0)
+                        && let Ok(size) = unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE) }
+                    {
+                        let (w, h) = unpack_u64(size);
+                        if w > 0 && h > 0 {
+                            self.frame_width = w;
+                            self.frame_height = h;
+                        }
+                    }
+                }
+                let coded_w = if self.frame_width != 0 {
                     self.frame_width
                 } else {
                     layout.Width
                 };
-                let height = if self.frame_height != 0 {
+                let coded_h = if self.frame_height != 0 {
                     self.frame_height
                 } else {
                     layout.Height
                 };
-                if width == 0
-                    || height == 0
-                    || width > layout.Width
-                    || height > layout.Height
-                    || width > 3840
-                    || height > 3840
-                    || u64::from(width) * u64::from(height) > 3840 * 2160
+                if coded_w == 0
+                    || coded_h == 0
+                    || coded_w > layout.Width
+                    || coded_h > layout.Height
                 {
                     return Err(windows_core::Error::from(MF_E_INVALIDMEDIATYPE).into());
                 }
@@ -702,30 +783,51 @@ impl NativeDecoder {
                     picture,
                     subresource,
                     layout.MipLevels.max(1),
-                    width,
-                    height,
+                    layout.Width,
+                    layout.Height,
+                    coded_w,
+                    coded_h,
                     is_p010,
                 )
             } else {
-                let (mut width, mut height) = (self.frame_width, self.frame_height);
+                let (mut coded_w, mut coded_h) = (self.frame_width, self.frame_height);
                 if let Ok(media) = unsafe { self.transform.GetOutputCurrentType(0) } {
                     if let Ok(subtype) = unsafe { media.GetGUID(&MF_MT_SUBTYPE) } {
                         self.output_subtype = subtype;
                     }
-                    if (width == 0 || height == 0)
+                    if self.display_crop.is_none()
+                        && let Some(crop) = read_media_type_aperture(&media)
+                    {
+                        self.display_crop = Some(crop);
+                    }
+                    if (coded_w == 0 || coded_h == 0)
                         && let Ok(size) = unsafe { media.GetUINT64(&MF_MT_FRAME_SIZE) }
                     {
-                        (width, height) = unpack_u64(size);
-                        self.frame_width = width;
-                        self.frame_height = height;
+                        (coded_w, coded_h) = unpack_u64(size);
+                        self.frame_width = coded_w;
+                        self.frame_height = coded_h;
                     }
                 }
                 let is_p010 = self.output_subtype == MF_VIDEO_FORMAT_P010;
-                let picture = self.upload_cpu_surface(&buffer, width, height, is_p010)?;
-                (picture, 0, 1, width, height, is_p010)
+                let picture = self.upload_cpu_surface(&buffer, coded_w, coded_h, is_p010)?;
+                (
+                    picture, 0, 1, coded_w, coded_h, coded_w, coded_h, is_p010,
+                )
             };
-        self.ensure_processor(width, height, is_p010)?;
-        self.ensure_output_ring(width, height)?;
+        let crop =
+            resolve_decoded_crop_rect(coded_w, coded_h, self.display_crop, self.expected_size);
+        if crop.width == 0
+            || crop.height == 0
+            || crop.x.saturating_add(crop.width) > tex_w
+            || crop.y.saturating_add(crop.height) > tex_h
+            || crop.width > 3840
+            || crop.height > 3840
+            || u64::from(crop.width) * u64::from(crop.height) > 3840 * 2160
+        {
+            return Err(windows_core::Error::from(MF_E_INVALIDMEDIATYPE).into());
+        }
+        self.ensure_processor(tex_w, tex_h, crop.width, crop.height, is_p010)?;
+        self.ensure_output_ring(crop.width, crop.height)?;
         let array_slice = subresource / mip_levels;
         let mip_slice = subresource % mip_levels;
         let input_view = self.get_or_create_input_view(&picture, array_slice, mip_slice)?;
@@ -736,11 +838,17 @@ impl NativeDecoder {
         let output_view = self.output_ring[slot_index].output_view.clone();
         let processor = self.processor.as_ref().unwrap();
 
-        let rect = RECT {
+        let src_rect = RECT {
+            left: crop.x as i32,
+            top: crop.y as i32,
+            right: (crop.x + crop.width) as i32,
+            bottom: (crop.y + crop.height) as i32,
+        };
+        let dst_rect = RECT {
             left: 0,
             top: 0,
-            right: width as i32,
-            bottom: height as i32,
+            right: crop.width as i32,
+            bottom: crop.height as i32,
         };
         let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
             Enable: TRUE,
@@ -755,11 +863,11 @@ impl NativeDecoder {
                 processor,
                 0,
                 true,
-                Some(&rect),
+                Some(&src_rect),
             );
             self.gpu
                 .video_context
-                .VideoProcessorSetStreamDestRect(processor, 0, true, Some(&rect));
+                .VideoProcessorSetStreamDestRect(processor, 0, true, Some(&dst_rect));
             self.gpu
                 .video_context
                 .VideoProcessorSetStreamAutoProcessingMode(processor, 0, false);
@@ -793,8 +901,8 @@ impl NativeDecoder {
 
         Ok(VideoFrame {
             surface: target,
-            width,
-            height,
+            width: crop.width,
+            height: crop.height,
         })
     }
 }
