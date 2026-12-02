@@ -20,7 +20,7 @@
   #define RepoRoot AddBackslash(SourcePath) + "..\.."
 #endif
 #ifndef AppVersion
-  #define AppVersion "0.4.4"
+  #define AppVersion "0.4.5"
 #endif
 #ifndef SourceExe
   #define SourceExe RepoRoot + "\target\release\remoters.exe"
